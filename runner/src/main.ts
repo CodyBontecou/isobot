@@ -28,7 +28,7 @@ import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.j
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
 import { CloudRepo, HttpSandboxApi, remoteChecks, remoteExec } from "./cloud.js";
-import { applyLiveConfig, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -42,7 +42,7 @@ import { formatSweep, PrSweep } from "./prSweep.js";
 import { runBoardAction } from "./boardActions.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
-import { Awake, heartbeatAge, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
+import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
 import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxProfile } from "./sandbox.js";
@@ -140,8 +140,8 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
 
 function runtime(): Runtime {
   loadEnvFiles();
-  const config = loadConfig();
   const env = loadEnvironment();
+  const config = applyRunnerLimits(loadConfig(), env);
   mkdirSync(env.home, { recursive: true });
   // Builders don't see the global git config (credential helpers); give them its identity only.
   setGitIdentity(process.env.ISOBOT_GIT_NAME ?? globalGit("user.name"), process.env.ISOBOT_GIT_EMAIL ?? globalGit("user.email"));
@@ -439,6 +439,9 @@ function acquireLock(env: Environment): void {
   process.on("exit", () => { try { if (readFileSync(file, "utf8") === String(process.pid)) rmSync(file); } catch { /* gone */ } });
 }
 
+/** How often a runner looks for issues another runner claimed and stopped renewing (pipeline.adoptLapsed()). */
+const ADOPT_EVERY_MS = 2 * 60_000;
+
 /** How often the content train looks for research, publishing and reports to do. */
 const CONTENT_EVERY_MS = 5 * 60_000;
 const ASO_EVERY_MS = 60 * 60_000;
@@ -701,14 +704,28 @@ async function loop(rt: Runtime): Promise<void> {
   const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
     : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
   await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
+  // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
+  // another runner take over a job this one is still working on.
+  setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
+  let lastAdopt = 0;
+  let wasOnBattery = false;
   while (!stopping) {
     const manuallyPaused = existsSync(pausedFile(rt.env));
     if (!manuallyPaused) {
       cycleStartedAt = Date.now();
       try {
-        await rt.pipeline.discover();
+        // On battery (ISOBOT_PAUSE_ON_BATTERY), a laptop takes no new work; what it has carries on.
+        const battery = rt.env.pauseOnBattery && onBattery();
+        if (battery !== wasOnBattery) console.log(battery ? "[runner] on battery: taking no new work" : "[runner] on power again");
+        wasOnBattery = battery;
+        if (!battery) await rt.pipeline.discover();
+        // Another Mac's lapsed claims (it slept or was switched off mid-job): every runner with room takes them over.
+        if (!battery && !selfUpdate?.pending && Date.now() - lastAdopt > ADOPT_EVERY_MS) {
+          lastAdopt = Date.now();
+          await rt.pipeline.adoptLapsed();
+        }
         // A built update waiting to restart: let running builds finish, start no new ones.
-        if (!selfUpdate?.pending) rt.pipeline.startQueued();
+        if (!selfUpdate?.pending && !battery) rt.pipeline.startQueued();
         await rt.pipeline.followUp();
         await rt.pipeline.cleanUp();
         // Everything below runs once across all runners: on the primary, or the auto runner that leads.
@@ -1129,6 +1146,8 @@ const HELP = `isobot runner
                       load the watchdog's empty shared copy from this Mac's state (seed; once, on the Mac that
                       has been primary)
   pause | resume      Stop or restart new work (running builds finish)
+  drain [minutes]     Pause and wait (default 15 min) for running builds to finish; exits 3 if some still run
+  handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
@@ -1241,6 +1260,31 @@ async function main(): Promise<void> {
     case "pause":
       writeFileSync(pausedFile(rt.env), new Date().toISOString());
       return console.log("paused: no new work will start");
+    case "drain": {
+      // Before switching a Mac off: pause, then wait for running builds to finish. Exit 3 if some are still running.
+      const minutes = Number(process.argv[3] ?? 15);
+      if (!(minutes >= 0 && minutes <= 240)) throw new Error("Usage: drain [minutes, 0-240]");
+      writeFileSync(pausedFile(rt.env), new Date().toISOString());
+      const deadline = Date.now() + minutes * 60_000;
+      for (;;) {
+        const beat = readHeartbeat(rt.env.home);
+        const age = heartbeatAge(beat);
+        const active = age !== null && age < rt.config.pollSeconds * 3000 ? beat!.activeJobs : [];
+        if (!active.length) return console.log("drained: paused, nothing building");
+        if (Date.now() >= deadline) {
+          console.log(`still building after ${minutes} min: ${active.join(", ")}`);
+          process.exitCode = 3;
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 15_000));
+      }
+    }
+    case "handback": {
+      // With the runner stopped: give up this Mac's claims now, so another runner takes them over on its next pass.
+      acquireLock(rt.env);
+      const given = await rt.pipeline.handBack();
+      return console.log(given.length ? `handed back ${given.join(", ")}` : "no claims to hand back");
+    }
     case "resume":
       rmSync(pausedFile(rt.env), { force: true });
       return console.log("resumed");

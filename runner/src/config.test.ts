@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyLiveConfig, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
   const config = loadConfig();
@@ -151,4 +151,18 @@ test("a repo change that alters what startup wires (a first Play listing) needs 
   const play = structuredClone(base);
   play.repos["codybontecou/time.md"] = { ...play.repos["codybontecou/time.md"], aso: { appId: "123456789", play: { packageName: "com.example.app" } } as never };
   assert.equal(configChange(base, play), "restart");
+});
+
+test("each Mac can set its own job and device limits over the shared config", () => {
+  const env = loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_MAX_CONCURRENT_JOBS: "1", ISOBOT_DEVICES_ANDROID: "0", ISOBOT_PAUSE_ON_BATTERY: "1" });
+  assert.deepEqual(env.limits, { maxConcurrentJobs: 1, ios: undefined, android: 0 });
+  assert.equal(env.pauseOnBattery, true);
+  const config = applyRunnerLimits({ maxConcurrentJobs: 3, deviceBudget: { ios: 1, android: 1, idleMinutes: 10 } } as RunnerConfig, env);
+  assert.equal(config.maxConcurrentJobs, 1);
+  assert.deepEqual(config.deviceBudget, { ios: 1, android: 0, idleMinutes: 10 });
+  const plain = loadEnvironment({ GITHUB_TOKEN: "t" });
+  assert.deepEqual(applyRunnerLimits({ maxConcurrentJobs: 3 } as RunnerConfig, plain), { maxConcurrentJobs: 3 });
+  assert.equal(plain.pauseOnBattery, false);
+  assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_MAX_CONCURRENT_JOBS: "0" }), /ISOBOT_MAX_CONCURRENT_JOBS must be a whole number from 1 to 8/);
+  assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_DEVICES_IOS: "two" }), /ISOBOT_DEVICES_IOS/);
 });

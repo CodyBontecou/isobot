@@ -19,7 +19,7 @@ export type EventData =
   | { type: "already_done"; v: 1 }
   // Job devices that stopped mid-job and were booted again before checks (DeviceLease.revive).
   | { type: "devices_revived"; v: 1; devices: string[] }
-  | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere"; holder?: string };
+  | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string };
 
 export type EventType = EventData["type"];
 
@@ -38,7 +38,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";
     case "devices_revived": return `devices booted again: ${data.devices.join("; ")}`;
-    case "claim": return `claim ${data.outcome.replace("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
+    case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
   }
 }
 

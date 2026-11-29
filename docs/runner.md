@@ -55,6 +55,8 @@ doesn't propose your whole backlog.
 | --- | --- |
 | `status` | Whether the runner is alive (heartbeat), what it's building, pauses, recent jobs |
 | `pause` / `resume` | Stop or restart claiming new work |
+| `drain [minutes]` | Pause, then wait for running builds to finish (default 15 min); exits 3 if some still run |
+| `handback` | With the runner stopped: give up this Mac's claims now, so another runner takes them over on its next pass |
 | `once` | Build whatever is approved right now, then exit |
 | `triage` | One triage pass, printed as JSON |
 | `doctor` | Configuration, connectivity, sandbox and heartbeat checks |
@@ -312,9 +314,9 @@ says so. A closed issue counts as done however it was closed.
 ## Two runners
 
 Each runner has a name, `ISOBOT_RUNNER_ID` in `runner.env` (default: the host name). Its claim
-comment carries a lease, `<!-- isobot:lease runner=<name> until=<time> -->`, valid for 45
-minutes and renewed while the job is queued, blocked, building or waiting for CI. A runner that
-dies stops renewing, and its lease lapses.
+comment carries a lease, `<!-- isobot:lease runner=<name> until=<time> -->`, valid for 15
+minutes and renewed every few minutes while the job is queued, blocked, building or waiting for CI. A runner
+that dies, sleeps or is switched off stops renewing, and its lease lapses.
 
 - An issue with `isobot:building` and another runner's live lease is left alone: that runner
   removes the ready label and comments that `<name>` has it. Approve it again once that build is
@@ -323,6 +325,14 @@ dies stops renewing, and its lease lapses.
   issue again, and the earlier comment wins; the other forgets its job.
 - Only leases written by the runner's own GitHub account count, so nobody can block builds by
   pasting a marker.
+- **A lapsed claim is taken over.** Every couple of minutes each runner looks for `isobot:building` issues
+  (and `isobot:land` PRs) whose every lease has run out, and claims them with a ♻️ comment naming the runner
+  that went quiet. One with an open PR continues from its pushed branch; one that never got that far is built
+  again from the start, since its work so far is on the Mac that went away. Two runners adopting at once settle
+  it like any claim race. Issues with `isobot:stop`, `isobot:cleanup` or a fresh `isobot:ready` are left alone.
+- **A Mac back from sleep checks before it acts.** A runner whose own lease ran out looks for a newer claim by
+  another runner before it builds, renews, pushes or merges, and drops the job if there is one (`claim
+  superseded` in the timeline). Nobody else took it? It renews and carries on.
 
 This matters while moving to the Mac mini, or with a laptop and the mini both running. With
 one runner it costs one extra comment read per claim and a comment edit every ~25 minutes per
@@ -346,11 +356,29 @@ other runner `ISOBOT_RUNNER_ROLE=builder` in its `runner.env`, or run them all a
 | Self-update | ✅ | ✅ |
 | Heartbeat to the watchdog | ✅ | leave `ISOBOT_HEARTBEAT_URL` unset: the watchdog watches one runner, and the primary's pings would hide a dead builder or the other way round (an `auto` runner sets it, and pings only while it leads) |
 
-A builder that dies mid-job leaves its issue on `isobot:building`; once its lease lapses (45 minutes), add
-`isobot:ready` again and whichever runner claims it builds it. `runner doctor` prints the role, and a builder announces itself as ``🟢 isobot runner `mini` started
+A builder that dies mid-job leaves its issue on `isobot:building` until its lease lapses (15 minutes); then
+another runner takes it over by itself. `runner doctor` prints the role, and a builder announces itself as ``🟢 isobot runner `mini` started
 (builds only)``. To move the primary from one Mac to another, see
 [Moving the primary](#moving-the-primary): its `runner.sqlite` goes with it, and the old one becomes a
 builder (or stops) before the new one starts.
+
+### A Mac that comes and goes
+
+A laptop beside the always-on mini runs as `auto` like the mini, without `ISOBOT_LEADER_PREFERRED`, so the mini
+leads whenever it's up. In its `runner.env`:
+
+- `ISOBOT_MAX_CONCURRENT_JOBS`, `ISOBOT_DEVICES_IOS`, `ISOBOT_DEVICES_ANDROID` set its own share over the shared
+  config's `maxConcurrentJobs` and `deviceBudget`, so it leaves room for whatever else you run on it.
+- `ISOBOT_PAUSE_ON_BATTERY=1`: unplugged, it claims, adopts and starts nothing new; running jobs carry on.
+
+Switch it with `sh runner/launchd/switch.sh on | off [minutes] | status`. `off` pauses (`runner drain`), waits
+for running builds to finish (15 minutes by default), stops the LaunchAgent, and hands any build still running
+to the other runners at once (`runner handback`) instead of after its lease runs out. Closing the lid needs
+none of that: the claims lapse and the mini takes them over within about 15 minutes. `on` builds, installs,
+starts and resumes it.
+
+PRs waiting for you (`isobot:review`) and `isobot:ship` steps stay with the runner that built them, as do the
+release steps after you merge one: they run when that Mac is back.
 
 <a id="leader"></a>
 ### Sharing the lead (`auto`)

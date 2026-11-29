@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -74,4 +75,15 @@ export async function pingHeartbeat(url: string, fetchImpl: typeof fetch = fetch
 
 export function heartbeatAge(beat: Heartbeat | null, now = Date.now()): number | null {
   return beat ? now - Date.parse(beat.at) : null;
+}
+
+let battery: { at: number; on: boolean } | null = null;
+
+/** Whether this Mac runs on battery now (`pmset -g batt`), read at most once a minute. A desktop, or a failed read, is never on battery. */
+export function onBattery(now = Date.now(), read = () => execFileSync("pmset", ["-g", "batt"], { encoding: "utf8", timeout: 5000 })): boolean {
+  if (battery && now - battery.at < 60_000) return battery.on;
+  let on = false;
+  try { on = /drawing from 'Battery Power'/.test(read()); } catch { /* no pmset: not a laptop on battery */ }
+  battery = { at: now, on };
+  return on;
 }
