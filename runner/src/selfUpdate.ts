@@ -6,7 +6,9 @@ import { run } from "./proc.js";
  * isobot keeping itself current. The runner runs from a checkout of the isobot repository (the live checkout,
  * ~/dev/isobot). When that repository's main branch moves (an isobot PR the owner merged from chat or the board,
  * or anyone else's merge), this fast-forwards the live checkout, rebuilds the runner, deploys the Workers whose
- * code changed, and asks the loop to restart once nothing is running. launchd starts the new build.
+ * code changed, and asks the loop to restart once nothing is running. launchd starts the new build. A change to
+ * the runner's config alone is applied in place instead (reloadConfig), when it only touches sections the runner
+ * reads afresh: no rebuild, no restart, and builds keep starting.
  *
  * It never touches a checkout that isn't clean and on the branch, and never rewrites history: anything but a
  * fast-forward is reported and left alone. A failed build leaves the old runner running.
@@ -29,6 +31,13 @@ export interface SelfUpdateConfig {
 export interface ExecResult { ok: boolean; output: string }
 export type Exec = (command: string, args: string[], options: { cwd: string; timeoutMs: number }) => Promise<ExecResult>;
 
+/**
+ * Applies runner/config/isobot.json to the running runner. "applied": the running config now matches it;
+ * "unchanged": nothing in it differs; "restart": it changes something only a restart applies; "invalid": it
+ * doesn't load, and the running config stays as it was.
+ */
+export type ConfigReload = { status: "applied" | "unchanged" | "restart" } | { status: "invalid"; error: string };
+
 export interface SelfUpdateOptions {
   /** The live checkout's root (the folder holding runner/). */
   root: string;
@@ -36,6 +45,8 @@ export interface SelfUpdateOptions {
   notify: (text: string) => Promise<unknown>;
   exec?: Exec;
   now?: () => number;
+  /** Without it, a config change rebuilds and restarts like any other change under runner/. */
+  reloadConfig?: () => ConfigReload;
 }
 
 export interface PendingRestart {
@@ -45,6 +56,8 @@ export interface PendingRestart {
 }
 
 const BUILT_FILE = path.join("runner", "dist", ".built-sha");
+/** The runner's config, read at runtime from the checkout (not compiled into dist/). */
+const CONFIG_FILE = "runner/config/isobot.json";
 /**
  * Folder → the commit each deploy folder was last deployed from. What changed is measured from there (and
  * dependencies and the runner build from BUILT_FILE), not from where the checkout was: a checkout someone pulled
@@ -130,7 +143,22 @@ export class SelfUpdate {
 
     // Measured from the runner's build, not the checkout: a lockfile pulled by hand still needs its npm ci.
     const sinceBuilt = built === target ? [] : await this.changed(built, target).catch(() => ["runner/"]);
-    const runnerChanged = sinceBuilt.some(f => f.startsWith("runner/"));
+    const runnerFiles = sinceBuilt.filter(f => f.startsWith("runner/"));
+    // A config-only change is applied in place when it can be; otherwise the runner rebuilds and restarts.
+    let runnerChanged = runnerFiles.length > 0;
+    let reloaded = false;
+    if (runnerChanged && this.o.reloadConfig && runnerFiles.every(f => f === CONFIG_FILE)) {
+      const reload = this.o.reloadConfig();
+      if (reload.status === "invalid") {
+        this.failedSha = target;
+        await this.o.notify(`❌ isobot pulled ${target.slice(0, 10)} but its config doesn't load, so the runner keeps its current config: ${reload.error.slice(0, 400)}`);
+        return;
+      }
+      if (reload.status !== "restart") {
+        runnerChanged = false;
+        reloaded = reload.status === "applied";
+      }
+    }
     // The merges since the oldest of the checkout, the build and the deploys (by ancestry, newest first).
     const oldest = await this.oldest([before, built, ...folders.map(deployBase)]);
     const titles = oldest === target ? [] : (await this.git(["log", "--format=%s", "--no-merges", `${oldest}..${target}`]).catch(() => "")).split("\n").filter(Boolean);
@@ -179,6 +207,8 @@ export class SelfUpdate {
       const summary = `${short}${what}`;
       this.pending = { sha: target, since: this.now(), summary };
       await this.o.notify(`🔄 isobot updated itself to ${summary}\n${lines.join("\n")}\nIt restarts into the new build once no build is running; new builds wait until then.`);
+    } else if (reloaded) {
+      await this.o.notify(`🔄 isobot applied the config from ${short} without restarting${what}${lines.length ? `\n${lines.join("\n")}` : ""}`);
     } else if (lines.length) {
       await this.o.notify(`🔄 isobot deployed ${short}${what}\n${lines.join("\n")}`);
     }

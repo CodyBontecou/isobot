@@ -75,8 +75,8 @@ export interface HandoffOptions {
   allowed: Set<string>;
   store: Pick<Store, "get" | "cursor">;
   herdr: { open(tab: OpenTab): Promise<OpenedTab> };
-  /** Configured repos (owner/repo), to tell which repo a message is about. */
-  repos: string[];
+  /** Configured repos (owner/repo), to tell which repo a message is about; read per message. */
+  repos: () => string[];
   /** Job workspace on disk for a branch, or null when it's gone. */
   workspaceFor(job: Job): string | null;
   /** Where tabs open when nothing better is known (~/dev). */
@@ -224,7 +224,7 @@ export class Handoff {
         return { ...base, repo: null, label: "isobot chat", agentName: agentName("chat", now), args: ["--resume", sessionId, "--fork-session"] };
       }
     }
-    const repo = soleRepo(textOf(m), this.o.repos);
+    const repo = soleRepo(textOf(m), this.o.repos());
     return { ...base, repo, label: clip(firstLine(m) || "isobot"), agentName: agentName(repo ?? "msg", now), args: [contextPrompt(m, w, this.o.guildId)] };
   }
 }

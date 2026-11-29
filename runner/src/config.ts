@@ -556,6 +556,36 @@ export function loadConfig(file = process.env.ISOBOT_RUNNER_CONFIG ?? path.join(
   return raw;
 }
 
+/**
+ * The config sections the running runner reads afresh each time it needs them, so a new value applies without a
+ * restart: which repositories it serves and their policies. Everything else (budgets, sources, trains' limits,
+ * the builder) is wired into objects at startup and needs a restart.
+ */
+const LIVE_SECTIONS = ["repos", "defaults"] as const satisfies readonly (keyof RunnerConfig)[];
+
+/** What startup decides from the live sections; when this changes, the new config needs a restart after all. */
+function startupFacts(config: RunnerConfig): string {
+  // main.ts creates the Play publisher only when some repo has a Play listing.
+  return JSON.stringify({ playApps: asoApps(config).some(a => a.store === "play") });
+}
+
+/**
+ * How a newly loaded config differs from the running one: "unchanged", "live" (only sections the runner reads
+ * afresh; applyLiveConfig makes it current) or "restart" (anything else).
+ */
+export function configChange(current: RunnerConfig, next: RunnerConfig): "unchanged" | "live" | "restart" {
+  const keys = new Set([...Object.keys(current), ...Object.keys(next)]) as Set<keyof RunnerConfig>;
+  const changed = [...keys].filter(key => JSON.stringify(current[key]) !== JSON.stringify(next[key]));
+  if (!changed.length) return "unchanged";
+  if (!changed.every(key => (LIVE_SECTIONS as readonly string[]).includes(key))) return "restart";
+  return startupFacts(current) === startupFacts(next) ? "live" : "restart";
+}
+
+/** Replaces the live sections in place, so every holder of the running config sees them on its next read. */
+export function applyLiveConfig(current: RunnerConfig, next: RunnerConfig): void {
+  for (const key of LIVE_SECTIONS) (current as unknown as Record<string, unknown>)[key] = next[key];
+}
+
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");

@@ -258,6 +258,14 @@ last deployed from (`runner/dist/.deployed.json`). So a checkout someone pulled 
 build and board deploy, and a deploy that failed is tried again by the next merge. A folder with no record yet counts
 as deployed with the runner's build.
 
+A merge that changes only the runner's config (`runner/config/isobot.json`) skips the build and restart when it
+touches only `repos` and `defaults` (adding a repository, changing a repo's checks, devices, notes or autonomy): the
+runner loads and validates the new file and swaps those sections into the running config, posts "🔄 isobot applied
+the config … without restarting", and builds keep starting. A build already running keeps the policy it started
+with. A config that doesn't load is reported and the running config stays as it was until the next merge. A change
+to any other section, or one that changes what startup wires (a repo's first Play listing creates the Play
+publisher), goes through the build and restart below (`configChange` in `runner/src/config.ts`).
+
 After a runner build, new builds wait and running ones finish. Once nothing is building and no
 chat turn or triage pass is running (or after `maxWaitMinutes`, default 30, of waiting on those),
 the runner says ♻️ and exits, and launchd starts the new build. A build that fails leaves the old
