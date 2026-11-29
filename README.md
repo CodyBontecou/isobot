@@ -49,6 +49,9 @@ Vox.md capture presets can send their existing HTTP JSON directly to
 original Markdown and metadata; Pi can search and read saved memory. See
 [Vox setup and Markdown exports](docs/vox-integration.md).
 
+Scrawl recordings from the debug builds of the apps (hold three fingers, talk, draw, send) go to
+`/api/scrawl` and become ready issues with their keyframes attached. See [Scrawl captures](docs/scrawl.md).
+
 Open [the Pi console](https://pi.isolated.tech/console?conversation=vox)
 to chat with Pi, edit shared files, browse saved captures, and inspect agent
 usage and Cloudflare pricing. Sign in with GitHub when configured, or connect

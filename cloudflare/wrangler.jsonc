@@ -10,6 +10,8 @@
   "workers_dev": true,
   "preview_urls": false,
   "ai": { "binding": "AI" },
+  // Scrawl recordings from the owner's phones until the runner turns them into issues (docs/scrawl.md).
+  "r2_buckets": [{ "binding": "SCRAWL", "bucket_name": "isobot-scrawl" }],
   "vars": {
     "SUPPORT_GITHUB_REPOSITORY": "CodyBontecou/myself.md",
     "SUPPORT_GITHUB_REF": "main",

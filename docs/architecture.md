@@ -9,7 +9,8 @@ released change. This page is the target design; keep new work consistent with i
  Discord ─┐              summarise · dedupe · score           GitHub issues
  GitHub  ─┼─▶ inbox ──▶  "worth building?" → spec      ──▶    isobot:* labels
  Email   ─┤              never acts on message text
- Vox/you ─┘                                                        │
+ Vox/you ─┤                                                        │
+ Scrawl  ─┘ (phone captures → ready issues, docs/scrawl.md)       │
                                                                    ▼
  You ◀── Discord/issue updates ◀── Release ◀── Gates ◀── Build (runner, Mac)
                                    onMerge      checks    worktree per issue

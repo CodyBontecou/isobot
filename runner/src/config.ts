@@ -1,4 +1,5 @@
 import type { ArtifactsConfig } from "./artifacts.js";
+import type { ScrawlConfig } from "./scrawl.js";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
@@ -466,6 +467,8 @@ export interface RunnerConfig {
   prSweep?: PrSweepConfig;
   /** The board's Artifacts view, kept current from claude.ai (artifacts.ts). Off without this block. */
   artifacts?: ArtifactsConfig;
+  /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
+  scrawl?: ScrawlConfig;
   /** 💻 on isobot's Discord messages opens the conversation in the owner's local Herdr (handoff.ts). */
   handoff?: HandoffConfig;
   /** Keep the live checkout on the isobot repo's main: pull, rebuild, deploy and restart (selfUpdate.ts). Off without this block. */
@@ -642,6 +645,15 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.labels && !config.labels.land) config.labels.land = "isobot:land";
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
+  }
+  if (config.scrawl) {
+    const sc = config.scrawl;
+    if (!sc.apps || typeof sc.apps !== "object" || Array.isArray(sc.apps)) fail("scrawl.apps must map bundle IDs to owner/repo");
+    for (const [app, repo] of Object.entries(sc.apps)) {
+      if (!app.trim() || typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) fail(`scrawl.apps.${app}: repo must be owner/repo`);
+    }
+    if (sc.pollSeconds !== undefined && !(sc.pollSeconds >= 15 && sc.pollSeconds <= 3600)) fail("scrawl.pollSeconds must be 15-3600");
+    if (sc.maxFrames !== undefined && !(Number.isInteger(sc.maxFrames) && sc.maxFrames >= 0 && sc.maxFrames <= 7)) fail("scrawl.maxFrames must be 0-7");
   }
   if (config.artifacts) {
     const a = config.artifacts;
