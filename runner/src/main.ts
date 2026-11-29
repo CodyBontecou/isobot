@@ -3,7 +3,7 @@ import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
 import { ReleaseTrain } from "./train.js";
 import { ContentTrain } from "./content.js";
-import { AsoTrain, type AsoClient } from "./aso.js";
+import { AsoTrain, TRANSIENT_ASC, type AsoClient } from "./aso.js";
 import { AppAnalytics, failure } from "./analytics.js";
 import { AppleSales } from "./sales.js";
 import { GoogleAuth, PlayPublisher } from "./google.js";
@@ -331,7 +331,11 @@ function runtime(): Runtime {
     } : undefined,
     asc: async args => {
       const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
-      return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
+      const ok = result.code === 0 && !result.timedOut;
+      // A failure with no output (a timeout, a dropped connection) would otherwise read as "failed: " with no reason.
+      const why = result.timedOut ? "timed out after 2 minutes" : `exited ${result.code} with no output`;
+      const stderr = ok || (result.stderr || result.stdout).trim() ? result.stderr : `${TRANSIENT_ASC} (${why})`;
+      return { ok, stdout: result.stdout, stderr };
     },
   });
   const pricing = new PricingTrain({

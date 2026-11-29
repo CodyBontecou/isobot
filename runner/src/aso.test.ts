@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { asoApps, validateConfig, type AsoAppConfig } from "./config.js";
-import { applyHint, AsoTrain, boardCells, brandOf, brandWarnings, changedFields, editableAppInfo, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, type AsoClient, type Listing } from "./aso.js";
+import { applyHint, AsoTrain, boardCells, brandOf, brandWarnings, changedFields, editableAppInfo, failureNotice, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, TRANSIENT_ASC, type AsoClient, type Listing } from "./aso.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Store } from "./store.js";
 import { FakeGitHub, FakeRepo, testConfig } from "./testing.js";
@@ -421,4 +421,18 @@ test("a proposal never adds other companies' names, but keeps ones the live list
   assert.equal(p.name, "Health.md", "a new brand in the name falls back");
   assert.equal(p.subtitle, current.subtitle);
   assert.equal(p.keywords, "obsidian,hrv,steps");
+});
+
+test("an apply failure with no answer from App Store Connect is posted only when it happens twice in a row", () => {
+  const blip = `asc versions list failed: ${TRANSIENT_ASC} (timed out after 2 minutes)`;
+  const first = failureNotice({}, blip);
+  assert.equal(first.quiet, true, "a one-off blip stays off Discord");
+  assert.equal(first.update.failing, blip);
+  const second = failureNotice(first.update, blip);
+  assert.equal(second.quiet, false, "the second one in a row is posted");
+  assert.deepEqual(second.update, { lastError: blip, failing: undefined });
+  assert.equal(failureNotice(second.update, blip).quiet, true, "and not repeated after that");
+  const real = "asc localizations update failed: Forbidden";
+  assert.equal(failureNotice({}, real).quiet, false, "a real error is posted the first time");
+  assert.equal(failureNotice({ lastError: real }, real).quiet, true);
 });
