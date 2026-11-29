@@ -62,6 +62,11 @@ export interface RepoPolicy {
   /** isobot sets this app's prices on the App Store and Google Play (pricing.ts). Needs the runner-wide `pricing`. */
   pricing?: PricingAppConfig;
   /**
+   * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
+   * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
+   */
+  betas?: BetaAppConfig;
+  /**
    * Only files matching these globs may change for an automatic merge. Set by the content train for its
    * own jobs (the site's directory); unset means anywhere.
    */
@@ -270,6 +275,11 @@ export interface PlayRolloutLimits {
   minUsers?: number;
 }
 
+export interface BetaLimits {
+  /** How often TestFlight and Play are read for new beta builds. Default 30. */
+  everyMinutes?: number;
+}
+
 export interface AsoLimits {
   /** The ASO Tracker CLI: an installed app's `Contents/Resources/aso`, or a checkout's `bin/aso.mjs`. */
   cli: string;
@@ -354,6 +364,27 @@ export interface TestFlightConfig {
   joinUrl?: string;
 }
 
+export interface BetaAppConfig {
+  /** Off: no beta posts for this app. Default true wherever there's a channel. */
+  enabled?: boolean;
+  /** The app's public Discord channel; defaults to train.launch.channelId. */
+  channelId?: string;
+  /** The app's name as users know it; defaults to train.launch.name, then the repo name. */
+  name?: string;
+  /** App Store app id for TestFlight builds; defaults to train.appId, then aso.appId. */
+  appId?: string;
+  /** TestFlight platform; defaults to train.platform, then IOS. */
+  platform?: "IOS" | "MAC_OS";
+  /** Public TestFlight link for the post; defaults to train.testflight.joinUrl. */
+  joinUrl?: string;
+  /** Play package for testing-track releases; defaults to aso.play.packageName. */
+  packageName?: string;
+  /** Post TestFlight builds. Default true. */
+  testflight?: boolean;
+  /** Post Google Play testing-track releases. Default true. */
+  play?: boolean;
+}
+
 export interface LaunchConfig {
   /** The app's public Discord channel for release posts. Needs the bot (not just a webhook). */
   channelId: string;
@@ -427,6 +458,8 @@ export interface RunnerConfig {
   security?: SecurityLimits;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
   playRollout?: PlayRolloutLimits;
+  /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
+  betas?: BetaLimits;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
@@ -689,6 +722,10 @@ export function validateConfig(config: RunnerConfig): void {
     if (r.holdDays !== undefined && !(Array.isArray(r.holdDays) && r.holdDays.length === stages.length - 1 && r.holdDays.every(d => typeof d === "number" && d >= 0 && d <= 30))) fail("playRollout.holdDays needs one number of days (0-30) per stage but the last");
     if (r.minUsers !== undefined && !(Number.isInteger(r.minUsers) && r.minUsers >= 1)) fail("playRollout.minUsers must be a whole number of at least 1");
   }
+  if (config.betas) {
+    const m = config.betas.everyMinutes;
+    if (m !== undefined && !(Number.isInteger(m) && m >= 5 && m <= 1440)) fail("betas.everyMinutes must be a whole number from 5 to 1440");
+  }
   if (config.handoff) {
     const h = config.handoff;
     if (h.enabled !== undefined && typeof h.enabled !== "boolean") fail("handoff.enabled must be true or false");
@@ -775,6 +812,17 @@ export function validateConfig(config: RunnerConfig): void {
           fail(`${name}: train.testflight.joinUrl must be a https://testflight.apple.com/join/… link`);
         }
       }
+    }
+    if (policy.betas) {
+      const b = policy.betas;
+      if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail(`${name}: betas.enabled must be true or false`);
+      if (b.testflight !== undefined && typeof b.testflight !== "boolean") fail(`${name}: betas.testflight must be true or false`);
+      if (b.play !== undefined && typeof b.play !== "boolean") fail(`${name}: betas.play must be true or false`);
+      if (b.channelId !== undefined && !/^\d{17,20}$/.test(b.channelId)) fail(`${name}: betas.channelId must be a Discord channel id`);
+      if (b.appId !== undefined && !/^\d{6,12}$/.test(b.appId)) fail(`${name}: betas.appId must be a numeric App Store id`);
+      if (b.platform !== undefined && b.platform !== "IOS" && b.platform !== "MAC_OS") fail(`${name}: betas.platform must be IOS or MAC_OS`);
+      if (b.packageName !== undefined && !/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(b.packageName)) fail(`${name}: betas.packageName must be a Play package name like com.example.app`);
+      if (b.joinUrl !== undefined && !/^https:\/\/testflight\.apple\.com\/join\/\w+$/.test(b.joinUrl)) fail(`${name}: betas.joinUrl must be a https://testflight.apple.com/join/… link`);
     }
     for (const [where, executor] of [[name, policy.executor], [`${name}: content`, policy.content?.executor]] as const) {
       if (executor !== undefined && executor !== "local" && executor !== "cloudflare") fail(`${where}: executor must be "local" or "cloudflare"`);

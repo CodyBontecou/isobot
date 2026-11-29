@@ -666,7 +666,8 @@ a webhook alone can't post to another channel.
 For GitSync.md, Whereday (the iso.me channels) and Vox.md, the train posts in each app's `#updates`, and
 `asc-webhook-worker` (which announces every other App Store release from Apple's webhooks) skips
 their iOS releases via `skipPlatforms`. An iOS version of those apps released outside the train
-gets no post; Vox.md's Mac releases are still the worker's.
+gets no post; Vox.md's Mac releases are still the worker's. TestFlight builds uploaded outside the train, and
+Google Play testing releases, are posted by [beta posts](beta-posts.md) in the same format.
 The runner uses the App Store Connect key `asc` already has in the keychain, and signs with this
 Mac's keychain, so it must run as a user who can archive and sign the app in Xcode.
 
@@ -781,6 +782,11 @@ go to the builder privately. Leaked keys to rotate show in the check-in's **Secu
 
 With `"playRollout": {}`, the runner moves staged Google Play production rollouts forward on its own (20% for 2 days,
 50% for 5, then everyone) and halts one when the new version brings crashes. See [Play rollouts](play-rollout.md).
+
+## Beta posts
+
+With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
+builds and Google Play testing-track releases alike, in the launch post's format. See [Beta posts](beta-posts.md).
 
 ## Pricing train
 

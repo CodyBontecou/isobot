@@ -12,6 +12,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { PlayRollout, planText } from "./playRollout.js";
+import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
 import type { CheckReport } from "./policy.js";
 import { execFileSync } from "node:child_process";
@@ -89,6 +90,8 @@ interface Runtime {
   security: SecurityAudit;
   /** Staged Play production rollouts moved forward on their own (playRollout.ts); null without config.playRollout. */
   playRollout: PlayRollout | null;
+  /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
+  betas: BetaPosts;
   /** isobot's own price changes on the App Store and Google Play (pricing.ts); off without config.pricing. */
   pricing: PricingTrain;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
@@ -304,6 +307,13 @@ function runtime(): Runtime {
   const playRollout = googleAuth && config.playRollout
     ? new PlayRollout({ config, store, google: googleAuth, notify: text => notifier.discord(text) })
     : null;
+  const betas = new BetaPosts({
+    config, store, google: googleAuth,
+    asc: analyticsAsc,
+    post: (channelId, content) => notifier.post(channelId, content),
+    canPost: () => notifier.canPost,
+    notify: text => notifier.discord(text),
+  });
   const asoDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
   let asoOwners: Promise<Set<string>> | null = null;
   const aso = new AsoTrain({
@@ -343,7 +353,7 @@ function runtime(): Runtime {
     config: config.artifacts, bin: env.claudeBin, dir: path.join(env.home, "artifacts"), board: env.board,
     cursor: key => store.cursor(key), setCursor: (key, value) => store.setCursor(key, value),
   });
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, pricing, prSweep, artifacts, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -473,6 +483,8 @@ async function loop(rt: Runtime): Promise<void> {
   let securityRunning = false;
   let lastRollout = 0;
   let rolloutRunning = false;
+  let lastBetas = 0;
+  let betasRunning = false;
   let lastPricing = 0;
   let pricingRunning = false;
   let lastPrPoll = 0;
@@ -551,6 +563,8 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
       `${rt.playRollout.apps().length} Play apps; production checked every 3 h`));
+    if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
+      `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
     if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
       `${rt.pricing.apps().length} apps; prices read every 6 h, judged after ${rt.config.pricing?.minDays ?? 28} days${rt.pricing.paused() ? " (paused)" : ""}`));
     if (rt.prSweep.enabled()) {
@@ -629,7 +643,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !pricingRunning && !prSweepRunning && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -746,6 +760,14 @@ async function loop(rt: Runtime): Promise<void> {
           // Reads Play at most every 3 hours itself; a failure is posted once and retried, never thrown.
           void rt.playRollout.tick().catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
             .finally(() => { rolloutRunning = false; });
+        }
+        if (leads() && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
+          lastBetas = Date.now();
+          betasRunning = true;
+          // Each store's read failure is posted once and retried next pass; a failed post is retried, never thrown.
+          void rt.betas.tick().then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
+            .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
+            .finally(() => { betasRunning = false; });
         }
         if (leads() && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
           lastPricing = Date.now();
@@ -1112,6 +1134,9 @@ const HELP = `isobot runner
   play rollout [run | resume <package>]
                       Print what the Play rollout train would do with each staged production rollout (default),
                       do it now (run), or resume a rollout it halted, accepting the crashes it halted for (resume)
+  betas [run]
+                      Print each app's newest TestFlight and Google Play testing build and whether it would be
+                      posted (default), or read the stores and post new betas in each app's Discord channel now (run)
   crashes [sync | checkin]
                       Read Google Play, App Store and TestFlight crashes now and open issues for new ones (sync),
                       or print the check-in's crash section (checkin, the default)
@@ -1370,6 +1395,26 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.security.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no audits recorded: run `security sync`)");
+      return;
+    }
+    case "betas": {
+      if (!rt.betas.enabled()) {
+        console.error("Beta posts are off: add \"betas\": {} to the runner config, a Discord bot (ISOBOT_DISCORD_BOT_TOKEN), and an app channel (train.launch or betas.channelId).");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] === "run") {
+        for (const line of await rt.betas.tick(true)) console.log(line);
+        return;
+      }
+      // Read-only: what each store shows now.
+      for (const app of rt.betas.apps()) {
+        for (const [what, read] of [["TestFlight", app.appId ? () => rt.betas.testflight(app) : null], ["Google Play", app.packageName ? () => rt.betas.play(app) : null]] as const) {
+          if (!read) continue;
+          const found = await read().catch(error => `error: ${(error as Error).message}`);
+          console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version} (${found.build})${found.where.track ? `, ${found.where.track}` : ""}` : "no beta live"}`);
+        }
+      }
       return;
     }
     case "play": {

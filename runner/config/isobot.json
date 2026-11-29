@@ -52,6 +52,7 @@
   "crashes": { "autoApprove": true },
   "security": { "autoApprove": true },
   "playRollout": {},
+  "betas": {},
   "pricing": {},
   "labels": {
     "proposed": "isobot:proposed",
