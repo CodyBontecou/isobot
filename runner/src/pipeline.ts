@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
-import { hasDevices, type DeviceLease, type Devices } from "./devices.js";
+import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, type DeviceLease, type Devices } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
 import { configuredRepos, contentPolicy, policyFor, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
+import { securityTask } from "./security.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
@@ -68,6 +69,10 @@ export interface PipelineDeps {
   now?: () => Date;
   /** This runner's name in claim leases, so two runners (e.g. a laptop and the mini) never build one issue twice. */
   runnerId?: string;
+  /** "builder" runners leave issue-wide work (🧹 cleanup's labels, comment and close) to the primary. */
+  role?: "primary" | "builder" | "auto";
+  /** auto role: whether this runner leads right now (leader.ts). A runner that doesn't only cleans up after itself. */
+  leading?: () => boolean;
   /** Cloud builds (cloud.ts), for repos and content sites with `executor: "cloudflare"`. */
   cloud?: CloudExecutor;
 }
@@ -213,6 +218,9 @@ export class Pipeline {
     return this.deps.now?.() ?? new Date();
   }
 
+  /** Builder runners: 🧹 jobs already dropped here, while the label waits for the primary. */
+  private readonly cleanedHere = new Set<string>();
+
   private get runnerId(): string {
     return (this.deps.runnerId ?? "runner").replace(/[^\w.-]+/g, "-");
   }
@@ -267,7 +275,8 @@ export class Pipeline {
             await github.comment(owner, repo, issue.number, `isobot is already on this (${existing?.state.replace("_", " ") ?? "in progress"}${existing?.prNumber ? `, PR #${existing.prNumber}` : ""}).`);
             continue;
           }
-          await github.removeLabel(owner, repo, issue.number, this.labels.failed);
+          // Only when it's there: removing an absent label is a 404 Octokit logs on every build.
+          if (hasLabel(issue, this.labels.failed)) await github.removeLabel(owner, repo, issue.number, this.labels.failed);
           await github.addLabels(owner, repo, issue.number, [this.labels.building]);
           if (!(await this.claim(job, baseline))) continue;
           await this.listenForNotes(job);
@@ -530,6 +539,9 @@ export class Pipeline {
       const paths = `## Files this content may change\nAnything else keeps it from publishing:\n${(policy.allowedPaths ?? []).map(glob => `- \`${glob}\``).join("\n")}`;
       task = [task, CONTENT_BUILD_RULES, paths, ...(evidence ? ["## Private research evidence (keep out of the repository, commits and PR)", evidence] : [])].join("\n\n");
     }
+    // A security audit finding: its rules, and on a public repository the details the issue leaves out.
+    const security = securityTask(issue.body, this.deps.store);
+    if (security) task = [task, security].join("\n\n");
     const fingerprint = createHash("sha256").update(`${issue.title}\n${issue.body}\n${proposal?.body ?? ""}`).digest("hex");
     // A stranger's issue that isobot's own proposal replaced, and that isobot itself approved as small,
     // builds from the vetted proposal, so it may go as far as the owner's own work.
@@ -587,10 +599,19 @@ export class Pipeline {
       const base = await github.defaultBranch(job.owner, job.repo);
       const mainSha = await repo.sync(base);
       // Cloud builds run on Linux: no simulators or emulators (content falls back to tracing the source).
+      // A lease boots nothing: each device boots when checks or the builder first need it (devices.ts).
       if (hasDevices(policy.devices) && this.deps.devices && !ex.remote) {
-        await this.feed(job, { phase: "devices" });
-        lease = await this.deps.devices.lease(job.id, policy.devices);
-        store.event(job.id, "devices", lease.describe());
+        let toldWaiting = false;
+        lease = await this.deps.devices.lease(job.id, policy.devices, {
+          onEvent: message => {
+            store.event(job.id, "devices", message);
+            // Waiting for a slot is worth a word once; boots and idle shutdowns stay in the timeline.
+            if (message.startsWith("waiting for") && !toldWaiting) {
+              toldWaiting = true;
+              void this.deps.notifier.say(job, `⏳ ${message[0].toUpperCase()}${message.slice(1)}`).catch(() => undefined);
+            }
+          },
+        });
       }
       const devices: JobDevices | undefined = lease ?? undefined;
       const timeoutMinutes = job.kind === "content" ? this.deps.config.builder.contentTimeoutMinutes : undefined;
@@ -693,11 +714,14 @@ export class Pipeline {
         return revived;
       };
       let deviceReruns = 0;
+      // Only the devices the checks use boot for them (DeviceSpec `checks`), and stay marked in use while they run.
+      const checkDevices = checkPlatforms(policy.devices, policy.checks);
       const runChecks = async (summary: string): Promise<CheckReport> => {
         await reviveDevices();
         await this.feed(job, { phase: "checking" }, `🔨 Builder:\n${quote(summary || "(no summary)", 15)}`);
         for (;;) {
-          const report = await ex.checks(workspace!, policy.checks, { env: lease?.env });
+          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env });
+          const report = lease && checkDevices.length ? await lease.use(checkDevices, checkRun, { maxWaitMs: CHECKS_WAIT_MS }) : await checkRun();
           store.event(job.id, "checks", report.passed ? "passed" : "failed",
             { type: "checks", v: 1, passed: report.passed, failed: report.results.filter(r => !r.ok).map(r => r.command) });
           await this.deps.notifier.say(job, checksLine(report));
@@ -1254,6 +1278,21 @@ export class Pipeline {
       for (const issue of issues) {
         const id = storeId(owner, repo, issue.number);
         if (this.running.has(id)) continue;
+        if (this.deps.role === "builder" || (this.deps.role === "auto" && !this.deps.leading?.())) {
+          // The primary (or leader) closes the issue and strips the labels; a builder only drops a job of its own and its leftovers.
+          const job = store.get(id);
+          if (!job || this.cleanedHere.has(id)) continue;
+          try {
+            if (["queued", "blocked", "building", "awaiting_ci"].includes(job.state)) store.update(id, { state: "stopped" });
+            store.clearFollowUp(id);
+            const removed = await this.deps.repo(owner, repo).purge(issue.number);
+            this.cleanedHere.add(id);
+            console.log(`[cleanup] ${id}: ${removed.length} local item(s) removed; the primary closes the issue`);
+          } catch (error) {
+            console.warn(`[cleanup] ${id}: ${(error as Error).message}`);
+          }
+          continue;
+        }
         try {
           // Closing an issue is the owner's call, like approving one.
           const by = await github.labeledBy(owner, repo, issue.number, this.labels.cleanup);

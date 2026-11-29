@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -38,7 +39,7 @@ test("prompt reservations reject conflicts and survive concurrent calls and runt
         export default { async fetch(request, env) {
           return Response.json(await env.Prompts.getByName('conversation').reserve(await request.json()));
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "prompt-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], outfile: bundle,

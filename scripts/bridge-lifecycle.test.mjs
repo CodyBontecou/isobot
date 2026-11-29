@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { build } from '../bridge/node_modules/esbuild/lib/main.js';
 
 test('bridge stays a singleton, recovers, rolls out images, and protects lifecycle controls', async (t) => {
@@ -11,7 +11,7 @@ test('bridge stays a singleton, recovers, rolls out images, and protects lifecyc
   t.after(() => rm(directory, { recursive: true, force: true }));
   const bundle = join(directory, 'worker.mjs');
   await build({
-    entryPoints: [new URL('../bridge/src/index.ts', import.meta.url).pathname],
+    entryPoints: [fileURLToPath(new URL('../bridge/src/index.ts', import.meta.url))],
     outfile: bundle, bundle: true, format: 'esm', platform: 'node',
     plugins: [{ name: 'cloudflare-base', setup(build) {
       build.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'base', namespace: 'fixture' }));

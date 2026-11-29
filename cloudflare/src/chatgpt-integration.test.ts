@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -69,7 +70,7 @@ test("ChatGPT selection migrates a durable Pi session and preserves namespaced t
         }
         return worker.fetch(request, env);
       } };`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "chatgpt-integration-test.ts", loader: "ts" },
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "chatgpt-integration-test.ts", loader: "ts" },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],
     external: ["cloudflare:*", "node:*", "path"], outfile: bundle,
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire('/worker.mjs');" },

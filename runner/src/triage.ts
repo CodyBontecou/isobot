@@ -110,13 +110,14 @@ export class DiscordSource implements Source {
 export class GitHubSource implements Source {
   name = "github";
 
-  constructor(private github: GitHubApi, private repos: { owner: string; repo: string }[], private isobotLabels: string[]) {}
+  /** `repos` is read on every pass, so a reloaded config's repositories are collected from the next one. */
+  constructor(private github: GitHubApi, private repos: () => { owner: string; repo: string }[], private isobotLabels: string[]) {}
 
   async collect(store: Store): Promise<Collected> {
     const items: TriageItem[] = [];
     const cursors: Record<string, string> = {};
     const known = new Set(this.isobotLabels.map(label => label.toLowerCase()));
-    for (const { owner, repo } of this.repos) {
+    for (const { owner, repo } of this.repos()) {
       const key = `github:${owner}/${repo}`.toLowerCase();
       const cursor = store.cursor(key);
       const now = new Date().toISOString();

@@ -9,13 +9,14 @@ link), and a side pane with a job's full timeline.
 | --- | --- |
 | Overview | Runner health, what's building, what needs you (review, failed, proposed, waiting to ship), the PRs the sweep says need you, what runs next, today's events |
 | Summary | One day, week (Mon–Sun) or month at a time, in your time zone, against the period before (or, for one still under way, the same stretch of it): PRs merged, issues opened and closed, failed builds, runner errors, activity by hour or day, what shipped, new issues by source, what the trains, content and ASO did, problems, work per repository, and store numbers, listing changes and published pages. Step with ‹ › or the arrow keys, jump with the calendar (shaded by activity) or **Today** (`t`); `d`/`w`/`m` switch period, and clicking a day in the chart opens it. `?view=summary&period=month&date=2026-11-01` links to a period |
-| Growth | What the scheduled work measures and what it changed, over 30/90/120 days: installs and listing traffic (App Store and Play), Google Play's overall rating and the days with new ratings, search phrases in the top 10, conversion, trials, proceeds, a Revenue section from Apple's Sales and Trends reports (proceeds by month by kind, this month against last, the recurring run-rate, trial conversion, yearly totals, each app's last four months and trials and cancellations; per app its proceeds by month, active subscriptions by plan, and trials, conversion, renewals and cancellations by week), a per-phrase rank table with 7- and 28-day moves, Search Console clicks per week, OpenSEO credits. Listing changes (◆) and published pages (●) are marked on every chart |
+| Growth | What the scheduled work measures and what it changed, over 30/90/120 days: installs and listing traffic (App Store and Play), Google Play's overall rating and the days with new ratings, search phrases in the top 10, conversion, trials, proceeds, a Revenue section from Apple's Sales and Trends reports and Play's sales report (proceeds by month by kind over both stores, this month against last and the last 30 days with each store's share, the recurring run-rate, trial conversion, yearly totals, each app's last four months on each store and trials and cancellations; per app its proceeds by month on both stores, active subscriptions by plan, and trials, conversion, renewals and cancellations by week). Play's proceeds are estimates (item price before tax, less Google's 15% fee and refunds), a per-phrase rank table with 7- and 28-day moves, Search Console clicks per week, OpenSEO credits. Listing changes (◆) and published pages (●) are marked on every chart |
 | Vox notes | Your Vox.md voice notes as the vox-inbox task files them ([how](#how-it-works)): notes by day with kind (idea, bug, goal, theory, history, misc), project and status filters and search, each opening in a side pane with its text, linked issues (with their state) and actions; the action checklist by project; recurring themes; what the notebook is waiting on you for, and its latest run. The repository filter narrows to that project's notes. `?view=vox&note=notes/ideas/…md` links to a note |
 | Tasks | The `isobot:*` label queue as columns (proposed → ready → building → review, failed), plus work merged in the last 7 days. Each card has buttons for what can be done to it ([Task actions](#task-actions)) |
 | Activity | The runner's event timeline by day (7 days), split into job and runner-level events, with text search |
 | Schedule | Triage, content and ASO trains, analytics, the daily check-in, search and rank reports, release trains, and pending follow-ups |
 | Pull requests / Issues | Open items, and items merged or closed in the last 14 days, across every configured repository. Open PRs carry the PR sweep's verdict (merge, land, duplicate, superseded, stale draft) with its reason on hover, and Pull requests has a **Needs you** tab ([PR sweep](runner.md#pull-request-sweep)) |
 | Jobs | The runner's 200 latest jobs with state, attempts and PR; click one for its timeline |
+| Artifacts | Claude's published artifacts (designs, pages, docs on claude.ai) grouped by project, with search; the repository filter keeps the ones filed under that repo ([Artifacts](#artifacts)) |
 
 The repository list in the sidebar filters every view.
 
@@ -143,12 +144,32 @@ Every issue and PR shows where its work came from, read from what isobot already
 | Vox note | The `from-vox` label from the Vox inbox pipeline |
 | isobot chat | `<!-- isobot:chat -->` on issues the staff chat opens |
 | Crash report | `<!-- isobot:crash:… -->` on issues the [crash audit](crashes.md) opens |
+| Security audit | `<!-- isobot:security:… -->` on issues the [security audit](security.md) opens |
 | Content train, release train | Their issue wording |
 | GitHub | Everything else |
 
 PRs take the source of the issue they close (`Closes #n`). Filter by source on the Issues and Pull requests views
 (`?source=discord`); Overview counts open issues by source. A new source needs a marker
 written where its issues are opened, plus a case in `itemSource()` in `runner/src/dashboard.ts`.
+
+## Artifacts
+
+The Artifacts view lists Claude's published artifacts (claude.ai designs, pages and docs) by project. The board can't read
+claude.ai, so the runner pushes the list (`runner/src/artifacts.ts`, on the primary, every `artifacts.everyHours`, default 6):
+
+- A Claude Code session (`haiku`, the runner's `CLAUDE_CODE_OAUTH_TOKEN`) gets only the Artifact tool, switched on in
+  `-p` mode by `CLAUDE_CODE_ARTIFACT=1`, and pages through `list` with scope `all`. A PreToolUse hook refuses every
+  other action, so a title in an artifact someone shared can't make it publish, open or delete anything.
+- The runner parses the tool's own results from the `stream-json` output, not the model's reply. Then it files each
+  artifact under the first `artifacts.projects` entry whose `match` words appear in the title (case-insensitive), or
+  under "Other". A project's `repo` makes the sidebar's repository filter apply.
+- It pushes the whole list to `POST /api/ingest/artifacts` (`INGEST_TOKEN`), which replaces the stored one. An empty
+  listing isn't pushed, and a failure is tried again half an hour later. `GET /api/artifacts` serves the list to a session.
+- `npm run runner -- artifacts sync` lists and pushes now. Schedule shows the job as **Artifacts**.
+- A hand-made list can be pushed with `node board/scripts/push-artifacts.mjs list.json` (ISOBOT_BOARD_URL/TOKEN from
+  env or runner.env). Its format is `{ "v": 1, "at", "artifacts": [{ "title", "url", "project", "repo", "kind",
+  "updatedAt", "pinned", "shared" }] }`. Links must be `https://claude.ai/artifact/…` or `…/code/artifact/…`, with at
+  most 2,000 entries. A bad push is refused and the old list stays.
 
 ## Setup
 

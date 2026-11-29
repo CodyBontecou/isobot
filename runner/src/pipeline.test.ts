@@ -7,7 +7,7 @@ import type { CheckReport } from "./policy.js";
 import { Store } from "./store.js";
 import { DISCORD_REPLY_MARKER } from "./notes.js";
 import { FakeBuilder, FakeDiscord, FakeGitHub, FakeRepo, MP4, PNG, testConfig } from "./testing.js";
-import type { DeviceSpec, Devices } from "./devices.js";
+import { platformsOf, type DeviceLease, type DeviceSpec, type Devices, type Platform } from "./devices.js";
 import { TransientError } from "./errors.js";
 import path from "node:path";
 
@@ -24,6 +24,8 @@ function setup(configure: (config: RunnerConfig) => void = () => {}, checks: Che
   const repo = new FakeRepo();
   const checkCalls: string[][] = [];
   const checkEnvs: (Record<string, string> | undefined)[] = [];
+  /** Device holds open while each check run ran (FakeDevices). */
+  const checkHolds: number[] = [];
   const clock = { t: Date.parse("2026-11-19T12:00:00Z") };
   const pipeline = new Pipeline({
     config, env: { home: "/tmp/isobot-test" }, store, github, builder,
@@ -32,13 +34,14 @@ function setup(configure: (config: RunnerConfig) => void = () => {}, checks: Che
     checks: async (_cwd, commands, options) => {
       checkCalls.push(commands);
       checkEnvs.push(options.env);
+      if (devices instanceof FakeDevices) checkHolds.push(devices.holds);
       return checks.shift() ?? { configured: commands.length > 0, passed: true, results: commands.map(command => ({ command, ok: true, output: "" })) };
     },
     now: () => new Date(clock.t),
     devices,
   });
   clocks.set(pipeline, { clock, store });
-  return { config, store, github, builder, repo, pipeline, checkCalls, checkEnvs, clock };
+  return { config, store, github, builder, repo, pipeline, checkCalls, checkEnvs, checkHolds, clock };
 }
 
 /** Each test pipeline's clock, which cycle() moves on while a PR waits for CI. */
@@ -479,6 +482,19 @@ test("changes to CI workflows are never pushed", async () => {
   assert.match(github.commentsFor(OWNER, NAME, 31).at(-1)!, /never pushes those/);
 });
 
+test("claiming an issue removes isobot:failed only when the issue has it", async () => {
+  const { github, pipeline } = setup();
+  const removed: string[] = [];
+  const remove = github.removeLabel.bind(github);
+  github.removeLabel = async (owner, repo, number, label) => { removed.push(`${number} ${label}`); await remove(owner, repo, number, label); };
+  github.add(OWNER, NAME, 33, "Fresh", ["isobot:ready"]);
+  github.add(OWNER, NAME, 34, "Retry", ["isobot:ready", "isobot:failed"]);
+  await cycle(pipeline);
+  assert.ok(!removed.includes("33 isobot:failed"), "no DELETE for a label the issue doesn't have");
+  assert.ok(removed.includes("34 isobot:failed"));
+  assert.ok(!github.get(OWNER, NAME, 34).labels.includes("isobot:failed"));
+});
+
 test("transient failures retry later instead of failing the issue", async () => {
   const { github, pipeline, store, builder } = setup();
   github.add(OWNER, NAME, 32, "Change", ["isobot:ready"]);
@@ -801,6 +817,27 @@ test("🧹 cleanup closes the issue as not planned, strips isobot's labels and p
   assert.match(discord.cards().at(-1)!.description, /🧹 Dismissed and cleaned up/);
 });
 
+test("🧹 on a builder runner drops its own job and leftovers once, and leaves the issue to the primary", async () => {
+  const { github, pipeline, store, repo } = setup();
+  (pipeline as unknown as { deps: { role: string } }).deps.role = "builder";
+  repo.changes = false;
+  github.add(OWNER, NAME, 53, "Built on the mini", ["isobot:ready"]);
+  await cycle(pipeline);
+  github.add(OWNER, NAME, 54, "Built elsewhere", ["isobot:cleanup"]);
+  await github.addLabels(OWNER, NAME, 53, ["isobot:cleanup"]);
+  const comments = github.commentsFor(OWNER, NAME, 53).length;
+
+  await pipeline.cleanUp();
+  await pipeline.cleanUp();
+  assert.equal(github.get(OWNER, NAME, 53).state, "open");
+  assert.ok(github.get(OWNER, NAME, 53).labels.includes("isobot:cleanup"));
+  assert.equal(github.commentsFor(OWNER, NAME, 53).length, comments);
+  assert.equal(repo.calls.filter(c => c === "purge 53").length, 1);
+  assert.ok(!repo.calls.includes("purge 54"));
+  assert.equal(github.commentsFor(OWNER, NAME, 54).length, 0);
+  assert.equal(store.get("codybontecou/time.md#53")!.state, "failed");
+});
+
 test("🧹 from someone else is refused, and a proposal is never claimed while it waits for cleanup", async () => {
   const { github, pipeline, store } = setup();
   github.add(OWNER, NAME, 51, "Sneaky", ["isobot:cleanup"]);
@@ -838,15 +875,27 @@ test("a stranger's issue that isobot vetted and auto-approved may merge; without
 class FakeDevices implements Devices {
   leased: { jobId: string; spec: DeviceSpec }[] = [];
   released = 0;
+  /** Thrown by ensure(): a device that won't boot. */
   fail?: Error;
   /** Answers to successive revive() calls: true means a device was down and got booted again. */
   down: boolean[] = [];
   revived = 0;
-  async lease(jobId: string, spec: DeviceSpec) {
-    if (this.fail) throw this.fail;
+  /** Every ensure() call's platforms, and how many holds are open. */
+  ensured: Platform[][] = [];
+  holds = 0;
+  async lease(jobId: string, spec: DeviceSpec): Promise<DeviceLease> {
     this.leased.push({ jobId, spec });
+    const ensure = async (platforms: Platform[]) => {
+      this.ensured.push(platforms);
+      if (this.fail) throw this.fail;
+      return [];
+    };
+    const hold = () => { this.holds++; return () => { this.holds--; }; };
     return {
-      env: { ISOBOT_IOS_SIMULATOR: "SIM-1" }, describe: () => "- iOS simulator: SIM-1", release: async () => { this.released++; },
+      env: { ISOBOT_IOS_SIMULATOR: "SIM-1" }, platforms: platformsOf(spec), describe: () => "- iOS simulator: SIM-1",
+      ensure, hold,
+      use: async (platforms, fn) => { await ensure(platforms); const done = hold(); try { return await fn(); } finally { done(); } },
+      release: async () => { this.released++; },
       revive: async () => {
         if (!this.down.shift()) return [];
         this.revived++;
@@ -883,13 +932,32 @@ test("repos without devices never boot one", async () => {
 test("a device that won't boot is retried later, not blamed on the issue", async () => {
   const devices = new FakeDevices();
   devices.fail = new TransientError("couldn't boot the iOS simulator: timed out");
-  const { github, pipeline, store, builder } = setup(config => {
-    config.repos[REPO] = { autonomy: "pr", devices: { ios: { deviceType: "iPhone 17" } } };
+  const { github, pipeline, store, builder, checkCalls } = setup(config => {
+    config.repos[REPO] = { autonomy: "pr", checks: ["xcodebuild test -destination \"id=$ISOBOT_IOS_SIMULATOR\""], devices: { ios: { deviceType: "iPhone 17" } } };
   }, [], undefined, devices);
   github.add(OWNER, NAME, 33, "Fix the chart", ["isobot:ready"]);
   await cycle(pipeline);
-  assert.equal(builder.implementCalls, 0);
-  assert.notEqual(store.get("codybontecou/time.md#33")!.state, "failed");
+  // Devices boot on demand, so the builder works first; the checks then can't get their simulator.
+  assert.equal(builder.implementCalls, 1);
+  assert.equal(checkCalls.length, 0);
+  assert.equal(store.get("codybontecou/time.md#33")!.state, "queued", "retried later, keeping the builder's commit");
+  assert.equal(devices.released, 1);
+});
+
+test("checks boot only the devices they use, and hold them while they run", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, checkHolds } = setup(config => {
+    config.repos[REPO] = {
+      autonomy: "pr", checks: ["xcodebuild build -destination 'generic/platform=iOS Simulator'", "bash scripts/ci/android.sh"],
+      devices: { ios: { deviceType: "iPhone 17" }, android: { avd: "isobot-api35", checks: true } },
+    };
+  }, [], undefined, devices);
+  github.add(OWNER, NAME, 36, "Fix the sync", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.implementCalls, 1);
+  assert.deepEqual(devices.ensured, [["android"]], "the iOS checks only build, so no simulator boots for them");
+  assert.deepEqual(checkHolds, [1], "the emulator was held while the checks ran");
+  assert.equal(devices.holds, 0, "released once the checks finished");
 });
 
 test("captures of a visible change go to the reviewer, the PR body and the job's Discord thread", async () => {

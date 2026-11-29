@@ -69,11 +69,26 @@ export function cleanNotes(value: unknown): ReleaseNotes {
 /** Discord truncates longer messages (notify.ts message()), which would cut off the App Store link. */
 export const LAUNCH_MAX_CHARS = 1900;
 
+/**
+ * Where a beta is: TestFlight (the default), or a Google Play testing track. Both get the same post, only the
+ * store's name, the track and the link differ.
+ */
+export interface BetaWhere {
+  store?: "testflight" | "play";
+  /** Play only: the testing track as testers know it ("internal testing", "closed testing", "open testing"). */
+  track?: string;
+  /** A public link to join the beta. Without it the post tells existing testers to update. */
+  joinUrl?: string;
+}
+
 /** The Discord launch post, kept under LAUNCH_MAX_CHARS by leaving out the last items rather than the link. */
-export function launchMessage(app: string, version: string, notes: ReleaseNotes, storeUrl: string, beta?: { joinUrl?: string }): string {
-  const title = beta ? `# 🧪 ${app} ${version} beta is on TestFlight` : `# 🎉 ${app} ${version} is out`;
+export function launchMessage(app: string, version: string, notes: ReleaseNotes, storeUrl: string, beta?: BetaWhere): string {
+  const play = beta?.store === "play";
+  const where = play ? `Google Play${beta?.track ? ` (${beta.track})` : ""}` : "TestFlight";
+  const title = beta ? `# 🧪 ${app} ${version} beta is on ${where}` : `# 🎉 ${app} ${version} is out`;
   const link = !beta ? `📲 Update on the App Store: <${storeUrl}>`
-    : beta.joinUrl ? `🧪 Join the beta on TestFlight: <${beta.joinUrl}>` : "🧪 Testers: update in the TestFlight app.";
+    : beta.joinUrl ? `🧪 Join the beta on ${play ? "Google Play" : "TestFlight"}: <${beta.joinUrl}>`
+    : play ? "🧪 Testers: update in the Play Store." : "🧪 Testers: update in the TestFlight app.";
   const join = (parts: string[]) => parts.filter(Boolean).join("\n\n");
   const render = (items: ReleaseNotes["items"], more: number) => {
     const sections = (Object.keys(KINDS) as ChangeKind[]).flatMap(kind => {

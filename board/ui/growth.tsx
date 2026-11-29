@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useFocus } from './agent';
 import { Apple, ArrowDown, ArrowUp, ExternalLink, Globe, Inbox, Newspaper, Play, Search, Table2, TrendingUp, X } from 'lucide-react';
-import type { AppSales, EventCounts, Metrics, MetricsApp, MetricsSite, PhraseRank, Proceeds } from './types';
+import type { AppSales, EventCounts, Metrics, MetricsApp, MetricsSite, PhraseRank, PlaySales, Proceeds } from './types';
 import { Latest } from './latest';
 
 /**
@@ -357,7 +357,7 @@ function weekTile(label: string, values: Values[], format = exact): ReactNode {
   return <Tile key={label} label={label} value={format(now)} delta={<Delta now={now} before={before} format={format} />} sub={`7 days to ${dayLabel(end)}`} />;
 }
 
-// ---------- revenue: Apple's sales reports ----------
+// ---------- revenue: Apple's Sales and Trends reports and Play's sales report ----------
 
 const KINDS: { id: keyof Proceeds; label: string; color: string }[] = [
   { id: 'lifetime', label: 'Lifetime unlocks', color: 'var(--series-1)' },
@@ -368,20 +368,38 @@ const KINDS: { id: keyof Proceeds; label: string; color: string }[] = [
 
 const monthLabel = (month: string, withYear = false) => new Date(`${month}-15T12:00:00`).toLocaleDateString([], { month: 'short', ...(withYear || month.endsWith('-01') ? { year: '2-digit' } : {}) });
 
-interface MonthTotal { month: string; partial: boolean; proceeds: Proceeds; total: number; downloads: number; lifetime: number; subscriptions: number; trials: number }
+/**
+ * One month over both stores. `proceeds` and `total` are both together; `apple` and `play` split the total, and
+ * `lifetime`/`subscriptions` count unlocks and subscription charges on both. Downloads and trials are Apple's only:
+ * Play's sales report has neither.
+ */
+interface MonthTotal { month: string; partial: boolean; proceeds: Proceeds; total: number; apple: number; play: number; downloads: number; lifetime: number; subscriptions: number; trials: number }
 
-/** The apps' months added up; a month is partial when any app's is. */
-function monthTotals(sales: AppSales[]): MonthTotal[] {
+const blankMonth = (month: string): MonthTotal => ({ month, partial: false, proceeds: { lifetime: 0, subscriptions: 0, paidDownloads: 0, other: 0 }, total: 0, apple: 0, play: 0, downloads: 0, lifetime: 0, subscriptions: 0, trials: 0 });
+
+/** The apps' months added up over both stores; a month is partial when any app's is. */
+function monthTotals(sales: AppSales[], play: PlaySales[] = []): MonthTotal[] {
   const out = new Map<string, MonthTotal>();
+  const at = (month: string) => { const t = out.get(month) ?? blankMonth(month); out.set(month, t); return t; };
   for (const s of sales) for (const m of s.months) {
-    const t = out.get(m.month) ?? { month: m.month, partial: false, proceeds: { lifetime: 0, subscriptions: 0, paidDownloads: 0, other: 0 }, total: 0, downloads: 0, lifetime: 0, subscriptions: 0, trials: 0 };
-    out.set(m.month, t);
+    const t = at(m.month);
     t.partial ||= m.partial;
     for (const k of KINDS) t.proceeds[k.id] += m.proceeds[k.id];
-    t.total += m.total; t.downloads += m.downloads; t.lifetime += m.lifetime; t.subscriptions += m.subscriptions; t.trials += m.trials;
+    t.total += m.total; t.apple += m.total; t.downloads += m.downloads; t.lifetime += m.lifetime; t.subscriptions += m.subscriptions; t.trials += m.trials;
+  }
+  for (const p of play) for (const m of p.months ?? []) {
+    // Apple's history starts earlier for some apps; Play's months join the ones they fall in.
+    const t = at(m.month);
+    t.partial ||= m.partial;
+    const subs = m.subscriptionProceeds ?? 0;
+    t.proceeds.subscriptions += subs;
+    t.proceeds.lifetime += m.proceeds - subs;
+    t.total += m.proceeds; t.play += m.proceeds; t.lifetime += m.lifetime; t.subscriptions += m.subscriptions;
   }
   return [...out.values()].sort((a, b) => a.month.localeCompare(b.month));
 }
+
+const hasPlay = (months: MonthTotal[]) => months.some(m => m.play);
 
 /** Monthly columns stacked by kind of revenue; a partial month is drawn lighter. */
 function StackedColumns({ months, height = 170 }: { months: MonthTotal[]; height?: number }) {
@@ -432,7 +450,8 @@ function StackedColumns({ months, height = 170 }: { months: MonthTotal[]; height
           <div className="tooltip-day">{monthLabel(m.month, true)}{m.partial ? ' · partial' : ''}</div>
           <div className="tooltip-row"><strong>{money(m.total)}</strong><span>proceeds</span></div>
           {KINDS.filter(k => m.proceeds[k.id]).map(k => <div key={k.id} className="tooltip-row"><i style={{ background: k.color }} /><strong>{money(m.proceeds[k.id])}</strong><span>{k.label.toLowerCase()}</span></div>)}
-          <div className="tooltip-note">{exact(m.downloads)} downloads · {exact(m.lifetime)} lifetime · {exact(m.subscriptions)} subscription charges · {exact(m.trials)} trials</div>
+          {m.play ? <div className="tooltip-note">App Store {money(m.apple)} · Google Play {money(m.play)} (estimated)</div> : null}
+          <div className="tooltip-note">{exact(m.lifetime)} lifetime · {exact(m.subscriptions)} subscription charges · {exact(m.downloads)} App Store downloads · {exact(m.trials)} trials</div>
         </div>
       ) : null}
     </div>
@@ -440,14 +459,16 @@ function StackedColumns({ months, height = 170 }: { months: MonthTotal[]; height
 }
 
 function MonthTable({ months }: { months: MonthTotal[] }) {
+  const split = hasPlay(months);
   return (
     <div className="table-scroll">
       <table className="table compact">
-        <thead><tr><th>Month</th>{KINDS.map(k => <th key={k.id} className="num">{k.label}</th>)}<th className="num">Total</th><th className="num">Downloads</th><th className="num">Trials</th></tr></thead>
+        <thead><tr><th>Month</th>{KINDS.map(k => <th key={k.id} className="num">{k.label}</th>)}{split ? <><th className="num">App Store</th><th className="num" title="Estimated: item price before tax, less Google's 15% fee and refunds">Google Play</th></> : null}<th className="num">Total</th><th className="num">{split ? 'App Store downloads' : 'Downloads'}</th><th className="num">Trials</th></tr></thead>
         <tbody>{[...months].reverse().map(m => (
           <tr key={m.month}>
             <td>{monthLabel(m.month, true)}{m.partial ? <span className="tone-muted"> · partial</span> : null}</td>
             {KINDS.map(k => <td key={k.id} className="num">{m.proceeds[k.id] ? money(m.proceeds[k.id]) : '—'}</td>)}
+            {split ? <><td className="num">{m.apple ? money(m.apple) : '—'}</td><td className="num">{m.play ? money(m.play) : '—'}</td></> : null}
             <td className="num"><strong>{money(m.total)}</strong></td>
             <td className="num">{exact(m.downloads)}</td>
             <td className="num">{m.trials ? exact(m.trials) : '—'}</td>
@@ -462,63 +483,104 @@ function MonthTable({ months }: { months: MonthTotal[] }) {
 function daySum(sales: AppSales[], from: string, to: string): number {
   return sales.reduce((a, s) => a + s.days.filter(d => d.day >= from && d.day <= to).reduce((x, d) => x + d.total, 0), 0);
 }
+function playSum(play: PlaySales[], from: string, to: string): number {
+  return play.reduce((a, s) => a + s.days.filter(d => d.day >= from && d.day <= to).reduce((x, d) => x + d.proceeds, 0), 0);
+}
 
-/** Every App Store app's revenue together: months by kind, run-rate, and each app's months and years. */
-function Revenue({ apps }: { apps: MetricsApp[] }) {
-  const withSales = apps.filter(a => a.sales && (a.sales.months.length || a.sales.years.length));
-  if (!withSales.length) return null;
-  const sales = withSales.map(a => a.sales!);
-  const months = monthTotals(sales);
-  const through = sales.map(s => s.through).filter((d): d is string => !!d).sort().at(-1) ?? null;
-  const monthOf = through?.slice(0, 7);
-  const thisMonth = through ? daySum(sales, `${monthOf}-01`, through) : 0;
+/** The newest day Play's sales report covers: the day before Google last rewrote it, or its newest order. */
+const playThrough = (s: PlaySales) => s.salesUpdatedAt ? addDays(toDay(new Date(s.salesUpdatedAt)), -1) : s.through;
+
+/** A period ending on `through`: this month so far and the same days of the month before, and 30 days against the 30 before. */
+function periods(through: string) {
+  const monthOf = through.slice(0, 7);
+  const first = parseDay(`${monthOf}-01`);
+  const prevStart = toDay(new Date(first.getFullYear(), first.getMonth() - 1, 1));
+  const p = parseDay(prevStart);
   // The same days of the month before (to the same day, or the month's end).
-  const prevStart = through ? toDay(new Date(parseDay(`${monthOf}-01`).getFullYear(), parseDay(`${monthOf}-01`).getMonth() - 1, 1)) : '';
-  const prevEnd = through ? toDay(new Date(parseDay(prevStart).getFullYear(), parseDay(prevStart).getMonth(), Math.min(parseDay(through).getDate(), new Date(parseDay(prevStart).getFullYear(), parseDay(prevStart).getMonth() + 1, 0).getDate()))) : '';
-  const lastMonthSoFar = through ? daySum(sales, prevStart, prevEnd) : 0;
-  const d30 = through ? daySum(sales, addDays(through, -29), through) : 0;
-  const d30before = through ? daySum(sales, addDays(through, -59), addDays(through, -30)) : 0;
+  const prevEnd = toDay(new Date(p.getFullYear(), p.getMonth(), Math.min(parseDay(through).getDate(), new Date(p.getFullYear(), p.getMonth() + 1, 0).getDate())));
+  return { month: [`${monthOf}-01`, through], prevMonth: [prevStart, prevEnd], d30: [addDays(through, -29), through], d30before: [addDays(through, -59), addDays(through, -30)] } as const;
+}
+
+const newestDay = (days: (string | null)[]) => days.filter((d): d is string => !!d).sort().at(-1) ?? null;
+
+/** Every app's revenue on both stores together: months by kind, run-rate, and each app's months and years. */
+function Revenue({ apps }: { apps: MetricsApp[] }) {
+  const withSales = apps.filter(a => a.store === 'appstore' && a.sales && (a.sales.months.length || a.sales.years.length));
+  const withPlay = apps.filter(a => a.store === 'play' && a.playSales?.months?.length);
+  if (!withSales.length && !withPlay.length) return null;
+  const sales = withSales.map(a => a.sales!);
+  const play = withPlay.map(a => a.playSales!);
+  const months = monthTotals(sales, play);
+  // Each store's reports reach a different day, so each is summed to its own and the two added.
+  const through = newestDay(sales.map(s => s.through));
+  const pThrough = newestDay(play.map(playThrough));
+  const sum = (pick: (p: ReturnType<typeof periods>) => readonly [string, string]) => {
+    const apple = through ? daySum(sales, ...pick(periods(through))) : 0;
+    const gp = pThrough ? playSum(play, ...pick(periods(pThrough))) : 0;
+    return { total: apple + gp, apple, play: gp };
+  };
+  const thisMonth = sum(p => p.month), lastMonthSoFar = sum(p => p.prevMonth), d30 = sum(p => p.d30), d30before = sum(p => p.d30before);
+  const latest = newestDay([through, pThrough]);
   const latestSubs = sales.map(s => s.subs.at(-1)).filter(Boolean) as AppSales['subs'];
   const runRate = latestSubs.reduce((a, s) => a + s.monthly, 0);
   const paid = latestSubs.reduce((a, s) => a + s.paid, 0);
   const trials = latestSubs.reduce((a, s) => a + s.trials, 0);
+  const playActive = withPlay.reduce((a, p) => a + (p.playSales!.subs.at(-1)?.active ?? 0), 0);
   const lastMonths = months.slice(-4).map(m => m.month);
   const recentEvents = withSales.filter(a => a.sales!.recentEvents);
   const allEvents = recentEvents.reduce((t, a) => ({ converted: t.converted + a.sales!.recentEvents!.converted, trialCancels: t.trialCancels + a.sales!.recentEvents!.trialCancels }), { converted: 0, trialCancels: 0 });
-  const years = [...new Set(sales.flatMap(s => s.years.map(y => y.year)))].sort();
+  const years = [...new Set([...sales.flatMap(s => s.years.map(y => y.year)), ...months.map(m => m.month.slice(0, 4))])].sort();
   const full = (n: number) => n.toLocaleString(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  const both = withSales.length > 0 && withPlay.length > 0;
+  const split = (v: { apple: number; play: number }) => both ? `App Store ${full(v.apple)} · Play ${full(v.play)}` : undefined;
+  const range = (from: string) => latest ? `${dayLabel(from)}–${dayLabel(latest)}` : undefined;
+  const join = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(' · ');
+  const appName = (a: MetricsApp) => a.name.split(':')[0];
+  const rows = [...withSales, ...withPlay].sort((a, b) => appName(a).localeCompare(appName(b)) || a.store.localeCompare(b.store));
   return (
-    <Section title="Revenue" action={<span className="chip muted" title="Apple's Sales and Trends reports, kept by the runner from the day Apple publishes them; proceeds are USD after Apple's commission, at the ECB's rate that day"><Apple size={11} />sales reports to {through ? dayLabel(through) : '—'}</span>}>
+    <Section title="Revenue" action={
+      <span className="row-chips">
+        {withSales.length ? <span className="chip muted" title="Apple's Sales and Trends reports, kept by the runner from the day Apple publishes them; proceeds are USD after Apple's commission, at the ECB's rate that day"><Apple size={11} />sales reports to {through ? dayLabel(through) : '—'}</span> : null}
+        {withPlay.length ? <span className="chip muted" title="Google Play's sales report, every month since the first order; proceeds are estimates: item price before tax, less Google's 15% service fee and refunds, in USD at the ECB's rate that day. Play's earnings report, a month late, has the exact amounts"><Play size={11} />sales report to {pThrough ? dayLabel(pThrough) : '—'} · estimated</span> : null}
+      </span>}>
       <div className="growth-body">
         <div className="stats growth-stats revenue-stats">
-          <Tile label="This month so far" value={full(thisMonth)} sub={through ? `${dayLabel(`${monthOf}-01`)}–${dayLabel(through)}` : undefined}
-            delta={<Delta now={thisMonth} before={lastMonthSoFar} format={full} vs="same days last month" />} />
-          <Tile label="Last 30 days" value={full(d30)} delta={<Delta now={d30} before={d30before} format={full} vs="30 days before" />} sub={through ? `to ${dayLabel(through)}` : undefined} />
-          <Tile label="Recurring run-rate" value={latestSubs.length ? `${full(runRate)}/mo` : '—'} sub={latestSubs.length ? `${exact(paid)} paid · ${exact(trials)} in trial` : 'No subscription reports yet'} />
-          {recentEvents.length ? <Tile label="Trial conversion" value={share(conversion(allEvents))} sub={`${exact(allEvents.converted)} of ${exact(allEvents.converted + allEvents.trialCancels)} ended trials · 28 days`} /> : null}
+          <Tile label="This month so far" value={full(thisMonth.total)} sub={join(latest ? range(`${latest.slice(0, 7)}-01`) : undefined, split(thisMonth))}
+            delta={<Delta now={thisMonth.total} before={lastMonthSoFar.total} format={full} vs="same days last month" />} />
+          <Tile label="Last 30 days" value={full(d30.total)} delta={<Delta now={d30.total} before={d30before.total} format={full} vs="30 days before" />} sub={join(latest ? `to ${dayLabel(latest)}` : undefined, split(d30))} />
+          <Tile label="Recurring run-rate" value={latestSubs.length ? `${full(runRate)}/mo` : '—'}
+            sub={join(latestSubs.length ? `${both ? 'App Store: ' : ''}${exact(paid)} paid · ${exact(trials)} in trial` : withSales.length ? 'No App Store subscription reports yet' : undefined, withPlay.length ? `Play: ${exact(playActive)} active, not priced` : undefined)} />
+          {recentEvents.length ? <Tile label="Trial conversion" value={share(conversion(allEvents))} sub={`${exact(allEvents.converted)} of ${exact(allEvents.converted + allEvents.trialCancels)} ended trials · 28 days · App Store`} /> : null}
           {years.slice(-3).map(y => {
-            const total = sales.reduce((a, s) => a + (s.years.find(x => x.year === y)?.total ?? 0), 0);
-            const partial = sales.some(s => s.years.find(x => x.year === y)?.partial);
-            return <Tile key={y} label={`${y}${partial ? ' so far' : ''}`} value={full(total)} sub={partial ? 'from daily reports' : "Apple's yearly report"} />;
+            const apple = sales.reduce((a, s) => a + (s.years.find(x => x.year === y)?.total ?? 0), 0);
+            const gp = months.filter(m => m.month.startsWith(y)).reduce((a, m) => a + m.play, 0);
+            const partial = sales.some(s => s.years.find(x => x.year === y)?.partial) || months.some(m => m.month.startsWith(y) && m.partial);
+            const source = withSales.length ? (sales.some(s => s.years.find(x => x.year === y)?.partial) ? 'from daily reports' : "Apple's yearly report") : "Play's sales report";
+            return <Tile key={y} label={`${y}${partial ? ' so far' : ''}`} value={full(apple + gp)} sub={both && gp ? split({ apple, play: gp }) : source} />;
           })}
         </div>
         <div className="chart-grid">
-          <ChartCard title="Proceeds by month" caption="Every App Store app · USD after Apple's commission" legend={KINDS.filter(k => months.some(m => m.proceeds[k.id])).map(k => ({ id: k.id, label: k.label, color: k.color, values: new Map() }))}
+          <ChartCard title="Proceeds by month" caption={withPlay.length ? (withSales.length ? 'Every app, App Store and Google Play · USD after the stores\' fees; Play estimated' : 'Every Play app · USD after Google\'s fee, estimated') : "Every App Store app · USD after Apple's commission"}
+            legend={KINDS.filter(k => months.some(m => m.proceeds[k.id])).map(k => ({ id: k.id, label: k.label, color: k.color, values: new Map() }))}
             empty={months.length ? undefined : 'No monthly sales yet'} table={() => <MonthTable months={months} />}>
             <StackedColumns months={months} />
           </ChartCard>
           <div className="chart-card">
-            <div className="chart-head"><div><h3>By app</h3><div className="chart-caption">Proceeds, the last four months</div></div></div>
+            <div className="chart-head"><div><h3>By app</h3><div className="chart-caption">Proceeds, the last four months{withPlay.length ? '; Play estimated' : ''}</div></div></div>
             <div className="table-scroll">
               <table className="table compact">
-                <thead><tr><th>App</th>{lastMonths.map(m => <th key={m} className="num">{monthLabel(m)}</th>)}<th className="num" title="Paid subscriptions' proceeds a month, from the newest subscription report">Run-rate</th></tr></thead>
-                <tbody>{withSales.map(a => (
-                  <tr key={a.id}>
-                    <td>{a.name.split(':')[0]}</td>
-                    {lastMonths.map(m => { const v = a.sales!.months.find(x => x.month === m); return <td key={m} className="num">{v?.total ? full(v.total) : '—'}</td>; })}
-                    <td className="num">{a.sales!.subs.at(-1)?.monthly ? `${full(a.sales!.subs.at(-1)!.monthly)}/mo` : '—'}</td>
-                  </tr>
-                ))}</tbody>
+                <thead><tr><th>App</th>{lastMonths.map(m => <th key={m} className="num">{monthLabel(m)}</th>)}<th className="num" title="App Store: paid subscriptions' proceeds a month, from the newest subscription report. Play: active subscriptions (Play's reports give no price per subscription)">Run-rate</th></tr></thead>
+                <tbody>{rows.map(a => {
+                  const appMonths = a.store === 'appstore' ? monthTotals([a.sales!]) : monthTotals([], [a.playSales!]);
+                  const rate = a.store === 'appstore' ? (a.sales!.subs.at(-1)?.monthly ? `${full(a.sales!.subs.at(-1)!.monthly)}/mo` : '—') : (a.playSales!.subs.at(-1)?.active ? `${exact(a.playSales!.subs.at(-1)!.active)} active` : '—');
+                  return (
+                    <tr key={`${a.store}:${a.id}`}>
+                      <td className="lead">{a.store === 'appstore' ? <Apple size={12} aria-label="App Store" /> : <Play size={12} aria-label="Google Play" />} {appName(a)}</td>
+                      {lastMonths.map(m => { const v = appMonths.find(x => x.month === m); return <td key={m} className="num">{v?.total ? full(v.total) : '—'}</td>; })}
+                      <td className="num">{rate}</td>
+                    </tr>
+                  );
+                })}</tbody>
               </table>
             </div>
           </div>
@@ -528,7 +590,7 @@ function Revenue({ apps }: { apps: MetricsApp[] }) {
               <div className="table-scroll">
                 <table className="table compact">
                   <EventsHead first="App" />
-                  <tbody>{recentEvents.map(a => <EventsRow key={a.id} label={a.name.split(':')[0]} e={a.sales!.recentEvents!} />)}</tbody>
+                  <tbody>{recentEvents.map(a => <EventsRow key={a.id} label={appName(a)} e={a.sales!.recentEvents!} />)}</tbody>
                 </table>
               </div>
             </div>
@@ -686,7 +748,7 @@ export function Growth({ repo, range, setRange, daily, setDaily, app: appParam, 
         <Tile label="Pages published" value={String(pages30)} sub="content train · 30 days" />
       </div>
 
-      {!repo ? <Revenue apps={ios} /> : null}
+      {!repo ? <Revenue apps={apps} /> : null}
 
       {repos.length ? repos.map(r => (
         <RepoGrowth key={r} apps={apps.filter(a => a.repo === r)} sites={sites.filter(s => s.repo === r)} days={days} smooth={smooth} daily={daily} />
@@ -737,6 +799,7 @@ function RepoGrowth({ apps, sites, days, smooth, daily }: { apps: MetricsApp[]; 
   const ratedDays30 = ratingThrough ? [...funnelValues(play, 'ratingDaily')].filter(([d, v]) => v > 0 && d >= addDays(ratingThrough, -29)).length : null;
   const latestRating = ratingThrough ? [...playRating].sort((a, b) => a[0].localeCompare(b[0])).at(-1)?.[1] : undefined;
   const trials = lastWeeks(funnelValues(ios, 'trials'));
+  const appMonths = monthTotals(ios?.sales ? [ios.sales] : [], play?.playSales ? [play.playSales] : []);
   const deletions = lastWeeks(funnelValues(ios, 'deletions'));
 
   return (
@@ -763,10 +826,11 @@ function RepoGrowth({ apps, sites, days, smooth, daily }: { apps: MetricsApp[]; 
             empty={ranks.length ? undefined : 'No rank snapshots yet'} table={() => <SeriesTable days={days} series={ranks} />}>
             <LineChart days={days} series={ranks} markers={markers} name={`${name} search phrases in the top 10`} />
           </ChartCard>
-          {ios?.sales?.months.length ? (
-            <ChartCard title="Proceeds by month" caption="Apple's sales reports · USD after commission" legend={KINDS.filter(k => ios.sales!.months.some(m => m.proceeds[k.id])).map(k => ({ id: k.id, label: k.label, color: k.color, values: new Map() }))}
-              table={() => <MonthTable months={monthTotals([ios.sales!])} />}>
-              <StackedColumns months={monthTotals([ios.sales!])} />
+          {appMonths.length ? (
+            <ChartCard title="Proceeds by month" caption={hasPlay(appMonths) ? (ios?.sales?.months.length ? "App Store and Google Play · USD after the stores' fees; Play estimated" : "Google Play's sales report · USD after Google's fee, estimated") : "Apple's sales reports · USD after commission"}
+              legend={KINDS.filter(k => appMonths.some(m => m.proceeds[k.id])).map(k => ({ id: k.id, label: k.label, color: k.color, values: new Map() }))}
+              table={() => <MonthTable months={appMonths} />}>
+              <StackedColumns months={appMonths} />
             </ChartCard>
           ) : null}
           {ios?.sales?.subs.length ? <SubscriptionsCard sales={ios.sales} days={days} /> : null}

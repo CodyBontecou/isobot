@@ -65,6 +65,7 @@ doesn't propose your whole backlog.
 | `cloud-smoke <repo> [--checks]` | One real build in a Cloudflare build sandbox, never pushed ([cloud builds](cloud-builds.md)) |
 | `aso <repo> snapshot \| report \| research [--dry-run]` | Read an app's ASO Tracker board, post its weekly rank report now, or draft and measure a listing proposal ([ASO train](aso.md)) |
 | `aso <repo> pending \| approve \| reject \| apply` | Show, approve or dismiss an app's latest listing proposal, or write an approved one to App Store Connect now ([ASO train](aso.md#applying-a-proposal)) |
+| `pricing [<repo \| package>] [status \| snapshot \| decide [--dry-run] \| revert \| pause \| resume]` | Each app's prices, bounds and changes; read the stores now; run a decision now; undo the newest change; or stop and restart decisions ([pricing train](pricing.md)) |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
 
@@ -217,9 +218,11 @@ Attach screenshots or logs and it reads them.
 - **Daily check-in:** at `chat.checkInHour` (local time; 9 by default, `null` for none) the
   channel gets a summary of what needs you: PRs to review, jobs ready to ship, failures this week,
   proposals awaiting approval, and, with [App Store analytics](analytics.md) on, a line per app with
-  its latest day's numbers, and with the [crash audit](crashes.md) on, a **Crashes** section. Nothing is posted
-  on a day with nothing to say; an analytics flag (downloads jumping or dropping, a churn spike, reports that
-  stopped arriving) or a crash flag (a spike, a new crash group in the latest release) counts as something to say.
+  its latest day's numbers, with the [crash audit](crashes.md) on, a **Crashes** section, and with the
+  [security audit](security.md) on, a **Security** section. Nothing is posted on a day with nothing to say; an
+  analytics flag (downloads jumping or dropping, a churn spike, reports that stopped arriving), a crash flag (a
+  spike, a new crash group in the latest release) or a security flag (a leaked key to rotate, a critical finding,
+  an audit that stopped running) counts as something to say.
 
 Who can talk to it: `ISOBOT_CHAT_USERS` (comma-separated Discord user ids), else
 `ISOBOT_ALLOWED_USERS`, else the bot application's owner. Everyone else is ignored, and only their
@@ -248,6 +251,20 @@ When main has moved, it fast-forwards the checkout and runs `npm ci` wherever a 
 changed. If anything under `runner/` changed, it runs `npm --prefix runner run build`. It then runs
 each `deploy` command whose folder changed (the shipped config deploys `board/` with
 `npm --prefix board run deploy`) and posts what it did to Discord.
+
+What changed is measured from what the runner last did, not from where the checkout was: dependencies and the
+runner build from the commit it was built from (`runner/dist/.built-sha`), each deploy folder from the commit it was
+last deployed from (`runner/dist/.deployed.json`). So a checkout someone pulled by hand still gets its `npm ci`,
+build and board deploy, and a deploy that failed is tried again by the next merge. A folder with no record yet counts
+as deployed with the runner's build.
+
+A merge that changes only the runner's config (`runner/config/isobot.json`) skips the build and restart when it
+touches only `repos` and `defaults` (adding a repository, changing a repo's checks, devices, notes or autonomy): the
+runner loads and validates the new file and swaps those sections into the running config, posts "🔄 isobot applied
+the config … without restarting", and builds keep starting. A build already running keeps the policy it started
+with. A config that doesn't load is reported and the running config stays as it was until the next merge. A change
+to any other section, or one that changes what startup wires (a repo's first Play listing creates the Play
+publisher), goes through the build and restart below (`configChange` in `runner/src/config.ts`).
 
 After a runner build, new builds wait and running ones finish. Once nothing is building and no
 chat turn or triage pass is running (or after `maxWaitMinutes`, default 30, of waiting on those),
@@ -311,6 +328,92 @@ This matters while moving to the Mac mini, or with a laptop and the mini both ru
 one runner it costs one extra comment read per claim and a comment edit every ~25 minutes per
 long job.
 
+**Only one runner may lead.** Leases cover builds, nothing else. Triage, the staff chat
+and the board's agent dock, the 💻 handoff, the board feed, the release and weekly App Store trains,
+the content, ASO, crash, security and Play rollout trains, the hourly store reads and the PR sweep all keep their
+place in the runner's own `runner.sqlite` or poll Discord themselves, so a second runner doing them
+would post every digest and answer every chat message twice, and could release twice. Give every
+other runner `ISOBOT_RUNNER_ROLE=builder` in its `runner.env`, or run them all as `auto`
+([Sharing the lead](#leader)), so any Mac can be switched off:
+
+| | primary (default) | builder |
+| --- | --- | --- |
+| Claim and build approved issues, `isobot:land` PRs | ✅ | ✅ |
+| Its own jobs through notes, CI, merge and `release.onMerge` | ✅ | ✅ |
+| Job cards and threads in Discord | ✅ | ✅, no 💻 (that would open Herdr on its machine) |
+| 🧹 cleanup | closes the issue, strips labels, purges its leftovers | purges its own leftovers only |
+| Triage, staff chat, board and its dock, handoff, every train, store reads, PR sweep | ✅ | — |
+| Self-update | ✅ | ✅ |
+| Heartbeat to the watchdog | ✅ | leave `ISOBOT_HEARTBEAT_URL` unset: the watchdog watches one runner, and the primary's pings would hide a dead builder or the other way round (an `auto` runner sets it, and pings only while it leads) |
+
+A builder that dies mid-job leaves its issue on `isobot:building`; once its lease lapses (45 minutes), add
+`isobot:ready` again and whichever runner claims it builds it. `runner doctor` prints the role, and a builder announces itself as ``🟢 isobot runner `mini` started
+(builds only)``. To move the primary from one Mac to another, see
+[Moving the primary](#moving-the-primary): its `runner.sqlite` goes with it, and the old one becomes a
+builder (or stops) before the new one starts.
+
+<a id="leader"></a>
+### Sharing the lead (`auto`)
+
+With `ISOBOT_RUNNER_ROLE=auto` on every Mac, they all build, and one of them, the **leader**, also does
+everything in the primary column above. Who leads is a lease in the watchdog Worker (the same
+`ISOBOT_HEARTBEAT_URL`, which every auto runner needs). The leader renews it every 20 seconds; if its Mac
+sleeps, goes offline or is switched off, the lease runs out after 90 seconds and the next runner to ask takes
+over. Switch either Mac off and isobot carries on.
+
+- **The handover keeps its place.** The leader's duties keep their place in cursors and triage marks. Every
+  change goes to the watchdog as it is made, and a runner taking over first fetches what changed since it last
+  led. Cursors about one job (their key holds `owner/repo#n`: cards, leases, notes) and the usage-limit pause
+  stay on the Mac that has the job.
+- **No overlap.** A leader that can't renew stops leading 25 seconds before its lease could run out, timed on
+  its own clock, so it has stopped before anyone else can start. Every write carries the lease's epoch, and
+  the watchdog refuses writes from a runner that no longer holds it. A duty already running when the lease
+  is lost (a triage pass, a chat turn, a release under way) isn't stopped; what it writes after that stays on
+  its Mac until it leads again. Losing the lease takes over a minute without reaching Cloudflare, which mostly
+  means the Mac is asleep and the duty is stuck anyway. A release records which runner is shipping it, and a
+  new leader doesn't start that release again for 6 hours (longer than any ship takes), so an upload still
+  running on a Mac that lost the lead isn't repeated. After that, it counts as dead and the release starts over.
+- **The always-on Mac leads when it's up.** Give it `ISOBOT_LEADER_PREFERRED=1`. While another runner leads,
+  it asks for the lead, and the leader hands over between duties: no train, triage pass, store read or chat
+  turn running. Discord gets `↪️ laptop handed the lead to mini` and `👑 mini took over from laptop`.
+- **A paused runner hands the lead on.** `npm run runner -- pause` on the leader gives the lead to whoever
+  asks next, once it's between duties, and it doesn't take the lead while paused. So pausing one Mac to
+  drain it doesn't stop triage or the trains.
+- **Shutdown hands over at once.** Stopping a leading runner (`launchd/install.sh uninstall`, SIGTERM) sends
+  what's left and gives the lease up. A self-update restart keeps it, because it's back within the lease.
+- **Only the leader sends the heartbeat**, so the watchdog's alert means nobody leads.
+- **💻 only on the leader's posts.** The leader watches for 💻, and a job's 💻 opens the session on the Mac
+  that built it, so job cards and posts get one only from the runner that leads while it posts them.
+- **Release trains ship from the leader's jobs.** A train leaves for merged work in the leader's own
+  `runner.sqlite`. Work another runner merged ships with the next train (it builds `main`), but doesn't start
+  one and isn't in its notes. Builders have the same limit today.
+- **Machine-bound extras don't move.** The Vox inbox (`agents-cron`), ASO Tracker and the Device Cloud
+  preparer are LaunchAgents of their own; they stay on the Mac they're installed on.
+
+`npm run runner -- shared` prints who leads, the shared state's version, and when each runner last asked.
+
+**Switching to `auto`**, once, with the primary still running:
+
+1. Deploy the watchdog (`npm run watchdog:deploy`).
+2. On the primary: `npm run runner -- shared seed`. That loads its cursors and triage marks into the
+   watchdog's empty copy; it refuses if the copy isn't empty. An auto runner never leads an empty copy, so a
+   fresh Mac can't start triaging and releasing from scratch.
+3. On the primary, set `ISOBOT_RUNNER_ROLE=auto` and restart it (`runner/launchd/install.sh`). It takes the
+   lease and posts ``🟢 isobot runner `laptop` started (leads)``.
+4. Only then, on the other Macs: `ISOBOT_RUNNER_ROLE=auto`, `ISOBOT_HEARTBEAT_URL` set (the same URL),
+   `ISOBOT_LEADER_PREFERRED=1` on the always-on one, and restart. The preferred one takes the lead as soon as
+   the leader is idle.
+
+### Moving the primary
+
+1. On the old primary: `npm run runner -- pause`, wait until `status` shows nothing building
+   and no job `awaiting_ci`, then `runner/launchd/install.sh uninstall`.
+2. Copy `runner.sqlite` (after the runner has stopped, so the `-wal` is folded in) and `runner.env`
+   to the new machine's runner home. Remove `ISOBOT_RUNNER_ROLE` there, or set it to `primary`.
+3. Start the new primary (`runner/launchd/install.sh`), check `status` and `doctor`, and `resume`.
+4. Bring the old machine back as a builder with a fresh `runner.sqlite` (move the old one aside),
+   or leave it stopped.
+
 ## When things go wrong
 
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
@@ -325,7 +428,8 @@ long job.
   When checks fail and a device turns out to have gone under them, the checks run again on the revived device
   instead of sending the builder to fix code that isn't broken (no fix round used). After two such reruns the job
   retries later, keeping the builder's commit. The timeline shows `devices booted again`. The Mac's `devicepool`
-  watchdog never reaps `isobot-job-*` AVDs or `isobot-*` simulators while the runner's heartbeat is fresh.
+  watchdog never reaps `isobot-job-*` AVDs or `isobot-*` simulators while the runner's heartbeat is fresh; the
+  runner shuts its own idle devices down instead ([On demand, slim and budgeted](#on-demand-slim-and-budgeted)).
 - **Already done**: a builder that finds the issue already done on the default branch (typically a crash fixed by
   other work and not yet released) makes no changes and says `Already done:` with the commit or code that does it.
   The issue then closes as completed with that explanation, instead of `isobot:failed`. Reopen it and comment
@@ -335,7 +439,7 @@ long job.
   pick up where they were. On startup, before clearing workspaces, the runner commits
   whatever each interrupted build left uncommitted and queues it to continue from that
   commit: a builder that was mid-run resumes the same Claude Code session (its id is
-  chosen and saved before the run starts) in the same workspace path, with new devices.
+  chosen and saved before the run starts) in the same workspace path; its devices boot again when it next needs them.
   A build that was in checks or review runs them again without rerunning the builder
   (a PR waiting for CI just keeps waiting: see [Follow-ups](#follow-ups)).
   Captures it already made are kept. A deliberate stop (SIGTERM) doesn't use up one of
@@ -562,7 +666,8 @@ a webhook alone can't post to another channel.
 For GitSync.md, Whereday (the iso.me channels) and Vox.md, the train posts in each app's `#updates`, and
 `asc-webhook-worker` (which announces every other App Store release from Apple's webhooks) skips
 their iOS releases via `skipPlatforms`. An iOS version of those apps released outside the train
-gets no post; Vox.md's Mac releases are still the worker's.
+gets no post; Vox.md's Mac releases are still the worker's. TestFlight builds uploaded outside the train, and
+Google Play testing releases, are posted by [beta posts](beta-posts.md) in the same format.
 The runner uses the App Store Connect key `asc` already has in the keychain, and signs with this
 Mac's keychain, so it must run as a user who can archive and sign the app in Xcode.
 
@@ -664,10 +769,30 @@ TestFlight crash submissions every 6 hours, files each new crash group that affe
 `isobot:proposed` bug in the app's repo, and adds a **Crashes** section to the daily check-in. See
 [Crash audit](crashes.md).
 
+## Security audit
+
+With `"security": {}`, the runner audits each repository it builds once a night: osv-scanner over every
+lockfile, GitHub's secret-scanning alerts, gitleaks, and a read-only agent review (the whole repository once a
+week per repository, the new commits on other nights). New findings become `security` issues, approved and
+built straight away with `autoApprove`; on a public repository a code finding's details stay off the issue and
+go to the builder privately. Leaked keys to rotate show in the check-in's **Security** section. See
+[Security audit](security.md).
+
 ## Play rollouts
 
 With `"playRollout": {}`, the runner moves staged Google Play production rollouts forward on its own (20% for 2 days,
 50% for 5, then everyone) and halts one when the new version brings crashes. See [Play rollouts](play-rollout.md).
+
+## Beta posts
+
+With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
+builds and Google Play testing-track releases alike, in the launch post's format. See [Beta posts](beta-posts.md).
+
+## Pricing train
+
+With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
+bounds, measures each change by value per first download against the period before it, and undoes one that clearly
+lost money. An owner's 🛑 on a change's post undoes it too. See [Pricing train](pricing.md).
 
 ## Pull request sweep
 
@@ -737,26 +862,64 @@ use that:
   writes only to the workspace, temp and build caches), plus simulators, adb and local
   ports. Builder-written code already runs there as checks, so the tool grants nothing
   new. It just lets the builder run device tests while it works, not only afterwards.
-- **Per-job devices.** A repository with `devices` configured gets fresh devices for
-  each job, booted by the runner before the builder starts and deleted when the job ends:
+- **Per-job devices.** A repository with `devices` configured gets its own devices for
+  each job, deleted when the job ends:
 
   ```json
-  "devices": { "ios": { "deviceType": "iPhone 17" }, "android": { "avd": "isobot-api35" } }
+  "devices": {
+    "ios": { "deviceType": "iPhone 17", "slimExcept": "search,store,health,icloud" },
+    "android": { "avd": "isobot-api35", "checks": true }
+  }
   ```
 
   The iOS simulator is a new `isobot-<job>` device (`runtime` optional; newest iOS by
   default). The Android emulator boots the job's own AVD, `isobot-job-<job>-<port>`: a copy
   of the named AVD's `config.ini` (same system image and hardware) with fresh data, cold-booted
-  (about 20 seconds, under 1 GB) on a port from 5600 up and deleted with the job. The named AVD
-  is only a template: it's never booted or modified, so an emulator you or another agent session
-  boot from it (even writable) can't block a job, and your own emulators (5554+) are never
-  touched. Several jobs run side by side (`maxConcurrentJobs`, 3 by default here), each with its
-  own simulator and emulator. Checks and the isobot shell see the devices as `$ISOBOT_IOS_SIMULATOR` and
-  `$ANDROID_SERIAL` (adb and Gradle read the latter). The builder is told the ids and
-  uses argent with exactly those devices to install, launch and screenshot UI changes.
-  A device that won't boot retries the job later rather than failing the issue. At
-  startup the runner deletes any `isobot-*` simulators, isobot-port emulators and
-  `isobot-job-*` AVDs a crash left behind.
+  on a port from 5600 up. The named AVD is only a template: it's never booted or modified, so an
+  emulator you or another agent session boot from it (even writable) can't block a job, and your
+  own emulators (5554+) are never touched. Checks and the isobot shell see the devices as
+  `$ISOBOT_IOS_SIMULATOR` and `$ANDROID_SERIAL` (adb and Gradle read the latter; `$ANDROID_HOME`
+  is always set). A device that won't boot retries the job later, keeping the builder's commit,
+  rather than failing the issue. At startup the runner deletes any `isobot-*` simulators,
+  isobot-port emulators and `isobot-job-*` AVDs a crash left behind.
+
+### On demand, slim and budgeted
+
+A stock job simulator measured 11-13 GB on the mini and an emulator about 5 GB, so three jobs with
+both used to take about 50 GB of a 32 GB Mac. Devices now cost memory only while they're used
+(`runner/src/devices.ts`):
+
+- **On demand.** A lease boots nothing. A platform boots the first time it's needed:
+  - checks boot only the devices they use: iOS when a check names `$ISOBOT_IOS_SIMULATOR`, Android
+    when one names `$ANDROID_SERIAL`, or whatever `"checks": true|false` on the platform says (health-md
+    sets it for `scripts/ci/android.sh`, which uses adb without naming it). The devices stay marked
+    in use while the checks run.
+  - the builder boots one with `mcp__isobot__device` (it returns the current id, for argent), or with
+    an isobot shell command that names a device's variable, `adb` or Gradle connected tests, or that
+    passes `devices: ["ios"|"android"]`. The shell holds the device for as long as the command runs.
+- **Idle release.** A device nobody used for `deviceBudget.idleMinutes` (10) is shut down and gives
+  its slot back. Use means a check run, an isobot shell command or device request, or an argent call
+  with its id (from `~/.argent/mcp-calls.log`). The next use boots a fresh one, and the reply tells the
+  builder to install the app again.
+- **Slim.** Job simulators boot through `simslim on <udid> --except <slimExcept>` when simslim is
+  installed (default `search,store`; Health.md keeps `health,icloud`, Vox.md `siri,widgets`). If simslim
+  fails, the simulator boots stock and the timeline says so.
+- **Budget.** `deviceBudget` caps the runner across all jobs: by default one iOS simulator and one
+  Android emulator at once. Jobs still build in parallel; only a job that needs a device waits for a
+  slot (checks wait up to 2 hours, then retry later; a builder request waits up to 30 minutes).
+  On a Mac with `devicepool` (`~/.local/bin/devicepool`), every boot also asks it for room with
+  `devicepool check-boot <platform> <name> --class background`. That shares the Mac's limits with your
+  own sessions: background boots count against the machine limits and a smaller background share,
+  never shut down anyone else's device, yield to a session waiting for the same platform, and wait
+  while free memory is under `background.min_free_percent`. Without devicepool, or with
+  `"devicepool": false`, only the runner's own caps apply.
+
+  ```json
+  "deviceBudget": { "ios": 1, "android": 1, "idleMinutes": 10 }
+  ```
+
+  The job timeline shows each boot, wait and idle shutdown (`devices` events), and the job's thread
+  says once when it's waiting for a slot.
 
 The `isobot-api35` AVD (Pixel 7, API 35, Google APIs, arm64) was made for the runner:
 
@@ -764,8 +927,8 @@ The `isobot-api35` AVD (Pixel 7, API 35, Google APIs, arm64) was made for the ru
 avdmanager create avd -n isobot-api35 -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_7
 ```
 
-`npm run runner -- checks <repo>` boots the repository's devices too, so try a new device
-check there before a job depends on it.
+`npm run runner -- checks <repo>` boots all of the repository's devices (through the same budget),
+so try a new device check there before a job depends on it.
 
 ## Screenshots and recordings
 

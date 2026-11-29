@@ -1,3 +1,4 @@
+import type { ArtifactsConfig } from "./artifacts.js";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
@@ -58,6 +59,13 @@ export interface RepoPolicy {
   content?: ContentConfig;
   /** App Store search tracking and listing proposals for the app, from the local ASO Tracker (aso.ts). */
   aso?: AsoAppConfig;
+  /** isobot sets this app's prices on the App Store and Google Play (pricing.ts). Needs the runner-wide `pricing`. */
+  pricing?: PricingAppConfig;
+  /**
+   * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
+   * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
+   */
+  betas?: BetaAppConfig;
   /**
    * Only files matching these globs may change for an automatic merge. Set by the content train for its
    * own jobs (the site's directory); unset means anywhere.
@@ -150,6 +158,55 @@ export interface AsoPlayConfig {
   autonomy?: "off" | "report" | "propose" | "apply";
 }
 
+export interface PricingAppConfig {
+  /**
+   * off: nothing; report: snapshots and outcomes only; propose: decisions are posted and applied on an owner's ✅;
+   * apply: isobot changes prices on its own (an owner's 🛑 undoes a change). Default propose.
+   */
+  autonomy?: "off" | "report" | "propose" | "apply";
+  /** App Store app id; default aso.appId. */
+  appId?: string;
+  /** Play package; default aso.play.packageName. */
+  packageName?: string;
+  /** false leaves the Play app's prices alone. */
+  play?: boolean;
+  /** Product ids or names never to change (upgrade products are always locked). */
+  lock?: string[];
+  /** Absolute US price limits per product id, inside the runner-wide floor/ceiling. */
+  bounds?: Record<string, { min?: number; max?: number }>;
+  /** Open an issue (isobot:ready + auto) to update hardcoded prices on the site and docs after each change. */
+  siteIssues?: boolean;
+  /** What to protect or aim for (read by the decision run). */
+  notes?: string;
+}
+
+/** Runner-wide settings for the pricing train (pricing.ts). */
+export interface PricingLimits {
+  /** Days a price is live before it's judged or changed again. Default 28. */
+  minDays?: number;
+  /** A change is judged by this many days at the latest, even with few downloads. Default 56. */
+  maxDays?: number;
+  /** Days between decision runs once a change may be made. Default 7. */
+  everyDays?: number;
+  /** First downloads after a change before it's judged (up to maxDays). Default 150. */
+  minDownloads?: number;
+  /** Largest relative move per change. Default 0.35. */
+  maxStep?: number;
+  /** Lowest and highest price, as multiples of the price isobot first saw. Default 0.5 and 2. */
+  floor?: number;
+  ceiling?: number;
+  /** A change that earns under this share per download (and clearly so) is undone on its own. Default 0.85. */
+  revertBelow?: number;
+  /** [from, to) local hours for decision runs. Default [9, 21]. */
+  hours?: [number, number];
+  /** Free trial length, to credit a conversion to the day its trial started. Default 7. */
+  trialDays?: number;
+  /** Store fee on proceeds. Default 0.15 (Small Business Program, and Play's subscription rate). */
+  fee?: number;
+  /** Paid periods a new subscriber is expected to pay for. Default week 8, month 5, year 1.5. */
+  expectedPeriods?: Partial<Record<"week" | "month" | "year", number>>;
+}
+
 /** Runner-wide settings for the ASO train (aso.ts). */
 export interface AnalyticsLimits {
   /** Processing dates read back from today; older ones are never fetched. Default 35. */
@@ -174,6 +231,30 @@ export interface CrashLimits {
   autoApprove?: boolean;
 }
 
+export interface SecurityLimits {
+  /** True: security issues are approved as they're opened (isobot:ready + isobot:auto). Default false (isobot:proposed). */
+  autoApprove?: boolean;
+  /** New GitHub issues per repository and night, most severe first; the rest wait for the next night. Default 3. */
+  issuesPerPass?: number;
+  /** False: report in the check-in only, never open issues. Default true. */
+  fileIssues?: boolean;
+  /** The agent's findings below this severity aren't filed. Default "medium". */
+  minSeverity?: "critical" | "high" | "medium";
+  /** The agent's findings below this confidence aren't filed. Default 0.7. */
+  minConfidence?: number;
+  /** A lockfile gets an issue when an advisory reaches this severity. Default "high". */
+  dependencySeverity?: "critical" | "high" | "medium";
+  /** Days between full reviews of a repository (one full review a night across all of them). Default 7. */
+  fullEveryDays?: number;
+  /** Local hours [from, to) the audit runs in. Default [1, 7]. */
+  hours?: [number, number];
+  /** Repositories to audit, owner/repo. Default every configured repository isobot builds. */
+  repos?: string[];
+  /** Scanner binaries. Defaults "osv-scanner" and "gitleaks" (on PATH). */
+  osvScanner?: string;
+  gitleaks?: string;
+}
+
 export interface PrSweepConfig {
   /** False turns the sweep off. Default true. */
   enabled?: boolean;
@@ -192,6 +273,11 @@ export interface PlayRolloutLimits {
   holdDays?: number[];
   /** A crash or ANR cluster new in the version halts the rollout once it reaches this many users. Default 2. */
   minUsers?: number;
+}
+
+export interface BetaLimits {
+  /** How often TestFlight and Play are read for new beta builds. Default 30. */
+  everyMinutes?: number;
 }
 
 export interface AsoLimits {
@@ -278,6 +364,27 @@ export interface TestFlightConfig {
   joinUrl?: string;
 }
 
+export interface BetaAppConfig {
+  /** Off: no beta posts for this app. Default true wherever there's a channel. */
+  enabled?: boolean;
+  /** The app's public Discord channel; defaults to train.launch.channelId. */
+  channelId?: string;
+  /** The app's name as users know it; defaults to train.launch.name, then the repo name. */
+  name?: string;
+  /** App Store app id for TestFlight builds; defaults to train.appId, then aso.appId. */
+  appId?: string;
+  /** TestFlight platform; defaults to train.platform, then IOS. */
+  platform?: "IOS" | "MAC_OS";
+  /** Public TestFlight link for the post; defaults to train.testflight.joinUrl. */
+  joinUrl?: string;
+  /** Play package for testing-track releases; defaults to aso.play.packageName. */
+  packageName?: string;
+  /** Post TestFlight builds. Default true. */
+  testflight?: boolean;
+  /** Post Google Play testing-track releases. Default true. */
+  play?: boolean;
+}
+
 export interface LaunchConfig {
   /** The app's public Discord channel for release posts. Needs the bot (not just a webhook). */
   channelId: string;
@@ -287,10 +394,31 @@ export interface LaunchConfig {
   storeUrl?: string;
 }
 
+/**
+ * How many simulators and emulators this runner may have up at once, across all jobs (devices.ts DeviceBudget).
+ * Jobs still build in parallel; only a job that needs a device waits for a slot. On a Mac with devicepool, every
+ * boot also asks it for room (`check-boot --class background`), so isobot shares the Mac's limits with the owner's
+ * own sessions and yields to them.
+ */
+export interface DeviceBudgetConfig {
+  /** iOS simulators at once. Default 1. */
+  ios?: number;
+  /** Android emulators at once. Default 1. */
+  android?: number;
+  /** A job device unused this long shuts down, and boots fresh when next needed. Default 10. */
+  idleMinutes?: number;
+  /** devicepool's path, or false to boot without asking it. Default: found in Homebrew's bin or ~/.local/bin. */
+  devicepool?: string | false;
+  /** Boot job simulators slim with simslim (found the same way). Default true. */
+  slim?: boolean;
+}
+
 export interface RunnerConfig {
   pollSeconds: number;
   triageMinutes: number;
   maxConcurrentJobs: number;
+  /** Runner-wide device slots; see DeviceBudgetConfig. */
+  deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
   maxProposalsPerTriage: number;
   builder: {
@@ -326,10 +454,18 @@ export interface RunnerConfig {
   analytics?: AnalyticsLimits;
   /** The crash audit (crashes.ts): App Store, TestFlight and Google Play crashes. Off without this block. */
   crashes?: CrashLimits;
+  /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
+  security?: SecurityLimits;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
   playRollout?: PlayRolloutLimits;
+  /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
+  betas?: BetaLimits;
+  /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
+  pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
   prSweep?: PrSweepConfig;
+  /** The board's Artifacts view, kept current from claude.ai (artifacts.ts). Off without this block. */
+  artifacts?: ArtifactsConfig;
   /** 💻 on isobot's Discord messages opens the conversation in the owner's local Herdr (handoff.ts). */
   handoff?: HandoffConfig;
   /** Keep the live checkout on the isobot repo's main: pull, rebuild, deploy and restart (selfUpdate.ts). Off without this block. */
@@ -398,6 +534,20 @@ export interface Labels {
   content: string;
 }
 
+/**
+ * primary: every duty, on its own. builder: builds only. auto: builds, and leads (every duty) while it holds
+ * the watchdog's lease, so several Macs share the work and any of them can be switched off (leader.ts).
+ */
+export type RunnerRole = "primary" | "builder" | "auto";
+
+export function runnerRole(value: string | undefined): RunnerRole {
+  const role = value?.trim().toLowerCase() || "primary";
+  if (role === "primary" || role === "all") return "primary";
+  if (role === "builder" || role === "builds") return "builder";
+  if (role === "auto" || role === "shared") return "auto";
+  throw new Error(`ISOBOT_RUNNER_ROLE must be "primary", "builder" or "auto", not "${value}"`);
+}
+
 export interface Environment {
   home: string;
   githubToken: string;
@@ -417,6 +567,14 @@ export interface Environment {
   heartbeatUrl?: string;
   /** This runner's name in claim leases (ISOBOT_RUNNER_ID, else the host name), so two runners never build one issue. */
   runnerId: string;
+  /**
+   * ISOBOT_RUNNER_ROLE. "primary" (the default) does everything. "builder" only claims and builds approved issues
+   * (behind claim leases) and sees its own jobs through CI, merge and release: no triage, staff chat, board, 💻
+   * handoff, trains or store reads, which keep their place in this runner's SQLite and would run twice beside a primary.
+   */
+  role: RunnerRole;
+  /** auto role: this Mac takes the lead back whenever it's up (ISOBOT_LEADER_PREFERRED=1, for the always-on one). */
+  leaderPreferred: boolean;
   /** The isobot-sandbox Worker for cloud builds (`executor: "cloudflare"`), from ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN. */
   sandbox?: { url: string; token: string };
   /** The isobot board Worker (bot.isolated.tech), from ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN. */
@@ -433,12 +591,51 @@ export function loadConfig(file = process.env.ISOBOT_RUNNER_CONFIG ?? path.join(
   return raw;
 }
 
+/**
+ * The config sections the running runner reads afresh each time it needs them, so a new value applies without a
+ * restart: which repositories it serves and their policies. Everything else (budgets, sources, trains' limits,
+ * the builder) is wired into objects at startup and needs a restart.
+ */
+const LIVE_SECTIONS = ["repos", "defaults"] as const satisfies readonly (keyof RunnerConfig)[];
+
+/** What startup decides from the live sections; when this changes, the new config needs a restart after all. */
+function startupFacts(config: RunnerConfig): string {
+  // main.ts creates the Play publisher only when some repo has a Play listing.
+  return JSON.stringify({ playApps: asoApps(config).some(a => a.store === "play") });
+}
+
+/**
+ * How a newly loaded config differs from the running one: "unchanged", "live" (only sections the runner reads
+ * afresh; applyLiveConfig makes it current) or "restart" (anything else).
+ */
+export function configChange(current: RunnerConfig, next: RunnerConfig): "unchanged" | "live" | "restart" {
+  const keys = new Set([...Object.keys(current), ...Object.keys(next)]) as Set<keyof RunnerConfig>;
+  const changed = [...keys].filter(key => JSON.stringify(current[key]) !== JSON.stringify(next[key]));
+  if (!changed.length) return "unchanged";
+  if (!changed.every(key => (LIVE_SECTIONS as readonly string[]).includes(key))) return "restart";
+  return startupFacts(current) === startupFacts(next) ? "live" : "restart";
+}
+
+/** Replaces the live sections in place, so every holder of the running config sees them on its next read. */
+export function applyLiveConfig(current: RunnerConfig, next: RunnerConfig): void {
+  for (const key of LIVE_SECTIONS) (current as unknown as Record<string, unknown>)[key] = next[key];
+}
+
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
   if (config.builder?.kind !== "claude") fail("builder.kind must be \"claude\"");
+  if (config.deviceBudget) {
+    const b = config.deviceBudget;
+    for (const key of ["ios", "android"] as const) {
+      if (b[key] !== undefined && !(Number.isInteger(b[key]) && b[key]! >= 0 && b[key]! <= 8)) fail(`deviceBudget.${key} must be 0-8`);
+    }
+    if (b.idleMinutes !== undefined && !(b.idleMinutes >= 1 && b.idleMinutes <= 240)) fail("deviceBudget.idleMinutes must be 1-240");
+    if (b.devicepool !== undefined && b.devicepool !== false && !(typeof b.devicepool === "string" && b.devicepool.trim())) fail("deviceBudget.devicepool must be a path or false");
+    if (b.slim !== undefined && typeof b.slim !== "boolean") fail("deviceBudget.slim must be true or false");
+  }
   const contentTimeout = config.builder.contentTimeoutMinutes;
   if (contentTimeout !== undefined && !(contentTimeout >= 1 && contentTimeout <= 240)) fail("builder.contentTimeoutMinutes must be 1-240");
   // Added after the others; older configs get the default.
@@ -447,6 +644,16 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.labels && !config.labels.land) config.labels.land = "isobot:land";
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
+  }
+  if (config.artifacts) {
+    const a = config.artifacts;
+    if (a.everyHours !== undefined && !(a.everyHours >= 1 && a.everyHours <= 168)) fail("artifacts.everyHours must be 1-168");
+    if (!Array.isArray(a.projects)) fail("artifacts.projects must be a list");
+    for (const p of a.projects) {
+      if (typeof p?.project !== "string" || !p.project.trim() || !Array.isArray(p.match) || !p.match.every(m => typeof m === "string" && m.trim()))
+        fail("each artifacts.projects entry needs a project and match words");
+      if (p.repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(p.repo)) fail(`artifacts project ${p.project}: repo must be owner/repo`);
+    }
   }
   for (const [category, repo] of Object.entries(config.discordCategories ?? {})) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) fail(`discordCategories.${category} must be owner/repo`);
@@ -491,6 +698,19 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.fileIssues !== undefined && typeof c.fileIssues !== "boolean") fail("crashes.fileIssues must be true or false");
     if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("crashes.autoApprove must be true or false");
   }
+  if (config.security) {
+    const c = config.security;
+    const sev = ["critical", "high", "medium"];
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("security.autoApprove must be true or false");
+    if (c.fileIssues !== undefined && typeof c.fileIssues !== "boolean") fail("security.fileIssues must be true or false");
+    if (c.issuesPerPass !== undefined && !(Number.isInteger(c.issuesPerPass) && c.issuesPerPass >= 0 && c.issuesPerPass <= 20)) fail("security.issuesPerPass must be 0-20");
+    if (c.minSeverity !== undefined && !sev.includes(c.minSeverity)) fail("security.minSeverity must be critical, high or medium");
+    if (c.dependencySeverity !== undefined && !sev.includes(c.dependencySeverity)) fail("security.dependencySeverity must be critical, high or medium");
+    if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("security.minConfidence must be 0-1");
+    if (c.fullEveryDays !== undefined && !(Number.isInteger(c.fullEveryDays) && c.fullEveryDays >= 1 && c.fullEveryDays <= 90)) fail("security.fullEveryDays must be 1-90");
+    if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("security.hours must be [from, to], hours 0-24");
+    for (const r of c.repos ?? []) if (!config.repos[r]) fail(`security.repos: ${r} isn't in repos`);
+  }
   if (config.prSweep) {
     const s = config.prSweep;
     if (s.enabled !== undefined && typeof s.enabled !== "boolean") fail("prSweep.enabled must be true or false");
@@ -504,6 +724,10 @@ export function validateConfig(config: RunnerConfig): void {
     const stages = r.stages ?? [0.2, 0.5, 1];
     if (r.holdDays !== undefined && !(Array.isArray(r.holdDays) && r.holdDays.length === stages.length - 1 && r.holdDays.every(d => typeof d === "number" && d >= 0 && d <= 30))) fail("playRollout.holdDays needs one number of days (0-30) per stage but the last");
     if (r.minUsers !== undefined && !(Number.isInteger(r.minUsers) && r.minUsers >= 1)) fail("playRollout.minUsers must be a whole number of at least 1");
+  }
+  if (config.betas) {
+    const m = config.betas.everyMinutes;
+    if (m !== undefined && !(Number.isInteger(m) && m >= 5 && m <= 1440)) fail("betas.everyMinutes must be a whole number from 5 to 1440");
   }
   if (config.handoff) {
     const h = config.handoff;
@@ -531,6 +755,20 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && c.hours[0] < c.hours[1])) {
       fail("content.hours must be [from, to) local hours with from < to");
     }
+  }
+  if (config.pricing) {
+    const p = config.pricing;
+    const num = (v: unknown, lo: number, hi: number) => v === undefined || (typeof v === "number" && v >= lo && v <= hi);
+    if (!num(p.minDays, 7, 120) || !(p.minDays === undefined || Number.isInteger(p.minDays))) fail("pricing.minDays must be a whole number 7-120");
+    if (!num(p.maxDays, 7, 180) || (p.maxDays ?? 56) < (p.minDays ?? 28)) fail("pricing.maxDays must be 7-180 and at least minDays");
+    if (!num(p.everyDays, 1, 90)) fail("pricing.everyDays must be 1-90");
+    if (!num(p.minDownloads, 0, 100_000)) fail("pricing.minDownloads must be 0-100000");
+    if (!num(p.maxStep, 0.01, 1)) fail("pricing.maxStep must be 0.01-1");
+    if (!num(p.floor, 0.05, 1) || !num(p.ceiling, 1, 10)) fail("pricing.floor must be 0.05-1 and pricing.ceiling 1-10");
+    if (!num(p.revertBelow, 0, 1)) fail("pricing.revertBelow must be 0-1");
+    if (!num(p.trialDays, 0, 90) || !num(p.fee, 0, 0.5)) fail("pricing.trialDays must be 0-90 and pricing.fee 0-0.5");
+    if (p.hours !== undefined && !(Array.isArray(p.hours) && p.hours.length === 2 && p.hours[0] < p.hours[1] && p.hours[0] >= 0 && p.hours[1] <= 24)) fail("pricing.hours must be [from, to) local hours");
+    for (const [k, v] of Object.entries(p.expectedPeriods ?? {})) if (!["week", "month", "year"].includes(k) || !num(v, 0.1, 520)) fail(`pricing.expectedPeriods.${k} must be 0.1-520`);
   }
   if (config.aso) {
     const a = config.aso;
@@ -578,6 +816,17 @@ export function validateConfig(config: RunnerConfig): void {
         }
       }
     }
+    if (policy.betas) {
+      const b = policy.betas;
+      if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail(`${name}: betas.enabled must be true or false`);
+      if (b.testflight !== undefined && typeof b.testflight !== "boolean") fail(`${name}: betas.testflight must be true or false`);
+      if (b.play !== undefined && typeof b.play !== "boolean") fail(`${name}: betas.play must be true or false`);
+      if (b.channelId !== undefined && !/^\d{17,20}$/.test(b.channelId)) fail(`${name}: betas.channelId must be a Discord channel id`);
+      if (b.appId !== undefined && !/^\d{6,12}$/.test(b.appId)) fail(`${name}: betas.appId must be a numeric App Store id`);
+      if (b.platform !== undefined && b.platform !== "IOS" && b.platform !== "MAC_OS") fail(`${name}: betas.platform must be IOS or MAC_OS`);
+      if (b.packageName !== undefined && !/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(b.packageName)) fail(`${name}: betas.packageName must be a Play package name like com.example.app`);
+      if (b.joinUrl !== undefined && !/^https:\/\/testflight\.apple\.com\/join\/\w+$/.test(b.joinUrl)) fail(`${name}: betas.joinUrl must be a https://testflight.apple.com/join/… link`);
+    }
     for (const [where, executor] of [[name, policy.executor], [`${name}: content`, policy.content?.executor]] as const) {
       if (executor !== undefined && executor !== "local" && executor !== "cloudflare") fail(`${where}: executor must be "local" or "cloudflare"`);
     }
@@ -585,6 +834,10 @@ export function validateConfig(config: RunnerConfig): void {
       const d = policy.devices;
       if (d.ios && !d.ios.deviceType?.trim()) fail(`${name}: devices.ios.deviceType is required (e.g. "iPhone 17")`);
       if (d.android && !/^[\w.-]+$/.test(d.android.avd ?? "")) fail(`${name}: devices.android.avd must be an AVD name`);
+      if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
+      for (const p of ["ios", "android"] as const) {
+        if (d[p]?.checks !== undefined && typeof d[p]!.checks !== "boolean") fail(`${name}: devices.${p}.checks must be true or false`);
+      }
     }
     if (policy.content) {
       const c = policy.content;
@@ -614,6 +867,17 @@ export function validateConfig(config: RunnerConfig): void {
         if (!/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(a.play.packageName ?? "")) fail(`${name}: aso.play.packageName must be a Play package name like com.example.app`);
         if (a.play.language !== undefined && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,4})?$/.test(a.play.language)) fail(`${name}: aso.play.language must be a Play language like en-US`);
         if (a.play.autonomy !== undefined && !["off", "report", "propose", "apply"].includes(a.play.autonomy)) fail(`${name}: unknown aso.play.autonomy "${a.play.autonomy}"`);
+      }
+    }
+    if (policy.pricing) {
+      const p = policy.pricing;
+      if (p.autonomy !== undefined && !["off", "report", "propose", "apply"].includes(p.autonomy)) fail(`${name}: unknown pricing.autonomy "${p.autonomy}"`);
+      if (!config.pricing) fail(`${name}: pricing needs the runner-wide pricing block`);
+      if (!(p.appId ?? policy.aso?.appId) && !(p.packageName ?? policy.aso?.play?.packageName)) fail(`${name}: pricing needs an App Store app id or a Play package (pricing.appId / aso.appId, pricing.packageName / aso.play.packageName)`);
+      if (p.appId !== undefined && !/^\d{6,12}$/.test(p.appId)) fail(`${name}: pricing.appId must be an App Store app id`);
+      if (p.lock !== undefined && !(Array.isArray(p.lock) && p.lock.every(x => typeof x === "string"))) fail(`${name}: pricing.lock must list product ids or names`);
+      for (const [id, b] of Object.entries(p.bounds ?? {})) {
+        if ((b.min !== undefined && !(b.min > 0)) || (b.max !== undefined && !(b.max > 0)) || (b.min !== undefined && b.max !== undefined && b.min > b.max)) fail(`${name}: pricing.bounds.${id} needs 0 < min <= max`);
       }
     }
     if (!(policy.minReviewConfidence > 0 && policy.minReviewConfidence <= 1)) fail(`${name}: minReviewConfidence must be in (0, 1]`);
@@ -778,6 +1042,10 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   }
   const heartbeatUrl = env.ISOBOT_HEARTBEAT_URL?.trim() || undefined;
   if (heartbeatUrl && !/^https:\/\//.test(heartbeatUrl)) throw new Error("ISOBOT_HEARTBEAT_URL must use HTTPS");
+  // The lease lives in the watchdog, at the heartbeat's address.
+  if (runnerRole(env.ISOBOT_RUNNER_ROLE) === "auto" && !/\/ping\/[^/]+\/?$/.test(heartbeatUrl ?? "")) {
+    throw new Error("ISOBOT_RUNNER_ROLE=auto needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog");
+  }
   const imap = imapAccounts(env);
   return {
     home: env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot"),
@@ -792,6 +1060,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     claudeBin: env.ISOBOT_CLAUDE_BIN ?? "claude",
     heartbeatUrl,
     runnerId: (env.ISOBOT_RUNNER_ID?.trim() || hostname().split(".")[0] || "runner").replace(/[^\w.-]+/g, "-"),
+    role: runnerRole(env.ISOBOT_RUNNER_ROLE),
+    leaderPreferred: /^(1|true|yes)$/i.test(env.ISOBOT_LEADER_PREFERRED?.trim() ?? ""),
     sandbox: sandboxEnv(env),
     board: boardEnv(env),
   };

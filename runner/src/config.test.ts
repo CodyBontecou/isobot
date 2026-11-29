@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
   const config = loadConfig();
@@ -41,6 +41,19 @@ test("merge autonomy without checks is rejected", () => {
   assert.doesNotThrow(() => validateConfig(config));
 });
 
+test("beta post settings are checked", () => {
+  const config: RunnerConfig = loadConfig();
+  config.betas = { everyMinutes: 1 };
+  assert.throws(() => validateConfig(config), /betas\.everyMinutes/);
+  config.betas = {};
+  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "general" };
+  assert.throws(() => validateConfig(config), /betas\.channelId must be a Discord channel id/);
+  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "1498086728475480226", appId: "6754865693", packageName: "not a package" };
+  assert.throws(() => validateConfig(config), /betas\.packageName/);
+  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "1498086728475480226", appId: "6754865693", joinUrl: "https://testflight.apple.com/join/abc" };
+  assert.doesNotThrow(() => validateConfig(config));
+});
+
 test("unknown autonomy levels are rejected", () => {
   const config = loadConfig();
   config.repos["codybontecou/time.md"] = { autonomy: "yolo" as never };
@@ -55,6 +68,15 @@ test("environment requires a GitHub token and HTTPS Pi URL", () => {
   assert.equal(loadEnvironment({ GITHUB_TOKEN: "t" }).heartbeatUrl, undefined);
   assert.equal(loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_RUNNER_ID: " mac mini " }).runnerId, "mac-mini");
   assert.match(loadEnvironment({ GITHUB_TOKEN: "t" }).runnerId, /^[\w.-]+$/);
+  assert.equal(loadEnvironment({ GITHUB_TOKEN: "t" }).role, "primary");
+  assert.equal(loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: " Builder " }).role, "builder");
+  assert.equal(loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "builds" }).role, "builder");
+  assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "worker" }), /ISOBOT_RUNNER_ROLE/);
+  assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "auto" }), /needs ISOBOT_HEARTBEAT_URL/);
+  const auto = loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "auto", ISOBOT_HEARTBEAT_URL: "https://w.example/ping/abc", ISOBOT_LEADER_PREFERRED: "1" });
+  assert.equal(auto.role, "auto");
+  assert.equal(auto.leaderPreferred, true);
+  assert.equal(loadEnvironment({ GITHUB_TOKEN: "t" }).leaderPreferred, false);
   const env = loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_PI_URL: "https://pi.isolated.tech/", ISOBOT_HOME: "/tmp/x" });
   assert.equal(env.piUrl, "https://pi.isolated.tech");
   assert.equal(env.home, "/tmp/x");
@@ -101,4 +123,32 @@ test("several mailboxes load from numbered IMAP variables, Gmail by default", ()
     { host: "imap.example.com", port: 993, user: "b@example.com", password: "x", mailbox: "INBOX", query: "" },
   ], "an account without a password is skipped");
   assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_IMAP_USER: "a@example.com", ISOBOT_IMAP_PASSWORD: "x" }), /ISOBOT_IMAP_HOST/);
+});
+
+test("a config that only changes repos or defaults applies in place; anything else needs a restart", () => {
+  const running = loadConfig();
+  const held = running;
+  assert.equal(configChange(running, loadConfig()), "unchanged");
+
+  const added = loadConfig();
+  added.repos["codybontecou/new-app"] = { checks: ["npm test"] };
+  added.defaults = { ...added.defaults, minReviewConfidence: 0.9 };
+  assert.equal(configChange(running, added), "live");
+  applyLiveConfig(running, added);
+  assert.equal(held, running, "the same object, so every holder sees it");
+  assert.ok(configuredRepos(held).some(r => r.repo === "new-app"));
+  assert.equal(policyFor(held, "codybontecou/new-app").minReviewConfidence, 0.9);
+  assert.equal(configChange(running, added), "unchanged");
+
+  const budget = loadConfig();
+  budget.maxConcurrentJobs = running.maxConcurrentJobs + 1;
+  assert.equal(configChange(loadConfig(), budget), "restart");
+});
+
+test("a repo change that alters what startup wires (a first Play listing) needs a restart", () => {
+  const base = loadConfig();
+  for (const policy of Object.values(base.repos)) delete (policy as { aso?: unknown }).aso;
+  const play = structuredClone(base);
+  play.repos["codybontecou/time.md"] = { ...play.repos["codybontecou/time.md"], aso: { appId: "123456789", play: { packageName: "com.example.app" } } as never };
+  assert.equal(configChange(base, play), "restart");
 });

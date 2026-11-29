@@ -47,6 +47,8 @@ export interface PlayDay {
   subOrders?: number;
   /** Estimated proceeds by the buyer's currency: item prices before tax, less Google's 15% service fee, less refunds. */
   net?: Record<string, number>;
+  /** The part of `net` from subscriptions (charges less their refunds); the rest is one-time products. */
+  netSubs?: Record<string, number>;
   /** Subscriptions per subscription product (each product's report restates its own). */
   subs?: Record<string, PlaySubDay>;
   /** Play's average of the star ratings left that day; 0 means no new ratings that day (Play reports no count). */
@@ -245,18 +247,23 @@ export function parseSales(rows: Record<string, string>[]): Map<string, Map<stri
     const currency = col(r, "currency of sale") ?? col(r, "currency");
     // The price before tax; tax isn't the developer's.
     const price = num(col(r, "item price"));
+    const type = (col(r, "product type") ?? "").toLocaleLowerCase();
+    const sub = type.includes("subscription");
+    const net = (amount: number) => {
+      add(d.net ??= {}, currency!, amount);
+      if (sub) add(d.netSubs ??= {}, currency!, amount);
+    };
     if (status.includes("refund")) {
       d.refunds = (d.refunds ?? 0) + 1;
-      if (price !== undefined && currency) add(d.net ??= {}, currency, -Math.abs(price) * (1 - PLAY_FEE));
+      if (price !== undefined && currency) net(-Math.abs(price) * (1 - PLAY_FEE));
     } else if (!status || status.includes("charged")) {
       d.orders = (d.orders ?? 0) + 1;
       if (!/\.\.\d+$/.test(col(r, "order number") ?? "")) d.newOrders = (d.newOrders ?? 0) + 1;
-      const type = (col(r, "product type") ?? "").toLocaleLowerCase();
-      if (type.includes("subscription")) d.subOrders = (d.subOrders ?? 0) + 1;
+      if (sub) d.subOrders = (d.subOrders ?? 0) + 1;
       else if (type) d.lifetimeOrders = (d.lifetimeOrders ?? 0) + 1;
       const amount = num(col(r, "charged amount")) ?? price;
       if (amount !== undefined && currency) add(d.charged ??= {}, currency, amount);
-      if (price !== undefined && currency) add(d.net ??= {}, currency, price * (1 - PLAY_FEE));
+      if (price !== undefined && currency) net(price * (1 - PLAY_FEE));
     }
     days.set(day, d);
     out.set(pkg, days);
@@ -289,14 +296,19 @@ export interface PlaySalesDay {
   lifetime: number;
   subscriptions: number;
   refunds: number;
-  /** Estimated proceeds, USD (item price before tax, less Google's fee and refunds). */
+  /** Estimated proceeds, USD (item price before tax, less Google's fee and refunds), and the part from subscriptions. */
   proceeds: number;
+  subscriptionProceeds: number;
 }
+/** A calendar month of Play sales; partial until the sales report covers its last day. */
+export interface PlaySalesMonth extends Omit<PlaySalesDay, "day"> { month: string; partial: boolean }
 export interface PlaySales {
   /** The newest day of the sales report and of the subscriptions report. */
   through: string | null;
   subsThrough: string | null;
   days: PlaySalesDay[];
+  /** Every month the stored sales reports cover, from the app's first order (not limited to the board's window). */
+  months: PlaySalesMonth[];
   subs: { day: string; active: number; new: number; cancelled: number }[];
   /** Active subscriptions by product on `subsThrough`. */
   products: { id: string; active: number }[];
@@ -315,21 +327,43 @@ export function storedRates(store: Store, day: string): Record<string, number> |
   return null;
 }
 
-export function playSales(days: { day: string; m: PlayDay }[], rates: (day: string) => Record<string, number> | null, salesUpdatedAt: string | null = null): PlaySales | null {
+/**
+ * `days` is every stored day; the daily lists keep those from `since` on, and `months` all of them. A month counts
+ * as complete once the sales report covers its last day (the report is rewritten daily, so `salesUpdatedAt` is
+ * about how far it reaches).
+ */
+export function playSales(days: { day: string; m: PlayDay }[], rates: (day: string) => Record<string, number> | null, salesUpdatedAt: string | null = null, since = ""): PlaySales | null {
   const sold = days.filter(d => d.m.orders !== undefined || d.m.refunds !== undefined || d.m.net !== undefined);
   const subbed = days.filter(d => d.m.subs && Object.keys(d.m.subs).length);
   if (!sold.length && !subbed.length) return null;
   let approx = false;
-  const out: PlaySalesDay[] = sold.map(({ day, m }) => {
-    const r = rates(day);
+  const usdOf = (amounts: Record<string, number> | undefined, r: Record<string, number> | null) => {
     let usd = 0;
-    for (const [cur, amount] of Object.entries(m.net ?? {})) {
+    for (const [cur, amount] of Object.entries(amounts ?? {})) {
       const c = toUsd(amount, cur, r);
       usd += c.usd;
       approx ||= c.approx;
     }
-    return { day, orders: m.orders ?? 0, newOrders: m.newOrders ?? 0, lifetime: m.lifetimeOrders ?? 0, subscriptions: m.subOrders ?? 0, refunds: m.refunds ?? 0, proceeds: Math.round(usd * 100) / 100 };
+    return Math.round(usd * 100) / 100;
+  };
+  const all: PlaySalesDay[] = sold.map(({ day, m }) => {
+    const r = rates(day);
+    return { day, orders: m.orders ?? 0, newOrders: m.newOrders ?? 0, lifetime: m.lifetimeOrders ?? 0, subscriptions: m.subOrders ?? 0, refunds: m.refunds ?? 0, proceeds: usdOf(m.net, r), subscriptionProceeds: usdOf(m.netSubs, r) };
   });
+  const covered = salesUpdatedAt ? addDays(salesUpdatedAt.slice(0, 10), -1) : all.at(-1)?.day ?? "";
+  const byMonth = new Map<string, PlaySalesMonth>();
+  for (const d of all) {
+    const month = d.day.slice(0, 7);
+    const t = byMonth.get(month) ?? { month, partial: false, orders: 0, newOrders: 0, lifetime: 0, subscriptions: 0, refunds: 0, proceeds: 0, subscriptionProceeds: 0 };
+    byMonth.set(month, t);
+    for (const k of ["orders", "newOrders", "lifetime", "subscriptions", "refunds", "proceeds", "subscriptionProceeds"] as const) t[k] = Math.round((t[k] + d[k]) * 100) / 100;
+  }
+  // Months between two with orders had none; the reports for them were read all the same.
+  const keys = [...byMonth.keys()].sort();
+  for (let m = keys[0]; m && m < keys.at(-1)!; m = nextMonth(m)) if (!byMonth.has(m)) byMonth.set(m, { month: m, partial: false, orders: 0, newOrders: 0, lifetime: 0, subscriptions: 0, refunds: 0, proceeds: 0, subscriptionProceeds: 0 });
+  const months = [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month));
+  for (const m of months) m.partial = covered < monthEnd(m.month);
+  const out = all.filter(d => d.day >= since);
   const subs = subbed.map(({ day, m }) => {
     const all = Object.values(m.subs!);
     return { day, active: all.reduce((a, s) => a + s.active, 0), new: all.reduce((a, s) => a + s.new, 0), cancelled: all.reduce((a, s) => a + s.cancelled, 0) };
@@ -339,7 +373,8 @@ export function playSales(days: { day: string; m: PlayDay }[], rates: (day: stri
     through: sold.at(-1)?.day ?? null,
     subsThrough: last?.day ?? null,
     days: out,
-    subs,
+    months,
+    subs: subs.filter(s => s.day >= since),
     products: last ? Object.entries(last.m.subs!).map(([id, s]) => ({ id, active: s.active })).sort((a, b) => b.active - a.active) : [],
     approx,
     salesUpdatedAt,
@@ -390,6 +425,9 @@ const pct = (a: number, b: number) => b ? Math.round((a / b) * 1000) / 10 : null
 const change = (now: number, before: number) => before === 0 ? (now === 0 ? "±0%" : "new") : `${now >= before ? "+" : ""}${Math.round(((now - before) / before) * 100)}%`;
 const money = (charged: Record<string, number>) => Object.entries(charged).sort((a, b) => b[1] - a[1]).map(([c, v]) => `${c} ${v.toFixed(2)}`).join(" + ");
 const addDays = (day: string, by: number) => new Date(Date.parse(`${day}T12:00:00Z`) + by * 86_400_000).toISOString().slice(0, 10);
+/** "2026-11" → "2026-12"; and a month's last day, "2026-11" → "2026-11-30". */
+const nextMonth = (month: string) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 15)).toISOString().slice(0, 7);
+const monthEnd = (month: string) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).toISOString().slice(0, 10);
 
 /** The weekly ASO report's Play line: the last 7 days with listing numbers against the 7 before. */
 export function playWeekText(thisWeek: { day: string; m: PlayDay }[], lastWeek: { day: string; m: PlayDay }[]): string | null {
@@ -487,17 +525,18 @@ export class PlayAnalytics {
       }
     }
     const followed = new Set(this.deps.packages());
+    // Every month the bucket has: each file is downloaded once and again only when Google rewrites it (the current
+    // month daily, an older one rarely), so the board's Revenue section has the whole history.
     for (const o of await listObjects(auth, bucket, "sales/salesreport_")) {
-      if (!months.some(m => o.name.includes(`_${m}`))) continue;
       // When Google last rewrote the current month: the report covers orders to about then, with or without any.
       if (o.name.includes(`_${months[0]}`) && o.updated) store.setCursor("playstats:sales:updated", o.updated);
-      // ":2": the files read before the package column was found right stored no orders; each is read once more.
-      const data = await fresh(o.name, `${o.generation}:2`);
+      // ":3": files read before proceeds were split into subscriptions and one-time products are read once more.
+      const data = await fresh(o.name, `${o.generation}:3`);
       if (!data) continue;
       const csvs = o.name.endsWith(".zip") ? [...unzip(data).values()] : [data];
       for (const csv of csvs) {
         // A month's file is complete for that month: its days replace the sales fields, so a refund isn't lost.
-        for (const [pkg, days] of parseSales(parseCsv(decodeReport(csv)))) if (followed.has(pkg)) this.merge(pkg, days, ["orders", "newOrders", "refunds", "charged", "lifetimeOrders", "subOrders", "net"]);
+        for (const [pkg, days] of parseSales(parseCsv(decodeReport(csv)))) if (followed.has(pkg)) this.merge(pkg, days, ["orders", "newOrders", "refunds", "charged", "lifetimeOrders", "subOrders", "net", "netSubs"]);
       }
     }
     for (const pkg of followed) {

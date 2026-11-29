@@ -66,7 +66,7 @@ test("Discord source maps categories to repos, starts at now, then returns only 
 test("GitHub source returns untriaged issues once", async () => {
   const store = new Store(":memory:");
   const github = new FakeGitHub();
-  const source = new GitHubSource(github, [{ owner: "codybontecou", repo: "time.md" }], ["isobot:proposed", "isobot:ready"]);
+  const source = new GitHubSource(github, () => [{ owner: "codybontecou", repo: "time.md" }], ["isobot:proposed", "isobot:ready"]);
   const first = await source.collect(store);
   assert.deepEqual(first.items, []);
   for (const [key, value] of Object.entries(first.cursors)) store.setCursor(key, value);

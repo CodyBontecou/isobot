@@ -8,8 +8,12 @@ import { AppAnalytics, failure } from "./analytics.js";
 import { AppleSales } from "./sales.js";
 import { GoogleAuth, PlayPublisher } from "./google.js";
 import { PlayAnalytics, ratingsText } from "./playAnalytics.js";
+import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
+import { SecurityAudit, securityDetailKey } from "./security.js";
 import { PlayRollout, planText } from "./playRollout.js";
+import { BetaPosts } from "./betas.js";
+import { PricingTrain } from "./pricing.js";
 import type { CheckReport } from "./policy.js";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -24,7 +28,7 @@ import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.j
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
 import { CloudRepo, HttpSandboxApi, remoteChecks, remoteExec } from "./cloud.js";
-import { asoApps, cloudRepos, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, voxNotebookDir, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, voxNotebookDir, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -38,12 +42,13 @@ import { readNotebook } from "./voxNotebook.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { runBoardAction } from "./boardActions.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
+import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
 import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxProfile } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
-import { hasDevices, LocalDevices } from "./devices.js";
+import { hasDevices, localDevices, PLATFORMS, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
 import { Store } from "./store.js";
 import { explainGrants } from "./grants.js";
@@ -82,14 +87,24 @@ interface Runtime {
   playAnalytics: PlayAnalytics | null;
   /** Crashes from Google Play, the App Store and TestFlight (crashes.ts); off without config.crashes. */
   crashes: CrashAudit;
+  /** The nightly security audit (security.ts); off without config.security. */
+  security: SecurityAudit;
   /** Staged Play production rollouts moved forward on their own (playRollout.ts); null without config.playRollout. */
   playRollout: PlayRollout | null;
+  /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
+  betas: BetaPosts;
+  /** isobot's own price changes on the App Store and Google Play (pricing.ts); off without config.pricing. */
+  pricing: PricingTrain;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
+  /** The board's Artifacts view, listed from claude.ai every few hours (artifacts.ts); off without config.artifacts. */
+  artifacts: ArtifactSync;
   /** Runner secrets and state, for settings that keep agents out of them. */
   secrets: string[];
   /** Messages carrying a 💻 (Herdr handoff), when it's on. */
   handoff?: HandoffWatch;
+  /** auto role: the watchdog lease that decides whether this runner leads (leader.ts). */
+  leadership?: Leadership;
 }
 
 /** Set once the runner starts stopping; a release train interrupted by it resumes next start. */
@@ -144,9 +159,15 @@ function runtime(): Runtime {
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool);
-  const devices = new LocalDevices(path.join(env.home, "logs", "devices"));
+  const devices = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget).devices;
   const handoff = handoffEnabled(config, env) ? new HandoffWatch(store) : undefined;
-  const notifier = new Notifier({ webhookUrl: env.discordWebhookUrl, bot: env.discordBot, store, jobUrl: env.jobUrl, handoff });
+  const leadership = env.role === "auto"
+    ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, preferred: env.leaderPreferred })
+    : undefined;
+  const notifier = new Notifier({
+    webhookUrl: env.discordWebhookUrl, bot: env.discordBot, store, jobUrl: env.jobUrl, handoff,
+    handoffActive: leadership ? () => leadership.leading : undefined,
+  });
   // Checks execute builder-written code, so they get the same confinement as the builder's shell.
   const checks = (cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }) => runChecks(cwd, commands, {
     timeoutMs: options.timeoutMs, env: options.env,
@@ -154,9 +175,10 @@ function runtime(): Runtime {
     shimDir,
   });
   const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
-  const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, cloud: cloudExecutor(config, env, repoFor) });
+  const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
+    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor) });
   const labels = Object.values(config.labels);
-  const sources: Source[] = [new GitHubSource(github, configuredRepos(config), labels)];
+  const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
   if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
@@ -177,7 +199,7 @@ function runtime(): Runtime {
     return detail.data?.attributes?.externalBuildState ?? null;
   };
   const train = new ReleaseTrain({
-    config, store, github, notifier, repo: repoFor,
+    config, store, github, notifier, repo: repoFor, runnerId: env.runnerId,
     stopping: () => shuttingDown,
     notes: input => builder.releaseNotes(input),
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
@@ -277,9 +299,22 @@ function runtime(): Runtime {
     google: googleAuth,
     notify: (text, reactions) => notifier.discord(text, reactions),
   });
+  const security = new SecurityAudit({
+    config, store, github, repo: repoFor,
+    exec: (cmd, args, cwd) => run(cmd, args, { cwd, env: workerEnv(), timeoutMs: 15 * 60_000, maxBytes: 128 * 1024 * 1024 }),
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+  });
   const playRollout = googleAuth && config.playRollout
     ? new PlayRollout({ config, store, google: googleAuth, notify: text => notifier.discord(text) })
     : null;
+  const betas = new BetaPosts({
+    config, store, google: googleAuth,
+    asc: analyticsAsc,
+    post: (channelId, content) => notifier.post(channelId, content),
+    canPost: () => notifier.canPost,
+    notify: text => notifier.discord(text),
+  });
   const asoDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
   let asoOwners: Promise<Set<string>> | null = null;
   const aso = new AsoTrain({
@@ -297,11 +332,29 @@ function runtime(): Runtime {
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
     },
   });
+  const pricing = new PricingTrain({
+    config, store, github, notifier, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    google: googleAuth ?? undefined,
+    approvals: asoDiscord ? {
+      reactors: (channelId, messageId, emoji) => asoDiscord.reactors(channelId, messageId, emoji),
+      owners: () => (asoOwners ??= chatAllowlist(asoDiscord).catch(error => { asoOwners = null; throw error; })),
+    } : undefined,
+    // Price writes need asc's write access; every other runner read of App Store Connect stays read-only.
+    asc: async args => {
+      const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 600_000, maxBytes: 16 * 1024 * 1024 });
+      return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
+    },
+  });
   const prSweep = new PrSweep({
     config: config.prSweep, landLabel: config.labels.land, github, store,
     repos: () => configuredRepos(config).filter(r => policyFor(config, `${r.owner}/${r.repo}`).autonomy !== "off").map(r => `${r.owner}/${r.repo}`),
   });
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, playRollout, prSweep, secrets, handoff };
+  const artifacts = new ArtifactSync({
+    config: config.artifacts, bin: env.claudeBin, dir: path.join(env.home, "artifacts"), board: env.board,
+    cursor: key => store.cursor(key), setCursor: (key, value) => store.setCursor(key, value),
+  });
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -371,10 +424,16 @@ const ASO_EVERY_MS = 60 * 60_000;
 const ASO_POLL_MS = 5 * 60_000;
 /** How often the store reports are looked at; each source reads its store at most hourly itself. */
 const ANALYTICS_EVERY_MS = 5 * 60_000;
+/** How often the security audit looks; inside its night hours it audits one repository per look. */
+const SECURITY_EVERY_MS = 20 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
 const CRASHES_EVERY_MS = 30 * 60_000;
+/** How often the loop asks the artifact sync whether it's due (it lists every artifacts.everyHours itself). */
+const ARTIFACTS_RETRY_MS = 30 * 60_000;
 /** How often the PR sweep looks; it sweeps every prSweep.everyHours itself. */
 const PR_SWEEP_POLL_MS = 10 * 60_000;
+/** How often the pricing train looks: reactions, outcomes, decisions (it reads store prices every 6 hours itself). */
+const PRICING_EVERY_MS = 15 * 60_000;
 
 /** A cycle running longer than this (release steps included) counts as hung for the external heartbeat. */
 const HUNG_CYCLE_MS = 2 * 60 * 60_000;
@@ -386,6 +445,7 @@ async function loop(rt: Runtime): Promise<void> {
   rmSync(path.join(rt.env.home, "work"), { recursive: true, force: true });
   removeDerivedData(path.join(rt.env.home, "work"));
   rmSync(path.join(rt.env.home, "mcp"), { recursive: true, force: true });
+  console.log(`[devices] ${rt.devices.setup}`);
   await rt.devices.cleanupStale().catch(error => console.warn(`[devices] cleanup failed: ${(error as Error).message}`));
   const awake = new Awake();
   const logFile = path.join(rt.env.home, "logs", "runner.log");
@@ -401,7 +461,10 @@ async function loop(rt: Runtime): Promise<void> {
     rt.pipeline.beginShutdown();
     shuttingDown = true;
     killAllChildren();
-    setTimeout(() => process.exit(0), 2000).unref();
+    // Stopped for good (not a self-update restart, which is back within the lease): hand the lead on now.
+    const handing = rt.leadership?.leading && signal !== "self-update";
+    if (handing) void rt.leadership!.stepDown().then(() => console.log("[leader] handed the lead on"));
+    setTimeout(() => process.exit(0), handing ? 8000 : 2000).unref();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -417,28 +480,52 @@ async function loop(rt: Runtime): Promise<void> {
   let analyticsRunning = false;
   let lastCrashes = 0;
   let crashesRunning = false;
+  let lastSecurity = 0;
+  let securityRunning = false;
   let lastRollout = 0;
   let rolloutRunning = false;
+  let lastBetas = 0;
+  let betasRunning = false;
+  let lastPricing = 0;
+  let pricingRunning = false;
   let lastPrPoll = 0;
   let prSweepRunning = false;
+  let artifactsRunning = false;
+  let lastArtifactsTry = 0;
   let cycleStartedAt: number | null = null;
+  let trainTicking = false;
+  /** Whether this runner does the leader's duties now: a primary always, an auto runner while it holds the lease. */
+  const leads = () => rt.env.role === "primary" || Boolean(rt.leadership?.leading);
   if (rt.env.heartbeatUrl) {
     const url = rt.env.heartbeatUrl;
     // Its own timer, so a long release step inside a cycle doesn't silence it; a hung cycle still does.
     setInterval(() => {
       const hung = cycleStartedAt !== null && Date.now() - cycleStartedAt > HUNG_CYCLE_MS;
-      if (!stopping && !lastCycleError && !hung) void pingHeartbeat(url);
+      // With several runners the heartbeat means "someone leads": only the leader sends it.
+      if (!stopping && !lastCycleError && !hung && leads()) void pingHeartbeat(url);
     }, 60_000);
-    void pingHeartbeat(url);
+    if (leads()) void pingHeartbeat(url);
   }
-  const chat = await startChat(rt, () => ({ activeJobs: rt.pipeline.activeJobs, lastCycleError, lastTriageAt, manuallyPaused: existsSync(pausedFile(rt.env)) }))
-    .catch(error => { console.warn(`[chat] not started: ${(error as Error).message}`); return null; });
-  process.once("exit", () => chat?.stop());
-  const boardChat = await startBoardChat(rt, () => ({ activeJobs: rt.pipeline.activeJobs, lastCycleError, lastTriageAt, manuallyPaused: existsSync(pausedFile(rt.env)) }))
-    .catch(error => { console.warn(`[boardchat] not started: ${(error as Error).message}`); return null; });
-  process.once("exit", () => boardChat?.stop());
-  const handoff = await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
-  process.once("exit", () => handoff?.stop());
+  // The leader's services (all of them on a primary; on an auto runner only while it holds the lease).
+  const live = () => ({ activeJobs: rt.pipeline.activeJobs, lastCycleError, lastTriageAt, manuallyPaused: existsSync(pausedFile(rt.env)) });
+  let chat: StaffChat | null = null;
+  let boardChat: BoardChat | null = null;
+  let handoff: Handoff | null = null;
+  let stopBoardActions: (() => void) | null = null;
+  const startLeaderServices = async () => {
+    chat ??= await startChat(rt, live).catch(error => { console.warn(`[chat] not started: ${(error as Error).message}`); return null; });
+    boardChat ??= await startBoardChat(rt, live).catch(error => { console.warn(`[boardchat] not started: ${(error as Error).message}`); return null; });
+    handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
+    stopBoardActions ??= board?.start() ?? null;
+  };
+  const stopLeaderServices = () => {
+    chat?.stop();
+    boardChat?.stop();
+    handoff?.stop();
+    stopBoardActions?.();
+    chat = boardChat = handoff = stopBoardActions = null;
+  };
+  process.once("exit", stopLeaderServices);
   const startedAt = new Date().toISOString();
   const schedule = (now: Date): ScheduleItem[] => {
     const items: ScheduleItem[] = [
@@ -473,13 +560,25 @@ async function loop(rt: Runtime): Promise<void> {
     }
     if (rt.crashes.enabled()) items.push(every("crashes", "Crash audit", CRASHES_EVERY_MS, lastCrashes, crashesRunning,
       `${rt.crashes.playApps().length} Play, ${rt.crashes.iosApps().length} App Store apps; stores read every 6 h`));
+    if (rt.security.enabled()) items.push(every("security", "Security audit", SECURITY_EVERY_MS, lastSecurity, securityRunning,
+      `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
       `${rt.playRollout.apps().length} Play apps; production checked every 3 h`));
+    if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
+      `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
+    if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
+      `${rt.pricing.apps().length} apps; prices read every 6 h, judged after ${rt.config.pricing?.minDays ?? 28} days${rt.pricing.paused() ? " (paused)" : ""}`));
     if (rt.prSweep.enabled()) {
       const last = rt.prSweep.latest()?.at ?? null;
       items.push({ id: "pr-sweep", name: "PR sweep", cadence: `every ${rt.prSweep.everyMs() / 3_600_000} h`, lastAt: last,
         nextAt: last ? new Date(Date.parse(last) + rt.prSweep.everyMs()).toISOString() : null, running: prSweepRunning,
         detail: "every open PR: what to merge, what to land, release PRs a newer release replaced" });
+    }
+    if (rt.artifacts.enabled() && leads()) {
+      const last = rt.artifacts.lastAt();
+      items.push({ id: "artifacts", name: "Artifacts", cadence: `every ${rt.artifacts.everyMs() / 3_600_000} h`, lastAt: last,
+        nextAt: artifactsRunning ? null : last ? new Date(Date.parse(last) + rt.artifacts.everyMs()).toISOString() : now.toISOString(), running: artifactsRunning,
+        detail: "claude.ai artifacts, filed by project, for the board's Artifacts view" });
     }
     const checkInHour = rt.config.chat?.checkInHour;
     if (chat && typeof checkInHour === "number") items.push({ id: "check-in", name: "Daily check-in", cadence: `daily at ${String(checkInHour).padStart(2, "0")}:00`,
@@ -503,7 +602,8 @@ async function loop(rt: Runtime): Promise<void> {
     }
     return items;
   };
-  const board = rt.env.board ? new Dashboard({
+  // Only the leader feeds the board: two runners would overwrite each other's snapshot.
+  const board = rt.env.board && rt.env.role !== "builder" ? new Dashboard({
     url: rt.env.board.url, token: rt.env.board.token, runnerId: rt.env.runnerId, store: rt.store, github: rt.github,
     repos: () => Object.keys(rt.config.repos).map(name => {
       const policy = policyFor(rt.config, name);
@@ -520,14 +620,65 @@ async function loop(rt: Runtime): Promise<void> {
       event: (jobId, text) => rt.store.event(jobId, "board_action", text),
     }),
   }) : null;
-  board?.start();
-  // Merged isobot changes reach this runner: pulled, built, deployed, then a restart once idle.
+  // Merged isobot changes reach this runner: pulled, built, deployed, then a restart once idle. A config change
+  // that only touches repos and defaults applies in place instead (configChange).
   const selfUpdate = rt.config.selfUpdate ? new SelfUpdate({
     root: LIVE_ROOT, config: rt.config.selfUpdate, notify: text => rt.notifier.discord(text, [], { handoff: false }),
+    reloadConfig: () => {
+      let next: RunnerConfig;
+      try {
+        next = loadConfig();
+      } catch (error) {
+        return { status: "invalid", error: (error as Error).message };
+      }
+      const change = configChange(rt.config, next);
+      if (change !== "live") return { status: change };
+      applyLiveConfig(rt.config, next);
+      console.log(`[runner] config reloaded: ${configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`).join(", ")}`);
+      return { status: "applied" };
+    },
   }) : null;
   let selfUpdating = false;
-  console.log(`[runner] started: ${configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`).join(", ")}; sources: ${rt.sources.map(s => s.name).join(", ")}`);
-  await rt.notifier.discord("🟢 isobot runner started", [], { handoff: false });
+  console.log(`[runner] started as ${rt.env.runnerId} (${rt.env.role}): ${configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`).join(", ")}; sources: ${rt.sources.map(s => s.name).join(", ")}`);
+  if (rt.env.role === "primary") await startLeaderServices();
+  const leadership = rt.leadership;
+  if (leadership) {
+    // A leader hands over to the preferred Mac only between duties, never in the middle of one.
+    leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
+      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !chat?.busy() && !boardChat?.busy();
+    // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
+    leadership.standby = () => existsSync(pausedFile(rt.env));
+    let renewing = false;
+    const renew = async () => {
+      if (renewing || stopping) return;
+      renewing = true;
+      try {
+        const change = await leadership.tick();
+        if (change?.kind === "gained") {
+          // Fresh services, so the chat reads the state the last leader left rather than what it held before.
+          stopLeaderServices();
+          await startLeaderServices();
+          if (rt.env.heartbeatUrl) void pingHeartbeat(rt.env.heartbeatUrl);
+          if (change.from) await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over from \`${change.from}\`: triage, chat, the board and the trains run here now`, [], { handoff: false }).catch(() => null);
+        } else if (change) {
+          stopLeaderServices();
+          if (change.kind === "yielded") {
+            await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed the lead to \`${change.to}\``
+              : `⏸️ \`${rt.env.runnerId}\` is paused and handed the lead on`, [], { handoff: false }).catch(() => null);
+          }
+        }
+      } catch (error) {
+        console.warn(`[leader] ${(error as Error).message}`);
+      } finally {
+        renewing = false;
+      }
+    };
+    await renew();
+    setInterval(() => void renew(), RENEW_MS).unref();
+  }
+  const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
+    : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
+  await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
   while (!stopping) {
     const manuallyPaused = existsSync(pausedFile(rt.env));
     if (!manuallyPaused) {
@@ -538,31 +689,39 @@ async function loop(rt: Runtime): Promise<void> {
         if (!selfUpdate?.pending) rt.pipeline.startQueued();
         await rt.pipeline.followUp();
         await rt.pipeline.cleanUp();
-        await rt.train.tick();
-        await rt.production.tick();
+        // Everything below runs once across all runners: on the primary, or the auto runner that leads.
+        if (leads()) {
+          trainTicking = true;
+          try {
+            await rt.train.tick();
+            await rt.production.tick();
+          } finally {
+            trainTicking = false;
+          }
+        }
         lastCycleError = null;
-        if (!contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
+        if (leads() && !contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
           lastContent = Date.now();
           contentRunning = true;
           // Research takes minutes: like triage it runs beside the cycle, one pass at a time.
           void rt.content.tick().catch(error => console.warn(`[content] failed: ${(error as Error).message}`))
             .finally(() => { contentRunning = false; });
         }
-        if (!asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
+        if (leads() && !asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
           lastAso = Date.now();
           asoRunning = true;
           // Reading boards and research take minutes: beside the cycle, one pass at a time.
           void rt.aso.tick().catch(error => console.warn(`[aso] failed: ${(error as Error).message}`))
             .finally(() => { asoRunning = false; });
         }
-        if (!asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
+        if (leads() && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
           lastAsoPoll = Date.now();
           asoPolling = true;
           // Owners' ✅ on proposals, and approved listings waiting for an editable version.
           void rt.aso.poll().catch(error => console.warn(`[aso] poll failed: ${(error as Error).message}`))
             .finally(() => { asoPolling = false; });
         }
-        if (!analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
+        if (leads() && !analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
           lastAnalytics = Date.now();
           analyticsRunning = true;
           // Downloads take a while on a first backfill: beside the cycle, one pass at a time.
@@ -573,7 +732,7 @@ async function loop(rt: Runtime): Promise<void> {
             if (rt.playAnalytics) await rt.playAnalytics.tick().catch(error => console.warn(`[play-analytics] failed: ${(error as Error).message}`));
           })().finally(() => { analyticsRunning = false; });
         }
-        if (!crashesRunning && Date.now() - lastCrashes > CRASHES_EVERY_MS && rt.crashes.enabled()) {
+        if (leads() && !crashesRunning && Date.now() - lastCrashes > CRASHES_EVERY_MS && rt.crashes.enabled()) {
           lastCrashes = Date.now();
           crashesRunning = true;
           // Beside the cycle, one pass at a time; a source's failure is kept for the check-in, not thrown.
@@ -581,14 +740,45 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[crashes] failed: ${(error as Error).message}`))
             .finally(() => { crashesRunning = false; });
         }
-        if (!rolloutRunning && Date.now() - lastRollout > CRASHES_EVERY_MS && rt.playRollout?.enabled()) {
+        if (leads() && !securityRunning && Date.now() - lastSecurity > SECURITY_EVERY_MS && rt.security.enabled()) {
+          lastSecurity = Date.now();
+          securityRunning = true;
+          // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
+          void rt.security.tick().then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+            .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
+            .finally(() => { securityRunning = false; });
+        }
+        if (leads() && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
+          lastArtifactsTry = Date.now();
+          artifactsRunning = true;
+          // Lists at most every artifacts.everyHours itself; a failure is logged and tried again half an hour later.
+          void rt.artifacts.tick().then(result => { if (result) console.log(`[artifacts] pushed ${result.pushed}`); })
+            .catch(error => console.warn(`[artifacts] failed: ${(error as Error).message}`))
+            .finally(() => { artifactsRunning = false; });
+        }
+        if (leads() && !rolloutRunning && Date.now() - lastRollout > CRASHES_EVERY_MS && rt.playRollout?.enabled()) {
           lastRollout = Date.now();
           rolloutRunning = true;
           // Reads Play at most every 3 hours itself; a failure is posted once and retried, never thrown.
           void rt.playRollout.tick().catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
             .finally(() => { rolloutRunning = false; });
         }
-        if (!prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
+        if (leads() && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
+          lastBetas = Date.now();
+          betasRunning = true;
+          // Each store's read failure is posted once and retried next pass; a failed post is retried, never thrown.
+          void rt.betas.tick().then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
+            .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
+            .finally(() => { betasRunning = false; });
+        }
+        if (leads() && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
+          lastPricing = Date.now();
+          pricingRunning = true;
+          // Each app's failures are posted once and retried next pass; at most one decision run per pass.
+          void rt.pricing.tick().catch(error => console.warn(`[pricing] failed: ${(error as Error).message}`))
+            .finally(() => { pricingRunning = false; });
+        }
+        if (leads() && !prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
           lastPrPoll = Date.now();
           prSweepRunning = true;
           // A few GraphQL reads per repo; beside the cycle, one pass at a time. It never merges or pushes.
@@ -597,7 +787,7 @@ async function loop(rt: Runtime): Promise<void> {
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
         }
-        if (!triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
+        if (leads() && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
           lastTriage = Date.now();
           triageRunning = true;
           // Triage runs in the background so a slow pass never delays builds; one pass at a time.
@@ -640,14 +830,15 @@ async function loop(rt: Runtime): Promise<void> {
     } catch (error) {
       console.warn("[runner] heartbeat failed:", (error as Error).message);
     }
-    board?.tick();
+    if (leads()) board?.tick();
     await sleep(rt.config.pollSeconds * 1000);
   }
 }
 
 /** Herdr handoff: needs the bot (to add and read 💻) and the Herdr CLI; config can switch it off. */
 function handoffEnabled(config: RunnerConfig, env: Environment): boolean {
-  if (!env.discordBot || config.handoff?.enabled === false) return false;
+  // A builder's 💻 would open a tab in the Herdr on its own machine, not the one you're at.
+  if (env.role === "builder" || !env.discordBot || config.handoff?.enabled === false) return false;
   return Boolean(onPath(config.handoff?.herdrBin ?? "herdr"));
 }
 
@@ -671,7 +862,7 @@ async function startHandoff(rt: Runtime): Promise<Handoff | null> {
   const handoff = new Handoff({
     discord, watch: rt.handoff, botId: me.id, allowed, store: rt.store, guildId: channel.guild_id,
     herdr: new Herdr({ bin: h.herdrBin, workspace: h.workspace, exists: existsSync }),
-    repos: configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
+    repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
     workspaceFor: job => {
       if (!job.branch) return null;
       const dir = rt.repoFor(job.owner, job.repo).workspacePath(job.branch);
@@ -694,6 +885,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
     crashes: rt.crashes.enabled() ? rt.crashes : undefined,
+    security: rt.security.enabled() ? rt.security : undefined,
     playRatings: rt.playAnalytics ?? undefined,
     ...(discord ? { discord: { api: discord.api, guildId: discord.guildId, webhookDir: path.join(rt.env.home, "webhooks") } } : {}),
     asc: async (args, { readOnly }) => {
@@ -707,7 +899,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
 
 /** Starts the staff chat when the bot is configured and chat isn't switched off. */
 async function startChat(rt: Runtime, live: () => LiveStatus): Promise<StaffChat | null> {
-  if (!rt.env.discordBot || rt.config.chat?.enabled === false) return null;
+  if (rt.env.role === "builder" || !rt.env.discordBot || rt.config.chat?.enabled === false) return null;
   const discord = new DiscordApi(rt.env.discordBot.token);
   const channelId = rt.env.chatChannelId ?? rt.env.discordBot.channelId;
   const [me, allowed, channel] = await Promise.all([
@@ -725,6 +917,9 @@ async function startChat(rt: Runtime, live: () => LiveStatus): Promise<StaffChat
     model: claudeChatModel({ bin: rt.env.claudeBin, config, chatDir, settingsJson: JSON.stringify(builderSettings({}, { secrets: rt.secrets, noWrite: [] })) }),
     tools: chatToolDeps(rt, live, chatDir, channel.guild_id ? { api: discord, guildId: channel.guild_id } : undefined),
   });
+  // On an auto runner the chat stops and starts again with the lead: its tool server goes with it.
+  const stopChat = chat.stop.bind(chat);
+  chat.stop = () => { stopChat(); server.stop(); };
   void chat.run();
   console.log(`[chat] listening for ${allowed.size} user(s): answers in channel ${channelId}, mentions from anywhere in the server`);
   return chat;
@@ -735,7 +930,7 @@ async function startChat(rt: Runtime, live: () => LiveStatus): Promise<StaffChat
  * Discord server's tools (channels, webhooks) when the bot is configured too.
  */
 async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<BoardChat | null> {
-  if (!rt.env.board || rt.config.chat?.enabled === false) return null;
+  if (rt.env.role === "builder" || !rt.env.board || rt.config.chat?.enabled === false) return null;
   const chatDir = path.join(rt.env.home, "chat");
   mkdirSync(chatDir, { recursive: true });
   let discord: { api: DiscordApi; guildId: string } | undefined;
@@ -752,6 +947,8 @@ async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<Boar
     model: claudeChatModel({ bin: rt.env.claudeBin, config, chatDir, rules: BOARD_RULES, settingsJson: JSON.stringify(builderSettings({}, { secrets: rt.secrets, noWrite: [] })) }),
     tools: chatToolDeps(rt, live, chatDir, discord),
   });
+  const stopChat = chat.stop.bind(chat);
+  chat.stop = () => { stopChat(); server.stop(); };
   chat.start();
   return chat;
 }
@@ -803,6 +1000,10 @@ async function doctor(rt: Runtime): Promise<boolean> {
     if (!good) ok = false;
     console.log(`${good ? "✅" : "❌"} ${label}${detail ? ` — ${detail}` : ""}`);
   };
+  report(true, `Runner \`${rt.env.runnerId}\``, rt.env.role === "builder"
+    ? "builder: builds approved issues only (no triage, chat, board, handoff, trains or store reads)"
+    : rt.env.role === "auto" ? `auto: builds, and every duty while it holds the watchdog's lease${rt.env.leaderPreferred ? " (preferred: takes the lead back when it's up)" : ""}`
+    : "primary: every duty");
   const auth = await run(rt.env.claudeBin, ["auth", "status"], { cwd: rt.env.home, timeoutMs: 30_000 }).catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
   const method = /"authMethod":\s*"([^"]+)"/.exec(auth.stdout)?.[1];
   report(auth.code === 0 && /"loggedIn":\s*true/.test(auth.stdout), "Claude Code signed in", method ? `auth method ${method}` : auth.stdout.slice(0, 200));
@@ -894,6 +1095,10 @@ const HELP = `isobot runner
   status              Show recent jobs
   setup               Create the isobot labels in every configured repository
   doctor              Check Claude Code, GitHub, Pi and optional sources
+  shared [status | seed]
+                      auto role: who leads and which runners the watchdog has seen (status, the default), or
+                      load the watchdog's empty shared copy from this Mac's state (seed; once, on the Mac that
+                      has been primary)
   pause | resume      Stop or restart new work (running builds finish)
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
@@ -915,6 +1120,10 @@ const HELP = `isobot runner
                       Show the latest proposal's apply state, approve or dismiss it (like ✅ / 🛑 in Discord),
                       or write an approved one to App Store Connect now (e.g. right after creating a version).
                       A repo's Google Play app is named by its package (e.g. aso md.vox.android research)
+  pricing [<repo | package>] [status | snapshot | decide [--dry-run] | revert | pause | resume]
+                      The pricing train: each app's prices, bounds and changes (status, the default), read the
+                      stores now (snapshot), run a decision now (--dry-run prints it and changes nothing),
+                      undo the newest price change (revert), or stop and restart all decisions (pause | resume)
   analytics play [sync | ratings]
                       Read Play Console's bulk reports now (sync), print each Play app's ratings (ratings),
                       or print each Play app's week and the reports' status
@@ -927,9 +1136,15 @@ const HELP = `isobot runner
   play rollout [run | resume <package>]
                       Print what the Play rollout train would do with each staged production rollout (default),
                       do it now (run), or resume a rollout it halted, accepting the crashes it halted for (resume)
+  betas [run]
+                      Print each app's newest TestFlight and Google Play testing build and whether it would be
+                      posted (default), or read the stores and post new betas in each app's Discord channel now (run)
   crashes [sync | checkin]
                       Read Google Play, App Store and TestFlight crashes now and open issues for new ones (sync),
-                      or print the check-in's crash section (checkin, the default)`;
+                      or print the check-in's crash section (checkin, the default)
+  security [sync [owner/repo] | checkin | show <id>]
+                      Audit the next repository not audited today, or the one named, now (sync), print the
+                      check-in's security section (checkin, the default), or print a finding's private details (show)`;
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
@@ -969,6 +1184,22 @@ async function main(): Promise<void> {
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
       return;
     }
+    case "shared": {
+      if (!rt.env.heartbeatUrl) throw new Error("needs ISOBOT_HEARTBEAT_URL: the shared state lives in the watchdog");
+      const coordinator = httpCoordinator(rt.env.heartbeatUrl);
+      if (process.argv[3] === "seed") {
+        const rows = await Leadership.seed(coordinator, rt.store, rt.env.runnerId);
+        return console.log(`seeded the shared copy with ${rows} row(s) from ${rt.env.runnerId}`);
+      }
+      const status = await coordinator.status();
+      const lease = status.lease && status.lease.until > Date.now() ? status.lease : null;
+      console.log(lease ? `leader: ${lease.holder} (epoch ${lease.epoch}${lease.yieldTo ? `, handing over to ${lease.yieldTo}` : ""})` : "leader: none");
+      console.log(`shared state: version ${status.version}${status.version === 0 ? " (empty: run `shared seed` on the Mac that has been primary)" : ""}`);
+      for (const [id, seen] of Object.entries(status.runners)) {
+        console.log(`  ${id.padEnd(12)} last seen ${Math.round((Date.now() - seen.at) / 1000)}s ago${seen.preferred ? ", preferred" : ""}${seen.leading ? ", leading" : ""}`);
+      }
+      return;
+    }
     case "setup":
       for (const { owner, repo } of configuredRepos(rt.config)) {
         await rt.github.ensureLabels(owner, repo, rt.config.labels);
@@ -1002,7 +1233,8 @@ async function main(): Promise<void> {
       try {
         if (hasDevices(policy.devices)) {
           console.log("Booting test devices…");
-          lease = await rt.devices.lease(`checks-${Date.now()}`, policy.devices);
+          lease = await rt.devices.lease(`checks-${Date.now()}`, policy.devices, { onEvent: message => console.log(`[devices] ${message}`) });
+          await lease.ensure(PLATFORMS);
           console.log(lease.describe());
         }
         const report = await rt.checks(dir, policy.checks, { sandbox: true, env: lease?.env });
@@ -1119,6 +1351,17 @@ async function main(): Promise<void> {
       console.log(last ? formatSweep(last) : "No sweep yet: run `prs preview` to see one without changing anything, or `prs sweep`.");
       return;
     }
+    case "artifacts": {
+      // `artifacts sync`: list claude.ai artifacts and push them to the board now.
+      if (!rt.artifacts.enabled()) {
+        console.error("The artifact sync is off: add an \"artifacts\" block to the runner config and set ISOBOT_BOARD_URL/TOKEN.");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] !== "sync") { console.error("Usage: artifacts sync"); process.exitCode = 2; return; }
+      console.log(JSON.stringify(await rt.artifacts.tick(new Date(), true)));
+      return;
+    }
     case "crashes": {
       const what = process.argv[3] ?? "checkin";
       if (!rt.crashes.enabled()) {
@@ -1132,6 +1375,48 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.crashes.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no crashes recorded: run `crashes sync`)");
+      return;
+    }
+    case "security": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.security.enabled()) {
+        console.error("The security audit is off: add \"security\": {} to the runner config.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "show") {
+        const detail = arg ? rt.store.cursor(securityDetailKey(arg)) : null;
+        if (!detail) { console.error(arg ? `No finding ${arg} stored on this Mac.` : "usage: security show <id>"); process.exitCode = 2; return; }
+        console.log(detail);
+        return;
+      }
+      if (what === "sync") {
+        const { repo, filed } = await rt.security.tick(true, arg);
+        console.log(!repo ? "Nothing to audit." : filed.length ? `Audited ${repo}. Opened:\n${filed.join("\n")}` : `Audited ${repo}; no new issues.`);
+        if (repo) console.log(JSON.stringify(rt.security.snapshot(repo), null, 1));
+      }
+      const { lines, flags } = rt.security.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no audits recorded: run `security sync`)");
+      return;
+    }
+    case "betas": {
+      if (!rt.betas.enabled()) {
+        console.error("Beta posts are off: add \"betas\": {} to the runner config, a Discord bot (ISOBOT_DISCORD_BOT_TOKEN), and an app channel (train.launch or betas.channelId).");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] === "run") {
+        for (const line of await rt.betas.tick(true)) console.log(line);
+        return;
+      }
+      // Read-only: what each store shows now.
+      for (const app of rt.betas.apps()) {
+        for (const [what, read] of [["TestFlight", app.appId ? () => rt.betas.testflight(app) : null], ["Google Play", app.packageName ? () => rt.betas.play(app) : null]] as const) {
+          if (!read) continue;
+          const found = await read().catch(error => `error: ${(error as Error).message}`);
+          console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version} (${found.build})${found.where.track ? `, ${found.where.track}` : ""}` : "no beta live"}`);
+        }
+      }
       return;
     }
     case "play": {
@@ -1201,6 +1486,36 @@ async function main(): Promise<void> {
         console.log([...flags, ...lines].join("\n") || "(no analytics yet: run `analytics sync`)");
       } else {
         console.log(JSON.stringify(rt.analytics.describe(what ?? null, Number(days) || 14), null, 2));
+      }
+      return;
+    }
+    case "pricing": {
+      const args = process.argv.slice(3);
+      const verbs = ["status", "snapshot", "decide", "revert", "pause", "resume"];
+      const target = args[0] && !verbs.includes(args[0]) ? args.shift()! : null;
+      const verb = args[0] ?? "status";
+      if (!rt.pricing.enabled()) { console.error("The pricing train is off: add \"pricing\": {} to the runner config and a repo's \"pricing\"."); process.exitCode = 2; return; }
+      if (verb === "pause" || verb === "resume") { rt.pricing.setPaused(verb === "pause"); console.log(verb === "pause" ? "Pricing decisions paused (🛑 and outcomes still run)." : "Pricing decisions resumed."); return; }
+      const t = target?.toLowerCase();
+      const all = rt.pricing.apps();
+      const byId = all.filter(a => a.appId.toLowerCase() === t);
+      const byRepo = all.filter(a => a.repo.toLowerCase() === t || `${a.owner}/${a.repo}`.toLowerCase() === t);
+      let apps = !t ? all : byId.length ? byId : byRepo;
+      // A repo name alone acts on its App Store app; its Play app is named by package.
+      if ((verb === "decide" || verb === "revert") && apps.length > 1) apps = apps.filter(a => a.market === "appstore");
+      if (!apps.length) { console.error(`no pricing app matches ${target}`); process.exitCode = 2; return; }
+      if ((verb === "decide" || verb === "revert") && (!target || apps.length !== 1)) { console.error(`usage: pricing <repo | package> ${verb}`); process.exitCode = 2; return; }
+      for (const app of apps) {
+        if (verb === "snapshot") { rt.store.deleteCursor(`pricing:${app.appId}:snapshot`); await rt.pricing.snapshot(app); }
+        if (verb === "decide") {
+          const dry = args.includes("--dry-run");
+          const r = await rt.pricing.maybeDecide(app, true, dry);
+          console.log(JSON.stringify(r, null, 2));
+          if (dry) console.log(`\n${rt.pricing.context(app)}`);
+          continue;
+        }
+        if (verb === "revert") { console.log(JSON.stringify(await rt.pricing.revert(app, "cli"), null, 2)); continue; }
+        console.log(rt.pricing.status(app));
       }
       return;
     }

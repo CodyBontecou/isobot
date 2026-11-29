@@ -307,7 +307,8 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
   }
   for (const app of tracked.filter(a => a.store === "play")) {
     const id = app.aso.appId;
-    const money = playSales(days<PlayDay>(store, `playstats:${id}:day:`, since).map(d => ({ day: d.day, m: d.value })), day => storedRates(store, day), store.cursor("playstats:sales:updated"));
+    // Every stored day, so the Revenue section's months reach back past the window.
+    const money = playSales(days<PlayDay>(store, `playstats:${id}:day:`, "").map(d => ({ day: d.day, m: d.value })), day => storedRates(store, day), store.cursor("playstats:sales:updated"), since);
     apps.push({
       repo: `${app.owner}/${app.repo}`, store: "play", id,
       // Named like its App Store twin when there is one (the Play listing title isn't stored).

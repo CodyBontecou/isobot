@@ -3,6 +3,8 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RunnerConfig } from "./config.js";
+import { serveDevices, type SocketDevices } from "./deviceSocket.js";
+import { BUILDER_WAIT_MS, type EnsureOptions, type Platform } from "./devices.js";
 import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
@@ -80,10 +82,13 @@ export interface TriageResult {
   digest: string;
 }
 
-/** Test devices the runner booted for this job (devices.ts). */
+/** Test devices the runner leases for this job (devices.ts). With ensure/hold they boot on demand (deviceSocket.ts). */
 export interface JobDevices {
   env: Record<string, string>;
   describe(): string;
+  platforms?: Platform[];
+  ensure?(platforms: Platform[], options?: EnsureOptions): Promise<string[]>;
+  hold?(platforms: Platform[]): () => void;
 }
 
 /** A coding agent the runner can drive. Claude Code is the implementation; Pi can slot in behind the same contract. */
@@ -131,7 +136,7 @@ export interface ReviseInput {
 /** To a builder session the runner's restart cut off. */
 export const RESUME_PROMPT = "The runner restarted while you were working, which stopped your process. The workspace is as you left it, " +
   "with anything uncommitted saved in a WIP commit. Background processes are gone, and the job's simulators and emulators were " +
-  "recreated, so use the device ids in your instructions now. Carry on with the task from where you stopped, commit, and finish " +
+  "recreated: get their current ids from `mcp__isobot__device` before you use one, and install the app on it again. Carry on with the task from where you stopped, commit, and finish " +
   "with a summary of the whole change, not just what you did since the restart.";
 
 const BUILDER_RULES = `You are isobot's builder: an autonomous engineer implementing one approved GitHub issue in this git worktree.
@@ -153,7 +158,17 @@ export function toolRules(devices?: JobDevices, media?: string): string {
     "- Your Bash tool can't reach iOS simulators, adb or local network ports. `mcp__isobot__shell` runs a command in this repository under the runner's check sandbox, which can. Use it for `xcodebuild test`, `./gradlew connectedCheck`, `xcrun simctl`, `adb`, and tests that open local ports. Use Bash for everything else.",
   ];
   const described = devices?.describe().trim();
-  if (described) {
+  if (described && devices?.ensure) {
+    lines.push(
+      "- This job has its own test devices, deleted when the job ends. They boot on demand, because each one takes gigabytes of the Mac's memory:",
+      described,
+      "- Shell commands that name $ISOBOT_IOS_SIMULATOR, $ANDROID_SERIAL, adb or Gradle connected tests boot what they need first. For a script that uses a device without saying so (e.g. scripts/ci/android.sh), pass `devices: [\"android\"]` (or \"ios\") to `mcp__isobot__shell`.",
+      "- Before you drive a device with argent (`mcp__argent__*`), call `mcp__isobot__device` with its platform for the current id. A device nobody used for several minutes is shut down and replaced by a fresh one on the next request (the reply says so; install the app again).",
+      "- Boot only what the task needs: don't boot the iOS simulator for an Android-only change, or the reverse. Booting may wait while other jobs or the owner use the Mac's device slots.",
+      "- Run the project's simulator/emulator tests on them through `mcp__isobot__shell` before you finish, and say in your summary what ran and what passed.",
+      "- For visible UI changes, build the app, then use the argent MCP tools with exactly the ids `mcp__isobot__device` gave you to install, launch, tap through and screenshot the change. Never boot, erase, shut down or interact with any other simulator or emulator: they belong to the owner or to other jobs.",
+    );
+  } else if (described) {
     lines.push(
       "- The runner booted these devices for this job only; they are deleted when the job ends:",
       described,
@@ -423,46 +438,61 @@ export class ClaudeCodeBuilder implements Builder {
     };
   }
 
-  /** Builder flags: rules plus, when the runner provides it, the isobot shell MCP server for this workspace. */
-  private builderArgs(cwd: string, devices?: JobDevices, media?: string): string[] {
-    if (!this.shellTool) return ["--permission-mode", "bypassPermissions", "--append-system-prompt", BUILDER_RULES];
+  /**
+   * Builder flags: rules plus, when the runner provides it, the isobot shell MCP server for this workspace, and the
+   * device socket it boots the job's devices through. `close` stops the socket once the session is over.
+   */
+  private async builderArgs(cwd: string, devices?: JobDevices, media?: string): Promise<{ args: string[]; close: () => Promise<void> }> {
+    if (!this.shellTool) return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", BUILDER_RULES], close: async () => undefined };
     mkdirSync(this.shellTool.configDir, { recursive: true });
     const dir = mkdtempSync(path.join(this.shellTool.configDir, "session-"));
     const shellConfig = path.join(dir, "shell.json");
+    const onDemand = devices?.ensure && devices.hold ? devices as SocketDevices : null;
+    const devicesSocket = onDemand ? path.join(dir, "d.sock") : undefined;
+    const close = onDemand ? await serveDevices(onDemand, devicesSocket!, { maxWaitMs: BUILDER_WAIT_MS }) : async () => undefined;
     writeFileSync(shellConfig, JSON.stringify({
       cwd, profile: this.shellTool.profileFor(cwd), maxTimeoutMs: 45 * 60_000,
       env: this.shellTool.env({ ...(this.shimDir ? { PATH: `${this.shimDir}:${process.env.PATH ?? ""}` } : {}), ...(devices?.env ?? {}), ...(media ? { ISOBOT_MEDIA: media } : {}) }),
+      ...(devicesSocket ? { devicesSocket } : {}),
     }), { mode: 0o600 });
     const here = fileURLToPath(import.meta.url);
     const server = path.join(path.dirname(here), `mcp${path.extname(here)}`);
     const mcpConfig = path.join(dir, "mcp.json");
     // execArgv carries tsx's loader when the runner itself runs from source.
     writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { isobot: { command: process.execPath, args: [...process.execArgv, server, shellConfig] } } }), { mode: 0o600 });
-    return ["--permission-mode", "bypassPermissions", "--append-system-prompt", `${BUILDER_RULES}\n${toolRules(devices, media)}`, "--mcp-config", mcpConfig];
+    return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", `${BUILDER_RULES}\n${toolRules(devices, media)}`, "--mcp-config", mcpConfig], close };
   }
 
   async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun> {
-    const result = await this.call(input.cwd, input.task, [
-      ...this.builderArgs(input.cwd, input.devices, input.media),
-      ...(input.sessionId ? ["--session-id", input.sessionId] : []),
-    ], (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000, mediaEnv(input.media));
-    return this.agentRun(result);
+    const session = await this.builderArgs(input.cwd, input.devices, input.media);
+    try {
+      const result = await this.call(input.cwd, input.task, [
+        ...session.args,
+        ...(input.sessionId ? ["--session-id", input.sessionId] : []),
+      ], (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000, mediaEnv(input.media));
+      return this.agentRun(result);
+    } finally {
+      await session.close();
+    }
   }
 
   async revise(input: ReviseInput): Promise<AgentRun> {
     const prompt = revisePrompt(input);
     let result: CliResult;
+    const session = await this.builderArgs(input.cwd, input.devices, input.media);
     try {
       result = await this.call(input.cwd, prompt, [
-        ...this.builderArgs(input.cwd, input.devices, input.media),
+        ...session.args,
         // Resuming keeps the session's id, so the one saved before the run stays right.
         ...(input.sessionId ? ["--resume", input.sessionId] : input.newSessionId ? ["--session-id", input.newSessionId] : []),
       ], (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000, mediaEnv(input.media));
     } catch (error) {
+      await session.close();
       // A revision of an older PR can outlive its session (cleaned up, or a different machine): start fresh.
       if (input.sessionId && /no conversation found/i.test((error as Error).message)) return this.revise({ ...input, sessionId: null });
       throw error;
     }
+    await session.close();
     return this.agentRun(result);
   }
 

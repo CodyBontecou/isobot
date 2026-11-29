@@ -9,7 +9,7 @@ import { asoApps, validateConfig } from "./config.js";
 import { AsoTrain, reportText, type AsoClient } from "./aso.js";
 import { GoogleAuth, PlayPublisher, type Fetch, type PlayListing } from "./google.js";
 import { parsePlayProposal, promoProblems, stuffedWords } from "./play.js";
-import { decodeReport, parseCsv, parseInstalls, parseRatings, parseSales, parseStorePerformance, parseSubscriptions, PlayAnalytics, playRatings, playSales, playWeekText, ratingsText, unzip } from "./playAnalytics.js";
+import { decodeReport, parseCsv, parseInstalls, parseRatings, parseSales, parseStorePerformance, parseSubscriptions, PlayAnalytics, playRatings, playSales, playWeekText, ratingsText, unzip, type PlayDay } from "./playAnalytics.js";
 import { formatCheckIn, type NeedsMe } from "./chatTools.js";
 import { buildMetrics } from "./metrics.js";
 import { beforeAfterText } from "./analytics.js";
@@ -295,8 +295,8 @@ test("Play Console reports: UTF-16 CSV, columns found by name, sales from a zip"
   assert.deepEqual(parseStorePerformance(parseCsv(decodeReport(utf16(STORE)))).get("2026-11-01"), { visitors: 44, acquisitions: 4, searchVisitors: 25, searchAcquisitions: 3 });
   const files = unzip(zipOf("salesreport_202611.csv", Buffer.from(SALES)));
   const sales = parseSales(parseCsv(decodeReport(files.get("salesreport_202611.csv")!)));
-  assert.deepEqual(sales.get("md.vox.android")!.get("2026-11-01"), { orders: 2, newOrders: 1, subOrders: 2, charged: { USD: 33.98 }, net: { USD: 28.88 } });
-  assert.deepEqual(sales.get("md.vox.android")!.get("2026-11-02"), { refunds: 1, net: { USD: -25.49 } });
+  assert.deepEqual(sales.get("md.vox.android")!.get("2026-11-01"), { orders: 2, newOrders: 1, subOrders: 2, charged: { USD: 33.98 }, net: { USD: 28.88 }, netSubs: { USD: 28.88 } });
+  assert.deepEqual(sales.get("md.vox.android")!.get("2026-11-02"), { refunds: 1, net: { USD: -25.49 }, netSubs: { USD: -25.49 } });
   assert.ok(sales.has("com.other.app"));
 });
 
@@ -313,7 +313,7 @@ const SUBS = "Date,Package Name,Product ID,Country,Base Plan ID,Offer ID,New Sub
 test("Play sales: today's report names the package in Package ID, not Featured Product ID; proceeds net of tax and fee", () => {
   const sales = parseSales(parseCsv(SALES_NOW)).get("com.healthmd.android")!;
   assert.deepEqual(sales.get("2026-11-01"), { orders: 1, newOrders: 1, lifetimeOrders: 1, charged: { USD: 21.64 }, net: { USD: 16.99 } });
-  assert.deepEqual(sales.get("2026-11-23"), { orders: 1, subOrders: 1, charged: { GBP: 24.99 }, net: { GBP: 17.71 } });
+  assert.deepEqual(sales.get("2026-11-23"), { orders: 1, subOrders: 1, charged: { GBP: 24.99 }, net: { GBP: 17.71 }, netSubs: { GBP: 17.71 } });
   const subs = parseSubscriptions(parseCsv(SUBS));
   assert.equal(subs.product, "health_md_premium_yearly");
   assert.deepEqual(subs.days.get("2026-11-25"), { active: 3, new: 1, cancelled: 1 });
@@ -321,7 +321,8 @@ test("Play sales: today's report names the package in Package ID, not Featured P
   const days = [...sales].map(([day, m]) => ({ day, m }));
   days.push({ day: "2026-11-25", m: { subs: { health_md_premium_yearly: subs.days.get("2026-11-25")!, health_md_premium_weekly: { active: 2, new: 0, cancelled: 0 } } } });
   const money = playSales(days.sort((a, b) => a.day.localeCompare(b.day)), () => ({ GBP: 0.8, PLN: 4 }), "2026-11-26T23:00:00Z")!;
-  assert.deepEqual(money.days.map(d => [d.day, d.proceeds]), [["2026-11-01", 16.99], ["2026-11-03", 16.07], ["2026-11-23", 22.14]]);
+  assert.deepEqual(money.days.map(d => [d.day, d.proceeds, d.subscriptionProceeds]), [["2026-11-01", 16.99, 0], ["2026-11-03", 16.07, 0], ["2026-11-23", 22.14, 22.14]]);
+  assert.deepEqual(money.months, [{ month: "2026-11", partial: true, orders: 3, newOrders: 2, lifetime: 2, subscriptions: 1, refunds: 0, proceeds: 55.2, subscriptionProceeds: 22.14 }]);
   assert.equal(money.through, "2026-11-23");
   assert.equal(money.approx, false);
   assert.deepEqual(money.subs, [{ day: "2026-11-25", active: 5, new: 1, cancelled: 1 }]);
@@ -433,4 +434,33 @@ test("Play ratings reach the check-in (a low day flags once) and the board's Pla
 
   const play = buildMetrics(testConfig(), store, now).apps.find(a => a.store === "play" && a.id === "md.vox.android")!;
   assert.deepEqual(play.funnel.find(d => d.day === "2026-11-02")?.v, { ratingDaily: 5, ratingTotal: 3.913 });
+});
+
+test("Play sales: months go back past the board's window, a gap month is zero, and a month is whole once the report covers it", () => {
+  const day = (d: string, usd: number, sub = false) => ({ day: d, m: { orders: 1, ...(sub ? { subOrders: 1, netSubs: { USD: usd } } : { lifetimeOrders: 1 }), net: { USD: usd } } as PlayDay });
+  const money = playSales([day("2026-04-10", 16.99), day("2026-06-02", 2.54, true), day("2026-11-03", 16.99), day("2026-11-20", 2.54, true)], () => ({}), "2026-11-29T10:38:00Z", "2026-08-01")!;
+  assert.deepEqual(money.months.map(m => [m.month, m.partial, m.proceeds, m.subscriptionProceeds]), [
+    ["2026-04", false, 16.99, 0], ["2026-05", false, 0, 0], ["2026-06", false, 2.54, 2.54], ["2026-07", false, 0, 0],
+    ["2026-08", false, 0, 0], ["2026-09", false, 0, 0], ["2026-10", false, 0, 0], ["2026-11", true, 19.53, 2.54],
+  ]);
+  assert.deepEqual(money.days.map(d => d.day), ["2026-11-03", "2026-11-20"], "the daily list keeps the board's window");
+  assert.equal(playSales([day("2026-10-31", 1)], () => ({}), "2026-11-02T01:00:00Z")!.months[0].partial, false, "October is whole once the report reaches Nov 1");
+});
+
+test("Play analytics: every sales month in the bucket is read once, and again when Google rewrites it", async () => {
+  const google = new FakeGoogle();
+  const store = new Store(":memory:");
+  const now = new Date("2026-11-26T12:00:00");
+  const pa = new PlayAnalytics({ store, auth: new GoogleAuth(KEY, google.fetch), bucket: "pubsite_prod_1", packages: () => ["com.healthmd.android"], now: () => now });
+  google.objects["sales/salesreport_202611.zip"] = { generation: "1", data: zipOf("salesreport_202611.csv", Buffer.from(SALES_NOW)) };
+  google.objects["sales/salesreport_202605.zip"] = { generation: "1", data: zipOf("salesreport_202605.csv", Buffer.from(SALES_NOW.replaceAll("2026-11-", "2026-05-"))) };
+  await pa.sync();
+  assert.deepEqual(pa.days("com.healthmd.android", "2026-05-01", "2026-05-31").map(d => [d.day, d.m.netSubs ?? null]), [["2026-05-01", null], ["2026-05-03", null], ["2026-05-23", { GBP: 17.71 }]]);
+  const reads = () => google.calls.filter(c => c.url.includes("alt=media") && c.url.includes("salesreport")).length;
+  const before = reads();
+  await pa.sync();
+  assert.equal(reads(), before, "unchanged months aren't downloaded again");
+  google.objects["sales/salesreport_202605.zip"].generation = "2";
+  await pa.sync();
+  assert.equal(reads(), before + 1);
 });

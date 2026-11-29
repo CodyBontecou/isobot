@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -54,7 +55,7 @@ test("native authorization codes persist hashed, bind PKCE and consume once in W
             return Response.json(result);
           } catch(error) {return Response.json({error:error.message},{status:400});}
         }};`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "native-store-worker.ts", loader: "ts",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "native-store-worker.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], outfile: bundle,
   });
