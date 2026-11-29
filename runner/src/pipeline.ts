@@ -275,7 +275,8 @@ export class Pipeline {
             await github.comment(owner, repo, issue.number, `isobot is already on this (${existing?.state.replace("_", " ") ?? "in progress"}${existing?.prNumber ? `, PR #${existing.prNumber}` : ""}).`);
             continue;
           }
-          await github.removeLabel(owner, repo, issue.number, this.labels.failed);
+          // Only when it's there: removing an absent label is a 404 Octokit logs on every build.
+          if (hasLabel(issue, this.labels.failed)) await github.removeLabel(owner, repo, issue.number, this.labels.failed);
           await github.addLabels(owner, repo, issue.number, [this.labels.building]);
           if (!(await this.claim(job, baseline))) continue;
           await this.listenForNotes(job);
