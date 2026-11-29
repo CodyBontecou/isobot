@@ -12,11 +12,47 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
   input?: string;
   timeoutMs?: number;
+  /** Time that doesn't count against `timeoutMs` (e.g. waiting for a device slot); the deadline moves out by it. */
+  pauses?: PauseClock;
   /** Keep only the last N bytes of each stream (long builds produce megabytes of logs). */
   maxBytes?: number;
 }
 
 const children = new Set<number>();
+
+/**
+ * Adds up time spent in pauses (overlapping ones count once), so a run's timeout can leave it out. At most
+ * `capMs` is credited, so a run that keeps pausing still ends.
+ */
+export class PauseClock {
+  private total = 0;
+  private open = 0;
+  private since = 0;
+
+  constructor(private capMs = Infinity, private now: () => number = () => Date.now()) {}
+
+  /** Starts a pause; the returned function ends it (calling it again does nothing). */
+  start(): () => void {
+    if (this.open++ === 0) this.since = this.now();
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      if (--this.open === 0) this.total += this.now() - this.since;
+    };
+  }
+
+  /** Paused time so far, including a pause still going, up to the cap. */
+  pausedMs(): number {
+    return Math.min(this.capMs, this.total + (this.open ? this.now() - this.since : 0));
+  }
+
+  /** Runs `fn` as a pause. */
+  async during<T>(fn: () => Promise<T>): Promise<T> {
+    const end = this.start();
+    try { return await fn(); } finally { end(); }
+  }
+}
 
 /** Kills every running child process group (used on shutdown so builds don't outlive the runner). */
 export function killAllChildren(signal: NodeJS.Signals = "SIGTERM"): void {
@@ -49,12 +85,18 @@ export function run(command: string, args: string[], options: RunOptions): Promi
     };
     child.stdout.on("data", chunk => { stdout = keep(stdout, chunk); });
     child.stderr.on("data", chunk => { stderr = keep(stderr, chunk); });
-    const timer = options.timeoutMs ? setTimeout(() => {
+    const started = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    const expire = () => {
+      // Paused time moves the deadline out; check again when the moved deadline comes.
+      const left = started + options.timeoutMs! + (options.pauses?.pausedMs() ?? 0) - Date.now();
+      if (left > 1_000) { timer = setTimeout(expire, left); return; }
       timedOut = true;
       // Kill the whole process group: build tools spawn grandchildren.
       try { process.kill(-child.pid!, "SIGTERM"); } catch { child.kill("SIGTERM"); }
       setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ } }, 10_000).unref();
-    }, options.timeoutMs) : undefined;
+    };
+    if (options.timeoutMs) timer = setTimeout(expire, options.timeoutMs);
     child.on("error", error => { clearTimeout(timer); if (child.pid) children.delete(child.pid); reject(error); });
     child.on("close", code => { clearTimeout(timer); if (child.pid) children.delete(child.pid); resolve({ code, stdout, stderr, timedOut }); });
     child.stdin.on("error", () => { /* the child may exit before reading its input */ });
