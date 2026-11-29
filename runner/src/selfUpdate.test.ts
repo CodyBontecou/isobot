@@ -129,3 +129,61 @@ test("a dirty or off-branch live checkout is left alone and reported once", asyn
   await s.update.tick();
   assert.match(s.notes.at(-1)!, /on `topic`, not `main`/);
 });
+
+test("a checkout pulled by hand still gets its npm ci, runner build and board deploy", async () => {
+  const s = setup();
+  // The runner last built and deployed the starting commit.
+  writeFileSync(path.join(s.live, "runner/dist/.built-sha"), git(s.live, "rev-parse", "HEAD"));
+  write(s.dev, "board/package.json", "{}");
+  write(s.dev, "board/package-lock.json", "{}");
+  merge(s.dev, "board/ui.ts", "Board: Play revenue");
+  merge(s.dev, "runner/src/a.ts", "Runner: read every sales month");
+  // Someone runs `git pull` in the live checkout before the runner looks.
+  git(s.live, "pull", "-q", "--ff-only", "origin", "main");
+  s.later();
+  await s.update.tick();
+  assert.deepEqual(s.commands, ["npm ci --prefix 'board' --no-audit --no-fund", "npm --prefix runner run build", "npm --prefix board run deploy"]);
+  assert.match(s.notes.at(-1)!, /updated itself.*• Runner: read every sales month\n• Board: Play revenue/s);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(s.live, "runner/dist/.deployed.json"), "utf8")), { board: git(s.dev, "rev-parse", "HEAD") });
+});
+
+test("a deploy that failed is retried by the next merge even if that merge doesn't touch its folder", async () => {
+  const { dev, live } = repos();
+  const commands: string[] = [];
+  let failDeploy = true;
+  let clock = 0;
+  const exec: Exec = async (command, args, options) => {
+    if (command === "git") return defaultExec(command, args, options);
+    commands.push(args[1]);
+    return { ok: !(failDeploy && args[1].includes("deploy")), output: "boom" };
+  };
+  const update = new SelfUpdate({ root: live, exec, notify: async () => {}, now: () => clock, config: { deploy: { board: "npm --prefix board run deploy" } } });
+  writeFileSync(path.join(live, "runner/dist/.built-sha"), git(live, "rev-parse", "HEAD"));
+  merge(dev, "board/ui.ts", "Board change");
+  clock += 10 * 60_000;
+  await update.tick();
+  assert.deepEqual(commands, ["npm --prefix board run deploy"]);
+  failDeploy = false;
+  merge(dev, "README.md", "Docs");
+  clock += 10 * 60_000;
+  await update.tick();
+  assert.deepEqual(commands, ["npm --prefix board run deploy", "npm --prefix board run deploy"], "the board change is still undeployed");
+});
+
+test("after a docs-only merge, later checks run nothing again", async () => {
+  const s = setup();
+  writeFileSync(path.join(s.live, "runner/dist/.built-sha"), git(s.live, "rev-parse", "HEAD"));
+  write(s.dev, "board/package.json", "{}");
+  write(s.dev, "board/package-lock.json", "{}");
+  merge(s.dev, "board/ui.ts", "Board deps");
+  s.later();
+  await s.update.tick();
+  assert.deepEqual(s.commands, ["npm ci --prefix 'board' --no-audit --no-fund", "npm --prefix board run deploy"]);
+  merge(s.dev, "README.md", "Docs");
+  s.later();
+  await s.update.tick();
+  s.later();
+  await s.update.tick();
+  assert.equal(s.commands.length, 2, "no npm ci or deploy again");
+  assert.equal(readFileSync(path.join(s.live, "runner/dist/.built-sha"), "utf8"), git(s.dev, "rev-parse", "HEAD"));
+});
