@@ -53,6 +53,7 @@ import { Store } from "./store.js";
 import { explainGrants } from "./grants.js";
 import { followUpLines, inspect } from "./inspect.js";
 import type { ChatToolDeps, LiveStatus } from "./chatTools.js";
+import { ScrawlIntake } from "./scrawl.js";
 import { AppStoreSource, DiscordSource, EmailSource, GitHubSource, VoxSource, triage, type Source } from "./triage.js";
 
 function loadEnvFiles(): void {
@@ -79,6 +80,8 @@ interface Runtime {
   production: ProductionRelease;
   content: ContentTrain;
   aso: AsoTrain;
+  /** Phone Scrawl captures → issues (scrawl.ts); null without the scrawl block or the Pi URL/token. */
+  scrawl: ScrawlIntake | null;
   analytics: AppAnalytics;
   /** Apple's Sales and Trends reports, kept for good (sales.ts); null without a vendor number. */
   sales: AppleSales | null;
@@ -353,7 +356,21 @@ function runtime(): Runtime {
     config: config.artifacts, bin: env.claudeBin, dir: path.join(env.home, "artifacts"), board: env.board,
     cursor: key => store.cursor(key), setCursor: (key, value) => store.setCursor(key, value),
   });
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, secrets, handoff, leadership };
+  // Phone captures (docs/scrawl.md): the owner's own, so their issues start ready like an @isobot ticket.
+  const scrawl = env.piUrl && env.piToken && config.scrawl && config.scrawl.enabled !== false
+    ? new ScrawlIntake({
+        config: config.scrawl, piUrl: env.piUrl, piToken: env.piToken, home: env.home,
+        labels: [config.labels.ready, config.labels.auto],
+        createIssue: (owner, repo, title, body, labels) => github.createIssue(owner, repo, title, body, labels),
+        publishMedia: async (owner, repo, prefix, files, message) => {
+          const clone = repoFor(owner, repo);
+          await clone.sync(await github.defaultBranch(owner, repo));
+          return clone.publishMedia(prefix, files, message);
+        },
+        runScrawl: (bin, args, cwd) => run(bin, args, { cwd, env: workerEnv(), timeoutMs: 15 * 60_000 }),
+      })
+    : null;
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, scrawl, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -488,6 +505,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastPricing = 0;
   let pricingRunning = false;
   let lastPrPoll = 0;
+  let lastScrawl = 0;
+  let scrawlRunning = false;
   let prSweepRunning = false;
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
@@ -643,7 +662,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !scrawlRunning && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -711,6 +730,13 @@ async function loop(rt: Runtime): Promise<void> {
           // Reading boards and research take minutes: beside the cycle, one pass at a time.
           void rt.aso.tick().catch(error => console.warn(`[aso] failed: ${(error as Error).message}`))
             .finally(() => { asoRunning = false; });
+        }
+        if (leads() && rt.scrawl && !scrawlRunning && Date.now() - lastScrawl > (rt.config.scrawl?.pollSeconds ?? 60) * 1000) {
+          lastScrawl = Date.now();
+          scrawlRunning = true;
+          // Building a bundle transcribes the narration, which takes a moment: beside the cycle, one pass at a time.
+          void rt.scrawl.poll().catch(error => console.warn(`[scrawl] poll failed: ${(error as Error).message}`))
+            .finally(() => { scrawlRunning = false; });
         }
         if (leads() && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
           lastAsoPoll = Date.now();

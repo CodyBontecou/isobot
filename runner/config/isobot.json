@@ -211,6 +211,18 @@
       "onShip": []
     }
   },
+  "scrawl": {
+    "apps": {
+      "com.codybontecou.obsidianhealth": "codybontecou/health-md",
+      "com.healthmd.android": "codybontecou/health-md",
+      "com.bontecou.isome": "codybontecou/whereday",
+      "com.bontecou.whereday": "codybontecou/whereday",
+      "bontecou.Sync-md": "codybontecou/GitSync.md",
+      "com.bontecou.syncmd": "codybontecou/GitSync.md",
+      "bontecou.Voxboard": "codybontecou/vox.md",
+      "md.vox.android": "codybontecou/vox.md"
+    }
+  },
   "repos": {
     "codybontecou/time.md": {
       "checks": [
