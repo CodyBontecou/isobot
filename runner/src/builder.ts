@@ -7,7 +7,7 @@ import { serveDevices, type SocketDevices } from "./deviceSocket.js";
 import { BUILDER_WAIT_MS, type EnsureOptions, type Platform } from "./devices.js";
 import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
-import { run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
+import { PauseClock, run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
 
 /** Runs one Claude Code process: locally (proc.run), or in a cloud build sandbox (cloud.ts). */
 export type ExecFn = (command: string, args: string[], options: RunOptions) => Promise<RunResult>;
@@ -413,7 +413,7 @@ export class ClaudeCodeBuilder implements Builder {
     this.ghConfigDir = mkdtempSync(path.join(tmpdir(), "isobot-gh-"));
   }
 
-  private async call(cwd: string, prompt: string, args: string[], timeoutMs: number, extraEnv: Record<string, string> = {}, settingsJson = this.settingsJson): Promise<CliResult> {
+  private async call(cwd: string, prompt: string, args: string[], timeoutMs: number, extraEnv: Record<string, string> = {}, settingsJson = this.settingsJson, pauses?: PauseClock): Promise<CliResult> {
     const fullArgs = [
       "-p", "--output-format", "json", "--settings", settingsJson,
       ...(this.config.model ? ["--model", this.config.model] : []),
@@ -421,7 +421,7 @@ export class ClaudeCodeBuilder implements Builder {
       ...args,
     ];
     const result = await (this.options.exec ?? run)(this.bin, fullArgs, {
-      cwd, input: prompt, timeoutMs,
+      cwd, input: prompt, timeoutMs, ...(pauses ? { pauses } : {}),
       env: workerEnv({
         CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN, GH_CONFIG_DIR: this.ghConfigDir,
         // Device test runs through the isobot shell tool can take a while.
@@ -431,7 +431,10 @@ export class ClaudeCodeBuilder implements Builder {
         ...(this.shimDir ? { PATH: `${this.shimDir}:${process.env.PATH ?? ""}` } : {}),
       }),
     });
-    if (result.timedOut) throw new Error(`Claude Code timed out after ${Math.round(timeoutMs / 60_000)} minutes`);
+    if (result.timedOut) {
+      const waited = Math.round((pauses?.pausedMs() ?? 0) / 60_000);
+      throw new Error(`Claude Code timed out after ${Math.round(timeoutMs / 60_000)} minutes${waited ? ` (plus ${waited} waiting for devices)` : ""}`);
+    }
     const parsed = parseResult(result.stdout);
     if (!parsed) throw classifyModelFailure(`Claude Code exited ${result.code} without a result: ${tail(result.stderr || result.stdout, 1500)}`);
     // An API-level failure (usage limit, overload, auth) is about the model, not the task.
@@ -454,14 +457,23 @@ export class ClaudeCodeBuilder implements Builder {
    * Builder flags: rules plus, when the runner provides it, the isobot shell MCP server for this workspace, and the
    * device socket it boots the job's devices through. `close` stops the socket once the session is over.
    */
-  private async builderArgs(cwd: string, devices?: JobDevices, media?: string): Promise<{ args: string[]; close: () => Promise<void> }> {
+  private async builderArgs(cwd: string, devices?: JobDevices, media?: string, timeoutMs = this.config.timeoutMinutes * 60_000): Promise<{ args: string[]; close: () => Promise<void>; pauses?: PauseClock }> {
     if (!this.shellTool) return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", BUILDER_RULES], close: async () => undefined };
     mkdirSync(this.shellTool.configDir, { recursive: true });
     const dir = mkdtempSync(path.join(this.shellTool.configDir, "session-"));
     const shellConfig = path.join(dir, "shell.json");
     const onDemand = devices?.ensure && devices.hold ? devices as SocketDevices : null;
     const devicesSocket = onDemand ? path.join(dir, "d.sock") : undefined;
-    const close = onDemand ? await serveDevices(onDemand, devicesSocket!, { maxWaitMs: BUILDER_WAIT_MS }) : async () => undefined;
+    // Waiting for a device slot and booting don't count against the session's timeout (at most one timeout's worth).
+    const pauses = onDemand ? new PauseClock(timeoutMs) : undefined;
+    const served: SocketDevices | null = onDemand && {
+      get env() { return onDemand.env; },
+      get platforms() { return onDemand.platforms; },
+      describe: () => onDemand.describe(),
+      ensure: (platforms, options) => pauses!.during(() => onDemand.ensure(platforms, options)),
+      hold: platforms => onDemand.hold(platforms),
+    };
+    const close = served ? await serveDevices(served, devicesSocket!, { maxWaitMs: BUILDER_WAIT_MS }) : async () => undefined;
     writeFileSync(shellConfig, JSON.stringify({
       cwd, profile: this.shellTool.profileFor(cwd), maxTimeoutMs: 45 * 60_000,
       env: this.shellTool.env({ ...(this.shimDir ? { PATH: `${this.shimDir}:${process.env.PATH ?? ""}` } : {}), ...(devices?.env ?? {}), ...(media ? { ISOBOT_MEDIA: media } : {}) }),
@@ -472,16 +484,17 @@ export class ClaudeCodeBuilder implements Builder {
     const mcpConfig = path.join(dir, "mcp.json");
     // execArgv carries tsx's loader when the runner itself runs from source.
     writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { isobot: { command: process.execPath, args: [...process.execArgv, server, shellConfig] } } }), { mode: 0o600 });
-    return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", `${BUILDER_RULES}\n${toolRules(devices, media)}`, "--mcp-config", mcpConfig], close };
+    return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", `${BUILDER_RULES}\n${toolRules(devices, media)}`, "--mcp-config", mcpConfig], close, pauses };
   }
 
   async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun> {
-    const session = await this.builderArgs(input.cwd, input.devices, input.media);
+    const timeoutMs = (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000;
+    const session = await this.builderArgs(input.cwd, input.devices, input.media, timeoutMs);
     try {
       const result = await this.call(input.cwd, input.task, [
         ...session.args,
         ...(input.sessionId ? ["--session-id", input.sessionId] : []),
-      ], (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000, mediaEnv(input.media));
+      ], timeoutMs, mediaEnv(input.media), undefined, session.pauses);
       return this.agentRun(result);
     } finally {
       await session.close();
@@ -491,13 +504,14 @@ export class ClaudeCodeBuilder implements Builder {
   async revise(input: ReviseInput): Promise<AgentRun> {
     const prompt = revisePrompt(input);
     let result: CliResult;
-    const session = await this.builderArgs(input.cwd, input.devices, input.media);
+    const timeoutMs = (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000;
+    const session = await this.builderArgs(input.cwd, input.devices, input.media, timeoutMs);
     try {
       result = await this.call(input.cwd, prompt, [
         ...session.args,
         // Resuming keeps the session's id, so the one saved before the run stays right.
         ...(input.sessionId ? ["--resume", input.sessionId] : input.newSessionId ? ["--session-id", input.newSessionId] : []),
-      ], (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000, mediaEnv(input.media));
+      ], timeoutMs, mediaEnv(input.media), undefined, session.pauses);
     } catch (error) {
       await session.close();
       // A revision of an older PR can outlive its session (cleaned up, or a different machine): start fresh.
