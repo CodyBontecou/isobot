@@ -29,6 +29,16 @@ test("the launch post groups changes by kind, or shows What's New when there are
   assert.match(launchMessage("X", "1", { headline: "", items: [], whatsNew: "Bug fixes." }, url), /is out\n\nBug fixes\.\n\n📲/);
 });
 
+test("TestFlight and Google Play betas get the same post, only the store and link differ", () => {
+  const notes = { headline: "", items: [], whatsNew: "Try the new export." };
+  assert.equal(launchMessage("Vox.md", "3.1", notes, "", { joinUrl: "https://testflight.apple.com/join/abc" }),
+    "# 🧪 Vox.md 3.1 beta is on TestFlight\n\nTry the new export.\n\n🧪 Join the beta on TestFlight: <https://testflight.apple.com/join/abc>");
+  assert.equal(launchMessage("Vox.md", "3.1", notes, "", { store: "play", track: "open testing", joinUrl: "https://play.google.com/apps/testing/md.vox.android" }),
+    "# 🧪 Vox.md 3.1 beta is on Google Play (open testing)\n\nTry the new export.\n\n🧪 Join the beta on Google Play: <https://play.google.com/apps/testing/md.vox.android>");
+  assert.match(launchMessage("Vox.md", "3.1", notes, "", { store: "play", track: "internal testing" }), /on Google Play \(internal testing\)[\s\S]*🧪 Testers: update in the Play Store\.$/);
+  assert.match(launchMessage("Vox.md", "3.1", notes, "", {}), /🧪 Testers: update in the TestFlight app\.$/);
+});
+
 test("a long launch post leaves out its last items, never the App Store link", () => {
   const url = "https://apps.apple.com/app/id1";
   const items = Array.from({ length: 20 }, (_, i) => ({ kind: "new" as const, text: `${i} ${"x".repeat(290)}` }));
