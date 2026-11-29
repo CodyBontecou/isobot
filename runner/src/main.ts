@@ -46,7 +46,7 @@ import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } 
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxProfile } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
-import { hasDevices, LocalDevices } from "./devices.js";
+import { hasDevices, localDevices, PLATFORMS, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
 import { Store } from "./store.js";
 import { explainGrants } from "./grants.js";
@@ -155,7 +155,7 @@ function runtime(): Runtime {
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool);
-  const devices = new LocalDevices(path.join(env.home, "logs", "devices"));
+  const devices = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget).devices;
   const handoff = handoffEnabled(config, env) ? new HandoffWatch(store) : undefined;
   const leadership = env.role === "auto"
     ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, preferred: env.leaderPreferred })
@@ -434,6 +434,7 @@ async function loop(rt: Runtime): Promise<void> {
   rmSync(path.join(rt.env.home, "work"), { recursive: true, force: true });
   removeDerivedData(path.join(rt.env.home, "work"));
   rmSync(path.join(rt.env.home, "mcp"), { recursive: true, force: true });
+  console.log(`[devices] ${rt.devices.setup}`);
   await rt.devices.cleanupStale().catch(error => console.warn(`[devices] cleanup failed: ${(error as Error).message}`));
   const awake = new Awake();
   const logFile = path.join(rt.env.home, "logs", "runner.log");
@@ -1191,7 +1192,8 @@ async function main(): Promise<void> {
       try {
         if (hasDevices(policy.devices)) {
           console.log("Booting test devices…");
-          lease = await rt.devices.lease(`checks-${Date.now()}`, policy.devices);
+          lease = await rt.devices.lease(`checks-${Date.now()}`, policy.devices, { onEvent: message => console.log(`[devices] ${message}`) });
+          await lease.ensure(PLATFORMS);
           console.log(lease.describe());
         }
         const report = await rt.checks(dir, policy.checks, { sandbox: true, env: lease?.env });

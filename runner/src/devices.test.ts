@@ -29,9 +29,14 @@ test("an iOS lease creates and boots a fresh simulator, and release deletes it",
     return args[1] === "create" ? ok(`${UDID}\n`) : ok();
   };
   const lease = await new LocalDevices("/tmp/isobot-test-devices", exec).lease("o/r#1", { ios: { deviceType: "iPhone 17" } });
+  assert.deepEqual(calls, [], "a lease boots nothing by itself");
+  assert.match(lease.describe(), /not booted yet/);
+  assert.deepEqual(await lease.ensure(["ios"]), [`booted iOS simulator ${UDID}`]);
+  assert.deepEqual(await lease.ensure(["ios", "android"]), [], "up already, and the repo has no Android");
   assert.deepEqual(lease.env, { ISOBOT_IOS_SIMULATOR: UDID });
   assert.match(lease.describe(), new RegExp(UDID));
   await lease.release();
+  assert.deepEqual(lease.env, {}, "a released device leaves the env");
   assert.deepEqual(calls, [
     "xcrun simctl create isobot-o-r-1 iPhone 17",
     `xcrun simctl bootstatus ${UDID} -b`,
@@ -53,6 +58,8 @@ test("revive boots a fresh simulator when the job's one stopped, and updates the
   };
   const lease = await new LocalDevices("/tmp/isobot-test-devices", exec).lease("o/r#3", { ios: { deviceType: "iPhone 17" } });
   const env = lease.env;
+  assert.deepEqual(await lease.revive!(), [], "nothing booted, nothing to revive");
+  await lease.ensure(["ios"]);
   assert.deepEqual(await lease.revive!(), [], "a booted simulator is left alone");
   state = "Shutdown";
   assert.deepEqual(await lease.revive!(), [`iOS simulator ${UDID} → ${UDID2}`]);
@@ -78,7 +85,8 @@ test("a simulator that fails to boot is deleted and reported as transient", asyn
     if (args[1] === "bootstatus") return { code: 1, stdout: "", stderr: "Unable to boot", timedOut: false };
     return ok();
   };
-  await assert.rejects(new LocalDevices("/tmp/x", exec).lease("o/r#2", { ios: { deviceType: "iPhone 17" } }), (error: Error) => {
+  const lease = await new LocalDevices("/tmp/x", exec).lease("o/r#2", { ios: { deviceType: "iPhone 17" } });
+  await assert.rejects(lease.ensure(["ios"]), (error: Error) => {
     assert.equal(error.constructor.name, "TransientError");
     assert.match(error.message, /Unable to boot/);
     return true;
@@ -115,6 +123,9 @@ test("each job boots its own copy of the template AVD, deleted when the job ends
   const exec: Exec = async (_command, args) => ok(args.includes("getprop") ? (existsSync(path.join(android.sdk, "emulator", "args")) ? "1\n" : "") : "List of devices attached\n");
   const devices = new LocalDevices(path.join(android.sdk, "logs"), exec, android.env, () => new Promise(r => setTimeout(r, 20)));
   const lease = await devices.lease("codybontecou/health-md#342", { android: { avd: "isobot-api35" } });
+  assert.equal(lease.env.ANDROID_HOME, android.sdk, "Gradle gets the SDK before any emulator boots");
+  assert.equal(lease.env.ANDROID_SERIAL, undefined);
+  await lease.ensure(["android"]);
   const job = "isobot-job-codybontecou-health-md-342-5600";
   assert.equal(lease.env.ANDROID_SERIAL, "emulator-5600");
   assert.match(readFileSync(path.join(android.sdk, "emulator", "args"), "utf8"), new RegExp(`^-avd ${job} `));
@@ -136,6 +147,7 @@ test("revive boots the job's emulator again when adb no longer sees it", async (
   };
   const devices = new LocalDevices(path.join(android.sdk, "logs"), exec, android.env, () => new Promise(r => setTimeout(r, 20)));
   const lease = await devices.lease("codybontecou/health-md#440", { android: { avd: "isobot-api35" } });
+  await lease.ensure(["android"]);
   assert.deepEqual(await lease.revive!(), []);
   up = false;
   const revived = await lease.revive!();
@@ -162,7 +174,8 @@ test("startup removes job AVDs a crashed runner left behind, and nothing else", 
 test("a missing template AVD is a clear, permanent error", async () => {
   const android = fakeAndroid("exit 0");
   const exec: Exec = async () => ok("List of devices attached\n");
-  await assert.rejects(new LocalDevices(path.join(android.sdk, "logs"), exec, android.env).lease("o/r#5", { android: { avd: "nope" } }), (error: Error) => {
+  const lease = await new LocalDevices(path.join(android.sdk, "logs"), exec, android.env).lease("o/r#5", { android: { avd: "nope" } });
+  await assert.rejects(lease.ensure(["android"]), (error: Error) => {
     assert.ok(!(error instanceof TransientError));
     assert.match(error.message, /template AVD nope doesn't exist/);
     return true;
@@ -176,7 +189,8 @@ test("an AVD held by someone else's writable emulator is waited out, not blamed 
   chmodSync(path.join(sdk, "emulator", "emulator"), 0o755);
   const exec: Exec = async () => ok("List of devices attached\n");
   const devices = new LocalDevices(path.join(sdk, "logs"), exec, androidEnv, () => new Promise(r => setTimeout(r, 50)));
-  await assert.rejects(devices.lease("o/r#3", { android: { avd: "isobot-api35" } }), (error: Error) => {
+  const lease = await devices.lease("o/r#3", { android: { avd: "isobot-api35" } });
+  await assert.rejects(lease.ensure(["android"]), (error: Error) => {
     assert.ok(error instanceof TransientError);
     assert.equal(error.retryAfterMs, LOCKED_AVD_RETRY_MS);
     assert.match(error.message, /isobot-api35 is in use by an emulator isobot didn't start/);

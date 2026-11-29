@@ -2,6 +2,11 @@
   "pollSeconds": 60,
   "triageMinutes": 30,
   "maxConcurrentJobs": 3,
+  "deviceBudget": {
+    "ios": 1,
+    "android": 1,
+    "idleMinutes": 10
+  },
   "maxProposalsPerTriage": 5,
   "builder": {
     "kind": "claude",
@@ -223,13 +228,15 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "slimExcept": "search,store,health,icloud"
         },
         "android": {
-          "avd": "isobot-api35"
+          "avd": "isobot-api35",
+          "checks": true
         }
       },
-      "notes": "Monorepo: Apple app under apps/apple (HealthMd.xcodeproj, scheme HealthMd), Android under apps/android, Rust core and CLI. PR CI only runs scripts/ci/run.py; the runner's checks build the iOS app and its tests and run scripts/ci/android.sh (instrumented tests and the live Rust pairing test) on the job's emulator. Run that script yourself through the isobot shell before finishing (HEALTHMD_CI_ANDROID_ABI=arm64-v8a bash scripts/ci/android.sh). For Android behaviour changes, especially upgrades and background work, install the previous release and then your build on the job's emulator (adb install -r keeps data) and check it with argent. The full Apple CI runs at release.",
+      "notes": "Monorepo: Apple app under apps/apple (HealthMd.xcodeproj, scheme HealthMd), Android under apps/android, Rust core and CLI. PR CI only runs scripts/ci/run.py; the runner's checks build the iOS app and its tests and run scripts/ci/android.sh (instrumented tests and the live Rust pairing test) on the job's emulator. Run that script yourself through the isobot shell before finishing, with devices: [\"android\"] (HEALTHMD_CI_ANDROID_ABI=arm64-v8a bash scripts/ci/android.sh). For Android behaviour changes, especially upgrades and background work, install the previous release and then your build on the job's emulator (adb install -r keeps data) and check it with argent. The full Apple CI runs at release.",
       "content": {
         "site": "healthmd.app",
         "executor": "cloudflare",
@@ -425,7 +432,8 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "slimExcept": "search,store,siri,widgets"
         },
         "android": {
           "avd": "isobot-api35"

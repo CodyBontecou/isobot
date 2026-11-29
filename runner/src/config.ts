@@ -363,10 +363,31 @@ export interface LaunchConfig {
   storeUrl?: string;
 }
 
+/**
+ * How many simulators and emulators this runner may have up at once, across all jobs (devices.ts DeviceBudget).
+ * Jobs still build in parallel; only a job that needs a device waits for a slot. On a Mac with devicepool, every
+ * boot also asks it for room (`check-boot --class background`), so isobot shares the Mac's limits with the owner's
+ * own sessions and yields to them.
+ */
+export interface DeviceBudgetConfig {
+  /** iOS simulators at once. Default 1. */
+  ios?: number;
+  /** Android emulators at once. Default 1. */
+  android?: number;
+  /** A job device unused this long shuts down, and boots fresh when next needed. Default 10. */
+  idleMinutes?: number;
+  /** devicepool's path, or false to boot without asking it. Default: found in Homebrew's bin or ~/.local/bin. */
+  devicepool?: string | false;
+  /** Boot job simulators slim with simslim (found the same way). Default true. */
+  slim?: boolean;
+}
+
 export interface RunnerConfig {
   pollSeconds: number;
   triageMinutes: number;
   maxConcurrentJobs: number;
+  /** Runner-wide device slots; see DeviceBudgetConfig. */
+  deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
   maxProposalsPerTriage: number;
   builder: {
@@ -541,6 +562,15 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
   if (config.builder?.kind !== "claude") fail("builder.kind must be \"claude\"");
+  if (config.deviceBudget) {
+    const b = config.deviceBudget;
+    for (const key of ["ios", "android"] as const) {
+      if (b[key] !== undefined && !(Number.isInteger(b[key]) && b[key]! >= 0 && b[key]! <= 8)) fail(`deviceBudget.${key} must be 0-8`);
+    }
+    if (b.idleMinutes !== undefined && !(b.idleMinutes >= 1 && b.idleMinutes <= 240)) fail("deviceBudget.idleMinutes must be 1-240");
+    if (b.devicepool !== undefined && b.devicepool !== false && !(typeof b.devicepool === "string" && b.devicepool.trim())) fail("deviceBudget.devicepool must be a path or false");
+    if (b.slim !== undefined && typeof b.slim !== "boolean") fail("deviceBudget.slim must be true or false");
+  }
   const contentTimeout = config.builder.contentTimeoutMinutes;
   if (contentTimeout !== undefined && !(contentTimeout >= 1 && contentTimeout <= 240)) fail("builder.contentTimeoutMinutes must be 1-240");
   // Added after the others; older configs get the default.
@@ -723,6 +753,10 @@ export function validateConfig(config: RunnerConfig): void {
       const d = policy.devices;
       if (d.ios && !d.ios.deviceType?.trim()) fail(`${name}: devices.ios.deviceType is required (e.g. "iPhone 17")`);
       if (d.android && !/^[\w.-]+$/.test(d.android.avd ?? "")) fail(`${name}: devices.android.avd must be an AVD name`);
+      if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
+      for (const p of ["ios", "android"] as const) {
+        if (d[p]?.checks !== undefined && typeof d[p]!.checks !== "boolean") fail(`${name}: devices.${p}.checks must be true or false`);
+      }
     }
     if (policy.content) {
       const c = policy.content;

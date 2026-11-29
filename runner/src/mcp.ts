@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
+import { DEVICE_ENV_KEYS, impliedPlatforms, requestDevices, type DeviceReply } from "./deviceSocket.js";
+import type { Platform } from "./devices.js";
 import { run, tail } from "./proc.js";
 import { sandboxed } from "./sandbox.js";
 
@@ -18,9 +20,14 @@ export interface ShellToolConfig {
   profile: string;
   env: Record<string, string>;
   maxTimeoutMs: number;
+  /** The runner's device socket (deviceSocket.ts) for this job; unset when the repo has no devices. */
+  devicesSocket?: string;
 }
 
 export const SHELL_TOOL = "shell";
+export const DEVICE_TOOL = "device";
+
+const PLATFORM_LIST = { type: "array", items: { type: "string", enum: ["ios", "android"] } };
 
 const TOOL = {
   name: SHELL_TOOL,
@@ -36,10 +43,41 @@ const TOOL = {
     properties: {
       command: { type: "string", description: "The command line, e.g. xcodebuild test -scheme App -destination \"id=$ISOBOT_IOS_SIMULATOR\"" },
       timeoutMinutes: { type: "number", description: "Kill the command after this many minutes (default 20)." },
+      devices: {
+        ...PLATFORM_LIST,
+        description: "The job devices this command needs (booted first if they aren't up, and kept up while it runs). " +
+          "Inferred when omitted: $ISOBOT_IOS_SIMULATOR means ios; $ANDROID_SERIAL, adb or Gradle connected tests mean android. Pass it for scripts that use a device without saying so.",
+      },
     },
     required: ["command"],
   },
 };
+
+const DEVICE = {
+  name: DEVICE_TOOL,
+  description: [
+    "Boot this job's own iOS simulator or Android emulator if it isn't up, and get its id (UDID or adb serial).",
+    "Call it before driving the device with argent (mcp__argent__*), and again after a pause of several minutes:",
+    "isobot shuts a job device down when nobody used it for a while and boots a fresh one on the next request,",
+    "so an id from earlier can be gone (then install the app again). Booting can wait for a free device slot.",
+  ].join(" "),
+  inputSchema: {
+    type: "object",
+    properties: { platform: { type: "string", enum: ["ios", "android"] } },
+    required: ["platform"],
+  },
+};
+
+/** The config's environment with the device variables replaced by the runner's current ones. */
+export function withDeviceEnv(base: Record<string, string>, devices: Record<string, string>): Record<string, string> {
+  const env = { ...base };
+  for (const key of DEVICE_ENV_KEYS) delete env[key];
+  return { ...env, ...devices };
+}
+
+function deviceText(reply: DeviceReply): string {
+  return [...reply.notes, "This job's devices now:", reply.describe || "(none)"].join("\n");
+}
 
 interface Request { jsonrpc: "2.0"; id?: number | string; method: string; params?: Record<string, unknown> }
 
@@ -57,18 +95,41 @@ export async function handle(config: ShellToolConfig, request: Request): Promise
     case "ping":
       return reply({});
     case "tools/list":
-      return reply({ tools: [TOOL] });
+      return reply({ tools: config.devicesSocket ? [TOOL, DEVICE] : [TOOL] });
     case "tools/call": {
       const params = request.params ?? {};
+      const text = (body: string, isError = false) => reply({ content: [{ type: "text", text: body }], isError });
+      if (params.name === DEVICE_TOOL && config.devicesSocket) {
+        const platform = (params.arguments as { platform?: unknown } | undefined)?.platform;
+        if (platform !== "ios" && platform !== "android") return text("platform must be \"ios\" or \"android\"", true);
+        const { reply: answer, close } = await requestDevices(config.devicesSocket, { op: "ensure", platforms: [platform] });
+        close();
+        return answer.error ? text(`${answer.error}\n\n${deviceText(answer)}`, true) : text(deviceText(answer));
+      }
       if (params.name !== SHELL_TOOL) return error(-32602, `unknown tool ${String(params.name)}`);
-      const args = (params.arguments ?? {}) as { command?: unknown; timeoutMinutes?: unknown };
-      if (typeof args.command !== "string" || !args.command.trim()) return reply({ content: [{ type: "text", text: "command is required" }], isError: true });
+      const args = (params.arguments ?? {}) as { command?: unknown; timeoutMinutes?: unknown; devices?: unknown };
+      if (typeof args.command !== "string" || !args.command.trim()) return text("command is required", true);
       const minutes = Number(args.timeoutMinutes);
       const timeoutMs = Math.min(config.maxTimeoutMs, Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 20 * 60_000);
-      const result = await run(...sandboxed(args.command, config.profile), { cwd: config.cwd, env: config.env, timeoutMs });
-      const output = tail(`${result.stdout}\n${result.stderr}`.trim(), 12_000);
-      const status = result.timedOut ? `timed out after ${Math.round(timeoutMs / 60_000)} min` : `exit ${result.code}`;
-      return reply({ content: [{ type: "text", text: `${status}\n${output}` }], isError: result.timedOut || result.code !== 0 });
+      let env = config.env;
+      let release = () => undefined as void;
+      let notes: string[] = [];
+      if (config.devicesSocket) {
+        const asked = Array.isArray(args.devices) ? args.devices.filter((p): p is Platform => p === "ios" || p === "android") : impliedPlatforms(args.command);
+        const { reply: answer, close } = await requestDevices(config.devicesSocket, asked.length ? { op: "hold", platforms: asked } : { op: "env" });
+        if (answer.error) { close(); return text(`${answer.error}\n\n${deviceText(answer)}`, true); }
+        env = withDeviceEnv(config.env, answer.env);
+        release = close;
+        notes = answer.notes;
+      }
+      try {
+        const result = await run(...sandboxed(args.command, config.profile), { cwd: config.cwd, env, timeoutMs });
+        const output = tail(`${result.stdout}\n${result.stderr}`.trim(), 12_000);
+        const status = result.timedOut ? `timed out after ${Math.round(timeoutMs / 60_000)} min` : `exit ${result.code}`;
+        return text(`${notes.length ? `${notes.join("\n")}\n` : ""}${status}\n${output}`, result.timedOut || result.code !== 0);
+      } finally {
+        release();
+      }
     }
     default:
       return error(-32601, `method not found: ${request.method}`);

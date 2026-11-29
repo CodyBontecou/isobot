@@ -414,7 +414,8 @@ over. Switch either Mac off and isobot carries on.
   When checks fail and a device turns out to have gone under them, the checks run again on the revived device
   instead of sending the builder to fix code that isn't broken (no fix round used). After two such reruns the job
   retries later, keeping the builder's commit. The timeline shows `devices booted again`. The Mac's `devicepool`
-  watchdog never reaps `isobot-job-*` AVDs or `isobot-*` simulators while the runner's heartbeat is fresh.
+  watchdog never reaps `isobot-job-*` AVDs or `isobot-*` simulators while the runner's heartbeat is fresh; the
+  runner shuts its own idle devices down instead ([On demand, slim and budgeted](#on-demand-slim-and-budgeted)).
 - **Already done**: a builder that finds the issue already done on the default branch (typically a crash fixed by
   other work and not yet released) makes no changes and says `Already done:` with the commit or code that does it.
   The issue then closes as completed with that explanation, instead of `isobot:failed`. Reopen it and comment
@@ -424,7 +425,7 @@ over. Switch either Mac off and isobot carries on.
   pick up where they were. On startup, before clearing workspaces, the runner commits
   whatever each interrupted build left uncommitted and queues it to continue from that
   commit: a builder that was mid-run resumes the same Claude Code session (its id is
-  chosen and saved before the run starts) in the same workspace path, with new devices.
+  chosen and saved before the run starts) in the same workspace path; its devices boot again when it next needs them.
   A build that was in checks or review runs them again without rerunning the builder
   (a PR waiting for CI just keeps waiting: see [Follow-ups](#follow-ups)).
   Captures it already made are kept. A deliberate stop (SIGTERM) doesn't use up one of
@@ -841,26 +842,64 @@ use that:
   writes only to the workspace, temp and build caches), plus simulators, adb and local
   ports. Builder-written code already runs there as checks, so the tool grants nothing
   new. It just lets the builder run device tests while it works, not only afterwards.
-- **Per-job devices.** A repository with `devices` configured gets fresh devices for
-  each job, booted by the runner before the builder starts and deleted when the job ends:
+- **Per-job devices.** A repository with `devices` configured gets its own devices for
+  each job, deleted when the job ends:
 
   ```json
-  "devices": { "ios": { "deviceType": "iPhone 17" }, "android": { "avd": "isobot-api35" } }
+  "devices": {
+    "ios": { "deviceType": "iPhone 17", "slimExcept": "search,store,health,icloud" },
+    "android": { "avd": "isobot-api35", "checks": true }
+  }
   ```
 
   The iOS simulator is a new `isobot-<job>` device (`runtime` optional; newest iOS by
   default). The Android emulator boots the job's own AVD, `isobot-job-<job>-<port>`: a copy
   of the named AVD's `config.ini` (same system image and hardware) with fresh data, cold-booted
-  (about 20 seconds, under 1 GB) on a port from 5600 up and deleted with the job. The named AVD
-  is only a template: it's never booted or modified, so an emulator you or another agent session
-  boot from it (even writable) can't block a job, and your own emulators (5554+) are never
-  touched. Several jobs run side by side (`maxConcurrentJobs`, 3 by default here), each with its
-  own simulator and emulator. Checks and the isobot shell see the devices as `$ISOBOT_IOS_SIMULATOR` and
-  `$ANDROID_SERIAL` (adb and Gradle read the latter). The builder is told the ids and
-  uses argent with exactly those devices to install, launch and screenshot UI changes.
-  A device that won't boot retries the job later rather than failing the issue. At
-  startup the runner deletes any `isobot-*` simulators, isobot-port emulators and
-  `isobot-job-*` AVDs a crash left behind.
+  on a port from 5600 up. The named AVD is only a template: it's never booted or modified, so an
+  emulator you or another agent session boot from it (even writable) can't block a job, and your
+  own emulators (5554+) are never touched. Checks and the isobot shell see the devices as
+  `$ISOBOT_IOS_SIMULATOR` and `$ANDROID_SERIAL` (adb and Gradle read the latter; `$ANDROID_HOME`
+  is always set). A device that won't boot retries the job later, keeping the builder's commit,
+  rather than failing the issue. At startup the runner deletes any `isobot-*` simulators,
+  isobot-port emulators and `isobot-job-*` AVDs a crash left behind.
+
+### On demand, slim and budgeted
+
+A stock job simulator measured 11-13 GB on the mini and an emulator about 5 GB, so three jobs with
+both used to take about 50 GB of a 32 GB Mac. Devices now cost memory only while they're used
+(`runner/src/devices.ts`):
+
+- **On demand.** A lease boots nothing. A platform boots the first time it's needed:
+  - checks boot only the devices they use: iOS when a check names `$ISOBOT_IOS_SIMULATOR`, Android
+    when one names `$ANDROID_SERIAL`, or whatever `"checks": true|false` on the platform says (health-md
+    sets it for `scripts/ci/android.sh`, which uses adb without naming it). The devices stay marked
+    in use while the checks run.
+  - the builder boots one with `mcp__isobot__device` (it returns the current id, for argent), or with
+    an isobot shell command that names a device's variable, `adb` or Gradle connected tests, or that
+    passes `devices: ["ios"|"android"]`. The shell holds the device for as long as the command runs.
+- **Idle release.** A device nobody used for `deviceBudget.idleMinutes` (10) is shut down and gives
+  its slot back. Use means a check run, an isobot shell command or device request, or an argent call
+  with its id (from `~/.argent/mcp-calls.log`). The next use boots a fresh one, and the reply tells the
+  builder to install the app again.
+- **Slim.** Job simulators boot through `simslim on <udid> --except <slimExcept>` when simslim is
+  installed (default `search,store`; Health.md keeps `health,icloud`, Vox.md `siri,widgets`). If simslim
+  fails, the simulator boots stock and the timeline says so.
+- **Budget.** `deviceBudget` caps the runner across all jobs: by default one iOS simulator and one
+  Android emulator at once. Jobs still build in parallel; only a job that needs a device waits for a
+  slot (checks wait up to 2 hours, then retry later; a builder request waits up to 30 minutes).
+  On a Mac with `devicepool` (`~/.local/bin/devicepool`), every boot also asks it for room with
+  `devicepool check-boot <platform> <name> --class background`. That shares the Mac's limits with your
+  own sessions: background boots count against the machine limits and a smaller background share,
+  never shut down anyone else's device, yield to a session waiting for the same platform, and wait
+  while free memory is under `background.min_free_percent`. Without devicepool, or with
+  `"devicepool": false`, only the runner's own caps apply.
+
+  ```json
+  "deviceBudget": { "ios": 1, "android": 1, "idleMinutes": 10 }
+  ```
+
+  The job timeline shows each boot, wait and idle shutdown (`devices` events), and the job's thread
+  says once when it's waiting for a slot.
 
 The `isobot-api35` AVD (Pixel 7, API 35, Google APIs, arm64) was made for the runner:
 
@@ -868,8 +907,8 @@ The `isobot-api35` AVD (Pixel 7, API 35, Google APIs, arm64) was made for the ru
 avdmanager create avd -n isobot-api35 -k "system-images;android-35;google_apis;arm64-v8a" -d pixel_7
 ```
 
-`npm run runner -- checks <repo>` boots the repository's devices too, so try a new device
-check there before a job depends on it.
+`npm run runner -- checks <repo>` boots all of the repository's devices (through the same budget),
+so try a new device check there before a job depends on it.
 
 ## Screenshots and recordings
 
