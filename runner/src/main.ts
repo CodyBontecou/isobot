@@ -368,6 +368,7 @@ function runtime(): Runtime {
           return clone.publishMedia(prefix, files, message);
         },
         runScrawl: (bin, args, cwd) => run(bin, args, { cwd, env: workerEnv(), timeoutMs: 15 * 60_000 }),
+        title: config.scrawl.claudeTitles === false ? undefined : input => builder.scrawlTitle(input),
       })
     : null;
   return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, scrawl, secrets, handoff, leadership };

@@ -22,6 +22,8 @@ export interface ScrawlConfig {
   pollSeconds?: number;
   /** The scrawl CLI; default ~/.local/bin/scrawl, then /opt/homebrew/bin/scrawl, then `scrawl` on PATH. */
   bin?: string;
+  /** Default true: Claude writes the issue title from the narration. false: the first sentence said. */
+  claudeTitles?: boolean;
   /** Default 7: keyframes shown on the issue besides the contact sheet. */
   maxFrames?: number;
 }
@@ -46,6 +48,8 @@ export interface ScrawlDeps {
   createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<{ number: number; url: string }>;
   /** Pushes files on the repo's isobot/media branch (after syncing its clone) and returns a URL per name. */
   publishMedia(owner: string, repo: string, prefix: string, files: { file: string; name: string }[], message: string): Promise<Record<string, string>>;
+  /** Writes the title from the summary (Claude, builder.scrawlTitle). Without it, or when it fails, the first sentence said is used. */
+  title?: (input: { app: string; summary: string }) => Promise<string>;
   /** Runs the scrawl CLI. */
   runScrawl(bin: string, args: string[], cwd: string): Promise<{ code: number | null; stdout: string; stderr: string }>;
   fetcher?: typeof fetch;
@@ -97,6 +101,16 @@ interface BundleInfo {
   durationMs?: number;
   source?: string;
   device?: { name?: string; system?: string; app?: string; appVersion?: string; appShortVersion?: string };
+}
+
+/** A model-written title made safe for an issue: one line, no quotes or trailing period, at most 80 characters. */
+export function cleanTitle(app: string, title: string): string | null {
+  let text = title.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, "").replace(/[.!]+$/, "").trim();
+  const prefix = `${app}:`;
+  if (text.toLowerCase().startsWith(prefix.toLowerCase())) text = text.slice(prefix.length).trim();
+  if (!text) return null;
+  if (text.length > 80) text = `${text.slice(0, 80).replace(/\s+\S*$/, "")}…`;
+  return `${app}: ${text[0].toUpperCase()}${text.slice(1)}`;
 }
 
 export function issueBody(input: {
@@ -224,7 +238,15 @@ export class ScrawlIntake {
       frames: frameNames.slice(0, maxFrames).filter(n => urls[n]).map(n => ({ name: n, url: urls[n] })),
       videoUrl: urls["recording.mp4"],
     });
-    const issue = await this.deps.createIssue(owner, repo, issueTitle(capture.app, summary), body, this.deps.labels);
+    let title = issueTitle(capture.app, summary);
+    if (this.deps.title) {
+      try {
+        title = cleanTitle(capture.app, await this.deps.title({ app: capture.app, summary })) ?? title;
+      } catch (error) {
+        this.log(`${capture.id}: title from Claude failed, using the first sentence: ${(error as Error).message}`);
+      }
+    }
+    const issue = await this.deps.createIssue(owner, repo, title, body, this.deps.labels);
     writeFileSync(marker, JSON.stringify({ number: issue.number, url: issue.url, repo: target }));
     this.log(`${capture.id} → ${issue.url}`);
     await this.done(capture.id, issue.url);

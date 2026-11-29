@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { issueTitle, narration, repoForApp, ScrawlIntake, type PendingCapture, type ScrawlDeps } from "./scrawl.js";
+import { cleanTitle, issueTitle, narration, repoForApp, ScrawlIntake, type PendingCapture, type ScrawlDeps } from "./scrawl.js";
 import { MP4, PNG } from "./testing.js";
 
 const SUMMARY = `[scrawl 0:18 · iPhone · Whereday 2.0 (60) · /Users/me/Library/Application Support/isobot/scrawl/x/capture.scrawl]
@@ -130,4 +130,24 @@ test("a capture from an unmapped app waits, and a failed import retries without 
   assert.deepEqual(await new ScrawlIntake(broken.deps).poll(), []);
   assert.equal(broken.issues.length, 0);
   assert.match(lines.join("\n"), /scrawl import failed \(1\): transcriber exploded/);
+});
+
+test("a Claude title is cleaned up and prefixed with the app", () => {
+  assert.equal(cleanTitle("Vox.md", "\"Let the whole bottom bar scroll sideways.\"\n"), "Vox.md: Let the whole bottom bar scroll sideways");
+  assert.equal(cleanTitle("Vox.md", "Vox.md: make the bar scroll"), "Vox.md: Make the bar scroll");
+  assert.equal(cleanTitle("Vox.md", "  "), null);
+  assert.ok(cleanTitle("Vox.md", "word ".repeat(40))!.endsWith("…"));
+});
+
+test("Claude writes the issue title, and a failure falls back to the first sentence", async () => {
+  const seen: { app: string; summary: string }[] = [];
+  const h = harness({ title: async input => { seen.push(input); return "Make the date slider easy to drag down."; } });
+  await new ScrawlIntake(h.deps).poll();
+  assert.equal(h.issues[0].title, "Whereday: Make the date slider easy to drag down");
+  assert.equal(seen[0].app, "Whereday");
+  assert.match(seen[0].summary, /slider is not working/);
+
+  const failing = harness({ title: async () => { throw new Error("claude not logged in"); } });
+  await new ScrawlIntake(failing.deps).poll();
+  assert.equal(failing.issues[0].title, "Whereday: The slider is not working as expected");
 });
