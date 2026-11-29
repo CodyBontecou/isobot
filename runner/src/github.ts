@@ -33,6 +33,14 @@ export interface PullRequest {
 
 export type CiState = "success" | "pending" | "failure" | "none";
 
+export interface MergedPull {
+  number: number;
+  title: string;
+  headRef: string;
+  mergeCommitSha: string | null;
+  mergedAt: string;
+}
+
 export interface IssueComment {
   id: number;
   author: string;
@@ -77,6 +85,8 @@ export interface GitHubApi {
   issuesWithLabel(owner: string, repo: string, label: string): Promise<Issue[]>;
   /** Open pull requests with this label, read as issues (title, body, labels, author). */
   pullsWithLabel(owner: string, repo: string, label: string): Promise<Issue[]>;
+  /** PRs merged at or after `since` (ISO time), newest first: the last 100 closed PRs, so a few days' worth at most. */
+  mergedPulls?(owner: string, repo: string, since: string): Promise<MergedPull[]>;
   openIssues(owner: string, repo: string, since?: string): Promise<Issue[]>;
   issue(owner: string, repo: string, number: number): Promise<Issue>;
   addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void>;
@@ -195,6 +205,12 @@ export class GitHub implements GitHubApi {
   async issuesWithLabel(owner: string, repo: string, label: string): Promise<Issue[]> {
     const data = await this.octokit.paginate(this.octokit.issues.listForRepo, { owner, repo, labels: label, state: "open", per_page: 100 });
     return data.filter(item => !item.pull_request).map(item => toIssue(owner, repo, item));
+  }
+
+  async mergedPulls(owner: string, repo: string, since: string): Promise<MergedPull[]> {
+    const { data } = await this.octokit.pulls.list({ owner, repo, state: "closed", sort: "updated", direction: "desc", per_page: 100 });
+    return data.filter(pull => pull.merged_at && pull.merged_at >= since)
+      .map(pull => ({ number: pull.number, title: pull.title, headRef: pull.head.ref, mergeCommitSha: pull.merge_commit_sha ?? null, mergedAt: pull.merged_at! }));
   }
 
   async pullsWithLabel(owner: string, repo: string, label: string): Promise<Issue[]> {

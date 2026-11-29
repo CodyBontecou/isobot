@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
-import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, type DeviceLease, type Devices } from "./devices.js";
+import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
@@ -197,6 +197,8 @@ const REBUILDABLE = ["merged", "released", "shipped", "closed", "failed", "stopp
 export class Pipeline {
   private running = new Set<string>();
   private renewing = false;
+  /** Repos whose work this runner skips for want of devices, logged once each. */
+  private toldMissing = new Set<string>();
   /** Follow-up work running beside the cycle (a merge and release after CI), by job id. */
   private background = new Map<string, Promise<void>>();
   /** Set on SIGTERM/SIGINT: builds dying because their processes were killed are interruptions, not failures. */
@@ -252,6 +254,8 @@ export class Pipeline {
           if (hasLabel(issue, this.labels.stop) || hasLabel(issue, this.labels.cleanup)) continue;
           // The release train reads this label itself, as the go-ahead for a release.
           if (isReleaseIssue(issue.body)) continue;
+          // Needs a device this Mac never boots (deviceBudget 0): left, approval and all, for a runner that does.
+          if (this.missingDevices(owner, repo, this.kindOf(owner, repo, issue)).length) continue;
           // Approval is the trust boundary: only you (or trustedAuthors) may start a build.
           const approver = await github.labeledBy(owner, repo, issue.number, this.labels.ready);
           if (!approver || !(await this.isTrusted(approver))) {
@@ -328,6 +332,7 @@ export class Pipeline {
     for (const issue of pulls) {
       try {
         if (hasLabel(issue, this.labels.stop)) continue;
+        if (this.missingDevices(owner, repo, "issue").length) continue;
         const refuse = async (why: string) => {
           await github.removeLabel(owner, repo, issue.number, this.labels.land);
           await github.comment(owner, repo, issue.number, why);
@@ -366,6 +371,25 @@ export class Pipeline {
       }
     }
     return claimed;
+  }
+
+  /**
+   * The devices the repo's builds need that this runner never boots (its deviceBudget for them is 0). Such work
+   * is left for a runner that has them, instead of claimed and failed. Cloud builds use no Mac devices.
+   */
+  missingDevices(owner: string, repo: string, kind: JobKind): Platform[] {
+    const policy = this.policyOf(owner, repo, kind);
+    const devices = this.deps.devices;
+    if (policy.executor === "cloudflare" || !devices?.boots) return [];
+    const missing = platformsOf(policy.devices).filter(platform => !devices.boots!(platform));
+    if (missing.length) {
+      const key = `${owner}/${repo}:${missing.join(",")}`;
+      if (!this.toldMissing.has(key)) {
+        this.toldMissing.add(key);
+        console.log(`[discover] ${owner}/${repo}: needs ${missing.join(" and ")} devices this runner doesn't boot; leaving its work to another runner`);
+      }
+    }
+    return missing;
   }
 
   /** A job that took over an existing PR (`isobot:land`): it is keyed by the PR itself. */
@@ -487,6 +511,7 @@ export class Pipeline {
           // A new approval goes through discover(); stop and cleanup mean nobody should build it.
           if ([this.labels.ready, this.labels.land, this.labels.stop, this.labels.cleanup].some(label => hasLabel(issue, label))) continue;
           if (isReleaseIssue(issue.body)) continue;
+          if (this.missingDevices(owner, repo, pull ? "issue" : this.kindOf(owner, repo, issue)).length) continue;
           const local = store.get(storeId(owner, repo, issue.number));
           if (local && [...HELD_STATES, "pr_open", "awaiting_ship"].includes(local.state)) continue;
           const comments = await github.issueComments(owner, repo, issue.number);

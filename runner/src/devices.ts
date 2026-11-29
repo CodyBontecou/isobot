@@ -68,6 +68,8 @@ export interface LeaseOptions {
 
 export interface Devices {
   lease(jobId: string, spec: DeviceSpec, options?: LeaseOptions): Promise<DeviceLease>;
+  /** Whether this runner boots the platform at all (its deviceBudget isn't 0). Unset: it does. */
+  boots?(platform: Platform): boolean;
   /** At startup, before any job runs: removes devices a crashed runner left behind. */
   cleanupStale(): Promise<void>;
 }
@@ -312,6 +314,10 @@ export class LocalDevices implements Devices {
     this.sdk = env.ANDROID_HOME ?? env.ANDROID_SDK_ROOT ?? path.join(homedir(), "Library", "Android", "sdk");
     this.avdHome = env.ANDROID_AVD_HOME ?? path.join(env.ANDROID_USER_HOME ?? path.join(env.HOME ?? homedir(), ".android"), "avd");
     this.now = options.now ?? (() => Date.now());
+  }
+
+  boots(platform: Platform): boolean {
+    return !this.options.budget || this.options.budget.limits[platform] >= 1;
   }
 
   private get adb(): string { return path.join(this.sdk, "platform-tools", "adb"); }

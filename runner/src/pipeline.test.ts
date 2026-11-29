@@ -1617,3 +1617,24 @@ test("a release issue's ready label is the release train's go-ahead, never a bui
   assert.equal(t.store.get(`${REPO}#351`), null);
   assert.ok(t.github.get(OWNER, NAME, 350).labels.includes("isobot:ready"), "the label stays for the train to read");
 });
+
+// A runner that never boots a platform leaves work that needs it to another runner.
+
+test("a runner with no Android slot leaves Android work approved for another runner, and builds the rest", async () => {
+  const devices = new FakeDevices();
+  (devices as Devices).boots = (platform: Platform) => platform !== "android";
+  const { github, pipeline, store } = setup(config => {
+    config.repos[REPO] = { devices: { android: { avd: "isobot-api35" } } };
+    config.repos["codybontecou/health-md"] = {};
+  }, [], undefined, devices);
+  github.add(OWNER, NAME, 92, "Android change", ["isobot:ready"]);
+  github.add("codybontecou", "health-md", 5, "Other change", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.equal(store.get("codybontecou/time.md#92"), null);
+  assert.deepEqual(github.get(OWNER, NAME, 92).labels, ["isobot:ready"], "untouched: still approved");
+  assert.equal(github.commentsFor(OWNER, NAME, 92).length, 0);
+  assert.ok(store.get("codybontecou/health-md#5"));
+  github.add(OWNER, NAME, 93, "Lapsed", ["isobot:building"]);
+  github.addComment(OWNER, NAME, 93, leaseMarker("MacBook-Pro", new Date(Date.parse("2026-11-19T11:00:00Z"))));
+  assert.deepEqual(await pipeline.adoptLapsed(), []);
+});

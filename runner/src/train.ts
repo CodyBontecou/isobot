@@ -5,7 +5,7 @@ import type { GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
-import type { Job, Store } from "./store.js";
+import { Store, type Job } from "./store.js";
 
 /**
  * The release train: once a day (per repo), merged isobot work ships to the App Store.
@@ -114,6 +114,13 @@ const LAUNCH_MAX_FAILURES = 5;
 const LAUNCH_MAX_BYTES = 24 * 1024 * 1024;
 
 const SHIPPABLE = ["merged", "released"] as const;
+/** How often a repo's merged PRs are read for work another runner merged (importForeign). */
+const FOREIGN_EVERY_MS = 30 * 60_000;
+/** How far back to look for them when no train has shipped yet. */
+const FOREIGN_FIRST_LOOK_MS = 14 * 24 * 60 * 60_000;
+
+/** What a repo's last successful train shipped: its commit, and when it was announced (its commit is main then). */
+interface Shipped { sha: string; announcedAt: string }
 /** How long a ship's record of who runs it holds off other runners (archive, upload and submit take far less). */
 const SHIP_CLAIM_MS = 6 * 60 * 60_000;
 
@@ -202,6 +209,7 @@ export class ReleaseTrain {
   private running = new Set<string>();
   private lastBusyNote = new Map<string, number>();
   private lastLaunchCheck = new Map<string, number>();
+  private lastForeign = new Map<string, number>();
 
   constructor(private deps: TrainDeps) {}
 
@@ -251,6 +259,67 @@ export class ReleaseTrain {
     return this.deps.store.inState(...SHIPPABLE).filter(job => job.kind !== "content" && `${job.owner}/${job.repo}`.toLowerCase() === name);
   }
 
+  /**
+   * The work this repo's next train takes. With several runners (docs/runner.md, "Two runners") a job lives in the
+   * store of the Mac that built it, but only the leader runs trains: so the leader first takes in what other runners
+   * merged (importForeign), and leaves out anything the last train already carried, which happens when a runner
+   * that built a job leads later. Marks those shipped here.
+   */
+  private async shippable(owner: string, repo: string): Promise<Job[]> {
+    const { store, github } = this.deps;
+    await this.importForeign(owner, repo).catch(error => console.warn(`[train] ${owner}/${repo}: couldn't read merged PRs: ${(error as Error).message}`));
+    const jobs = this.waiting(owner, repo);
+    const shipped = this.shipped(owner, repo);
+    if (!shipped || !jobs.length) return jobs;
+    const left: Job[] = [];
+    for (const job of jobs) {
+      try {
+        const merge = job.prNumber ? (await github.pull(owner, repo, job.prNumber)).mergeCommitSha : null;
+        if (merge && await github.contains(owner, repo, merge, shipped.sha)) {
+          store.update(job.id, { state: "shipped" });
+          store.event(job.id, "train", `already in ${shipped.sha.slice(0, 12)}, which another runner's train shipped`);
+          continue;
+        }
+      } catch (error) {
+        console.warn(`[train] ${job.id}: couldn't tell whether it shipped: ${(error as Error).message}`);
+      }
+      left.push(job);
+    }
+    return left;
+  }
+
+  private shipped(owner: string, repo: string): Shipped | null {
+    const raw = this.deps.store.cursor(this.key(owner, repo, "shipped"));
+    return raw ? JSON.parse(raw) as Shipped : null;
+  }
+
+  /**
+   * isobot PRs (`isobot/<n>-…` branches) merged since the last train's commit by another runner: this Mac has no job
+   * for them, so it adds one, already released (their release steps ran where they merged), for the train to ship
+   * and list. Content work and anything the last train's commit has are left out.
+   */
+  private async importForeign(owner: string, repo: string): Promise<void> {
+    const { store, github } = this.deps;
+    const name = `${owner}/${repo}`;
+    if (!github.mergedPulls || this.now().getTime() - (this.lastForeign.get(name) ?? 0) < FOREIGN_EVERY_MS) return;
+    this.lastForeign.set(name, this.now().getTime());
+    const shipped = this.shipped(owner, repo);
+    const since = shipped?.announcedAt ?? new Date(this.now().getTime() - FOREIGN_FIRST_LOOK_MS).toISOString();
+    for (const pull of await github.mergedPulls(owner, repo, since)) {
+      const match = /^isobot\/(\d+)-/.exec(pull.headRef);
+      if (!match) continue;
+      const number = Number(match[1]);
+      const id = Store.jobId(owner, repo, number);
+      if (store.get(id)) continue;
+      if (shipped && pull.mergeCommitSha && await github.contains(owner, repo, pull.mergeCommitSha, shipped.sha)) continue;
+      const issue = await github.issue(owner, repo, number).catch(() => null);
+      if (!issue || issue.labels.some(l => l.toLowerCase() === this.deps.config.labels.content.toLowerCase())) continue;
+      if (!store.enqueue(owner, repo, number, issue.title)) continue;
+      store.update(id, { state: "released", prNumber: pull.number, branch: pull.headRef });
+      store.event(id, "train", `merged on another runner in PR #${pull.number}; ships with this Mac's next train`);
+    }
+  }
+
   /** Decides what this repo's train does now; returns the ship itself when it should start. */
   private async step(owner: string, repo: string, train: TrainConfig): Promise<(() => Promise<void>) | null> {
     const { store, github } = this.deps;
@@ -261,10 +330,10 @@ export class ReleaseTrain {
     const now = this.now();
 
     if (!pending) {
-      const jobs = this.waiting(owner, repo);
-      if (jobs.length === 0) return null;
       const last = store.cursor(this.key(owner, repo, "last"));
       if (last && now.getTime() - Date.parse(last) < train.everyHours * 3_600_000) return null;
+      const jobs = await this.shippable(owner, repo);
+      if (jobs.length === 0) return null;
       const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS");
       if (await this.busy(owner, repo, train, status)) return null;
       const version = trainVersion(train, status);
@@ -502,6 +571,8 @@ export class ReleaseTrain {
       return;
     }
     store.setCursor(this.key(owner, repo, "confirmed"), "1");
+    // A shared cursor, so whichever runner leads next knows what's out already (shippable()).
+    store.setCursor(this.key(owner, repo, "shipped"), JSON.stringify({ sha: pending.sha, announcedAt: pending.announcedAt } satisfies Shipped));
     if (beta) {
       store.setCursor(this.key(owner, repo, "beta"), buildNumber);
       const history = JSON.parse(store.cursor(this.key(owner, repo, "betas")) || "[]") as BetaBuild[];

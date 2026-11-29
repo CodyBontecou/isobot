@@ -377,8 +377,13 @@ to the other runners at once (`runner handback`) instead of after its lease runs
 none of that: the claims lapse and the mini takes them over within about 15 minutes. `on` builds, installs,
 starts and resumes it.
 
-PRs waiting for you (`isobot:review`) and `isobot:ship` steps stay with the runner that built them, as do the
-release steps after you merge one: they run when that Mac is back.
+A Mac that never boots a platform (`ISOBOT_DEVICES_ANDROID=0`, say) leaves work for repos whose `devices` need
+it to the other runners: the issue keeps its approval untouched, and isn't taken over from a lapsed claim either.
+With no runner that has the devices, it waits approved.
+
+PRs waiting for you (`isobot:review`) stay with the runner that built them: a note asking for changes is
+applied, and a merge or close recorded, once that Mac is back. What you merge meanwhile still ships with the
+next train (above). `release.onMerge` and `isobot:ship` steps likewise run on the Mac that built the job.
 
 <a id="leader"></a>
 ### Sharing the lead (`auto`)
@@ -412,9 +417,12 @@ over. Switch either Mac off and isobot carries on.
 - **Only the leader sends the heartbeat**, so the watchdog's alert means nobody leads.
 - **💻 only on the leader's posts.** The leader watches for 💻, and a job's 💻 opens the session on the Mac
   that built it, so job cards and posts get one only from the runner that leads while it posts them.
-- **Release trains ship from the leader's jobs.** A train leaves for merged work in the leader's own
-  `runner.sqlite`. Work another runner merged ships with the next train (it builds `main`), but doesn't start
-  one and isn't in its notes. Builders have the same limit today.
+- **Release trains take every runner's merges.** Only the leader runs trains, and a job lives in the
+  `runner.sqlite` of the Mac that built it. So before announcing, the leader reads the repo's recently merged
+  `isobot/<n>-…` PRs (every 30 minutes at most) and adds a job, already released, for each one it doesn't
+  know: it starts a train and is in its notes like the leader's own work. A successful train records its commit in
+  a shared cursor (`train:<repo>:shipped`), so work it already carried is marked shipped rather than shipped again
+  when the Mac that built it leads later. Builders' merges count the same way.
 - **Machine-bound extras don't move.** The Vox inbox (`agents-cron`), ASO Tracker and the Device Cloud
   preparer are LaunchAgents of their own; they stay on the Mac they're installed on.
 
