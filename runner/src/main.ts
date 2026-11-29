@@ -27,7 +27,7 @@ import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.j
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
 import { CloudRepo, HttpSandboxApi, remoteChecks, remoteExec } from "./cloud.js";
-import { asoApps, cloudRepos, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -174,7 +174,7 @@ function runtime(): Runtime {
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
     leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor) });
   const labels = Object.values(config.labels);
-  const sources: Source[] = [new GitHubSource(github, configuredRepos(config), labels)];
+  const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
   if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
@@ -604,9 +604,23 @@ async function loop(rt: Runtime): Promise<void> {
       event: (jobId, text) => rt.store.event(jobId, "board_action", text),
     }),
   }) : null;
-  // Merged isobot changes reach this runner: pulled, built, deployed, then a restart once idle.
+  // Merged isobot changes reach this runner: pulled, built, deployed, then a restart once idle. A config change
+  // that only touches repos and defaults applies in place instead (configChange).
   const selfUpdate = rt.config.selfUpdate ? new SelfUpdate({
     root: LIVE_ROOT, config: rt.config.selfUpdate, notify: text => rt.notifier.discord(text, [], { handoff: false }),
+    reloadConfig: () => {
+      let next: RunnerConfig;
+      try {
+        next = loadConfig();
+      } catch (error) {
+        return { status: "invalid", error: (error as Error).message };
+      }
+      const change = configChange(rt.config, next);
+      if (change !== "live") return { status: change };
+      applyLiveConfig(rt.config, next);
+      console.log(`[runner] config reloaded: ${configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`).join(", ")}`);
+      return { status: "applied" };
+    },
   }) : null;
   let selfUpdating = false;
   console.log(`[runner] started as ${rt.env.runnerId} (${rt.env.role}): ${configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`).join(", ")}; sources: ${rt.sources.map(s => s.name).join(", ")}`);
@@ -824,7 +838,7 @@ async function startHandoff(rt: Runtime): Promise<Handoff | null> {
   const handoff = new Handoff({
     discord, watch: rt.handoff, botId: me.id, allowed, store: rt.store, guildId: channel.guild_id,
     herdr: new Herdr({ bin: h.herdrBin, workspace: h.workspace, exists: existsSync }),
-    repos: configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
+    repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
     workspaceFor: job => {
       if (!job.branch) return null;
       const dir = rt.repoFor(job.owner, job.repo).workspacePath(job.branch);

@@ -107,7 +107,7 @@ function setup(options: { herdrFails?: boolean } = {}) {
       opened.push(tab);
       return { workspaceId: "w1", tabId: "w1:t9", cwd: tab.cwd ?? tab.fallbackCwd };
     } },
-    repos: ["codybontecou/health-md", "codybontecou/vox.md"],
+    repos: () => ["codybontecou/health-md", "codybontecou/vox.md"],
     workspaceFor: job => `/work/${job.repo}/${job.branch}`,
     fallbackCwd: "/Users/me/dev",
     now: () => Date.now(),

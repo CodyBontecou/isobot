@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
   const config = loadConfig();
@@ -110,4 +110,32 @@ test("several mailboxes load from numbered IMAP variables, Gmail by default", ()
     { host: "imap.example.com", port: 993, user: "b@example.com", password: "x", mailbox: "INBOX", query: "" },
   ], "an account without a password is skipped");
   assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_IMAP_USER: "a@example.com", ISOBOT_IMAP_PASSWORD: "x" }), /ISOBOT_IMAP_HOST/);
+});
+
+test("a config that only changes repos or defaults applies in place; anything else needs a restart", () => {
+  const running = loadConfig();
+  const held = running;
+  assert.equal(configChange(running, loadConfig()), "unchanged");
+
+  const added = loadConfig();
+  added.repos["codybontecou/new-app"] = { checks: ["npm test"] };
+  added.defaults = { ...added.defaults, minReviewConfidence: 0.9 };
+  assert.equal(configChange(running, added), "live");
+  applyLiveConfig(running, added);
+  assert.equal(held, running, "the same object, so every holder sees it");
+  assert.ok(configuredRepos(held).some(r => r.repo === "new-app"));
+  assert.equal(policyFor(held, "codybontecou/new-app").minReviewConfidence, 0.9);
+  assert.equal(configChange(running, added), "unchanged");
+
+  const budget = loadConfig();
+  budget.maxConcurrentJobs = running.maxConcurrentJobs + 1;
+  assert.equal(configChange(loadConfig(), budget), "restart");
+});
+
+test("a repo change that alters what startup wires (a first Play listing) needs a restart", () => {
+  const base = loadConfig();
+  for (const policy of Object.values(base.repos)) delete (policy as { aso?: unknown }).aso;
+  const play = structuredClone(base);
+  play.repos["codybontecou/time.md"] = { ...play.repos["codybontecou/time.md"], aso: { appId: "123456789", play: { packageName: "com.example.app" } } as never };
+  assert.equal(configChange(base, play), "restart");
 });
