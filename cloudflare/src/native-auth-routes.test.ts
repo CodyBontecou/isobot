@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -39,7 +40,7 @@ test("iOS PKCE handoff uses production HTTP routes and preserves cookie-only acc
             }}}
           });
         }};`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "native-auth-http-worker.ts", loader: "ts",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "native-auth-http-worker.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],
     external: ["cloudflare:*", "node:*", "path"], outfile: bundle,

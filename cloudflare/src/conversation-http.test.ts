@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,7 +29,7 @@ test("conversation viewer protects transcripts and provides a credential-free br
           headers.set('X-Test-Calls', JSON.stringify(calls));
           return new Response(response.body,{status:response.status,headers});
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "conversation-http-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],
