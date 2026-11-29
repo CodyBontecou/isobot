@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, TriageItem, TriageResult } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
-import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert } from "./github.js";
+import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull } from "./github.js";
 import { RUNNER_MARKER } from "./notes.js";
 import type { RepoOps } from "./pipeline.js";
 
@@ -92,6 +92,11 @@ export class FakeGitHub implements GitHubApi {
   async defaultBranch(): Promise<string> { return "main"; }
   async issuesWithLabel(owner: string, repo: string, label: string): Promise<Issue[]> {
     return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && i.state === "open" && i.labels.includes(label) && !this.prIssues.has(`${owner}/${repo}#${i.number}`));
+  }
+  /** Merged PRs mergedPulls() lists (another runner's merges, as GitHub would show them). */
+  mergedList: MergedPull[] = [];
+  async mergedPulls(owner: string, repo: string, since: string): Promise<MergedPull[]> {
+    return this.mergedList.filter(pull => pull.mergedAt >= since);
   }
   async pullsWithLabel(owner: string, repo: string, label: string): Promise<Issue[]> {
     return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && i.state === "open" && i.labels.includes(label) && this.prIssues.has(`${owner}/${repo}#${i.number}`));

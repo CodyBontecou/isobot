@@ -434,3 +434,43 @@ test("TestFlight config is validated", async () => {
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, testflight: { group: "Beta", joinUrl: "https://example.com/x" } } };
   assert.throws(() => validateConfig(config), /train.testflight.joinUrl/);
 });
+
+// Several runners: only the leader runs trains, but any of them merges.
+
+test("work another runner merged ships and is listed with the leader's train", async () => {
+  const t = setup();
+  t.github.add(OWNER, NAME, 95, "Sync fix", []);
+  t.github.add(OWNER, NAME, 97, "Voice notes guide", ["isobot:content"]);
+  t.github.mergedList = [
+    { number: 301, title: "Sync fix", headRef: "isobot/95-sync-fix", mergeCommitSha: "m301", mergedAt: "2026-11-16T10:00:00Z" },
+    { number: 302, title: "Someone's branch", headRef: "fix/typo", mergeCommitSha: "m302", mergedAt: "2026-11-16T10:00:00Z" },
+    { number: 303, title: "Guide", headRef: "isobot/97-voice-notes-guide", mergeCommitSha: "m303", mergedAt: "2026-11-16T10:00:00Z" },
+  ];
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(ship.body, /#95 Sync fix \(PR #301\)/);
+  assert.doesNotMatch(ship.body, /#97|Someone's branch/);
+  assert.equal(t.store.get(`${REPO}#95`)!.state, "released", "its release steps ran where it merged");
+  assert.equal(t.store.get(`${REPO}#97`), null);
+
+  await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
+  await t.run();
+  assert.equal(t.store.get(`${REPO}#95`)!.state, "shipped");
+  assert.deepEqual(JSON.parse(t.store.cursor(`train:${REPO}:shipped`.toLowerCase())!), { sha: "abc123def4567890", announcedAt: "2026-11-16T12:00:00.000Z" });
+});
+
+test("work the last train already carried is marked shipped, not shipped again (a runner that built it leads later)", async () => {
+  const t = setup();
+  t.store.setCursor(`train:${REPO}:confirmed`.toLowerCase(), "1");
+  t.store.setCursor(`train:${REPO}:shipped`.toLowerCase(), JSON.stringify({ sha: "s1", announcedAt: "2026-11-15T12:00:00Z" }));
+  t.merged(96, "Built here, shipped by the mini's train");
+  t.github.pulls.set(196, { owner: OWNER, repo: NAME, number: 196, url: "u", state: "closed", merged: true, headSha: "h", mergeCommitSha: "m196", branch: "isobot/96-x", body: "" });
+  t.github.descendants.set("m196", ["s1"]);
+  t.github.add(OWNER, NAME, 98, "Merged elsewhere, also shipped", []);
+  t.github.mergedList = [{ number: 304, title: "x", headRef: "isobot/98-x", mergeCommitSha: "m304", mergedAt: "2026-11-15T13:00:00Z" }];
+  t.github.descendants.set("m304", ["s1"]);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0);
+  assert.equal(t.store.get(`${REPO}#96`)!.state, "shipped");
+  assert.equal(t.store.get(`${REPO}#98`), null);
+});
