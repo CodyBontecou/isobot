@@ -344,6 +344,8 @@ export interface PendingListing {
   waitNoted?: boolean;
   /** The last apply error the owner heard about, so a failing hour doesn't repeat itself. */
   lastError?: string;
+  /** A transient error seen once and not reported yet: it's only posted if the next try fails the same way. */
+  failing?: string;
 }
 
 /** A Play proposal on its way to Google Play: `aso:<package>:apply`. */
@@ -357,9 +359,23 @@ export interface PlayPending {
   state: PendingListing["state"];
   approvedBy?: string;
   lastError?: string;
+  failing?: string;
 }
 
 type AnyPending = PendingListing | PlayPending;
+
+/** What the runner's asc wrapper says when asc failed without output: a timeout or a dropped connection. */
+export const TRANSIENT_ASC = "no answer from App Store Connect";
+
+/**
+ * Whether an apply failure is posted to Discord. The same error is posted once; a transient one (asc gave no
+ * output) is posted only when the next try fails the same way, so a one-off network blip stays off the channel.
+ */
+export function failureNotice(p: { lastError?: string; failing?: string }, message: string): { quiet: boolean; update: { lastError?: string; failing?: string } } {
+  if (p.lastError === message) return { quiet: true, update: { lastError: message, failing: undefined } };
+  if (message.includes(TRANSIENT_ASC) && p.failing !== message) return { quiet: true, update: { lastError: p.lastError, failing: message } };
+  return { quiet: false, update: { lastError: message, failing: undefined } };
+}
 
 /** One applied Play change: `aso:<package>:history`. `liveAt` is when it was committed (Google reviews it after). */
 export interface PlayApplied {
@@ -757,7 +773,7 @@ export class AsoTrain {
         }
       }
       const done = (!fields.includes("promotionalText") || p.promoDone) && (!versioned.length || p.listingDoneOn);
-      p = { ...p, state: done ? "done" : "approved", lastError: undefined };
+      p = { ...p, state: done ? "done" : "approved", lastError: undefined, failing: undefined };
       this.savePending(app, p);
       if (done) {
         this.deps.store.event(null, "aso_applied", `${this.name(app)}: ${fields.join(", ")}${p.listingDoneOn ? ` on ${p.listingDoneOn}` : ""}`);
@@ -765,8 +781,8 @@ export class AsoTrain {
       }
     } catch (error) {
       const message = (error as Error).message.slice(0, 400);
-      const quiet = p.lastError === message;
-      this.savePending(app, { ...p, lastError: message });
+      const { quiet, update } = failureNotice(p, message);
+      this.savePending(app, { ...p, ...update });
       this.deps.store.event(null, "aso_error", `${this.name(app)} apply: ${message}`);
       if (!quiet) await this.deps.notifier.discord(`❌ **${this.name(app)}** listing update failed: ${message}${lines.length ? `\n${lines.join("\n")}` : ""}\nIt's retried every few minutes.`);
       throw error;
@@ -796,13 +812,13 @@ export class AsoTrain {
       const fields = wanted.filter(f => !conflicts.includes(f) && live[f] !== p.draft[f]);
       const extra = conflicts.length ? ` Left alone, since they changed in Play Console after the draft: ${conflicts.map(playFieldName).join(", ").toLocaleLowerCase()}.` : "";
       if (!fields.length) {
-        this.savePending(app, { ...p, state: "done", lastError: undefined });
+        this.savePending(app, { ...p, state: "done", lastError: undefined, failing: undefined });
         const text = `${APPROVE} **${this.name(app)}** listing: nothing to send, the live listing already has it.${extra}`;
         await this.deps.notifier.discord(text);
         return text;
       }
       const result = await play.update(pkg, p.locale, Object.fromEntries(fields.map(f => [f, p.draft[f]])) as Partial<PlayListing>);
-      this.savePending(app, { ...p, state: "done", lastError: undefined });
+      this.savePending(app, { ...p, state: "done", lastError: undefined, failing: undefined });
       this.deps.store.event(null, "aso_applied", `${this.name(app)}: ${fields.join(", ")}`);
       this.record(app, { at: p.at, fields, draft: p.draft, liveAt: this.now().toISOString(), ...(result.notSentForReview ? { notSentForReview: true } : {}) });
       const who = p.approvedBy === "auto" ? " (on its own)" : by && by !== "cli" ? ` (approved by <@${by}>)` : "";
@@ -814,8 +830,8 @@ export class AsoTrain {
       return text;
     } catch (error) {
       const message = (error as Error).message.slice(0, 400);
-      const quiet = p.lastError === message;
-      this.savePending(app, { ...p, lastError: message });
+      const { quiet, update } = failureNotice(p, message);
+      this.savePending(app, { ...p, ...update });
       this.deps.store.event(null, "aso_error", `${this.name(app)} apply: ${message}`);
       if (!quiet) await this.deps.notifier.discord(`❌ **${this.name(app)}** listing update failed: ${message}\nIt's retried every few minutes.`);
       throw error;
