@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
-import { hasDevices, type DeviceLease, type Devices } from "./devices.js";
+import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, type DeviceLease, type Devices } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
@@ -598,10 +598,19 @@ export class Pipeline {
       const base = await github.defaultBranch(job.owner, job.repo);
       const mainSha = await repo.sync(base);
       // Cloud builds run on Linux: no simulators or emulators (content falls back to tracing the source).
+      // A lease boots nothing: each device boots when checks or the builder first need it (devices.ts).
       if (hasDevices(policy.devices) && this.deps.devices && !ex.remote) {
-        await this.feed(job, { phase: "devices" });
-        lease = await this.deps.devices.lease(job.id, policy.devices);
-        store.event(job.id, "devices", lease.describe());
+        let toldWaiting = false;
+        lease = await this.deps.devices.lease(job.id, policy.devices, {
+          onEvent: message => {
+            store.event(job.id, "devices", message);
+            // Waiting for a slot is worth a word once; boots and idle shutdowns stay in the timeline.
+            if (message.startsWith("waiting for") && !toldWaiting) {
+              toldWaiting = true;
+              void this.deps.notifier.say(job, `⏳ ${message[0].toUpperCase()}${message.slice(1)}`).catch(() => undefined);
+            }
+          },
+        });
       }
       const devices: JobDevices | undefined = lease ?? undefined;
       const timeoutMinutes = job.kind === "content" ? this.deps.config.builder.contentTimeoutMinutes : undefined;
@@ -704,11 +713,14 @@ export class Pipeline {
         return revived;
       };
       let deviceReruns = 0;
+      // Only the devices the checks use boot for them (DeviceSpec `checks`), and stay marked in use while they run.
+      const checkDevices = checkPlatforms(policy.devices, policy.checks);
       const runChecks = async (summary: string): Promise<CheckReport> => {
         await reviveDevices();
         await this.feed(job, { phase: "checking" }, `🔨 Builder:\n${quote(summary || "(no summary)", 15)}`);
         for (;;) {
-          const report = await ex.checks(workspace!, policy.checks, { env: lease?.env });
+          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env });
+          const report = lease && checkDevices.length ? await lease.use(checkDevices, checkRun, { maxWaitMs: CHECKS_WAIT_MS }) : await checkRun();
           store.event(job.id, "checks", report.passed ? "passed" : "failed",
             { type: "checks", v: 1, passed: report.passed, failed: report.results.filter(r => !r.ok).map(r => r.command) });
           await this.deps.notifier.say(job, checksLine(report));
