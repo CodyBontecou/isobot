@@ -33,7 +33,9 @@ durable outbox, retries          answers "Sent to isobot"            scrawl impo
      transcript);
    - publishes the contact sheet, up to `scrawl.maxFrames` (default 7) keyframes and the recording (under
      50 MB) on the repo's `isobot/media` branch, the same way PR screenshots are published;
-   - opens the issue `<App>: <first sentence said>`, with the narration from `summary.md`, the images, the
+   - asks Claude (no tools, the summary only) for a short title and opens the issue `<App>: <title>`. Set
+     `scrawl.claudeTitles: false` to use the first sentence said instead, which is also the fallback when Claude
+     fails. The issue has the narration from `summary.md`, the images, the
      recording link and the bundle's path on the runner. It is labelled `isobot:ready` and `isobot:auto`,
      because only your paired phones hold the token, so a capture counts as your own ticket;
    - writes `issue.json` beside the bundle, then posts `/api/scrawl/captures/<id>/done`. The Worker deletes
