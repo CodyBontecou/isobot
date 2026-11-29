@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -52,7 +53,7 @@ test("real Pi workspace tools share console files, persisted revisions and measu
   const bundle = join(directory, "worker.mjs");
   const imported = credential();
   let inferenceRequests = 0;
-  await build({ entryPoints: [new URL("./index.ts", import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL("./index.ts", import.meta.url))],
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],
     external: ["cloudflare:*", "node:*", "path"], outfile: bundle,
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire('/worker.mjs');" } });

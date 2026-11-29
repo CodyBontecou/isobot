@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -510,7 +511,7 @@ test("the auth Durable Object persists selection revisions across real Workers r
           if (path === '/host') return Response.json(await auth.getHostId());
           return Response.json(await auth.status());
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "chatgpt-auth-test.ts", loader: "ts",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "chatgpt-auth-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], outfile: bundle,
   });
