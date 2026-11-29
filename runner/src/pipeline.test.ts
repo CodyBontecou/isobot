@@ -479,6 +479,19 @@ test("changes to CI workflows are never pushed", async () => {
   assert.match(github.commentsFor(OWNER, NAME, 31).at(-1)!, /never pushes those/);
 });
 
+test("claiming an issue removes isobot:failed only when the issue has it", async () => {
+  const { github, pipeline } = setup();
+  const removed: string[] = [];
+  const remove = github.removeLabel.bind(github);
+  github.removeLabel = async (owner, repo, number, label) => { removed.push(`${number} ${label}`); await remove(owner, repo, number, label); };
+  github.add(OWNER, NAME, 33, "Fresh", ["isobot:ready"]);
+  github.add(OWNER, NAME, 34, "Retry", ["isobot:ready", "isobot:failed"]);
+  await cycle(pipeline);
+  assert.ok(!removed.includes("33 isobot:failed"), "no DELETE for a label the issue doesn't have");
+  assert.ok(removed.includes("34 isobot:failed"));
+  assert.ok(!github.get(OWNER, NAME, 34).labels.includes("isobot:failed"));
+});
+
 test("transient failures retry later instead of failing the issue", async () => {
   const { github, pipeline, store, builder } = setup();
   github.add(OWNER, NAME, 32, "Change", ["isobot:ready"]);
