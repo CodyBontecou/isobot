@@ -252,6 +252,12 @@ changed. If anything under `runner/` changed, it runs `npm --prefix runner run b
 each `deploy` command whose folder changed (the shipped config deploys `board/` with
 `npm --prefix board run deploy`) and posts what it did to Discord.
 
+What changed is measured from what the runner last did, not from where the checkout was: dependencies and the
+runner build from the commit it was built from (`runner/dist/.built-sha`), each deploy folder from the commit it was
+last deployed from (`runner/dist/.deployed.json`). So a checkout someone pulled by hand still gets its `npm ci`,
+build and board deploy, and a deploy that failed is tried again by the next merge. A folder with no record yet counts
+as deployed with the runner's build.
+
 After a runner build, new builds wait and running ones finish. Once nothing is building and no
 chat turn or triage pass is running (or after `maxWaitMinutes`, default 30, of waiting on those),
 the runner says ♻️ and exits, and launchd starts the new build. A build that fails leaves the old
