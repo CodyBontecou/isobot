@@ -123,6 +123,7 @@ export default {
       }
       if (path === "/api/board") return json(await board.board());
       if (path === "/api/metrics") return json({ metrics: await board.metrics() });
+      if (path === "/api/vox") return json({ vox: await board.vox() });
       if (path === "/api/artifacts") return json({ artifacts: await board.artifacts() });
       if (path === "/api/events") {
         const days = Math.min(Math.max(Number(url.searchParams.get("days") ?? 7) || 7, 1), 30);
@@ -293,6 +294,8 @@ export class BoardState extends DurableObject<Env> {
   }
 
   metrics() { return this.store.metrics(); }
+
+  vox() { return this.store.vox(); }
 
   /** A bad list comes back as `{ error }` rather than an exception across RPC. */
   setArtifacts(list: unknown): { ok: true; count: number } | { error: string } {
