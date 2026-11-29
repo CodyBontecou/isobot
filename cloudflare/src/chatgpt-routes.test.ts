@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 
@@ -26,7 +27,7 @@ test("ChatGPT administration is isolated from prompt and bridge credentials", as
         }}});
         const headers = new Headers(response.headers);headers.set('X-Test-Calls',JSON.stringify(calls));
         return new Response(response.body,{status:response.status,headers});
-      }};`, resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "chatgpt-routes-test.ts", loader: "ts" },
+      }};`, resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "chatgpt-routes-test.ts", loader: "ts" },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"], external: ["cloudflare:*", "node:*", "path"], outfile: bundle,
   });
   const options: V4MiniflareOptions = { workers: [{

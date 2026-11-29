@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 import { isWorkspaceContent, isWorkspacePath, MAX_WORKSPACE_FILE_BYTES, type WorkspaceFile, type WorkspaceListing } from "./workspace.js";
@@ -43,7 +44,7 @@ test("workspace HTTP CRUD persists with atomic revision checks and isolated conv
           if (new URL(request.url).pathname === '/search') return Response.json(await env.Files.getByName('vox').search(new URL(request.url).searchParams.get('q')));
           return handleWorkspaceRequest(request, conversation => env.Files.getByName(conversation));
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "workspace-test.ts", loader: "ts",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "workspace-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], outfile: bundle,
   });

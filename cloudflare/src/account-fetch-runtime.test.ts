@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 
@@ -40,7 +41,7 @@ test("GitHub callback uses Workers fetch and refuses upstream redirects", async 
             if(name !== 'accounts') throw new Error('Unexpected test object'); return accounts;
           }}});
         }};`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "account-fetch-runtime-worker.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", outfile: bundle,

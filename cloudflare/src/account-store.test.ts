@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 import type { AccountProfile, AccountSession, ApiTokenRecord, OAuthFlow, ValidApiToken } from "./account-store.js";
@@ -54,7 +55,7 @@ test("account OAuth state, sessions and scoped tokens persist securely in Worker
             return Response.json(result);
           } catch (error) { return Response.json({ error: error.message }, { status: 400 }); }
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "account-store-worker.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], outfile: bundle,

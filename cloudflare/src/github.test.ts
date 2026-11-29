@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 import { createTicketIssue, type TicketIssueInput } from "./github.js";
@@ -176,7 +177,7 @@ test("native Workers fetch creates issues and refuses secret-bearing redirects",
             return Response.json(await createTicketIssue({...${JSON.stringify(input)}, token:new URL(request.url).searchParams.get('scenario')}));
           } catch(error) { return Response.json({error:error.message}, {status:502}); }
         }};`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "github-http-test.ts", loader: "ts",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "github-http-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", outfile: bundle,
   });

@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 
@@ -38,7 +39,7 @@ test("account credentials protect production HTTP routes without changing the Di
             DeliveryInbox:{getByName(){return {async pending(){return []}}}}
           });
         }};`,
-      resolveDir: new URL(".", import.meta.url).pathname, sourcefile: "account-http-test.ts", loader: "ts",
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)), sourcefile: "account-http-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],
     external: ["cloudflare:*", "node:*", "path"], outfile: bundle,

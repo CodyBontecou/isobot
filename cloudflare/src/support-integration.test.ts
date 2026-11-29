@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { build } from "esbuild";
 import {
@@ -61,7 +62,7 @@ test("support ownership, snapshot approval, retry identity and archive cleanup",
       }
       return handleSupportRequest(request,env);
     }};`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "support-fixture.ts",
       loader: "ts",
     },

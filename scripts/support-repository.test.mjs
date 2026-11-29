@@ -3,10 +3,11 @@ import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const root =
-  process.env.ISOBOT_ROOT ?? new URL("../", import.meta.url).pathname;
+  process.env.ISOBOT_ROOT ?? fileURLToPath(new URL("../", import.meta.url));
 const require = createRequire(join(root, "cloudflare/package.json"));
 const { build } = require("esbuild");
 const { Miniflare, convertV4MiniflareOptions } = require("miniflare");

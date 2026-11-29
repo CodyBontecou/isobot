@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 
@@ -68,7 +69,7 @@ test("Vox HTTP captures archive Markdown and route prompts without awaiting infe
               markdownLength: call.input.markdown.length } } : call))));
           return new Response(response.body, { status: response.status, headers });
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "vox-http-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],

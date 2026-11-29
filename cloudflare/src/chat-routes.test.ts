@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 
@@ -68,7 +69,7 @@ test("chat admits durable work promptly, isolates conversations, and recovers re
             return new Response(response.body, { status: response.status, headers });
           } catch { return Response.json({ error: 'Test admission interrupted' }, { status: 500 }); }
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "chat-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", external: ["cloudflare:workers"], outfile: bundle,

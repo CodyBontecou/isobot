@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { Miniflare, convertV4MiniflareOptions, type V4MiniflareOptions } from "miniflare";
 
@@ -61,7 +62,7 @@ test("HTTP prompt routes authenticate, validate and preserve conversation routin
           headers.set('X-Test-Selection-Lookups', JSON.stringify(selections));
           return new Response(response.body, { status: response.status, headers });
         } };`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "http-test.ts", loader: "ts",
     },
     bundle: true, format: "esm", platform: "browser", conditions: ["workerd"],

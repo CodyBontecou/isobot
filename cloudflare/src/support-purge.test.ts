@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import {
   Miniflare,
@@ -39,7 +40,7 @@ test("production Pi purge erases durable data and prevents resurrection after re
       if(path==='/start'){try{await t.start({});return Response.json({accepted:true})}catch{return Response.json({retired:true},{status:409})}}
       return Response.json(await t.inspect());
     }};`,
-      resolveDir: new URL(".", import.meta.url).pathname,
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
       sourcefile: "purge-fixture.ts",
       loader: "ts",
     },
