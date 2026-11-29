@@ -520,6 +520,18 @@
         }
       }
     },
+    "codybontecou/screentime.md": {
+      "checks": [
+        "npm ci --no-audit --no-fund && npm run check",
+        "npm ci --prefix extension --no-audit --no-fund && npm --prefix extension run check",
+        "npm ci --prefix desktop --no-audit --no-fund && npm --prefix desktop run check"
+      ],
+      "devices": {
+        "ios": { "deviceType": "iPhone 17" },
+        "android": { "avd": "isobot-api35" }
+      },
+      "notes": "Expo (React Native) app for iPhone and Android, plus an Electron Mac app under desktop/ and a browser extension under extension/. Plain JavaScript with JSDoc, checked by tsc (checkJs); follow AGENTS.md (keep core/ free of dependencies and I/O, no network uploads of usage records, configure native code through app.json/Expo, never edit the generated ios/ and android/). The runner's checks match GitHub CI (.github/workflows/check.yml). For app changes, build a Debug app on the job's simulator (npx expo run:ios --device $ISOBOT_IOS_SIMULATOR) with Metro started as EXPO_PUBLIC_SAMPLE_DATA=1, and run the Argent e2e tests in .argent/e2e that cover what you touched (argent e2e run <name> --platform ios --device $ISOBOT_IOS_SIMULATOR; run onboarding-first-note first on a fresh install). Simulators have no Screen Time data, so use sample mode. Desktop e2e tests (platform chromium) need an unlocked console session on the Mac."
+    },
     "codybontecou/isobot": {
       "autonomy": "pr",
       "ownerAutonomy": "pr",
