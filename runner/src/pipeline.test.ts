@@ -1263,12 +1263,118 @@ test("a runner renews its lease while a job waits, so the claim never lapses und
   await Promise.all(pipeline.startQueued());
   const until = () => /until=([^ ]+) -->/.exec(github.comments.find(c => c.key.endsWith("#63") && c.body.includes("isobot:lease"))!.body)![1];
   const first = until();
-  clock.t += 10 * 60_000;
+  clock.t += 3 * 60_000;
   await pipeline.followUp();
   assert.equal(until(), first, "plenty of time left: no renewal");
-  clock.t += 20 * 60_000;
+  clock.t += 4 * 60_000;
   await pipeline.followUp();
   assert.ok(until() > first, "renewed");
+});
+
+// Taking over lapsed claims: a laptop that sleeps or is switched off mid-job.
+
+test("an issue whose runner stopped renewing its claim is taken over and built again", async () => {
+  const { github, pipeline, store, builder, clock } = setup();
+  github.add(OWNER, NAME, 80, "Change", ["isobot:building"]);
+  github.addComment(OWNER, NAME, 80, `🤖 isobot picked this up\n\n${leaseMarker("MacBook-Pro", new Date(clock.t - 5 * 60_000))}`);
+  const adopted = await pipeline.adoptLapsed();
+  assert.deepEqual(adopted.map(j => j.id), ["codybontecou/time.md#80"]);
+  assert.match(github.commentsFor(OWNER, NAME, 80).at(-1)!, /runner `MacBook-Pro` stopped renewing its claim on this 5 min ago.*`runner` is taking it over and building it again from the start/s);
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+  assert.equal(store.get("codybontecou/time.md#80")!.state, "pr_open");
+  assert.ok(store.eventsSince(0, { jobId: "codybontecou/time.md#80" }).some(e => e.data?.type === "claim" && e.data.outcome === "adopted"));
+});
+
+test("a taken-over issue with an open PR continues that PR's branch instead of starting over", async () => {
+  const { github, pipeline, store, builder, clock } = setup();
+  github.add(OWNER, NAME, 81, "Change", ["isobot:building"]);
+  const pr = await github.createPull(OWNER, NAME, { head: "isobot/81-change", base: "main", title: "Change", body: "Closes #81" });
+  github.addComment(OWNER, NAME, 81, leaseMarker("MacBook-Pro", new Date(clock.t - 60_000)));
+  await pipeline.adoptLapsed();
+  assert.match(github.commentsFor(OWNER, NAME, 81).at(-1)!, new RegExp(`continuing PR #${pr.number} from its pushed branch`));
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 0);
+  assert.equal(builder.reviseFeedback.length, 1);
+  assert.equal(store.get("codybontecou/time.md#81")!.prNumber, pr.number);
+});
+
+test("a taken-over isobot:land PR is landed again from its own branch", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.addPull(OWNER, NAME, 82, "Bump deps", "dependabot/npm/x", ["isobot:building"]);
+  github.addComment(OWNER, NAME, 82, leaseMarker("MacBook-Pro", new Date(clock.t - 60_000)));
+  await pipeline.adoptLapsed();
+  const job = store.get("codybontecou/time.md#82")!;
+  assert.equal(job.prNumber, 82);
+  assert.equal(job.branch, "dependabot/npm/x");
+  assert.ok(job.revising);
+});
+
+test("a live claim, an unclaimed building label, a stop label or a new approval is never taken over", async () => {
+  const { github, pipeline, clock } = setup();
+  github.add(OWNER, NAME, 83, "Live", ["isobot:building"]);
+  github.addComment(OWNER, NAME, 83, leaseMarker("MacBook-Pro", new Date(clock.t + 5 * 60_000)));
+  github.add(OWNER, NAME, 84, "No lease", ["isobot:building"]);
+  github.add(OWNER, NAME, 85, "Stopped", ["isobot:building", "isobot:stop"]);
+  github.addComment(OWNER, NAME, 85, leaseMarker("MacBook-Pro", new Date(clock.t - 60_000)));
+  github.add(OWNER, NAME, 86, "Approved again", ["isobot:building", "isobot:ready"]);
+  github.addComment(OWNER, NAME, 86, leaseMarker("MacBook-Pro", new Date(clock.t - 60_000)));
+  // A stranger's marker counts for nothing either way.
+  github.add(OWNER, NAME, 87, "Fake", ["isobot:building"]);
+  github.addComment(OWNER, NAME, 87, leaseMarker("mini", new Date(clock.t - 60_000)), "stranger");
+  assert.deepEqual(await pipeline.adoptLapsed(), []);
+});
+
+test("back from sleep, a queued job another runner took over is dropped, not built", async () => {
+  const { github, pipeline, store, builder, clock } = setup();
+  github.add(OWNER, NAME, 88, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  // The Mac sleeps past its lease; the mini takes the issue over.
+  clock.t += 20 * 60_000;
+  github.addComment(OWNER, NAME, 88, leaseMarker("mini", new Date(clock.t + 15 * 60_000)));
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 0);
+  assert.equal(store.get("codybontecou/time.md#88"), null);
+});
+
+test("back from sleep, a job waiting for CI that another runner took over is never merged here", async () => {
+  const { github, pipeline, store, clock } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  github.ci = "pending";
+  github.add(OWNER, NAME, 89, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  await Promise.all(pipeline.startQueued());
+  assert.equal(store.get("codybontecou/time.md#89")!.state, "awaiting_ci");
+  clock.t += 20 * 60_000;
+  github.addComment(OWNER, NAME, 89, leaseMarker("mini", new Date(clock.t + 15 * 60_000)));
+  github.ci = "success";
+  await pipeline.followUp();
+  await pipeline.settled();
+  assert.deepEqual(github.merged, []);
+  assert.equal(store.get("codybontecou/time.md#89"), null);
+});
+
+test("back from sleep with nobody else on it, a lapsed job carries on and renews its claim", async () => {
+  const { github, pipeline, builder, clock } = setup();
+  github.add(OWNER, NAME, 90, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  clock.t += 20 * 60_000;
+  await pipeline.followUp();
+  const marker = github.comments.find(c => c.key.endsWith("#90") && c.body.includes("isobot:lease"))!.body;
+  assert.ok(Date.parse(/until=([^ ]+) -->/.exec(marker)![1]) > clock.t, "renewed");
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+});
+
+test("handBack gives up this runner's claims at once, keeping the local jobs", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 91, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.deepEqual(await pipeline.handBack(), ["codybontecou/time.md#91"]);
+  const marker = github.comments.find(c => c.key.endsWith("#91") && c.body.includes("isobot:lease"))!.body;
+  assert.ok(Date.parse(/until=([^ ]+) -->/.exec(marker)![1]) < clock.t, "lapsed");
+  assert.equal(store.get("codybontecou/time.md#91")!.state, "queued");
 });
 
 // Typed events.

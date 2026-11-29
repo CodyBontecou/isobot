@@ -121,9 +121,13 @@ const FOLLOW_UP_RETRY_MS = 5 * 60_000;
 /** How long after a job finishes a reply on it ("retry", or a note) is still answered. */
 const FINISHED_NOTES_HOURS = 48;
 const FOLLOW_UP_MAX_ERRORS = 5;
-/** A claim lease lasts this long and is renewed when less than LEASE_RENEW_MS is left, while the job is ours. */
-const LEASE_MS = 45 * 60_000;
-const LEASE_RENEW_MS = 20 * 60_000;
+/**
+ * A claim lease lasts this long and is renewed when less than LEASE_RENEW_MS is left, while the job is ours. Short,
+ * so a laptop that sleeps or is switched off mid-job hands it to another runner within a quarter of an hour
+ * (adoptLapsed()); a self-update restart is back well within it.
+ */
+export const LEASE_MS = 15 * 60_000;
+const LEASE_RENEW_MS = 10 * 60_000;
 /** Job states in which this runner holds the issue's claim. */
 const HELD_STATES = ["queued", "blocked", "building", "awaiting_ci"];
 export const PROPOSAL_MARKER = "<!-- isobot:triage:";
@@ -192,6 +196,7 @@ const REBUILDABLE = ["merged", "released", "shipped", "closed", "failed", "stopp
 
 export class Pipeline {
   private running = new Set<string>();
+  private renewing = false;
   /** Follow-up work running beside the cycle (a merge and release after CI), by job id. */
   private background = new Map<string, Promise<void>>();
   /** Set on SIGTERM/SIGINT: builds dying because their processes were killed are interruptions, not failures. */
@@ -391,8 +396,21 @@ export class Pipeline {
     return true;
   }
 
-  /** Keeps this runner's claim leases alive while it holds the jobs; a runner that dies lets them lapse. */
-  private async renewLeases(): Promise<void> {
+  /**
+   * Keeps this runner's claim leases alive while it holds the jobs; a runner that dies lets them lapse. Runs from
+   * followUp() and on its own timer (main.ts), so a long pass of the loop never lets a live job's claim run out.
+   */
+  async renewLeases(): Promise<void> {
+    if (this.renewing) return;
+    this.renewing = true;
+    try {
+      await this.renewEach();
+    } finally {
+      this.renewing = false;
+    }
+  }
+
+  private async renewEach(): Promise<void> {
     const { github, store } = this.deps;
     for (const job of store.inState(...HELD_STATES as Job["state"][])) {
       const raw = store.cursor(leaseKey(job.id));
@@ -400,6 +418,9 @@ export class Pipeline {
       try {
         const lease = JSON.parse(raw) as { commentId: number; until: string; text: string };
         if (Date.parse(lease.until) - this.now().getTime() > LEASE_RENEW_MS) continue;
+        // Lapsed (this Mac slept, or was off): another runner may have taken the issue over meanwhile. A running
+        // build finds out itself before it pushes or merges.
+        if (Date.parse(lease.until) <= this.now().getTime() && !(await this.stillOurs(job, { forget: !this.running.has(job.id) }))) continue;
         const until = new Date(this.now().getTime() + LEASE_MS);
         await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, until)}`);
         store.setCursor(leaseKey(job.id), JSON.stringify({ ...lease, until: until.toISOString() }));
@@ -407,6 +428,125 @@ export class Pipeline {
         console.warn(`[lease] ${job.id}: couldn't renew: ${(error as Error).message}`);
       }
     }
+  }
+
+  /**
+   * False when another runner took the issue over after this one's lease lapsed (its Mac slept or was switched
+   * off): the job is dropped here (unless `forget` is false, for a build still running, which drops it itself).
+   * A lease that hasn't run out can't have been taken over, so that costs no GitHub call.
+   */
+  private async stillOurs(job: Job, { forget = true } = {}): Promise<boolean> {
+    const { github, store } = this.deps;
+    if (!store.get(job.id)) return false;
+    const raw = store.cursor(leaseKey(job.id));
+    if (!raw) return true;
+    const lease = JSON.parse(raw) as { commentId: number; until: string };
+    if (Date.parse(lease.until) > this.now().getTime()) return true;
+    let comments: IssueComment[];
+    try {
+      comments = await github.issueComments(job.owner, job.repo, job.number);
+    } catch (error) {
+      // Can't tell: carry on, as before leases could be taken over. The next check asks again.
+      console.warn(`[lease] ${job.id}: couldn't check the claim: ${(error as Error).message}`);
+      return true;
+    }
+    const taker = allLeases(comments, await this.viewerLogin()).find(l => l.id > lease.commentId && l.runner !== this.runnerId);
+    if (!taker) return true;
+    if (forget) {
+      store.event(job.id, "claim", `taken over by ${taker.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "superseded", holder: taker.runner });
+      store.forget(job.id);
+      store.setCursor(leaseKey(job.id), "");
+      console.warn(`[lease] ${job.id}: runner ${taker.runner} took it over while this one's claim had lapsed; dropping it here`);
+    }
+    return false;
+  }
+
+  /**
+   * Issues (and `isobot:land` PRs) another runner claimed and then stopped renewing, because its Mac slept, went
+   * offline or was switched off: once every claim on one has lapsed, this runner takes it over. An open PR is
+   * continued from its pushed branch; anything that never got as far as a PR is built again from the start (its
+   * work so far is on the other Mac). Two runners adopting at once settle it like any claim race.
+   */
+  async adoptLapsed(): Promise<Job[]> {
+    const { github, store } = this.deps;
+    const adopted: Job[] = [];
+    const viewer = await this.viewerLogin();
+    for (const { owner, repo } of configuredRepos(this.deps.config)) {
+      let candidates: { issue: Issue; pull: boolean }[];
+      try {
+        candidates = [
+          ...(await github.issuesWithLabel(owner, repo, this.labels.building)).map(issue => ({ issue, pull: false })),
+          ...(await github.pullsWithLabel(owner, repo, this.labels.building)).map(issue => ({ issue, pull: true })),
+        ];
+      } catch (error) {
+        console.warn(`[adopt] ${owner}/${repo}: ${(error as Error).message}`);
+        continue;
+      }
+      for (const { issue, pull } of candidates) {
+        try {
+          // A new approval goes through discover(); stop and cleanup mean nobody should build it.
+          if ([this.labels.ready, this.labels.land, this.labels.stop, this.labels.cleanup].some(label => hasLabel(issue, label))) continue;
+          if (isReleaseIssue(issue.body)) continue;
+          const local = store.get(storeId(owner, repo, issue.number));
+          if (local && [...HELD_STATES, "pr_open", "awaiting_ship"].includes(local.state)) continue;
+          const comments = await github.issueComments(owner, repo, issue.number);
+          const leases = allLeases(comments, viewer);
+          const last = leases.at(-1);
+          // No claim at all: not a runner's job (or one from before leases). A live one: its runner is on it.
+          if (!last || leases.some(l => Date.parse(l.until) > this.now().getTime())) continue;
+          const job = store.enqueue(owner, repo, issue.number, issue.title, pull ? "issue" : this.kindOf(owner, repo, issue));
+          if (!job) continue;
+          let pr: PullRequest | null = null;
+          if (pull) {
+            pr = await github.pull(owner, repo, issue.number);
+            if (pr.state !== "open" || pr.merged || !pr.headRef) { store.forget(job.id); continue; }
+            store.update(job.id, { prNumber: issue.number, branch: pr.headRef, revising: true });
+          } else {
+            const branch = `isobot/${issue.number}-${slug(issue.title)}`;
+            pr = await github.findPull(owner, repo, branch);
+            if (pr?.state === "open" && !pr.merged) store.update(job.id, { prNumber: pr.number, branch, revising: true });
+            else pr = null;
+          }
+          const minutes = Math.max(1, Math.round((this.now().getTime() - Date.parse(last.until)) / 60_000));
+          const text = `♻️ isobot's runner \`${last.runner}\` stopped renewing its claim on this ${minutes} min ago (its Mac is asleep, offline or switched off), ` +
+            `so \`${this.runnerId}\` is taking it over${pr ? `, continuing PR #${pr.number} from its pushed branch` : " and building it again from the start"}. ` +
+            `Add the \`${this.labels.stop}\` label at any time to stop.`;
+          if (!(await this.claim(store.get(job.id)!, maxCommentId(comments), text))) continue;
+          store.event(job.id, "claim", `took over from ${last.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "adopted", holder: last.runner });
+          await this.listenForNotes(job);
+          await this.feed(store.get(job.id)!, { phase: "queued", title: issue.title, detail: `Taken over from \`${last.runner}\`` });
+          adopted.push(store.get(job.id)!);
+        } catch (error) {
+          console.warn(`[adopt] ${owner}/${repo}#${issue.number}: ${(error as Error).message}`);
+        }
+      }
+    }
+    return adopted;
+  }
+
+  /**
+   * Gives up this runner's claims at once (`runner handback`, when a Mac is switched off with work unfinished), so
+   * another runner takes the issues over on its next pass instead of after the lease runs out. The local jobs stay:
+   * if nobody has taken one by the time this Mac is back, it carries on with it.
+   */
+  async handBack(): Promise<string[]> {
+    const { github, store } = this.deps;
+    const given: string[] = [];
+    const past = new Date(this.now().getTime() - 1000);
+    for (const job of store.inState(...HELD_STATES as Job["state"][])) {
+      const raw = store.cursor(leaseKey(job.id));
+      if (!raw) continue;
+      try {
+        const lease = JSON.parse(raw) as { commentId: number; until: string; text: string };
+        await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, past)}`);
+        store.setCursor(leaseKey(job.id), JSON.stringify({ ...lease, until: past.toISOString() }));
+        store.event(job.id, "claim", "handed back", { type: "claim", v: 1, runner: this.runnerId, outcome: "handed_back" });
+        given.push(job.id);
+      } catch (error) {
+        console.warn(`[lease] ${job.id}: couldn't hand it back: ${(error as Error).message}`);
+      }
+    }
+    return given;
   }
 
   /** The issues named in "Blocked by" / "Depends on" lines of the issue that are still open, as `#12` or `owner/repo#12`. */
@@ -573,6 +713,8 @@ export class Pipeline {
     const resume = savedCheckpoint ? JSON.parse(savedCheckpoint) as Checkpoint : null;
     store.setCursor(checkpointKey(job.id), "");
     this.setProgress(job.id, null);
+    // Back from sleep, a queued job may have gone to another runner while this Mac was away.
+    if (!(await this.stillOurs(job))) return;
     const branch = resume && job.branch ? job.branch : revising ? job.branch! : `isobot/${job.number}-${slug(job.title)}`;
     job = store.update(job.id, { state: "building", attempts, branch });
     let workspace: string | null = null;
@@ -827,6 +969,8 @@ export class Pipeline {
       if (unpushable.length) {
         return this.fail(job, new Error(`the change edits CI configuration (${unpushable.join(", ")}). isobot never pushes those, because a pushed branch's workflows run with this repository's secrets. Make that change yourself, or reword the issue so it doesn't need one.`));
       }
+      // A build that outlived its lease (the Mac slept mid-build) never pushes over the runner that took it over.
+      if (!(await this.stillOurs(job))) return;
       await this.feed(job, { phase: "pushing" });
       await repo.push(sha, branch);
       const media = await this.publishMedia(job, repo, mediaDir, sha);
@@ -932,6 +1076,7 @@ export class Pipeline {
     const current = await github.pull(job.owner, job.repo, prNumber);
     if (current.merged && current.mergeCommitSha) return this.adoptMerge(job, current, policy);
 
+    if (!(await this.stillOurs(job))) return;
     let mergeSha: string;
     try {
       // `sha` pins the merge to the reviewed commit; GitHub refuses if the branch moved.
@@ -1174,8 +1319,9 @@ export class Pipeline {
   /** Follows PRs that wait for a human: merged → release; closed → done; stop label → stopped. */
   async followUp(): Promise<void> {
     const { github, store } = this.deps;
-    await this.runFollowUps();
+    // Leases first: a Mac back from sleep learns which of its jobs another runner took over before it acts on them.
     await this.renewLeases();
+    await this.runFollowUps();
     await this.resumeReleases();
     for (const job of store.inState("pr_open")) {
       try {
@@ -1680,6 +1826,17 @@ function reviewFeedback(review: Review, shortfalls: string[]): string {
 /** The marker in a claim comment saying which runner holds the issue, and until when (renewed while it works). */
 export function leaseMarker(runner: string, until: Date): string {
   return `<!-- isobot:lease runner=${runner} until=${until.toISOString()} -->`;
+}
+
+/** Every lease in the issue's comments, lapsed or not, oldest first. Only the runner's own account can write one that counts. */
+export function allLeases(comments: IssueComment[], viewer: string): { id: number; runner: string; until: string }[] {
+  const leases: { id: number; runner: string; until: string }[] = [];
+  for (const comment of comments) {
+    if (comment.author.toLowerCase() !== viewer.toLowerCase()) continue;
+    const match = /<!-- isobot:lease runner=([\w.-]+) until=([\dT:.\-Z]+) -->/.exec(comment.body);
+    if (match) leases.push({ id: comment.id, runner: match[1], until: match[2] });
+  }
+  return leases.sort((a, b) => a.id - b.id);
 }
 
 /** Unexpired leases in the issue's comments. Only the runner's own account can write one that counts. */

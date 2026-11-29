@@ -576,6 +576,13 @@ export interface Environment {
   role: RunnerRole;
   /** auto role: this Mac takes the lead back whenever it's up (ISOBOT_LEADER_PREFERRED=1, for the always-on one). */
   leaderPreferred: boolean;
+  /**
+   * This Mac's own limits, over the shared config's (applyRunnerLimits): ISOBOT_MAX_CONCURRENT_JOBS,
+   * ISOBOT_DEVICES_IOS and ISOBOT_DEVICES_ANDROID. A laptop you also work on can take fewer jobs and devices.
+   */
+  limits: { maxConcurrentJobs?: number; ios?: number; android?: number };
+  /** ISOBOT_PAUSE_ON_BATTERY=1: on battery this Mac claims and starts nothing new (running jobs carry on). */
+  pauseOnBattery: boolean;
   /** The isobot-sandbox Worker for cloud builds (`executor: "cloudflare"`), from ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN. */
   sandbox?: { url: string; token: string };
   /** The isobot board Worker (bot.isolated.tech), from ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN. */
@@ -1071,9 +1078,33 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     runnerId: (env.ISOBOT_RUNNER_ID?.trim() || hostname().split(".")[0] || "runner").replace(/[^\w.-]+/g, "-"),
     role: runnerRole(env.ISOBOT_RUNNER_ROLE),
     leaderPreferred: /^(1|true|yes)$/i.test(env.ISOBOT_LEADER_PREFERRED?.trim() ?? ""),
+    limits: {
+      maxConcurrentJobs: envLimit(env, "ISOBOT_MAX_CONCURRENT_JOBS", 1, 8),
+      ios: envLimit(env, "ISOBOT_DEVICES_IOS", 0, 8),
+      android: envLimit(env, "ISOBOT_DEVICES_ANDROID", 0, 8),
+    },
+    pauseOnBattery: /^(1|true|yes)$/i.test(env.ISOBOT_PAUSE_ON_BATTERY?.trim() ?? ""),
     sandbox: sandboxEnv(env),
     board: boardEnv(env),
   };
+}
+
+function envLimit(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {
+  const raw = env[name]?.trim();
+  if (!raw) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be a whole number from ${min} to ${max}`);
+  return value;
+}
+
+/** This Mac's limits from runner.env (Environment.limits) over the shared config's, so each Mac sizes its own share. */
+export function applyRunnerLimits(config: RunnerConfig, env: Pick<Environment, "limits">): RunnerConfig {
+  const { maxConcurrentJobs, ios, android } = env.limits;
+  if (maxConcurrentJobs !== undefined) config.maxConcurrentJobs = maxConcurrentJobs;
+  if (ios !== undefined || android !== undefined) {
+    config.deviceBudget = { ...config.deviceBudget, ...(ios !== undefined ? { ios } : {}), ...(android !== undefined ? { android } : {}) };
+  }
+  return config;
 }
 
 function boardEnv(env: NodeJS.ProcessEnv): Environment["board"] {
