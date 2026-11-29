@@ -126,6 +126,13 @@ from the account's sales report (`sales/salesreport_<month>.zip`: first orders, 
 number, refunds, and charged amounts by buyer currency, since Play doesn't convert them). Files are UTF-16 CSV and
 read by column name; only files whose generation changed are downloaded again.
 
+Sales reports are read for every month the bucket has (from the account's first, April 2026), so the board's Revenue
+section has Play's whole history; an old month is downloaded again only when Google rewrites it. Each day keeps
+estimated proceeds by currency (`net`: item price before tax, less Google's 15% fee and refunds) and the part of
+them from subscriptions (`netSubs`). The board converts them to USD at the stored ECB rates and adds Play to the
+Revenue section next to Apple ([board](board.md)). They are estimates: October 2026 for Health.md came to $473
+against $490 in Play's earnings report.
+
 Ratings come from `stats/ratings/…_overview.csv`: per day, the average of that day's new ratings (0.0 when there
 were none) and the app's overall average. Play gives no count of ratings, so isobot reports the overall average,
 the days with new ratings (in the last 7 and 30 days of the report, which lags the others by a few days) and the

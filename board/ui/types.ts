@@ -147,11 +147,16 @@ export interface MetricsApp {
   playSales?: PlaySales;
 }
 
+/** Play orders and estimated proceeds (USD, item price before tax less Google's 15% fee and refunds). */
+export interface PlaySalesPoint { orders: number; newOrders: number; lifetime: number; subscriptions: number; refunds: number; proceeds: number; subscriptionProceeds?: number }
+
 export interface PlaySales {
   through: string | null;
   subsThrough: string | null;
   /** Days with orders; a day without one up to `through` (or the report's update) had none. Proceeds are USD estimates. */
-  days: { day: string; orders: number; newOrders: number; lifetime: number; subscriptions: number; refunds: number; proceeds: number }[];
+  days: ({ day: string } & PlaySalesPoint)[];
+  /** Every month the stored reports cover (older runners don't send it). */
+  months?: ({ month: string; partial: boolean } & PlaySalesPoint)[];
   subs: { day: string; active: number; new: number; cancelled: number }[];
   products: { id: string; active: number }[];
   approx: boolean;
