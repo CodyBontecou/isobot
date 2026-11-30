@@ -34,8 +34,10 @@ Only prices move. Which products exist, trials, offers and the paywall stay the 
    - App Store subscriptions get Apple's equalized prices for every territory from the US price
      (`asc subscriptions pricing equalize`), from the next day. An increase keeps existing subscribers on their price
      (`--preserved`), so nobody gets a consent email. A decrease reaches existing subscribers too.
-   - App Store in-app purchases get a new US base price from the next day; Apple equalizes the other territories.
-   - Play base plans and one-time products get Google's converted regional prices (`pricing:convertRegionPrices`).
+   - App Store in-app purchases get a new US base price at once (Apple rejects a schedule whose first interval starts
+     in the future); Apple equalizes the other territories.
+   - Play base plans and one-time products get Google's converted regional prices (`pricing:convertRegionPrices`),
+     written with the regions version Google converted them for.
      Existing subscribers keep their legacy price. The write is read back, and one that didn't take fails.
    - With `siteIssues`, the app's repo gets an issue (`isobot:ready` + `isobot:auto`) to update prices the marketing
      site, docs and fallbacks hardcode. It lists the prices only; the reasoning stays in the staff channel.

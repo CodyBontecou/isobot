@@ -138,7 +138,8 @@ export const STOP = "🛑";
 export const APPROVE = "✅";
 const addDays = (day: string, by: number) => new Date(Date.parse(`${day}T12:00:00Z`) + by * 86_400_000).toISOString().slice(0, 10);
 const PUBLISHER = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
-const REGIONS_VERSION = "2022/02";
+/** Used only when convertRegionPrices doesn't say which version it converted for. */
+const REGIONS_VERSION = "2026/01";
 const OPEN_DAYS = 7;
 
 /** Apps the pricing train follows: each repo's App Store app (aso.appId) and Play app (aso.play.packageName). */
@@ -877,7 +878,10 @@ export class PricingTrain {
     const points = await run(["iap", "pricing", "price-points", "list", "--iap-id", p.id, "--territory", "USA", "--paginate", "--output", "json"]);
     const ok = ((JSON.parse(points) as { data?: { attributes?: { customerPrice?: string } }[] }).data ?? []).some(x => Number(x.attributes?.customerPrice) === price);
     if (!ok) throw new Error(`${money(price)} isn't an App Store price point`);
-    await run(["iap", "pricing", "schedules", "create", "--iap-id", p.id, "--base-territory", "USA", "--price", price.toFixed(2), "--start-date", tomorrow, "--output", "json"]);
+    // A schedule replaces the IAP's whole price timeline, and Apple rejects one whose first interval starts in the
+    // future ("Entire timeline must be covered"), so the new price starts now. It's measured from tomorrow, the first
+    // whole day at the new price.
+    await run(["iap", "pricing", "schedules", "create", "--iap-id", p.id, "--base-territory", "USA", "--price", price.toFixed(2), "--output", "json"]);
     return tomorrow;
   }
 
@@ -888,7 +892,10 @@ export class PricingTrain {
     const converted = await google.json(PUBLISHER_SCOPE, `${base}/pricing:convertRegionPrices`, { method: "POST", body: { price: toMoney(price) } }) as {
       convertedRegionPrices?: Record<string, { regionCode: string; price: Money }>;
       convertedOtherRegionsPrice?: { usdPrice?: Money; eurPrice?: Money };
+      regionVersion?: { version?: string };
     };
+    // Writes must name the regions version the prices were converted for (a currency can change, e.g. BG to EUR in 2026/01).
+    const regionsVersion = encodeURIComponent(converted.regionVersion?.version ?? REGIONS_VERSION);
     const regions = converted.convertedRegionPrices ?? {};
     if (!regions.US) throw new Error("Play didn't convert a US price");
     const [productId, optionId] = p.id.split("/");
@@ -899,7 +906,7 @@ export class PricingTrain {
       plan.regionalConfigs = ((plan.regionalConfigs as { regionCode: string; price?: Money }[]) ?? []).map(r => regions[r.regionCode] ? { ...r, price: regions[r.regionCode].price } : r);
       const other = plan.otherRegionsConfig as Record<string, unknown> | undefined;
       if (other && converted.convertedOtherRegionsPrice) plan.otherRegionsConfig = { ...other, ...converted.convertedOtherRegionsPrice };
-      await google.json(PUBLISHER_SCOPE, `${base}/subscriptions/${productId}?updateMask=basePlans&regionsVersion.version=${encodeURIComponent(REGIONS_VERSION)}`, { method: "PATCH", body: sub });
+      await google.json(PUBLISHER_SCOPE, `${base}/subscriptions/${productId}?updateMask=basePlans&regionsVersion.version=${regionsVersion}`, { method: "PATCH", body: sub });
     } else {
       const otp = await google.json(PUBLISHER_SCOPE, `${base}/oneTimeProducts/${productId}`) as { purchaseOptions?: Record<string, unknown>[] };
       const option = otp.purchaseOptions?.find(o => o.purchaseOptionId === optionId);
@@ -907,7 +914,8 @@ export class PricingTrain {
       option.regionalPricingAndAvailabilityConfigs = ((option.regionalPricingAndAvailabilityConfigs as { regionCode: string; price?: Money }[]) ?? []).map(r => regions[r.regionCode] ? { ...r, price: regions[r.regionCode].price } : r);
       const other = option.newRegionsConfig as Record<string, unknown> | undefined;
       if (other && converted.convertedOtherRegionsPrice) option.newRegionsConfig = { ...other, ...converted.convertedOtherRegionsPrice };
-      await google.json(PUBLISHER_SCOPE, `${base}/oneTimeProducts/${productId}?updateMask=purchaseOptions&regionsVersion.version=${encodeURIComponent(REGIONS_VERSION)}`, { method: "PATCH", body: otp });
+      // Google routes this PATCH only at the lowercase path; its GET is camelCase.
+      await google.json(PUBLISHER_SCOPE, `${base}/onetimeproducts/${productId}?updateMask=purchaseOptions&regionsVersion.version=${regionsVersion}`, { method: "PATCH", body: otp });
     }
     // Read it back: a write that didn't take shouldn't be measured as a change.
     const live = (await this.read(app)).find(x => x.id === p.id);
