@@ -1,7 +1,7 @@
 import { discordHistoryExtension } from "./discord-tools.js";
 import { handleSupportRequest } from "./support-service.js";
 import { handleScrawlRequest, isScrawlDeviceRoute, isScrawlRoute, type ScrawlBindings } from "./scrawl.js";
-import { handleTreeRequest, isTreeRoute, isTreeRunnerRoute, treeCors, treeError, withCors, type TreeBindings } from "./tree.js";
+import { drain, handleTreeRequest, isTreeRoute, isTreeRunnerRoute, treeCors, treeError, withCors, type TreeBindings } from "./tree.js";
 export { PromptTree } from "./tree.js";
 export { SupportAccount, SupportDirectory } from "./support-service.js";
 export { SupportTurn } from "./support-agent.js";
@@ -230,9 +230,19 @@ export default {
       // The web app (Cloudflare Pages) calls from another origin: answer preflights and tag responses for allowed origins.
       const cors = treeCors(request, env.TREE_ALLOWED_ORIGINS);
       if (request.method === "OPTIONS") return new Response(null, { status: cors ? 204 : 403, headers: cors ?? {} });
-      // App routes take the Prompt Tree pairing token; the runner's queue only the owner's Pi token, which also works everywhere.
+      // App routes take the Prompt Tree pairing token or an owner account API token (what "Sign in with GitHub" issues:
+      // read scope for GET/HEAD, write for the rest); the runner's queue only the owner's Pi token, which also works everywhere.
       const runner = await authenticated(request, env, true);
-      const app = runner || (!isTreeRunnerRoute(url.pathname) && await bearerMatches(request, [env.TREE_API_TOKEN]));
+      let app = runner || (!isTreeRunnerRoute(url.pathname) && await bearerMatches(request, [env.TREE_API_TOKEN]));
+      if (!app && !isTreeRunnerRoute(url.pathname) && /^Bearer isobot_pat_/i.test(request.headers.get("Authorization") ?? "")) {
+        try {
+          app = Boolean(await authenticateAccountToken(request, env, ["GET", "HEAD"].includes(request.method) ? "read" : "write"));
+        } catch {
+          console.warn(JSON.stringify({ event: "account_auth_unavailable" }));
+          await drain(request);
+          return withCors(treeError(503, "auth_unavailable", "Authentication is temporarily unavailable"), cors);
+        }
+      }
       try {
         return withCors(await handleTreeRequest(request, env, { app, runner }), cors);
       } catch {

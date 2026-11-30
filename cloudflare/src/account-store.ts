@@ -9,9 +9,19 @@ export interface AccountProfile {
   avatarUrl?: string;
 }
 export interface AccountInput { githubId: string; login: string; name?: string; avatarUrl?: string }
-export interface OAuthFlowInput { state: string; codeVerifier: string; returnTo: string; expiresAt: number; nativeCodeChallenge?: string }
-export interface OAuthFlow { codeVerifier: string; returnTo: string; expiresAt: number; nativeCodeChallenge?: string }
-export interface NativeCodeInput { code: string; accountId: string; codeChallenge: string; expiresAt: number }
+/**
+ * Apps that sign in through the native handoff. `ios` (the isobot app) is the original client and is never stored:
+ * a native flow or code without a client row is `ios`, so rows written before clients existed keep their meaning.
+ */
+export const NATIVE_CLIENTS = ["ios", "prompttree", "prompttree-web"] as const;
+export type NativeClient = typeof NATIVE_CLIENTS[number];
+export function isNativeClient(value: unknown): value is NativeClient {
+  return typeof value === "string" && (NATIVE_CLIENTS as readonly string[]).includes(value);
+}
+export interface OAuthFlowInput { state: string; codeVerifier: string; returnTo: string; expiresAt: number; nativeCodeChallenge?: string; nativeClient?: NativeClient }
+export interface OAuthFlow { codeVerifier: string; returnTo: string; expiresAt: number; nativeCodeChallenge?: string; nativeClient?: NativeClient }
+export interface NativeCodeInput { code: string; accountId: string; codeChallenge: string; expiresAt: number; client?: NativeClient }
+export interface NativeHandoff { account: AccountProfile; client: NativeClient }
 export interface SessionInput { accountId: string; credential: string; csrfToken: string; expiresAt: number }
 export interface AccountSession { account: AccountProfile; csrfToken: string; expiresAt: number }
 export interface ApiTokenInput { accountId: string; credential: string; name: string; scopes: ApiTokenScopes; expiresAt?: number }
@@ -80,6 +90,9 @@ export class AccountStore {
       code_challenge TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
     )`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS auth_native_code_expiry ON auth_native_codes(expires_at)");
+    // The client of a non-iOS flow or code; no row means ios.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS auth_native_flow_clients (state_hash TEXT PRIMARY KEY, client TEXT NOT NULL)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS auth_native_code_clients (code_hash TEXT PRIMARY KEY, client TEXT NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS auth_sessions (
       credential_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES auth_accounts(account_id),
       csrf_token TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER
@@ -127,6 +140,9 @@ export class AccountStore {
     validExpiry(input.expiresAt, now);
     if (input.nativeCodeChallenge !== undefined && (typeof input.nativeCodeChallenge !== "string"
       || !/^[A-Za-z0-9_-]{43}$/.test(input.nativeCodeChallenge))) throw new TypeError("Invalid native code challenge");
+    if (input.nativeClient !== undefined && (!isNativeClient(input.nativeClient) || input.nativeCodeChallenge === undefined)) {
+      throw new TypeError("Invalid native client");
+    }
     const hash = await hashCredential(input.state);
     this.storage.transactionSync(() => {
       this.cleanup();
@@ -134,6 +150,9 @@ export class AccountStore {
         hash, input.codeVerifier, input.returnTo, now, input.expiresAt);
       if (input.nativeCodeChallenge !== undefined) {
         this.sql.exec("INSERT INTO auth_native_oauth_flows(state_hash, code_challenge) VALUES (?, ?)", hash, input.nativeCodeChallenge);
+        if (input.nativeClient !== undefined && input.nativeClient !== "ios") {
+          this.sql.exec("INSERT INTO auth_native_flow_clients(state_hash, client) VALUES (?, ?)", hash, input.nativeClient);
+        }
       }
     });
     return { expiresAt: input.expiresAt };
@@ -147,9 +166,11 @@ export class AccountStore {
         "DELETE FROM auth_oauth_flows WHERE state_hash = ? RETURNING code_verifier, return_to, expires_at", hash,
       ).toArray()[0];
       const native = this.sql.exec<{ code_challenge: string }>("DELETE FROM auth_native_oauth_flows WHERE state_hash = ? RETURNING code_challenge", hash).toArray()[0];
+      const client = this.sql.exec<{ client: string }>("DELETE FROM auth_native_flow_clients WHERE state_hash = ? RETURNING client", hash).toArray()[0]?.client;
       if (!row || row.expires_at <= this.clock()) return null;
       return { codeVerifier: row.code_verifier, returnTo: row.return_to, expiresAt: row.expires_at,
-        ...(native ? { nativeCodeChallenge: native.code_challenge } : {}) };
+        ...(native ? { nativeCodeChallenge: native.code_challenge } : {}),
+        ...(native && client !== undefined && isNativeClient(client) ? { nativeClient: client } : {}) };
     });
   }
 
@@ -157,6 +178,7 @@ export class AccountStore {
   async createNativeCode(input: NativeCodeInput): Promise<{ expiresAt: number }> {
     if (typeof input.code !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(input.code)
       || typeof input.codeChallenge !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(input.codeChallenge)) throw new TypeError("Invalid native authorization code");
+    if (input.client !== undefined && !isNativeClient(input.client)) throw new TypeError("Invalid native client");
     const now = this.clock();
     validExpiry(input.expiresAt, now);
     if (input.expiresAt > now + 120_000) throw new RangeError("Native authorization code expiry is too long");
@@ -166,11 +188,22 @@ export class AccountStore {
       this.cleanup();
       this.sql.exec("INSERT INTO auth_native_codes(code_hash, account_id, code_challenge, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
         hash, input.accountId, input.codeChallenge, now, input.expiresAt);
+      if (input.client !== undefined && input.client !== "ios") {
+        this.sql.exec("INSERT INTO auth_native_code_clients(code_hash, client) VALUES (?, ?)", hash, input.client);
+      }
     });
     return { expiresAt: input.expiresAt };
   }
 
   async consumeNativeCode(input: { code: string; codeVerifier: string }): Promise<AccountProfile | null> {
+    return (await this.consumeNativeHandoff(input))?.account ?? null;
+  }
+
+  /**
+   * Consumes a code once its PKCE proof matches, returning the account and the client the code was issued to.
+   * With `clients`, a code issued to any other client is left unconsumed and reads as invalid.
+   */
+  async consumeNativeHandoff(input: { code: string; codeVerifier: string; clients?: readonly NativeClient[] }): Promise<NativeHandoff | null> {
     if (typeof input.code !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(input.code)
       || typeof input.codeVerifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier)) return null;
     const [hash, digest] = await Promise.all([
@@ -184,12 +217,17 @@ export class AccountStore {
       if (!row) return null;
       if (row.expires_at <= this.clock()) {
         this.sql.exec("DELETE FROM auth_native_codes WHERE code_hash = ?", hash);
+        this.sql.exec("DELETE FROM auth_native_code_clients WHERE code_hash = ?", hash);
         return null;
       }
       if (!crypto.subtle.timingSafeEqual(new TextEncoder().encode(challenge), new TextEncoder().encode(row.code_challenge))) return null;
+      const client = this.sql.exec<{ client: string }>("SELECT client FROM auth_native_code_clients WHERE code_hash = ?", hash).toArray()[0]?.client ?? "ios";
+      // An unknown stored client never falls back to another app's behaviour.
+      if (!isNativeClient(client) || (input.clients && !input.clients.includes(client))) return null;
       const account = this.getAccount(row.account_id);
       this.sql.exec("DELETE FROM auth_native_codes WHERE code_hash = ?", hash);
-      return account;
+      this.sql.exec("DELETE FROM auth_native_code_clients WHERE code_hash = ?", hash);
+      return account ? { account, client } : null;
     });
   }
 
@@ -277,8 +315,12 @@ export class AccountStore {
   cleanup(): { flows: number; sessions: number } {
     const now = this.clock();
     const expiredFlows = this.sql.exec<{ state_hash: string }>("DELETE FROM auth_oauth_flows WHERE state_hash IN (SELECT state_hash FROM auth_oauth_flows WHERE expires_at <= ? LIMIT 100) RETURNING state_hash", now).toArray();
-    for (const flow of expiredFlows) this.sql.exec("DELETE FROM auth_native_oauth_flows WHERE state_hash = ?", flow.state_hash);
-    this.sql.exec("DELETE FROM auth_native_codes WHERE code_hash IN (SELECT code_hash FROM auth_native_codes WHERE expires_at <= ? LIMIT 100)", now);
+    for (const flow of expiredFlows) {
+      this.sql.exec("DELETE FROM auth_native_oauth_flows WHERE state_hash = ?", flow.state_hash);
+      this.sql.exec("DELETE FROM auth_native_flow_clients WHERE state_hash = ?", flow.state_hash);
+    }
+    const expiredCodes = this.sql.exec<{ code_hash: string }>("DELETE FROM auth_native_codes WHERE code_hash IN (SELECT code_hash FROM auth_native_codes WHERE expires_at <= ? LIMIT 100) RETURNING code_hash", now).toArray();
+    for (const code of expiredCodes) this.sql.exec("DELETE FROM auth_native_code_clients WHERE code_hash = ?", code.code_hash);
     const sessions = this.sql.exec<{ credential_hash: string }>("DELETE FROM auth_sessions WHERE credential_hash IN (SELECT credential_hash FROM auth_sessions WHERE expires_at <= ? LIMIT 100) RETURNING credential_hash", now).toArray().length;
     return { flows: expiredFlows.length, sessions };
   }

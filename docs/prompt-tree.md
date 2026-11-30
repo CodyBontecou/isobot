@@ -20,7 +20,7 @@ The app's contract (routes, fields, rules, trace and file formats) is `docs/api.
 
 1. **App → Worker** (`cloudflare/src/tree.ts`, `tree-model.ts`). Everything under `/api/tree/*` goes to one SQLite
    Durable Object (`PromptTree`, instance `primary`), so a send or a claim is atomic. The app's routes take the
-   pairing token (`TREE_API_TOKEN`). The Worker enforces the data rules: only draft turns (and roots) change their
+   GitHub sign-in's account token or the pairing token (`TREE_API_TOKEN`). The Worker enforces the data rules: only draft turns (and roots) change their
    prompt, parent, source or design (anything else is `409 not_editable`, and the app makes a sibling that `revises`
    it); only childless draft turns can be deleted; a turn is sent only from `draft` or `failed`, with a prompt, in a
    tree that has a `repo`. A replay makes a new root and one queued turn per prompt on the path (`<id>-<root>`, e.g.
@@ -103,10 +103,19 @@ node scripts/tree-link.mjs      # prompttree://pair?url=https%3A%2F%2Fpi.isolate
 
 **Revoking.** Put a new `TREE_API_TOKEN` and pair again. The old token then gets `401`.
 
+**Sign in with GitHub.** The app opens on a sign-in screen and uses isobot's GitHub login
+([github-login.md](github-login.md#prompt-tree)), restricted to the owner's GitHub ID like the console. Sign-in ends
+with an account API token named `Prompt Tree (web)`, `Prompt Tree (iPhone)` or `Prompt Tree (Android)` (read/write,
+90 days), listed and revocable with the other tokens in the console; the app's Sign Out revokes it
+(`DELETE /api/auth/token`). The tree's app routes take any owner account token: read scope for `GET`/`HEAD`, write
+for the rest. The runner's routes (`/api/tree/pending`, `/api/tree/runs/*`) never take one. The pairing link above
+keeps working as the manual fallback.
+
 **Web app.** The app's web build runs on Cloudflare Pages at `https://prompt-tree.pages.dev` and calls this Worker
 from another origin. `TREE_ALLOWED_ORIGINS` in `cloudflare/wrangler.jsonc` lists the origins that get CORS headers
 (the Pages site, its preview deploys `https://*.prompt-tree.pages.dev`, and `http://localhost:8081` for
-`expo start --web`). Native apps don't send an Origin and aren't affected.
+`expo start --web`). Native apps don't send an Origin and aren't affected. The same list gets CORS on
+`/api/auth/native/exchange` and `/api/auth/token`, and only these origins may redeem a `prompttree-web` sign-in code.
 
 ## Checking it
 
@@ -129,7 +138,7 @@ The runner logs `[tree] <tree>/<node> → <issue url>` for each turn it takes in
 - A node's `audio` is set only by uploading a recording; a PUT with `audio: null` on a draft drops it, and any other
   `audio` value is ignored. Accepted upload types also include `audio/x-m4a` and `audio/aac`. `X-Duration-Sec` is
   optional (0 when missing).
-- Errors use the codes `unauthorized`, `not_found`, `invalid`, `invalid_json`, `cycle`, `not_editable`,
+- Errors use the codes `unauthorized`, `auth_unavailable` (503, the account store didn't answer), `not_found`, `invalid`, `invalid_json`, `cycle`, `not_editable`,
   `not_deletable`, `has_children`, `not_sendable`, `no_repo`, `empty_prompt`, `not_queued`, `not_running`,
   `unsupported_type` and `too_large`.
 - `done` also accepts a node that is already `built` or `failed` (a revised PR reports again; the newest wins), and

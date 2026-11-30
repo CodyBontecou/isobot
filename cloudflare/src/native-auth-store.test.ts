@@ -41,6 +41,8 @@ test("native authorization codes persist hashed, bind PKCE and consume once in W
               flows:this.ctx.storage.sql.exec('SELECT * FROM auth_oauth_flows').toArray(),
               nativeFlows:this.ctx.storage.sql.exec('SELECT * FROM auth_native_oauth_flows').toArray(),
               codes:this.ctx.storage.sql.exec('SELECT * FROM auth_native_codes').toArray(),
+              flowClients:this.ctx.storage.sql.exec('SELECT * FROM auth_native_flow_clients').toArray(),
+              codeClients:this.ctx.storage.sql.exec('SELECT * FROM auth_native_code_clients').toArray(),
               sessions:this.ctx.storage.sql.exec('SELECT * FROM auth_sessions').toArray()
             };
             return this.accounts[input.kind](input.input);
@@ -77,7 +79,8 @@ test("native authorization codes persist hashed, bind PKCE and consume once in W
   };
   const clock = (now: number) => runtime.dispatchFetch("http://test/accounts", { method: "POST", body: JSON.stringify({ kind: "clock", now }) });
   const raw = () => call<{ flows: { state_hash: string }[]; nativeFlows: { state_hash: string; code_challenge: string }[];
-    codes: { code_hash: string; account_id: string; code_challenge: string }[]; sessions: object[] }>("raw");
+    codes: { code_hash: string; account_id: string; code_challenge: string }[]; sessions: object[];
+    flowClients: { state_hash: string; client: string }[]; codeClients: { code_hash: string; client: string }[] }>("raw");
   const codeChallenge = await challenge(verifier);
   let owner: AccountProfile;
   try {
@@ -170,6 +173,36 @@ test("native authorization codes persist hashed, bind PKCE and consume once in W
       assert.equal(second.codes.length, 0);
       assert.equal(second.flows.length, 0);
       assert.equal(second.nativeFlows.length, 0);
+    });
+    await t.test("non-iOS clients are recorded beside flows and codes, and bind which requests may redeem a code", async () => {
+      await clock(baseTime);
+      const flow = { state: "q".repeat(43), codeVerifier: verifier, returnTo: "/console", expiresAt: baseTime + 1000, nativeCodeChallenge: codeChallenge };
+      for (const nativeClient of ["evil", 123]) assert.equal((await response("createFlow", { ...flow, nativeClient })).status, 400);
+      const { nativeCodeChallenge: _, ...webFlow } = flow;
+      assert.equal((await response("createFlow", { ...webFlow, nativeClient: "prompttree" })).status, 400, "a client needs a challenge");
+      await call("createFlow", { ...flow, nativeClient: "ios" });
+      assert.equal((await raw()).flowClients.length, 0, "ios is never stored");
+      assert.equal((await call<OAuthFlow>("consumeFlow", { state: flow.state })).nativeClient, undefined);
+      await call("createFlow", { ...flow, nativeClient: "prompttree-web" });
+      assert.equal(JSON.stringify((await raw()).flowClients).includes(flow.state), false);
+      assert.equal((await call<OAuthFlow>("consumeFlow", { state: flow.state })).nativeClient, "prompttree-web");
+      assert.equal((await raw()).flowClients.length, 0);
+      const code = { code: "t".repeat(43), accountId: owner.accountId, codeChallenge, expiresAt: baseTime + 1000 };
+      assert.equal((await response("createNativeCode", { ...code, client: "evil" })).status, 400);
+      await call("createNativeCode", { ...code, client: "prompttree" });
+      assert.equal(await call("consumeNativeHandoff", { code: code.code, codeVerifier: verifier, clients: ["ios", "prompttree-web"] }), null);
+      assert.equal((await raw()).codes.length, 1, "a mismatched client leaves the code unconsumed");
+      assert.deepEqual(await call("consumeNativeHandoff", { code: code.code, codeVerifier: verifier, clients: ["prompttree"] }), { account: owner, client: "prompttree" });
+      assert.equal((await raw()).codeClients.length, 0);
+      await call("createNativeCode", { ...code, code: "u".repeat(43) });
+      assert.deepEqual(await call("consumeNativeHandoff", { code: "u".repeat(43), codeVerifier: verifier }), { account: owner, client: "ios" });
+      await call("createNativeCode", { ...code, code: "s".repeat(43), client: "prompttree", expiresAt: baseTime + 100 });
+      await call("createFlow", { ...flow, state: "s".repeat(43), nativeClient: "prompttree", expiresAt: baseTime + 100 });
+      await clock(baseTime + 100);
+      await call("cleanup");
+      assert.equal((await raw()).codeClients.length, 0);
+      assert.equal((await raw()).flowClients.length, 0);
+      await clock(baseTime);
     });
     await t.test("production AccountAuth RPC exposes the native handoff without returning credentials", async () => {
       const account = await call<AccountProfile>("upsertAccount", { githubId: "99", login: "production" }, true);
