@@ -52,6 +52,9 @@ original Markdown and metadata; Pi can search and read saved memory. See
 Scrawl recordings from the debug builds of the apps (hold three fingers, talk, draw, send) go to
 `/api/scrawl` and become ready issues with their keyframes attached. See [Scrawl captures](docs/scrawl.md).
 
+The Prompt Tree app keeps every prompt sent to a coding agent as a node in a tree under `/api/tree`; sent turns
+become isobot builds on their own `tree/<tree>/<node>` branches, left as PRs for you. See [Prompt Tree](docs/prompt-tree.md).
+
 Open [the Pi console](https://pi.isolated.tech/console?conversation=vox)
 to chat with Pi, edit shared files, browse saved captures, and inspect agent
 usage and Cloudflare pricing. Sign in with GitHub when configured, or connect

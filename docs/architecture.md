@@ -10,7 +10,8 @@ released change. This page is the target design; keep new work consistent with i
  GitHub  ─┼─▶ inbox ──▶  "worth building?" → spec      ──▶    isobot:* labels
  Email   ─┤              never acts on message text
  Vox/you ─┤                                                        │
- Scrawl  ─┘ (phone captures → ready issues, docs/scrawl.md)       │
+ Scrawl  ─┤ (phone captures → ready issues, docs/scrawl.md)       │
+ Prompt  ─┘ (Tree app turns → tree PRs, docs/prompt-tree.md)      │
                                                                    ▼
  You ◀── Discord/issue updates ◀── Release ◀── Gates ◀── Build (runner, Mac)
                                    onMerge      checks    worktree per issue
@@ -23,7 +24,7 @@ released change. This page is the target design; keep new work consistent with i
 | Component | Where it runs | Role |
 | --- | --- | --- |
 | Discord bridge (`src/`, `bridge/`) | Cloudflare Container → Mac mini | Discord Gateway, GitHub webhook sync, Discord history API |
-| Pi agent (`cloudflare/`) | Cloudflare Worker → Mac mini | Chat, console, iOS app, Vox captures, Discord ticket creation |
+| Pi agent (`cloudflare/`) | Cloudflare Worker → Mac mini | Chat, console, iOS app, Vox captures, Scrawl intake, [Prompt Tree](prompt-tree.md) storage, Discord ticket creation |
 | Runner (`runner/`) | This Mac → Mac mini | Triage, build, review, merge, release ([runbook](runner.md)) |
 | Build sandbox (`sandbox/`) | Cloudflare Containers | Builds for repos and sites with `executor: "cloudflare"` ([cloud builds](cloud-builds.md)) |
 | Board (`board/`) | Cloudflare Worker | Read-only dashboard at bot.isolated.tech, fed by the runner ([board](board.md)) |
