@@ -22,3 +22,4 @@ runner/dist/
 .env.runner
 board/public/assets/
 .env.scrawl
+.env.tree

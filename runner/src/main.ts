@@ -54,6 +54,7 @@ import { explainGrants } from "./grants.js";
 import { followUpLines, inspect } from "./inspect.js";
 import type { ChatToolDeps, LiveStatus } from "./chatTools.js";
 import { ScrawlIntake } from "./scrawl.js";
+import { TreeIntake, TreeReporter } from "./tree.js";
 import { AppStoreSource, DiscordSource, EmailSource, GitHubSource, VoxSource, triage, type Source } from "./triage.js";
 
 function loadEnvFiles(): void {
@@ -82,6 +83,9 @@ interface Runtime {
   aso: AsoTrain;
   /** Phone Scrawl captures → issues (scrawl.ts); null without the scrawl block or the Pi URL/token. */
   scrawl: ScrawlIntake | null;
+  /** Prompt Tree (tree.ts): the leader's intake of sent turns (null unless tree.enabled), and every runner's reporter (null without the Pi URL/token). */
+  tree: TreeIntake | null;
+  treeReporter: TreeReporter | null;
   analytics: AppAnalytics;
   /** Apple's Sales and Trends reports, kept for good (sales.ts); null without a vendor number. */
   sales: AppleSales | null;
@@ -177,8 +181,15 @@ function runtime(): Runtime {
     shimDir,
   });
   const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
+  // Prompt Tree (docs/prompt-tree.md): whichever runner builds a tree turn reports it back to its node.
+  const treeReporter = env.piUrl && env.piToken
+    ? new TreeReporter({
+        piUrl: env.piUrl, piToken: env.piToken, home: env.home,
+        diff: config.tree?.claudeDiffs === false ? undefined : input => builder.treeDiff(input),
+      })
+    : null;
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
-    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor) });
+    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor), trees: treeReporter ?? undefined });
   const labels = Object.values(config.labels);
   const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
   if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
@@ -375,7 +386,21 @@ function runtime(): Runtime {
         title: config.scrawl.claudeTitles === false ? undefined : input => builder.scrawlTitle(input),
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, scrawl, secrets, handoff, leadership };
+  // Turns the owner sends from the Prompt Tree app: their own, so their issues start ready like an @isobot ticket.
+  const tree = env.piUrl && env.piToken && config.tree?.enabled === true
+    ? new TreeIntake({
+        config: config.tree, piUrl: env.piUrl, piToken: env.piToken, home: env.home, runnerId: env.runnerId,
+        labels: [config.labels.ready, config.labels.auto],
+        knowsRepo: repo => configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === repo.toLowerCase()),
+        createIssue: (owner, repo, title, body, labels) => github.createIssue(owner, repo, title, body, labels),
+        issueOpen: async (owner, repo, number) => (await github.issue(owner, repo, number)).state === "open",
+        approveAgain: async (owner, repo, number, comment, labels) => {
+          await github.comment(owner, repo, number, comment);
+          await github.addLabels(owner, repo, number, labels);
+        },
+      })
+    : null;
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -515,6 +540,7 @@ async function loop(rt: Runtime): Promise<void> {
   let lastPrPoll = 0;
   let lastScrawl = 0;
   let scrawlRunning = false;
+  let treePolling = false;
   let prSweepRunning = false;
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
@@ -670,7 +696,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !scrawlRunning && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -707,6 +733,19 @@ async function loop(rt: Runtime): Promise<void> {
   // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
   // another runner take over a job this one is still working on.
   setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
+  // Prompt Tree on its own clock (tree.pollSeconds, default 15 s), so a sent turn doesn't wait for the main loop: every runner
+  // resends tree results the Worker missed; the leader (unless paused) claims newly sent turns and opens their issues.
+  if (rt.tree || rt.treeReporter) {
+    setInterval(() => {
+      if (treePolling || stopping) return;
+      treePolling = true;
+      void (async () => {
+        await rt.treeReporter?.flush();
+        if (rt.tree && leads() && !existsSync(pausedFile(rt.env))) await rt.tree.poll();
+      })().catch(error => console.warn(`[tree] poll failed: ${(error as Error).message}`))
+        .finally(() => { treePolling = false; });
+    }, (rt.config.tree?.pollSeconds ?? 15) * 1000).unref();
+  }
   let lastAdopt = 0;
   let wasOnBattery = false;
   while (!stopping) {

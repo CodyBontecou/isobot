@@ -9,13 +9,14 @@ import { DISCORD_REPLY_MARKER } from "./notes.js";
 import { FakeBuilder, FakeDiscord, FakeGitHub, FakeRepo, MP4, PNG, testConfig } from "./testing.js";
 import { platformsOf, type DeviceLease, type DeviceSpec, type Devices, type Platform } from "./devices.js";
 import { TransientError } from "./errors.js";
+import { treeMarker, type TreeJobObserver } from "./tree.js";
 import path from "node:path";
 
 const REPO = "codybontecou/time.md";
 const [OWNER, NAME] = REPO.split("/");
 const CHANNEL = "123456789012345678";
 
-function setup(configure: (config: RunnerConfig) => void = () => {}, checks: CheckReport[] = [], discord?: FakeDiscord, devices?: Devices) {
+function setup(configure: (config: RunnerConfig) => void = () => {}, checks: CheckReport[] = [], discord?: FakeDiscord, devices?: Devices, trees?: TreeJobObserver) {
   const config = testConfig();
   configure(config);
   const store = new Store(":memory:");
@@ -39,6 +40,7 @@ function setup(configure: (config: RunnerConfig) => void = () => {}, checks: Che
     },
     now: () => new Date(clock.t),
     devices,
+    trees,
   });
   clocks.set(pipeline, { clock, store });
   return { config, store, github, builder, repo, pipeline, checkCalls, checkEnvs, checkHolds, clock };
@@ -1637,4 +1639,64 @@ test("a runner with no Android slot leaves Android work approved for another run
   github.add(OWNER, NAME, 93, "Lapsed", ["isobot:building"]);
   github.addComment(OWNER, NAME, 93, leaseMarker("MacBook-Pro", new Date(Date.parse("2026-11-19T11:00:00Z"))));
   assert.deepEqual(await pipeline.adoptLapsed(), []);
+});
+
+/** Records what the pipeline tells Prompt Tree nodes. */
+function treeObserver() {
+  const seen: string[] = [];
+  const opened: Parameters<TreeJobObserver["opened"]>[2][] = [];
+  const ended: string[] = [];
+  const observer: TreeJobObserver = {
+    update: async (ref, _job, update) => { if (update.phase) seen.push(`${ref.node} ${update.phase}`); },
+    opened: async (_ref, _job, pr) => { opened.push(pr); },
+    ended: async (_ref, _job, outcome) => { ended.push(outcome.reason); },
+  };
+  return { observer, seen, opened, ended };
+}
+
+test("a Prompt Tree turn builds on its base branch, opens its PR there and never merges", async () => {
+  const trees = treeObserver();
+  const { github, pipeline, store, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", ownerAutonomy: "merge", checks: ["make test"], release: { onMerge: ["deploy"], onShip: [] } };
+  }, [], undefined, undefined, trees.observer);
+  github.add(OWNER, NAME, 50, "Tab: Venmo Links", ["isobot:ready", "isobot:auto"], `${treeMarker("tab", "t2", "tree/tab/t1")}\nPrompt Tree turn **t2**.\n\n# 2 · t2  ← build this\nAdd Venmo links.`);
+  await cycle(pipeline);
+
+  const job = store.get("codybontecou/time.md#50")!;
+  assert.equal(job.state, "pr_open");
+  assert.equal(job.branch, "tree/tab/t2");
+  const pr = github.pulls.get(job.prNumber!)!;
+  assert.equal(pr.branch, "tree/tab/t2");
+  assert.equal(pr.base, "tree/tab/t1");
+  assert.equal(github.merged.length, 0, "never merged, whatever the repo's autonomy");
+  assert.ok(repo.calls.includes("fetch tree/tab/t1"), "starts from the parent's branch");
+  assert.ok(repo.calls.includes("push sha1 tree/tab/t2"));
+  assert.match(github.commentsFor(OWNER, NAME, 50).at(-1)!, /Prompt Tree turns stay open as PRs/);
+  assert.deepEqual(trees.seen.slice(0, 4), ["t2 queued", "t2 implementing", "t2 checking", "t2 reviewing"]);
+  assert.equal(trees.opened.length, 1);
+  assert.deepEqual({ ...trees.opened[0], summary: undefined }, {
+    branch: "tree/tab/t2", sha: "sha1", number: job.prNumber, url: pr.url, summary: undefined, issueNumber: 50, issueUrl: `https://github.com/${OWNER}/${NAME}/issues/50`,
+  });
+  assert.deepEqual(trees.ended, []);
+});
+
+test("a Prompt Tree turn under a root builds on the default branch, and a failure goes back to its node", async () => {
+  const trees = treeObserver();
+  const { github, pipeline, store, repo } = setup(() => {}, [], undefined, undefined, trees.observer);
+  repo.changes = false;
+  github.add(OWNER, NAME, 51, "Tab: Splitter", ["isobot:ready"], `${treeMarker("tab", "t1", "main")}\nBuild a splitter.`);
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#51")!.state, "failed");
+  assert.ok(!repo.calls.some(c => c.startsWith("fetch ")), "main comes from the usual sync");
+  assert.equal(trees.ended.length, 1);
+  assert.match(trees.ended[0], /isobot couldn't build this: the builder made no changes/);
+  assert.equal(trees.opened.length, 0);
+});
+
+test("ordinary issues tell no tree", async () => {
+  const trees = treeObserver();
+  const { github, pipeline } = setup(() => {}, [], undefined, undefined, trees.observer);
+  github.add(OWNER, NAME, 52, "Add CSV export", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual([trees.seen, trees.opened, trees.ended], [[], [], []]);
 });

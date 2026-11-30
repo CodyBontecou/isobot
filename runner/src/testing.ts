@@ -42,7 +42,7 @@ export class FakeGitHub implements GitHubApi {
   /** Calls to issueComments, by `owner/repo#n`. */
   commentReads: string[] = [];
   private nextComment = 1;
-  pulls = new Map<number, PullRequest & { owner: string; repo: string; branch: string; body: string }>();
+  pulls = new Map<number, PullRequest & { owner: string; repo: string; branch: string; body: string; base?: string }>();
   merged: number[] = [];
   ci: CiState = "success";
   login = "owner";
@@ -153,7 +153,7 @@ export class FakeGitHub implements GitHubApi {
   }
   async createPull(owner: string, repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequest> {
     const number = this.nextPull++;
-    const pull = { owner, repo, branch: input.head, body: input.body, number, url: `https://github.com/${owner}/${repo}/pull/${number}`, state: "open" as const, merged: false, headSha: "head", mergeCommitSha: null };
+    const pull = { owner, repo, branch: input.head, base: input.base, body: input.body, number, url: `https://github.com/${owner}/${repo}/pull/${number}`, state: "open" as const, merged: false, headSha: "head", mergeCommitSha: null };
     this.pulls.set(number, pull);
     return pull;
   }
