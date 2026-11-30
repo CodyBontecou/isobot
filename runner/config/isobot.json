@@ -224,7 +224,7 @@
     }
   },
   "tree": {
-    "enabled": false,
+    "enabled": true,
     "pollSeconds": 15
   },
   "repos": {

@@ -22,7 +22,7 @@ test("Prompt Tree: the app keeps trees and nodes, the runner builds what's sent"
     workers: [{
       name: "isobot-tree-http-test", modules: true, scriptPath: bundle, modulesRoot: directory,
       compatibilityDate: "2026-10-07", compatibilityFlags: ["nodejs_compat"],
-      bindings: { ISOBOT_API_TOKEN: "test-isobot-token", PROMPT_API_TOKEN: "test-runner-token", TREE_API_TOKEN: "test-app-token", PI_MODEL: "test-model" },
+      bindings: { ISOBOT_API_TOKEN: "test-isobot-token", PROMPT_API_TOKEN: "test-runner-token", TREE_API_TOKEN: "test-app-token", PI_MODEL: "test-model", TREE_ALLOWED_ORIGINS: "https://prompt-tree.pages.dev,https://*.prompt-tree.pages.dev" },
       durableObjects: { PromptTree: { className: "PromptTree", useSQLite: true } },
       r2Buckets: { TREE_AUDIO: "isobot-prompt-tree" },
     }],
@@ -55,6 +55,23 @@ test("Prompt Tree: the app keeps trees and nodes, the runner builds what's sent"
       assert.equal((await call("/api/tree/pending", runner)).status, 200);
       assert.equal((await call("/api/tree/trees", runner)).status, 200);
       assert.equal((await call("/api/tree/health", { token: "test-isobot-token" })).status, 200);
+    });
+
+    await t.test("cors: the web app's origins get preflights and headers, others don't", async () => {
+      const pre = (origin: string) => runtime.dispatchFetch("https://test/api/tree/trees", { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": "PUT" } });
+      const ok = await pre("https://prompt-tree.pages.dev");
+      assert.equal(ok.status, 204);
+      assert.equal(ok.headers.get("Access-Control-Allow-Origin"), "https://prompt-tree.pages.dev");
+      assert.match(ok.headers.get("Access-Control-Allow-Headers") ?? "", /Authorization/);
+      assert.equal((await pre("https://abc123.prompt-tree.pages.dev")).status, 204, "preview deploys");
+      assert.equal((await pre("https://evil.example")).status, 403);
+      assert.equal((await pre("https://evilprompt-tree.pages.dev")).status, 403);
+      const get = await runtime.dispatchFetch("https://test/api/tree/health", { headers: { Origin: "https://prompt-tree.pages.dev", Authorization: "Bearer test-app-token" } });
+      assert.equal(get.headers.get("Access-Control-Allow-Origin"), "https://prompt-tree.pages.dev");
+      await get.arrayBuffer();
+      const other = await runtime.dispatchFetch("https://test/api/tree/health", { headers: { Origin: "https://evil.example", Authorization: "Bearer test-app-token" } });
+      assert.equal(other.headers.get("Access-Control-Allow-Origin"), null);
+      await other.arrayBuffer();
     });
 
     await t.test("creating a tree makes its root, with a de-duplicated slug", async () => {

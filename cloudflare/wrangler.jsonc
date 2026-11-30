@@ -22,6 +22,8 @@
     "PI_MODEL": "@cf/moonshotai/kimi-k2.7-code",
     "AUTH_ORIGIN": "https://pi.isolated.tech",
     "GITHUB_OAUTH_ALLOWED_IDS": "20440899",
+    // The Prompt Tree web app (docs/prompt-tree.md); localhost for `expo start --web`.
+    "TREE_ALLOWED_ORIGINS": "https://prompt-tree.pages.dev,https://*.prompt-tree.pages.dev,http://localhost:8081",
   },
   "assets": {
     "directory": "./public",

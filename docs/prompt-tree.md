@@ -103,6 +103,11 @@ node scripts/tree-link.mjs      # prompttree://pair?url=https%3A%2F%2Fpi.isolate
 
 **Revoking.** Put a new `TREE_API_TOKEN` and pair again. The old token then gets `401`.
 
+**Web app.** The app's web build runs on Cloudflare Pages at `https://prompt-tree.pages.dev` and calls this Worker
+from another origin. `TREE_ALLOWED_ORIGINS` in `cloudflare/wrangler.jsonc` lists the origins that get CORS headers
+(the Pages site, its preview deploys `https://*.prompt-tree.pages.dev`, and `http://localhost:8081` for
+`expo start --web`). Native apps don't send an Origin and aren't affected.
+
 ## Checking it
 
 ```sh

@@ -1,7 +1,7 @@
 import { discordHistoryExtension } from "./discord-tools.js";
 import { handleSupportRequest } from "./support-service.js";
 import { handleScrawlRequest, isScrawlDeviceRoute, isScrawlRoute, type ScrawlBindings } from "./scrawl.js";
-import { handleTreeRequest, isTreeRoute, isTreeRunnerRoute, treeError, type TreeBindings } from "./tree.js";
+import { handleTreeRequest, isTreeRoute, isTreeRunnerRoute, treeCors, treeError, withCors, type TreeBindings } from "./tree.js";
 export { PromptTree } from "./tree.js";
 export { SupportAccount, SupportDirectory } from "./support-service.js";
 export { SupportTurn } from "./support-agent.js";
@@ -227,14 +227,17 @@ export default {
       }
     }
     if (isTreeRoute(url.pathname)) {
+      // The web app (Cloudflare Pages) calls from another origin: answer preflights and tag responses for allowed origins.
+      const cors = treeCors(request, env.TREE_ALLOWED_ORIGINS);
+      if (request.method === "OPTIONS") return new Response(null, { status: cors ? 204 : 403, headers: cors ?? {} });
       // App routes take the Prompt Tree pairing token; the runner's queue only the owner's Pi token, which also works everywhere.
       const runner = await authenticated(request, env, true);
       const app = runner || (!isTreeRunnerRoute(url.pathname) && await bearerMatches(request, [env.TREE_API_TOKEN]));
       try {
-        return await handleTreeRequest(request, env, { app, runner });
+        return withCors(await handleTreeRequest(request, env, { app, runner }), cors);
       } catch {
         console.error(JSON.stringify({ event: "request_failed", path: url.pathname }));
-        return treeError(500, "internal", "Prompt Tree request failed");
+        return withCors(treeError(500, "internal", "Prompt Tree request failed"), cors);
       }
     }
     if (url.pathname.startsWith("/console-assets/")) {

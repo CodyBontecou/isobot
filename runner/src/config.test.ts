@@ -54,9 +54,10 @@ test("beta post settings are checked", () => {
   assert.doesNotThrow(() => validateConfig(config));
 });
 
-test("Prompt Tree ships off, and its settings are checked", () => {
+test("Prompt Tree ships on, and its settings are checked", () => {
   const config: RunnerConfig = loadConfig();
-  assert.notEqual(config.tree?.enabled, true);
+  assert.equal(config.tree?.enabled, true);
+  assert.doesNotThrow(() => validateConfig(config));
   config.tree = { enabled: true, pollSeconds: 2 };
   assert.throws(() => validateConfig(config), /tree\.pollSeconds must be 5-3600/);
   config.tree = { enabled: "yes" as unknown as boolean };
