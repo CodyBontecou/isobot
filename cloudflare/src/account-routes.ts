@@ -1,5 +1,6 @@
 import { readJson } from "./http-body.js";
-import type { NativeCodeInput, OAuthFlow, OAuthFlowInput } from "./account-store.js";
+import { isNativeClient, type NativeClient, type NativeCodeInput, type NativeHandoff, type OAuthFlow, type OAuthFlowInput } from "./account-store.js";
+import { treeCors, withCors } from "./tree-cors.js";
 
 interface AccountProfile {
   accountId: string;
@@ -38,6 +39,7 @@ interface AccountRpc {
   // Older bindings can still serve web sessions while the native handoff is unavailable.
   createNativeCode?(input: NativeCodeInput): Promise<unknown>;
   consumeNativeCode?(input: { code: string; codeVerifier: string }): Promise<AccountProfile | null>;
+  consumeNativeHandoff?(input: { code: string; codeVerifier: string; clients?: readonly NativeClient[] }): Promise<NativeHandoff | null>;
   upsertAccount(input: { githubId: string; login: string; name?: string; avatarUrl?: string }): Promise<AccountProfile>;
   createSession(input: { accountId: string; credential: string; csrfToken: string; expiresAt: number }): Promise<unknown>;
   validateSession(input: { credential: string }): Promise<AccountSession | null>;
@@ -56,6 +58,8 @@ export interface AccountEnvironment {
   GITHUB_OAUTH_ALLOWED_IDS?: string;
   /** Where web sign-in lands: "/console" (Pi, the default) or "/" (the isobot board). */
   AUTH_HOME?: string;
+  /** Prompt Tree's web origins (see tree-cors.ts): the only origins that may exchange `prompttree-web` codes. */
+  TREE_ALLOWED_ORIGINS?: string;
   AccountAuth: { getByName(name: string): AccountRpc };
 }
 
@@ -67,8 +71,17 @@ const RANDOM = /^[A-Za-z0-9_-]{43}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY = 86_400_000;
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
-const NATIVE_CALLBACK = "isobot://auth";
+/**
+ * Each native client's fixed callback. The callback is never taken from the request: an unknown client is refused.
+ * `ios` is the isobot app (exchanges for a session); the Prompt Tree clients exchange for an account API token.
+ */
+const NATIVE_CALLBACKS: Record<NativeClient, string> = {
+  ios: "isobot://auth",
+  prompttree: "prompttree://auth/callback",
+  "prompttree-web": "https://prompt-tree.pages.dev/auth/callback",
+};
 const NATIVE_CODE_SECONDS = 120;
+const APP_TOKEN_DAYS = 90;
 
 function fixedOrigin(env: AccountEnvironment): string | null {
   try {
@@ -117,10 +130,11 @@ function cookieValue(request: Request, name: string): string | null {
 }
 
 /** This marker selects a fixed error callback only; persisted state decides successful login. */
-function nativeErrorCallback(request: Request): boolean {
+function nativeErrorCallback(request: Request): NativeClient | null {
   const matches = (request.headers.get("Cookie") ?? "").split(";").map(value => value.trim())
     .filter(value => value.startsWith(`${FLOW_CLIENT_COOKIE}=`));
-  return matches.length === 1 && matches[0] === `${FLOW_CLIENT_COOKIE}=ios`;
+  const client = matches.length === 1 ? matches[0].slice(FLOW_CLIENT_COOKIE.length + 1) : null;
+  return isNativeClient(client) ? client : null;
 }
 
 function cookie(name: string, value: string, seconds: number): string {
@@ -137,13 +151,13 @@ function redirect(location: string, cookies: string[] = []): Response {
   return new Response(null, { status: 302, headers });
 }
 
-function failedLogin(code: "not_configured" | "invalid_state" | "denied" | "not_allowed" | "login_failed", native = false, landing = "/console"): Response {
-  return redirect(native ? `${NATIVE_CALLBACK}?error=${code}` : `${landing}?authError=${code}`,
+function failedLogin(code: "not_configured" | "invalid_state" | "denied" | "not_allowed" | "login_failed", native: NativeClient | null = null, landing = "/console"): Response {
+  return redirect(native ? `${NATIVE_CALLBACKS[native]}?error=${code}` : `${landing}?authError=${code}`,
     [cookie(FLOW_COOKIE, "", 0), cookie(FLOW_CLIENT_COOKIE, "", 0)]);
 }
 
 export function isAccountRoute(path: string): boolean {
-  return ["/auth/github/login", "/auth/github/callback", "/auth/logout", "/api/auth/session", "/api/auth/native/exchange", "/api/auth/tokens"].includes(path)
+  return ["/auth/github/login", "/auth/github/callback", "/auth/logout", "/api/auth/session", "/api/auth/native/exchange", "/api/auth/token", "/api/auth/tokens"].includes(path)
     || path.startsWith("/api/auth/tokens/");
 }
 
@@ -260,18 +274,18 @@ export async function handleAccountRequest(request: Request, env: AccountEnviron
   const url = new URL(request.url), path = url.pathname, landing = home(env);
   if (path === "/auth/github/login" || path === "/auth/github/callback") {
     if (request.method !== "GET") return json({ error: "Use GET for GitHub sign in" }, 405, { Allow: "GET" });
-    let native = path === "/auth/github/callback" && nativeErrorCallback(request);
+    let native: NativeClient | null = path === "/auth/github/callback" ? nativeErrorCallback(request) : null;
     let nativeCodeChallenge: string | undefined;
     if (path === "/auth/github/login") {
       const client = url.searchParams.get("client"), challenge = url.searchParams.get("code_challenge");
-      if (url.searchParams.getAll("client").length > 1 || (client !== null && client !== "ios")
+      if (url.searchParams.getAll("client").length > 1 || (client !== null && !isNativeClient(client))
         || url.searchParams.getAll("code_challenge").length > 1
-        || (client === "ios" ? !challenge || !RANDOM.test(challenge) : challenge !== null)
+        || (client !== null ? !challenge || !RANDOM.test(challenge) : challenge !== null)
         || (url.searchParams.has("code_challenge_method") && (url.searchParams.getAll("code_challenge_method").length !== 1
           || url.searchParams.get("code_challenge_method") !== "S256"))) {
         return json({ error: "Invalid native sign-in settings" }, 400);
       }
-      native = client === "ios";
+      native = isNativeClient(client) ? client : null;
       nativeCodeChallenge = native ? challenge! : undefined;
     }
     if (!oauthConfigured(env) || url.origin !== fixedOrigin(env)) return failedLogin("not_configured", native, landing);
@@ -287,15 +301,15 @@ export async function handleAccountRequest(request: Request, env: AccountEnviron
         // The account store only accepts console paths. The board (landing "/") ignores the stored path and
         // always lands on "/" (see the callback below), so it stores the plain console path.
         const returnTo = conversation === null || landing === "/" ? "/console" : `/console?conversation=${encodeURIComponent(conversation)}`;
-        if (native && !auth.createNativeCode) return failedLogin("not_configured", true);
+        if (native && !auth.createNativeCode) return failedLogin("not_configured", native);
         await auth.createFlow({ state, codeVerifier, returnTo, expiresAt: Date.now() + 600_000,
-          ...(nativeCodeChallenge ? { nativeCodeChallenge } : {}) });
+          ...(nativeCodeChallenge ? { nativeCodeChallenge } : {}), ...(native && native !== "ios" ? { nativeClient: native } : {}) });
         const authorize = new URL("https://github.com/login/oauth/authorize");
         const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier))));
         authorize.search = new URLSearchParams({ client_id: env.GITHUB_OAUTH_CLIENT_ID!, redirect_uri: `${fixedOrigin(env)}/auth/github/callback`,
           scope: "", state, code_challenge: challenge, code_challenge_method: "S256", allow_signup: "false" }).toString();
         const cookies = [cookie(FLOW_COOKIE, state, 600)];
-        if (native) cookies.push(cookie(FLOW_CLIENT_COOKIE, "ios", 1200));
+        if (native) cookies.push(cookie(FLOW_CLIENT_COOKIE, native, 1200));
         else if ((request.headers.get("Cookie") ?? "").split(";").some(value => value.trim().startsWith(`${FLOW_CLIENT_COOKIE}=`))) {
           cookies.push(cookie(FLOW_CLIENT_COOKIE, "", 0));
         }
@@ -306,7 +320,7 @@ export async function handleAccountRequest(request: Request, env: AccountEnviron
         return failedLogin("invalid_state", native, landing);
       }
       const flow = await auth.consumeFlow({ state });
-      if (flow) native = flow.nativeCodeChallenge !== undefined;
+      if (flow) native = flow.nativeCodeChallenge !== undefined ? flow.nativeClient ?? "ios" : null;
       if (!flow || flow.expiresAt <= Date.now()) return failedLogin("invalid_state", native, landing);
       if (url.searchParams.has("error")) return failedLogin("denied", native, landing);
       const code = url.searchParams.get("code");
@@ -320,8 +334,8 @@ export async function handleAccountRequest(request: Request, env: AccountEnviron
         if (!auth.createNativeCode || !flow.nativeCodeChallenge || !RANDOM.test(flow.nativeCodeChallenge)) throw new Error("Native sign-in unavailable");
         const nativeCode = randomCredential();
         await auth.createNativeCode({ code: nativeCode, accountId: account.accountId, codeChallenge: flow.nativeCodeChallenge,
-          expiresAt: Date.now() + NATIVE_CODE_SECONDS * 1000 });
-        return redirect(`${NATIVE_CALLBACK}?code=${nativeCode}`, [cookie(FLOW_COOKIE, "", 0), cookie(FLOW_CLIENT_COOKIE, "", 0)]);
+          expiresAt: Date.now() + NATIVE_CODE_SECONDS * 1000, ...(native !== "ios" ? { client: native } : {}) });
+        return redirect(`${NATIVE_CALLBACKS[native]}?code=${nativeCode}`, [cookie(FLOW_COOKIE, "", 0), cookie(FLOW_CLIENT_COOKIE, "", 0)]);
       }
       const credential = randomCredential(), csrfToken = randomCredential();
       phase = "session_write";
@@ -336,33 +350,11 @@ export async function handleAccountRequest(request: Request, env: AccountEnviron
       return failedLogin("login_failed", native, landing);
     }
   }
-  if (path === "/api/auth/native/exchange") {
-    if (request.method !== "POST") return json({ error: "Use POST to exchange native authorization codes" }, 405, { Allow: "POST" });
-    const origin = fixedOrigin(env);
-    if (!origin || url.origin !== origin || request.headers.get("Origin") !== origin || request.headers.has("Authorization")) {
-      return json({ error: "Invalid request origin" }, 403);
-    }
-    if ((request.headers.get("Content-Type") ?? "").split(";", 1)[0].trim().toLowerCase() !== "application/json") {
-      return json({ error: "Use an application/json request body" }, 415);
-    }
-    let value: unknown;
-    try { value = await readJson(request, 4096); } catch { return json({ error: "Invalid JSON request body" }, 400); }
-    if (!value || typeof value !== "object" || Array.isArray(value)) return json({ error: "Invalid native authorization code" }, 400);
-    const input = value as Record<string, unknown>;
-    if (typeof input.code !== "string" || !RANDOM.test(input.code)
-      || typeof input.codeVerifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier)) {
-      return json({ error: "Invalid native authorization code" }, 400);
-    }
-    try {
-      const auth = env.AccountAuth.getByName("accounts");
-      if (!oauthConfigured(env) || !auth.consumeNativeCode) return json({ error: "Native sign-in is unavailable" }, 503);
-      const account = await auth.consumeNativeCode({ code: input.code, codeVerifier: input.codeVerifier });
-      if (!account || !allowedIds(env)!.has(account.githubId)) return json({ error: "Native authorization code is invalid or expired" }, 401);
-      const credential = randomCredential(), csrfToken = randomCredential(), expiresAt = Date.now() + SESSION_SECONDS * 1000;
-      await auth.createSession({ accountId: account.accountId, credential, csrfToken, expiresAt });
-      return json({ credential, csrfToken, user: { id: account.githubId, login: account.login, name: account.name ?? null },
-        expiresAt: new Date(expiresAt).toISOString() });
-    } catch { return json({ error: "Session service is unavailable" }, 503); }
+  if (path === "/api/auth/native/exchange" || path === "/api/auth/token") {
+    // Prompt Tree's web app calls these from its own origin; every answer to it, errors included, carries CORS headers.
+    const cors = treeCors(request, env.TREE_ALLOWED_ORIGINS);
+    if (request.method === "OPTIONS") return new Response(null, { status: cors ? 204 : 403, headers: { ...PRIVATE, ...cors } });
+    return withCors(path === "/api/auth/token" ? await revokeOwnToken(request, env) : await exchangeNativeCode(request, env, cors !== null), cors);
   }
   if (path === "/api/auth/session") {
     if (request.method !== "GET") return json({ error: "Use GET to view the session" }, 405, { Allow: "GET" });
@@ -411,4 +403,65 @@ export async function handleAccountRequest(request: Request, env: AccountEnviron
   } catch {
     return json({ error: "Account service could not complete the request" }, 503);
   }
+}
+
+/**
+ * The native handoff's second half. The request's origin decides which clients' codes it may redeem: the configured
+ * origin (which the apps send explicitly) for `ios` and `prompttree`, a Prompt Tree web origin for `prompttree-web`.
+ * A code issued to another client is left unconsumed. `ios` gets a seven-day session as before; Prompt Tree clients
+ * get a 90-day read/write account API token, listed and revocable in the console like any other.
+ */
+async function exchangeNativeCode(request: Request, env: AccountEnvironment, treeOrigin: boolean): Promise<Response> {
+  const url = new URL(request.url);
+  if (request.method !== "POST") return json({ error: "Use POST to exchange native authorization codes" }, 405, { Allow: "POST" });
+  const origin = fixedOrigin(env);
+  if (!origin || url.origin !== origin || (request.headers.get("Origin") !== origin && !treeOrigin) || request.headers.has("Authorization")) {
+    return json({ error: "Invalid request origin" }, 403);
+  }
+  if ((request.headers.get("Content-Type") ?? "").split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+    return json({ error: "Use an application/json request body" }, 415);
+  }
+  let value: unknown;
+  try { value = await readJson(request, 4096); } catch { return json({ error: "Invalid JSON request body" }, 400); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return json({ error: "Invalid native authorization code" }, 400);
+  const input = value as Record<string, unknown>;
+  if (typeof input.code !== "string" || !RANDOM.test(input.code)
+    || typeof input.codeVerifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeVerifier)) {
+    return json({ error: "Invalid native authorization code" }, 400);
+  }
+  const clients: NativeClient[] = treeOrigin ? ["prompttree-web"] : ["ios", "prompttree"];
+  try {
+    const auth = env.AccountAuth.getByName("accounts");
+    if (!oauthConfigured(env) || (!auth.consumeNativeHandoff && !auth.consumeNativeCode)) return json({ error: "Native sign-in is unavailable" }, 503);
+    // An older binding without client records only ever issued iOS codes.
+    const handoff = auth.consumeNativeHandoff
+      ? await auth.consumeNativeHandoff({ code: input.code, codeVerifier: input.codeVerifier, clients })
+      : treeOrigin ? null : await auth.consumeNativeCode!({ code: input.code, codeVerifier: input.codeVerifier }).then(account => account && { account, client: "ios" as const });
+    if (!handoff || !allowedIds(env)!.has(handoff.account.githubId)) return json({ error: "Native authorization code is invalid or expired" }, 401);
+    const { account, client } = handoff;
+    const user = { id: account.githubId, login: account.login, name: account.name ?? null };
+    if (client === "ios") {
+      const credential = randomCredential(), csrfToken = randomCredential(), expiresAt = Date.now() + SESSION_SECONDS * 1000;
+      await auth.createSession({ accountId: account.accountId, credential, csrfToken, expiresAt });
+      return json({ credential, csrfToken, user, expiresAt: new Date(expiresAt).toISOString() });
+    }
+    const name = client === "prompttree-web" ? "Prompt Tree (web)" : input.platform === "android" ? "Prompt Tree (Android)" : "Prompt Tree (iPhone)";
+    const credential = `isobot_pat_${randomCredential()}`;
+    const record = await auth.createApiToken({ accountId: account.accountId, credential, name, scopes: "read write",
+      expiresAt: Date.now() + APP_TOKEN_DAYS * DAY });
+    if (!record) return json({ error: "Revoke an old API token in the console before signing in again (limit: 50 active tokens)" }, 409);
+    const view = tokenView(record);
+    return json({ token: credential, tokenId: view.id, name: view.name, scopes: view.scopes, expiresAt: view.expiresAt, user, server: origin });
+  } catch { return json({ error: "Session service is unavailable" }, 503); }
+}
+
+/** Sign-out for an app holding an account API token: the token revokes itself (and nothing else). */
+async function revokeOwnToken(request: Request, env: AccountEnvironment): Promise<Response> {
+  if (request.method !== "DELETE") return json({ error: "Use DELETE to revoke this token" }, 405, { Allow: "DELETE" });
+  try {
+    const identity = await authenticateAccountToken(request, env, "read");
+    if (!identity) return json({ error: "Unauthorized" }, 401);
+    await env.AccountAuth.getByName("accounts").revokeApiToken({ accountId: identity.account.accountId, tokenId: identity.token.id });
+    return json({ id: identity.token.id, revoked: true });
+  } catch { return json({ error: "Account service could not complete the request" }, 503); }
 }
