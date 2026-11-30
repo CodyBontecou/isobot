@@ -17,6 +17,7 @@ import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNot
 import type { CardUpdate, Notifier } from "./notify.js";
 import { evaluateGate, matchesGlob, reviewShortfalls, reviewStopReason, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
+import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
 
 /** The git operations the pipeline needs; `Repo` implements it, tests fake it. */
 export interface RepoOps {
@@ -75,6 +76,8 @@ export interface PipelineDeps {
   leading?: () => boolean;
   /** Cloud builds (cloud.ts), for repos and content sites with `executor: "cloudflare"`. */
   cloud?: CloudExecutor;
+  /** Prompt Tree nodes (tree.ts): progress and results of issues with a tree marker go back to their node. */
+  trees?: TreeJobObserver;
 }
 
 /** Where one job's workspace, builder and checks live. */
@@ -181,6 +184,8 @@ interface MergeContext {
 const leaseKey = (id: string) => `lease:${id}`;
 const progressKey = (id: string) => `progress:${id}`;
 const checkpointKey = (id: string) => `checkpoint:${id}`;
+/** A Prompt Tree job's node and branches (tree.ts), read from its issue's marker and kept for the job's later events. */
+const treeKey = (id: string) => `tree:${id}`;
 
 /**
  * Effect-ledger keys (Store.startEffect). A merge is recorded with its merge commit once it happened, by
@@ -278,6 +283,7 @@ export class Pipeline {
           const baseline = maxCommentId(before);
           const kind = this.kindOf(owner, repo, issue);
           const job = store.enqueue(owner, repo, issue.number, issue.title, kind);
+          if (job) this.rememberTree(job.id, issue.body);
           await github.removeLabel(owner, repo, issue.number, this.labels.ready);
           if (!job) {
             const existing = store.get(storeId(owner, repo, issue.number));
@@ -527,7 +533,7 @@ export class Pipeline {
             if (pr.state !== "open" || pr.merged || !pr.headRef) { store.forget(job.id); continue; }
             store.update(job.id, { prNumber: issue.number, branch: pr.headRef, revising: true });
           } else {
-            const branch = `isobot/${issue.number}-${slug(issue.title)}`;
+            const branch = this.rememberTree(job.id, issue.body)?.branch ?? `isobot/${issue.number}-${slug(issue.title)}`;
             pr = await github.findPull(owner, repo, branch);
             if (pr?.state === "open" && !pr.merged) store.update(job.id, { prNumber: pr.number, branch, revising: true });
             else pr = null;
@@ -740,7 +746,8 @@ export class Pipeline {
     this.setProgress(job.id, null);
     // Back from sleep, a queued job may have gone to another runner while this Mac was away.
     if (!(await this.stillOurs(job))) return;
-    const branch = resume && job.branch ? job.branch : revising ? job.branch! : `isobot/${job.number}-${slug(job.title)}`;
+    // A Prompt Tree turn pushes its own deterministic branch (tree.ts); everything else isobot/<n>-<slug>.
+    let branch = resume && job.branch ? job.branch : revising ? job.branch! : this.treeRef(job.id)?.branch ?? `isobot/${job.number}-${slug(job.title)}`;
     job = store.update(job.id, { state: "building", attempts, branch });
     let workspace: string | null = null;
     let lease: DeviceLease | null = null;
@@ -762,9 +769,20 @@ export class Pipeline {
         if (pr.merged && pr.mergeCommitSha) return this.adoptMerge(job, pr, policy);
       }
       if (issue.state === "closed") return this.stop(job, issue);
+      // A Prompt Tree turn builds on its parent's branch and its PR goes back there (never to main unless that's the base).
+      const tree = this.rememberTree(job.id, issue.body);
+      if (tree && !resume && !revising && branch !== tree.branch) job = store.update(job.id, { branch: branch = tree.branch });
       const source = await this.taskFor(issue);
-      const base = await github.defaultBranch(job.owner, job.repo);
-      const mainSha = await repo.sync(base);
+      const defaultBranch = await github.defaultBranch(job.owner, job.repo);
+      const base = tree?.base ?? defaultBranch;
+      let mainSha = await repo.sync(defaultBranch);
+      if (base !== defaultBranch) {
+        try {
+          mainSha = await repo.fetchBranch(base);
+        } catch (error) {
+          throw new Error(`the base branch \`${base}\` isn't on GitHub (was the parent turn's PR merged and its branch deleted?): ${(error as Error).message.slice(0, 300)}`);
+        }
+      }
       // Cloud builds run on Linux: no simulators or emulators (content falls back to tracing the source).
       // A lease boots nothing: each device boots when checks or the builder first need it (devices.ts).
       if (hasDevices(policy.devices) && this.deps.devices && !ex.remote) {
@@ -1015,6 +1033,9 @@ export class Pipeline {
       }
       store.update(job.id, { prNumber: pr.number });
       await this.feed(job, { prUrl: pr.url }, `📤 ${pr === existing ? "Updated" : "Opened"} ${pr.url} (${diff.files.length} files, ${diff.changedLines} lines)`);
+      await this.toTree(job, (trees, ref) => trees.opened(ref, job, {
+        branch, sha, number: pr.number, url: pr.url, summary: mainSummary, issueNumber: issue.number, issueUrl: issue.url,
+      }));
       if (media.files.length) await this.deps.notifier.media(job, `📸 What the change looks like (also on ${pr.url}):`, media.files);
       if (media.notes.length) await this.deps.notifier.say(job, `📸 Some captures weren't published:\n${media.notes.map(n => `- ${n}`).join("\n")}`);
 
@@ -1071,6 +1092,8 @@ export class Pipeline {
     if ((await this.taskFor(current)).fingerprint !== context.fingerprint) decision.reasons.push("the issue text changed while isobot was building");
     if (current.state === "closed") decision.reasons.push("the issue was closed");
     if ((await this.readNotes(job)).fresh.length) decision.reasons.push("you sent a note isobot hasn't applied yet; it will revise the PR with it next");
+    // Sibling turns are alternatives built on the same parent, so which one lands is the owner's call, whatever the repo's autonomy.
+    if (parseTreeMarker(current.body) || this.treeRef(job.id)) decision.reasons.push("Prompt Tree turns stay open as PRs: sibling turns are alternatives, so you choose which one to merge");
     const ownerHold = decision.reasons.length > before || hasLabel(current, this.labels.stop) || (!owner && policy.autonomy !== "merge");
     return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold };
   }
@@ -1256,8 +1279,36 @@ export class Pipeline {
     await this.feed(job, { phase: "queued" }, "⛓ Everything this depends on is done; building it next.");
   }
 
-  private feed(job: Job, update: CardUpdate, post?: string, headline?: string): Promise<void> {
-    return this.deps.notifier.job(job, update, post, headline);
+  private async feed(job: Job, update: CardUpdate, post?: string, headline?: string): Promise<void> {
+    await this.deps.notifier.job(job, update, post, headline);
+    await this.toTree(job, (trees, ref) => trees.update(ref, job, update));
+  }
+
+  /** The job's Prompt Tree node, if its issue has a tree marker (remembered from the issue by rememberTree()). */
+  private treeRef(jobId: string): TreeRef | null {
+    const raw = this.deps.store.cursor(treeKey(jobId));
+    return raw ? JSON.parse(raw) as TreeRef : null;
+  }
+
+  private rememberTree(jobId: string, body: string): TreeRef | null {
+    const ref = parseTreeMarker(body);
+    if (ref) this.deps.store.setCursor(treeKey(jobId), JSON.stringify(ref));
+    return ref ?? this.treeRef(jobId);
+  }
+
+  /** Tells a Prompt Tree job's node; a reporting problem never fails the job (the reporter keeps results to resend). */
+  private async toTree(job: Job, tell: (trees: TreeJobObserver, ref: TreeRef) => Promise<void>): Promise<void> {
+    const ref = this.deps.trees ? this.treeRef(job.id) : null;
+    if (!ref) return;
+    try {
+      await tell(this.deps.trees!, ref);
+    } catch (error) {
+      console.warn(`[tree] ${job.id}: couldn't report to ${ref.tree}/${ref.node}: ${(error as Error).message}`);
+    }
+  }
+
+  private issueUrl(job: Job): string {
+    return `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`;
   }
 
   private noteCount(job: Job, more: number): number {
@@ -1617,6 +1668,9 @@ export class Pipeline {
 
   private async afterMerge(job: Job, mergeSha: string, policy: RepoPolicy): Promise<void> {
     const { github, store } = this.deps;
+    // A Prompt Tree PR merged into its parent turn's branch isn't on the default branch: nothing to release.
+    const tree = this.treeRef(job.id);
+    if (tree && tree.base !== await github.defaultBranch(job.owner, job.repo)) return;
     if (policy.release.onMerge.length) {
       const key = releaseKey(job.id, "merge", mergeSha);
       const prior = store.effect(key);
@@ -1693,6 +1747,10 @@ export class Pipeline {
     await this.deps.github.removeLabel(job.owner, job.repo, job.number, this.labels.building);
     if (issue.state === "open") await this.deps.github.comment(job.owner, job.repo, job.number, "⏹ isobot stopped working on this issue.");
     await this.feed(job, { phase: "stopped" }, "⏹ Stopped.");
+    await this.toTree(job, (trees, ref) => trees.ended(ref, job, {
+      reason: issue.state === "closed" ? "The issue was closed before isobot built it." : "Stopped on GitHub (the stop label).",
+      issueNumber: job.number, issueUrl: issue.url,
+    }));
   }
 
   /**
@@ -1712,6 +1770,10 @@ export class Pipeline {
     await github.closeIssue(job.owner, job.repo, job.number, "completed");
     await this.feed(job, { phase: "closed", detail: "Already done on the default branch" }, `✅ Nothing to change: already done on the default branch. Closed the issue.`,
       `✅ **${job.owner}/${job.repo}#${job.number}** ${job.title}: already done on the default branch, closed`);
+    await this.toTree(job, (trees, ref) => trees.ended(ref, job, {
+      reason: `isobot made no changes: the builder found this already done on \`${ref.base}\`.\n\n${said.slice(0, 4000)}`,
+      issueNumber: job.number, issueUrl: this.issueUrl(job),
+    }));
   }
 
   private async fail(job: Job, error: Error, notify = true): Promise<void> {
@@ -1732,6 +1794,7 @@ export class Pipeline {
     await this.feed(job, { phase: "failed", detail: message.split("\n")[0].slice(0, 300) },
       `⚠️ isobot couldn't finish this:\n${message.slice(0, 1500)}\n\nReply \`retry\` here to try again. Anything else you say first (or in the same reply, e.g. \`retry, and use the system font\`) goes to the builder.`,
       notify ? `⚠️ **${job.id}** failed: ${message.slice(0, 300)}` : undefined);
+    await this.toTree(job, (trees, ref) => trees.ended(ref, job, { reason: `isobot couldn't build this: ${message}`, issueNumber: job.number, issueUrl: this.issueUrl(job) }));
   }
 }
 

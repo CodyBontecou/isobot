@@ -11,13 +11,19 @@
   "preview_urls": false,
   "ai": { "binding": "AI" },
   // Scrawl recordings from the owner's phones until the runner turns them into issues (docs/scrawl.md).
-  "r2_buckets": [{ "binding": "SCRAWL", "bucket_name": "isobot-scrawl" }],
+  "r2_buckets": [
+    { "binding": "SCRAWL", "bucket_name": "isobot-scrawl" },
+    // Prompt Tree voice notes (docs/prompt-tree.md).
+    { "binding": "TREE_AUDIO", "bucket_name": "isobot-prompt-tree" },
+  ],
   "vars": {
     "SUPPORT_GITHUB_REPOSITORY": "CodyBontecou/myself.md",
     "SUPPORT_GITHUB_REF": "main",
     "PI_MODEL": "@cf/moonshotai/kimi-k2.7-code",
     "AUTH_ORIGIN": "https://pi.isolated.tech",
     "GITHUB_OAUTH_ALLOWED_IDS": "20440899",
+    // The Prompt Tree web app (docs/prompt-tree.md); localhost for `expo start --web`.
+    "TREE_ALLOWED_ORIGINS": "https://prompt-tree.pages.dev,https://*.prompt-tree.pages.dev,http://localhost:8081",
   },
   "assets": {
     "directory": "./public",
@@ -35,6 +41,7 @@
       { "name": "SupportAccount", "class_name": "SupportAccount" },
       { "name": "SupportDirectory", "class_name": "SupportDirectory" },
       { "name": "SupportTurn", "class_name": "SupportTurn" },
+      { "name": "PromptTree", "class_name": "PromptTree" },
     ],
   },
   "migrations": [
@@ -52,6 +59,7 @@
       ],
     },
     { "tag": "v7", "new_sqlite_classes": ["DiscordAssistant"] },
+    { "tag": "v8", "new_sqlite_classes": ["PromptTree"] },
   ],
   "observability": { "enabled": true },
 }

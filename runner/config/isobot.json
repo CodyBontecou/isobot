@@ -223,6 +223,10 @@
       "md.vox.android": "codybontecou/vox.md"
     }
   },
+  "tree": {
+    "enabled": true,
+    "pollSeconds": 15
+  },
   "repos": {
     "codybontecou/time.md": {
       "checks": [

@@ -1,5 +1,6 @@
 import type { ArtifactsConfig } from "./artifacts.js";
 import type { ScrawlConfig } from "./scrawl.js";
+import type { TreeConfig } from "./tree.js";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
@@ -469,6 +470,8 @@ export interface RunnerConfig {
   artifacts?: ArtifactsConfig;
   /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
   scrawl?: ScrawlConfig;
+  /** Prompt Tree turns sent from the owner's app become tree-branch builds (tree.ts, docs/prompt-tree.md). Off unless `enabled`. */
+  tree?: TreeConfig;
   /** 💻 on isobot's Discord messages opens the conversation in the owner's local Herdr (handoff.ts). */
   handoff?: HandoffConfig;
   /** Keep the live checkout on the isobot repo's main: pull, rebuild, deploy and restart (selfUpdate.ts). Off without this block. */
@@ -661,6 +664,12 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (sc.pollSeconds !== undefined && !(sc.pollSeconds >= 15 && sc.pollSeconds <= 3600)) fail("scrawl.pollSeconds must be 15-3600");
     if (sc.maxFrames !== undefined && !(Number.isInteger(sc.maxFrames) && sc.maxFrames >= 0 && sc.maxFrames <= 7)) fail("scrawl.maxFrames must be 0-7");
+  }
+  if (config.tree) {
+    const t = config.tree;
+    if (t.enabled !== undefined && typeof t.enabled !== "boolean") fail("tree.enabled must be true or false");
+    if (t.pollSeconds !== undefined && !(t.pollSeconds >= 5 && t.pollSeconds <= 3600)) fail("tree.pollSeconds must be 5-3600");
+    if (t.claudeDiffs !== undefined && typeof t.claudeDiffs !== "boolean") fail("tree.claudeDiffs must be true or false");
   }
   if (config.artifacts) {
     const a = config.artifacts;

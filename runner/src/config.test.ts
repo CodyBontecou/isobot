@@ -54,6 +54,18 @@ test("beta post settings are checked", () => {
   assert.doesNotThrow(() => validateConfig(config));
 });
 
+test("Prompt Tree ships on, and its settings are checked", () => {
+  const config: RunnerConfig = loadConfig();
+  assert.equal(config.tree?.enabled, true);
+  assert.doesNotThrow(() => validateConfig(config));
+  config.tree = { enabled: true, pollSeconds: 2 };
+  assert.throws(() => validateConfig(config), /tree\.pollSeconds must be 5-3600/);
+  config.tree = { enabled: "yes" as unknown as boolean };
+  assert.throws(() => validateConfig(config), /tree\.enabled/);
+  config.tree = { enabled: true, pollSeconds: 15, claudeDiffs: false };
+  assert.doesNotThrow(() => validateConfig(config));
+});
+
 test("unknown autonomy levels are rejected", () => {
   const config = loadConfig();
   config.repos["codybontecou/time.md"] = { autonomy: "yolo" as never };
