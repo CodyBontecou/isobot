@@ -1093,7 +1093,7 @@ export class Pipeline {
     if (current.state === "closed") decision.reasons.push("the issue was closed");
     if ((await this.readNotes(job)).fresh.length) decision.reasons.push("you sent a note isobot hasn't applied yet; it will revise the PR with it next");
     // Sibling turns are alternatives built on the same parent, so which one lands is the owner's call, whatever the repo's autonomy.
-    if (parseTreeMarker(current.body)) decision.reasons.push("Prompt Tree turns stay open as PRs: sibling turns are alternatives, so you choose which one to merge");
+    if (parseTreeMarker(current.body) || this.treeRef(job.id)) decision.reasons.push("Prompt Tree turns stay open as PRs: sibling turns are alternatives, so you choose which one to merge");
     const ownerHold = decision.reasons.length > before || hasLabel(current, this.labels.stop) || (!owner && policy.autonomy !== "merge");
     return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold };
   }
