@@ -180,6 +180,11 @@ export class PromptTree extends DurableObject<Bindings> {
     } catch (error) {
       console.error(JSON.stringify({ event: "tree_request_failed", path: new URL(request.url).pathname, message: (error as Error).message?.slice(0, 200) }));
       return treeError(500, "internal", "Prompt Tree request failed");
+    } finally {
+      // Routes that don't take a body (send, DELETE, early errors) never read it. Answering with a body
+      // still unread makes workerd drop the keep-alive connection, and the client's next request on it
+      // fails with ECONNRESET / "other side closed".
+      await drain(request);
     }
   }
 
