@@ -84,3 +84,23 @@ export function validRows(rows: unknown): rows is SharedRow[] {
     && (row.table === "cursors" || row.table === "seen") && typeof row.key === "string" && row.key.length > 0
     && (row.value === null || typeof row.value === "string"));
 }
+
+/**
+ * Job history every runner shares (runner/src/history.ts): a job or an event as JSON. Unlike shared rows, any
+ * runner writes these, each under its own id, so no lease is needed; readers get every other runner's rows.
+ */
+export interface HistoryRow {
+  kind: "job" | "event";
+  key: string;
+  /** When the job was last updated or the event happened (ISO), for pruning. */
+  at: string;
+  value: string;
+}
+
+export const HISTORY_PUSH_LIMIT = 500;
+
+export function validHistory(rows: unknown): rows is HistoryRow[] {
+  return Array.isArray(rows) && rows.length <= HISTORY_PUSH_LIMIT && rows.every(row => row && typeof row === "object"
+    && (row.kind === "job" || row.kind === "event") && typeof row.key === "string" && row.key.length > 0 && row.key.length <= 300
+    && typeof row.at === "string" && row.at.length <= 40 && typeof row.value === "string" && row.value.length <= 20_000);
+}

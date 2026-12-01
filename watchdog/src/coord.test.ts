@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claim, mayWrite, release, validRows } from "./coord.js";
+import { claim, mayWrite, release, validRows, HISTORY_PUSH_LIMIT, validHistory } from "./coord.js";
 
 const T = Date.UTC(2026, 10, 28, 12);
 const TTL = 90_000;
@@ -79,4 +79,14 @@ test("shared rows are checked before they're stored", () => {
   assert.equal(validRows([{ table: "cursors", key: "", value: "y" }]), false);
   assert.equal(validRows([{ table: "cursors", key: "k", value: 3 }]), false);
   assert.equal(validRows({}), false);
+});
+
+test("history rows: jobs and events as JSON strings, within size limits", () => {
+  const row = { kind: "job", key: "o/r#1", at: "2026-12-01T00:00:00Z", value: "{}" };
+  assert.ok(validHistory([row, { ...row, kind: "event", key: "42" }]));
+  assert.ok(!validHistory([{ ...row, kind: "cursor" }]));
+  assert.ok(!validHistory([{ ...row, value: "x".repeat(20_001) }]));
+  assert.ok(!validHistory([{ ...row, key: "" }]));
+  assert.ok(!validHistory(Array.from({ length: HISTORY_PUSH_LIMIT + 1 }, () => row)));
+  assert.ok(!validHistory("nope"));
 });

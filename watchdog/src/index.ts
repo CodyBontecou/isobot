@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { claim, LEASE_MS, type Lease, mayWrite, release, type SharedRow, validRows } from "./coord.js";
+import { claim, type HistoryRow, LEASE_MS, type Lease, mayWrite, release, type SharedRow, validHistory, validRows } from "./coord.js";
 import { onAlarm, onPing, RETRY_MS, type Step, type WatchState } from "./watch.js";
 
 interface Env {
@@ -13,7 +13,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    const match = /^\/(ping|status|lease|release|shared)\/([^/]+)$/.exec(url.pathname);
+    const match = /^\/(ping|status|lease|release|shared|history)\/([^/]+)$/.exec(url.pathname);
     if (!match || !env.PING_TOKEN || !sameSecret(match[2], env.PING_TOKEN)) return new Response("not found", { status: 404 });
     const watchdog = env.WATCHDOG.getByName("runner");
     const route = `${request.method} ${match[1]}`;
@@ -26,11 +26,19 @@ export default {
       const since = Number(url.searchParams.get("since") ?? 0);
       return Response.json(await watchdog.pull(Number.isFinite(since) ? since : 0));
     }
-    if (route === "POST lease" || route === "POST release" || route === "POST shared") {
+    if (route === "GET history") {
+      const since = Number(url.searchParams.get("since") ?? 0);
+      return Response.json(await watchdog.pullHistory(Number.isFinite(since) ? since : 0, url.searchParams.get("runner") ?? ""));
+    }
+    if (route === "POST lease" || route === "POST release" || route === "POST shared" || route === "POST history") {
       const body = await request.json().catch(() => null) as Record<string, unknown> | null;
       const runnerId = typeof body?.runnerId === "string" && /^[\w.-]{1,64}$/.test(body.runnerId) ? body.runnerId : null;
       if (!body || !runnerId) return new Response("bad request", { status: 400 });
       if (route === "POST lease") return Response.json(await watchdog.claim(runnerId, body.preferred === true));
+      if (route === "POST history") {
+        if (!validHistory(body.rows)) return new Response("bad rows", { status: 400 });
+        return Response.json(await watchdog.pushHistory(runnerId, body.rows));
+      }
       const epoch = Number(body.epoch);
       if (route === "POST release") return Response.json(await watchdog.release(runnerId, epoch));
       if (!validRows(body.rows)) return new Response("bad rows", { status: 400 });
@@ -55,6 +63,8 @@ export interface ClaimReply {
 export type RunnersSeen = Record<string, { at: number; preferred: boolean; leading: boolean }>;
 
 const PULL_LIMIT = 2000;
+/** How long the shared job history keeps events; jobs are kept for good. */
+const HISTORY_DAYS = 60;
 
 export class Watchdog extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -65,6 +75,13 @@ export class Watchdog extends DurableObject<Env> {
     )`);
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS shared_version ON shared (version)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)");
+    // Every runner's job history (coord.ts HistoryRow), each under its own runner id, versioned like `shared`.
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS history (
+      runner TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, at TEXT NOT NULL, value TEXT NOT NULL, version INTEGER NOT NULL,
+      PRIMARY KEY (runner, kind, key)
+    )`);
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS history_version ON history (version)");
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS history_at ON history (kind, at)");
   }
 
   private get graceMs(): number {
@@ -134,6 +151,40 @@ export class Watchdog extends DurableObject<Env> {
       rows: rows.map(row => ({ table: row.tbl as SharedRow["table"], key: row.key, value: row.value })),
       version: through, more: through < this.version(),
     };
+  }
+
+  /** Stores a runner's own job history; events older than HISTORY_DAYS are dropped as new ones come in. */
+  async pushHistory(runnerId: string, rows: HistoryRow[]): Promise<{ ok: true; version: number }> {
+    let version = this.meta("history_version");
+    this.ctx.storage.transactionSync(() => {
+      for (const row of rows) {
+        this.ctx.storage.sql.exec(`INSERT INTO history (runner, kind, key, at, value, version) VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT (runner, kind, key) DO UPDATE SET at = excluded.at, value = excluded.value, version = excluded.version`,
+        runnerId, row.kind, row.key, row.at, row.value, ++version);
+      }
+      this.ctx.storage.sql.exec("INSERT INTO meta (k, v) VALUES ('history_version', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", version);
+      const cutoff = new Date(Date.now() - HISTORY_DAYS * 86_400_000).toISOString();
+      this.ctx.storage.sql.exec("DELETE FROM history WHERE kind = 'event' AND at < ?", cutoff);
+    });
+    return { ok: true, version };
+  }
+
+  /** Other runners' history after `since`, oldest first, a page at a time; `version` is where the next page starts. */
+  async pullHistory(since: number, runnerId: string): Promise<{ rows: (HistoryRow & { runner: string })[]; version: number; more: boolean }> {
+    const rows = this.ctx.storage.sql.exec<{ runner: string; kind: string; key: string; at: string; value: string; version: number }>(
+      "SELECT runner, kind, key, at, value, version FROM history WHERE version > ? ORDER BY version LIMIT ?", since, PULL_LIMIT).toArray();
+    const latest = this.meta("history_version");
+    const through = rows.length ? rows[rows.length - 1].version : Math.max(since, latest);
+    return {
+      rows: rows.filter(row => row.runner !== runnerId)
+        .map(row => ({ runner: row.runner, kind: row.kind as HistoryRow["kind"], key: row.key, at: row.at, value: row.value })),
+      version: through, more: through < latest,
+    };
+  }
+
+  private meta(key: string): number {
+    const row = this.ctx.storage.sql.exec<{ v: number }>("SELECT v FROM meta WHERE k = ?", key).toArray()[0];
+    return row?.v ?? 0;
   }
 
   private async lease(): Promise<Lease | null> {

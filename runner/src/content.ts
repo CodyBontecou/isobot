@@ -317,7 +317,7 @@ export class ContentTrain {
     const sha = await repo.sync(await github.defaultBranch(site.owner, site.repo));
     const dir = await repo.checkoutAt(sha, name);
     try {
-      const recent = store.all(400).filter(job => job.kind === "content" && job.owner === site.owner && job.repo === site.repo).slice(0, 60);
+      const recent = store.history(400).filter(job => job.kind === "content" && job.owner === site.owner && job.repo === site.repo).slice(0, 60);
       const earlierToday = recent.filter(job => localDay(new Date(job.createdAt)) === localDay(this.now())).map(job => job.title);
       const prompt = [
         `Site: ${site.content.site}`, `OpenSEO project: ${site.content.openseoProjectId}`, `Today: ${localDay(this.now())}`,
@@ -435,7 +435,7 @@ export class ContentTrain {
     if (!force && (weekday === null || now.getDay() !== weekday || now.getHours() < this.limits.hours[0] || store.cursor(key) === localDay(now))) return null;
     store.setCursor(key, localDay(now));
     const week = now.getTime() - 7 * 24 * 3_600_000;
-    const shipped = store.all(400).filter(job => job.kind === "content" && job.owner === site.owner && job.repo === site.repo && Date.parse(job.updatedAt) >= week);
+    const shipped = store.history(400).filter(job => job.kind === "content" && job.owner === site.owner && job.repo === site.repo && Date.parse(job.updatedAt) >= week);
     const pages = shipped.flatMap(job => store.cursor(`content:published:${job.id}`) ? [`- #${job.number} ${job.title} [${job.state}]`] : [`- #${job.number} ${job.title} [${jobStatus(job)}, not published]`]);
     const { output } = await this.deps.agent({
       cwd: process.cwd(), system: reportRules(site.content.site, site.content.openseoProjectId), schema: REPORT_SCHEMA,

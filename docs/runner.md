@@ -423,6 +423,16 @@ over. Switch either Mac off and isobot carries on.
   know: it starts a train and is in its notes like the leader's own work. A successful train records its commit in
   a shared cursor (`train:<repo>:shipped`), so work it already carried is marked shipped rather than shipped again
   when the Mac that built it leads later. Builders' merges count the same way.
+- **Every runner knows every runner's history.** Each Mac keeps its jobs and events in its own
+  `runner.sqlite`, and every minute it sends what changed to the watchdog (`/history/<token>`, under its runner
+  id, no lease needed) and fetches the other runners' copies into `peer_jobs` and `peer_events`
+  (`runner/src/history.ts`). The first sync sends every job and the last 30 days of events; the watchdog keeps
+  events for 60 days and jobs for good. `status`, `inspect`, the staff chat, the board, metrics, the PR sweep,
+  content research and the auto-retry read the merged view, where a job's most recently updated copy wins and
+  another Mac's lines end in `@<runner>`. Peer copies are read-only: a Mac only builds, follows up and closes
+  its own jobs. So a job that failed on the laptop is retried by the leader on the mini, a job the laptop
+  already retried isn't retried again from the mini's stale copy, and the retry count is a shared cursor
+  (`autoretry:<owner>/<repo>:<n>`) that moves with the lead.
 - **Machine-bound extras don't move.** The Vox inbox (`agents-cron`), ASO Tracker and the Device Cloud
   preparer are LaunchAgents of their own; they stay on the Mac they're installed on.
 
@@ -430,7 +440,8 @@ over. Switch either Mac off and isobot carries on.
 
 **Switching to `auto`**, once, with the primary still running:
 
-1. Deploy the watchdog (`npm run watchdog:deploy`).
+1. Deploy the watchdog (`npm run watchdog:deploy`). Runners sync history once it has the `/history` routes;
+   with an older watchdog they log `deploy the watchdog` once and keep their changes queued.
 2. On the primary: `npm run runner -- shared seed`. That loads its cursors and triage marks into the
    watchdog's empty copy; it refuses if the copy isn't empty. An auto runner never leads an empty copy, so a
    fresh Mac can't start triaging and releasing from scratch.
@@ -458,8 +469,9 @@ over. Switch either Mac off and isobot carries on.
 - **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
   retried automatically: while nothing is queued, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
-  (`runner/src/autoRetry.ts`, at most two per 15-minute pass). `status` shows when each failed job retries next, or
-  that its retries are used up. A failed or stopped job whose issue or PR was closed on GitHub is marked closed.
+  (`runner/src/autoRetry.ts`, at most two per 15-minute pass). It covers every runner's failed jobs (see
+  [shared history](#sharing-the-lead-auto)). `status` shows when each failed job retries next, or that its retries
+  are used up. Each runner marks its own failed or stopped jobs closed once their issue or PR was closed on GitHub.
   Stopped jobs with an open issue are never retried: stopping is your call.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.

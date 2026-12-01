@@ -1,13 +1,14 @@
 import type { Issue } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
-import type { Job, Store } from "./store.js";
+import type { HistoryJob, Job, Store } from "./store.js";
 
 /**
- * Auto-retry: failed jobs don't sit until someone types `retry`. While nothing is queued, the leader rebuilds a
- * failed job whose issue is still open, with the last error passed to the builder as a note, a few times with
- * growing gaps. A failed or stopped job whose issue or PR was closed (fixed by hand, merged, a duplicate) is
- * marked closed, so status no longer lists it as failed. Stopped jobs with an open issue are left alone:
- * stopping is the owner's call.
+ * Auto-retry: failed jobs don't sit until someone types `retry`. While nothing is queued on any runner, the leader
+ * rebuilds a failed job whose issue is still open, with the last error passed to the builder as a note, a few
+ * times with growing gaps. It sees every runner's jobs (history.ts), so a job that failed on another Mac is
+ * retried too, and one another Mac already retried is judged by its newest copy. Every runner marks its own
+ * failed or stopped jobs closed once their issue or PR was closed (fixed by hand, merged, a duplicate), so
+ * status no longer lists them as failed. Stopped jobs with an open issue are left alone: stopping is the owner's call.
  */
 
 /** Wait after the failure before each automatic retry; its length is the number of retries a job gets. */
@@ -17,6 +18,14 @@ export const AUTO_RETRY_PER_PASS = 2;
 /** Failures older than this are history, not work: they are neither retried nor looked up. */
 const MAX_AGE_MS = 14 * 24 * 60 * 60_000;
 const LEDGER = "autoretry:";
+
+/**
+ * The ledger key: `owner/repo:n`, without the `#n` that keeps a cursor on one Mac (store.ts sharedCursor), so the
+ * count goes with the lead to whichever runner leads next.
+ */
+function ledgerKey(jobId: string): string {
+  return `${LEDGER}${jobId.replace(/#(\d+)$/, ":$1")}`;
+}
 
 export interface AutoRetryLedger {
   count: number;
@@ -29,6 +38,8 @@ export interface AutoRetryDeps {
     issue(owner: string, repo: string, number: number): Promise<Pick<Issue, "state">>;
     note(owner: string, repo: string, number: number, body: string): Promise<string>;
   };
+  /** Whether this runner leads: only the leader retries; every runner closes its own resolved jobs. */
+  leading?: boolean;
   /** Pipeline.rebuild: adds the ready label after checking the issue is open and not stopped. */
   rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }>;
 }
@@ -41,7 +52,8 @@ export interface AutoRetryResult {
 
 export function ledger(store: Store, jobId: string): AutoRetryLedger {
   try {
-    const value = store.cursor(`${LEDGER}${jobId}`);
+    // The first ledgers (before the key was shared) were kept under the job id itself.
+    const value = store.cursor(ledgerKey(jobId)) ?? store.cursor(`${LEDGER}${jobId}`);
     if (value) return JSON.parse(value) as AutoRetryLedger;
   } catch {
     // A bad entry counts as none.
@@ -78,15 +90,18 @@ export function retryNote(job: Pick<Job, "lastError">, attempt: number): string 
 export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<AutoRetryResult> {
   const { store, github } = deps;
   const result: AutoRetryResult = { retried: [], closed: [], skipped: [] };
-  // Only idle capacity: anything queued or waiting goes first.
-  const idle = store.inState("queued", "blocked").length === 0;
+  const leading = deps.leading ?? true;
+  // Only idle capacity: anything queued or waiting on any runner goes first.
+  const idle = store.historyInState("queued", "blocked").length === 0;
   const recent = (job: Job) => now.getTime() - Date.parse(job.updatedAt) < MAX_AGE_MS;
-  const candidates = store.inState("failed", "stopped").filter(recent)
+  // Each job's newest copy across runners: a failure another Mac has since retried or built isn't one any more.
+  const candidates: HistoryJob[] = store.historyInState("failed", "stopped").filter(recent)
+    .filter(job => leading || job.runner === null)
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
   for (const job of candidates) {
     const entry = ledger(store, job.id);
     const due = job.state === "failed" ? nextRetryAt(job, entry) : null;
-    const wantsRetry = idle && due !== null && due <= now && result.retried.length < AUTO_RETRY_PER_PASS;
+    const wantsRetry = leading && idle && due !== null && due <= now && result.retried.length < AUTO_RETRY_PER_PASS;
     // Look the issue up only when it decides something: a retry now, or whether a stale failure is resolved.
     // Each job is checked for closing at most daily.
     const checkKey = `${LEDGER}checked:${job.id}`;
@@ -101,6 +116,8 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
     }
     store.setCursor(checkKey, now.toISOString());
     if (issue.state === "closed") {
+      // Another Mac's job is closed by that Mac, the only one that can change it.
+      if (job.runner !== null) continue;
       store.update(job.id, { state: "closed" });
       store.event(job.id, "auto_retry", `closed on GitHub, so it was marked closed instead of ${job.state}`);
       result.closed.push(job.id);
@@ -115,8 +132,8 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
     const attempt = entry.count + 1;
     // The note goes after the ready label, like `runner retry <ref> <note>`, so the new build reads it.
     await github.note(job.owner, job.repo, job.number, retryNote(job, attempt)).catch(() => undefined);
-    store.setCursor(`${LEDGER}${job.id}`, JSON.stringify({ count: attempt, at: now.toISOString() } satisfies AutoRetryLedger));
-    store.event(job.id, "auto_retry", `retry ${attempt} of ${AUTO_RETRY_DELAYS_MS.length}: ${(job.lastError ?? "").split("\n")[0].slice(0, 200)}`);
+    store.setCursor(ledgerKey(job.id), JSON.stringify({ count: attempt, at: now.toISOString() } satisfies AutoRetryLedger));
+    store.event(job.id, "auto_retry", `${job.runner ? `failed on ${job.runner}; ` : ""}retry ${attempt} of ${AUTO_RETRY_DELAYS_MS.length}: ${(job.lastError ?? "").split("\n")[0].slice(0, 200)}`);
     result.retried.push(job.id);
   }
   return result;
