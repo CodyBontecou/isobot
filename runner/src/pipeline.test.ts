@@ -1827,3 +1827,20 @@ test("a tripped breaker keeps isobot's PRs from merging until it ends", async ()
   assert.equal(github.merged.length, 0);
   assert.match(github.commentsFor(OWNER, NAME, 88).at(-1)!, /paused until 2026-11-25: isobot's merge of #50 went bad/);
 });
+
+test("the finished-jobs comment window stays put while a repository is quiet, so the poll URL repeats (a free 304)", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 47, "Shipped", []);
+  store.enqueue(OWNER, NAME, 47, "Shipped");
+  store.update(`${REPO}#47`, { state: "shipped" });
+  const key = `finished-notes-since:${REPO}`;
+  await pipeline.followUp();
+  const first = store.cursor(key);
+  clock.t += 5 * 60_000;
+  await pipeline.followUp();
+  assert.equal(store.cursor(key), first, "no comments: same since");
+  github.addComment(OWNER, NAME, 47, reply("thanks"));
+  clock.t += 60_000;
+  await pipeline.followUp();
+  assert.notEqual(store.cursor(key), first, "a comment moves it on");
+});

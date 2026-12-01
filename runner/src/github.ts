@@ -135,7 +135,7 @@ export class GitHub implements GitHubApi {
    */
   private etags = new Map<string, { etag: string; response: unknown }>();
   /** Requests since the last hourly log line: sent, and answered 304 from the cache. */
-  private counts = { sent: 0, notModified: 0, since: Date.now() };
+  private counts = { sent: 0, notModified: 0, since: Date.now(), routes: new Map<string, number>() };
 
   constructor(
     private token: string,
@@ -143,14 +143,19 @@ export class GitHub implements GitHubApi {
     /** For tests: the fetch Octokit uses. */
     fetchImpl?: typeof fetch,
   ) {
-    this.octokit = new Octokit({ auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) } });
+    this.octokit = new Octokit({
+      auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
+      // Octokit logs every non-2xx answer as an error, 304s included: those are the cache working, not failures.
+      log: { debug: () => {}, info: () => {}, warn: console.warn, error: (message: string, ...rest: unknown[]) => { if (!/ - 304 with id /.test(String(message))) console.error(message, ...rest); } },
+    });
     // Loosely typed: the hook passes Octokit's endpoint options through unchanged.
     type Send = (options: HookOptions) => Promise<{ headers?: Record<string, string>; data?: unknown }>;
     this.octokit.hook.wrap("request", async (send, raw) => {
       const request = send as unknown as Send;
       const options = raw as unknown as HookOptions;
       const method = String(options.method ?? "GET").toUpperCase();
-      this.count();
+      const route = `${method} ${String(options.url ?? "")}`;
+      this.count(route);
       if (method !== "GET") return retrying(request, options) as never;
       const endpoint = this.octokit.request.endpoint.parse(options as never) as { url: string; headers: Record<string, string> };
       const key = `${endpoint.url}\0${endpoint.headers.accept ?? ""}`;
@@ -171,6 +176,7 @@ export class GitHub implements GitHubApi {
       } catch (error) {
         if ((error as { status?: number }).status === 304 && cached) {
           this.counts.notModified++;
+          this.uncount(route);
           return cached.response as never;
         }
         throw error;
@@ -198,13 +204,21 @@ export class GitHub implements GitHubApi {
     };
   }
 
-  /** Counts a request, and once an hour logs how many GitHub answered from the cache. */
-  private count(): void {
+  /** Counts a request by route template, and once an hour logs how many cost the rate limit and where they went. */
+  private count(route: string): void {
     this.counts.sent++;
+    this.counts.routes.set(route, (this.counts.routes.get(route) ?? 0) + 1);
     if (Date.now() - this.counts.since < 3_600_000) return;
-    const { sent, notModified } = this.counts;
-    console.log(`[github] last hour: ${sent} requests, ${notModified} answered "not modified" (free), ${sent - notModified} counted against the rate limit`);
-    this.counts = { sent: 0, notModified: 0, since: Date.now() };
+    const { sent, notModified, routes } = this.counts;
+    const top = [...routes].sort((x, y) => y[1] - x[1]).slice(0, 6).map(([r, n]) => `${r} ${n}`).join(", ");
+    console.log(`[github] last hour: ${sent} requests, ${notModified} answered "not modified" (free), ${sent - notModified} counted against the rate limit; counted by route: ${top}`);
+    this.counts = { sent: 0, notModified: 0, since: Date.now(), routes: new Map() };
+  }
+
+  /** A request that turned out free (304) doesn't count toward its route. */
+  private uncount(route: string): void {
+    const n = (this.counts.routes.get(route) ?? 1) - 1;
+    if (n > 0) this.counts.routes.set(route, n); else this.counts.routes.delete(route);
   }
 
   /** Requests since the last hourly log line, and how many were 304s (for tests and status). */
