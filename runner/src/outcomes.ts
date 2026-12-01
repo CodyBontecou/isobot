@@ -35,7 +35,11 @@ export interface WatchedMerge {
   mergedAt: string;
   /** isobot merged it after its gates, or the owner merged an isobot PR. */
   by: "isobot" | "owner";
-  files: string[];
+  /**
+   * Paths the merge changed, read only when a security finding needs matching against them (most merges never do).
+   * Absent until then; entries from before this was lazy have them already.
+   */
+  files?: string[];
 }
 
 export interface BadMerge extends WatchedMerge {
@@ -97,7 +101,7 @@ export function revertsMerge(message: string, merge: Pick<WatchedMerge, "mergeSh
 
 /** Files a finding names (`path:line` reduced to the path) that the merge changed. */
 export function sharedFiles(merge: Pick<WatchedMerge, "files">, findingFiles: string[]): string[] {
-  const changed = new Set(merge.files.map(f => f.toLowerCase()));
+  const changed = new Set((merge.files ?? []).map(f => f.toLowerCase()));
   return findingFiles.map(f => f.replace(/:\d+(-\d+)?$/, "")).filter(f => changed.has(f.toLowerCase()));
 }
 
@@ -121,6 +125,8 @@ export interface OutcomesDeps {
 }
 
 export class MergeOutcomes {
+  /** Repositories whose bad-merge label this process has made sure of. */
+  private labelled = new Set<string>();
   constructor(private readonly deps: OutcomesDeps) {}
 
   private now(): Date { return this.deps.now?.() ?? new Date(); }
@@ -164,7 +170,10 @@ export class MergeOutcomes {
     const limits = this.limits;
     const now = this.now();
     const since = new Date(now.getTime() - limits.watchDays * 86_400_000).toISOString();
-    await github.ensureLabel(owner, repo, limits.badMergeLabel, "b60205", "On a merged isobot PR (or its issue): the change went bad; isobot keeps it as a review eval case").catch(() => undefined);
+    if (!this.labelled.has(slug(owner, repo))) {
+      await github.ensureLabel(owner, repo, limits.badMergeLabel, "b60205", "On a merged isobot PR (or its issue): the change went bad; isobot keeps it as a review eval case")
+        .then(() => this.labelled.add(slug(owner, repo)), () => undefined);
+    }
 
     // New merges of isobot PRs start being watched.
     const ours = new Map(jobs.filter(j => j.owner.toLowerCase() === owner.toLowerCase() && j.repo.toLowerCase() === repo.toLowerCase() && j.prNumber)
@@ -176,7 +185,7 @@ export class MergeOutcomes {
       const byIsobot = store.historyEvents(job.id, 200).some(e => e.kind === "gate" && e.detail === "merge");
       const entry: WatchedMerge = {
         owner, repo, pr: pull.number, issue: job.number, title: pull.title, mergeSha: pull.mergeCommitSha, mergedAt: pull.mergedAt,
-        by: byIsobot ? "isobot" : "owner", files: await github.pullFiles(owner, repo, pull.number).catch(() => []),
+        by: byIsobot ? "isobot" : "owner",
       };
       store.setCursor(watchKey(owner, repo, pull.number), JSON.stringify(entry));
     }
@@ -191,7 +200,16 @@ export class MergeOutcomes {
     for (const w of watch) {
       const revert = commits.find(c => c.sha !== w.mergeSha && revertsMerge(c.message, w))
         ?? merged.find(p => p.number !== w.pr && p.mergedAt > w.mergedAt && revertsMerge(p.title, w));
-      const finding = findings.find(f => f.at > w.mergedAt && ["critical", "high"].includes(f.severity) && sharedFiles(w, f.files).length);
+      const serious = findings.filter(f => f.at > w.mergedAt && ["critical", "high"].includes(f.severity));
+      if (serious.length && !w.files) {
+        // Only now does the merge's file list matter: read it once and keep it with the watch entry.
+        const files = await github.pullFiles(owner, repo, w.pr).catch(() => null);
+        if (files) {
+          w.files = files;
+          store.setCursor(watchKey(owner, repo, w.pr), JSON.stringify(w));
+        }
+      }
+      const finding = serious.find(f => sharedFiles(w, f.files).length);
       const outcome: { kind: BadKind; evidence: string } | null =
         revert ? { kind: "reverted", evidence: "sha" in revert ? `reverted by ${revert.sha.slice(0, 7)}` : `reverted by #${revert.number}` }
         : labelled.has(w.pr) || labelled.has(w.issue) ? { kind: "labelled", evidence: `labelled ${limits.badMergeLabel}` }

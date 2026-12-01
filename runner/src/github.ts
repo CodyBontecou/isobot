@@ -115,16 +115,70 @@ export interface GitHubApi {
 /** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
 export type DeploySignal = { workflow: string; environment?: never } | { environment: string; workflow?: never };
 
+type HookOptions = { method?: string; headers?: Record<string, string> } & Record<string, unknown>;
+
+/** Responses kept for conditional requests (polling touches a few hundred URLs). */
+const MAX_CACHED_RESPONSES = 1000;
+/** Larger responses (a big paginated page) are fetched in full each time rather than kept in memory. */
+const MAX_CACHED_BYTES = 2_000_000;
+
 export class GitHub implements GitHubApi {
   private octokit: Octokit;
   private branches = new Map<string, string>();
   private visibility = new Map<string, boolean>();
 
-  constructor(private token: string, sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms))) {
-    this.octokit = new Octokit({ auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000 } });
+  /**
+   * Conditional requests: the last response to each GET, by URL and Accept header, with its ETag. Most of the runner's
+   * polling (labels every minute, each open PR's state and comments) finds nothing new; sent with If-None-Match, GitHub
+   * answers 304 and doesn't count it against the hourly rate limit, and the cached response stands in. Least recently
+   * used entries go first; very large responses aren't kept.
+   */
+  private etags = new Map<string, { etag: string; response: unknown }>();
+  /** Requests since the last hourly log line: sent, and answered 304 from the cache. */
+  private counts = { sent: 0, notModified: 0, since: Date.now() };
+
+  constructor(
+    private token: string,
+    sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    /** For tests: the fetch Octokit uses. */
+    fetchImpl?: typeof fetch,
+  ) {
+    this.octokit = new Octokit({ auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) } });
+    // Loosely typed: the hook passes Octokit's endpoint options through unchanged.
+    type Send = (options: HookOptions) => Promise<{ headers?: Record<string, string>; data?: unknown }>;
+    this.octokit.hook.wrap("request", async (send, raw) => {
+      const request = send as unknown as Send;
+      const options = raw as unknown as HookOptions;
+      const method = String(options.method ?? "GET").toUpperCase();
+      this.count();
+      if (method !== "GET") return retrying(request, options) as never;
+      const endpoint = this.octokit.request.endpoint.parse(options as never) as { url: string; headers: Record<string, string> };
+      const key = `${endpoint.url}\0${endpoint.headers.accept ?? ""}`;
+      const cached = this.etags.get(key);
+      if (cached) {
+        this.etags.delete(key);
+        this.etags.set(key, cached);
+        options.headers = { ...options.headers, "if-none-match": cached.etag };
+      }
+      try {
+        const response = await retrying(request, options);
+        const etag = (response as { headers?: Record<string, string> }).headers?.etag;
+        if (etag && JSON.stringify((response as { data?: unknown }).data ?? "").length <= MAX_CACHED_BYTES) {
+          this.etags.set(key, { etag, response });
+          while (this.etags.size > MAX_CACHED_RESPONSES) this.etags.delete(this.etags.keys().next().value!);
+        }
+        return response as never;
+      } catch (error) {
+        if ((error as { status?: number }).status === 304 && cached) {
+          this.counts.notModified++;
+          return cached.response as never;
+        }
+        throw error;
+      }
+    });
     // Retry transient failures. Writes (create issue/PR/comment, merge) may have happened before a 5xx
     // or a dropped connection, so they retry only when GitHub explicitly rate-limited the request.
-    this.octokit.hook.wrap("request", async (request, options) => {
+    const retrying = async (request: Send, options: HookOptions) => {
       const idempotent = !["POST", "PATCH", "PUT", "DELETE"].includes(String(options.method).toUpperCase());
       for (let attempt = 0; ; attempt++) {
         try {
@@ -141,7 +195,21 @@ export class GitHub implements GitHubApi {
           await sleep(wait);
         }
       }
-    });
+    };
+  }
+
+  /** Counts a request, and once an hour logs how many GitHub answered from the cache. */
+  private count(): void {
+    this.counts.sent++;
+    if (Date.now() - this.counts.since < 3_600_000) return;
+    const { sent, notModified } = this.counts;
+    console.log(`[github] last hour: ${sent} requests, ${notModified} answered "not modified" (free), ${sent - notModified} counted against the rate limit`);
+    this.counts = { sent: 0, notModified: 0, since: Date.now() };
+  }
+
+  /** Requests since the last hourly log line, and how many were 304s (for tests and status). */
+  requestStats(): { sent: number; notModified: number } {
+    return { sent: this.counts.sent, notModified: this.counts.notModified };
   }
 
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
