@@ -1,0 +1,131 @@
+import type { Issue } from "./github.js";
+import { TERMINAL_MARKER } from "./notes.js";
+import type { Job, Store } from "./store.js";
+
+/**
+ * Auto-retry: failed jobs don't sit until someone types `retry`. While nothing is queued, the leader rebuilds a
+ * failed job whose issue is still open, with the last error passed to the builder as a note, a few times with
+ * growing gaps. A failed or stopped job whose issue or PR was closed (fixed by hand, merged, a duplicate) is
+ * marked closed, so status no longer lists it as failed. Stopped jobs with an open issue are left alone:
+ * stopping is the owner's call.
+ */
+
+/** Wait after the failure before each automatic retry; its length is the number of retries a job gets. */
+export const AUTO_RETRY_DELAYS_MS = [60 * 60_000, 6 * 60 * 60_000, 24 * 60 * 60_000];
+/** Rebuilds started per pass, so a backlog of failures doesn't crowd out new work. */
+export const AUTO_RETRY_PER_PASS = 2;
+/** Failures older than this are history, not work: they are neither retried nor looked up. */
+const MAX_AGE_MS = 14 * 24 * 60 * 60_000;
+const LEDGER = "autoretry:";
+
+export interface AutoRetryLedger {
+  count: number;
+  at: string;
+}
+
+export interface AutoRetryDeps {
+  store: Store;
+  github: {
+    issue(owner: string, repo: string, number: number): Promise<Pick<Issue, "state">>;
+    note(owner: string, repo: string, number: number, body: string): Promise<string>;
+  };
+  /** Pipeline.rebuild: adds the ready label after checking the issue is open and not stopped. */
+  rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }>;
+}
+
+export interface AutoRetryResult {
+  retried: string[];
+  closed: string[];
+  skipped: string[];
+}
+
+export function ledger(store: Store, jobId: string): AutoRetryLedger {
+  try {
+    const value = store.cursor(`${LEDGER}${jobId}`);
+    if (value) return JSON.parse(value) as AutoRetryLedger;
+  } catch {
+    // A bad entry counts as none.
+  }
+  return { count: 0, at: "" };
+}
+
+/** When the job may be retried next, or null when its automatic retries are used up. */
+export function nextRetryAt(job: Pick<Job, "updatedAt">, entry: AutoRetryLedger): Date | null {
+  const delay = AUTO_RETRY_DELAYS_MS[entry.count];
+  if (delay === undefined) return null;
+  return new Date(Date.parse(job.updatedAt) + delay);
+}
+
+/** What the builder reads on the retry: the last failure, and how to avoid repeating it. */
+export function retryNote(job: Pick<Job, "lastError">, attempt: number): string {
+  const error = (job.lastError ?? "no error was recorded").trim().slice(0, 1500);
+  const hints = [
+    /timed out/i.test(error) ? "The last try ran out of time: do the smallest change that resolves the issue, and leave follow-ups for a new issue." : "",
+    /made no changes/i.test(error) ? "The last try changed nothing. If the issue is already resolved on the default branch, say `Already done:` and why; if a constraint blocks it, take the smallest change within it, or explain exactly what decision you need." : "",
+  ].filter(Boolean);
+  return [
+    `🔁 Automatic retry ${attempt} of ${AUTO_RETRY_DELAYS_MS.length}. The last try failed:`,
+    "",
+    error.split("\n").map(line => `> ${line}`).join("\n"),
+    "",
+    "Take a different approach from the last try where that's what failed.",
+    ...hints,
+    "",
+    TERMINAL_MARKER,
+  ].join("\n");
+}
+
+export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<AutoRetryResult> {
+  const { store, github } = deps;
+  const result: AutoRetryResult = { retried: [], closed: [], skipped: [] };
+  // Only idle capacity: anything queued or waiting goes first.
+  const idle = store.inState("queued", "blocked").length === 0;
+  const recent = (job: Job) => now.getTime() - Date.parse(job.updatedAt) < MAX_AGE_MS;
+  const candidates = store.inState("failed", "stopped").filter(recent)
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+  for (const job of candidates) {
+    const entry = ledger(store, job.id);
+    const due = job.state === "failed" ? nextRetryAt(job, entry) : null;
+    const wantsRetry = idle && due !== null && due <= now && result.retried.length < AUTO_RETRY_PER_PASS;
+    // Look the issue up only when it decides something: a retry now, or whether a stale failure is resolved.
+    // Each job is checked for closing at most daily.
+    const checkKey = `${LEDGER}checked:${job.id}`;
+    const lastCheck = store.cursor(checkKey);
+    if (!wantsRetry && lastCheck && now.getTime() - Date.parse(lastCheck) < 24 * 60 * 60_000) continue;
+    let issue: Pick<Issue, "state">;
+    try {
+      issue = await github.issue(job.owner, job.repo, job.number);
+    } catch (error) {
+      result.skipped.push(`${job.id}: ${(error as Error).message}`);
+      continue;
+    }
+    store.setCursor(checkKey, now.toISOString());
+    if (issue.state === "closed") {
+      store.update(job.id, { state: "closed" });
+      store.event(job.id, "auto_retry", `closed on GitHub, so it was marked closed instead of ${job.state}`);
+      result.closed.push(job.id);
+      continue;
+    }
+    if (!wantsRetry) continue;
+    const rebuilt = await deps.rebuild(job.owner, job.repo, job.number);
+    if (!rebuilt.ok) {
+      result.skipped.push(`${job.id}: ${rebuilt.message}`);
+      continue;
+    }
+    const attempt = entry.count + 1;
+    // The note goes after the ready label, like `runner retry <ref> <note>`, so the new build reads it.
+    await github.note(job.owner, job.repo, job.number, retryNote(job, attempt)).catch(() => undefined);
+    store.setCursor(`${LEDGER}${job.id}`, JSON.stringify({ count: attempt, at: now.toISOString() } satisfies AutoRetryLedger));
+    store.event(job.id, "auto_retry", `retry ${attempt} of ${AUTO_RETRY_DELAYS_MS.length}: ${(job.lastError ?? "").split("\n")[0].slice(0, 200)}`);
+    result.retried.push(job.id);
+  }
+  return result;
+}
+
+/** One line per job for `status`: when it retries next, or that its automatic retries are used up. */
+export function autoRetryLine(store: Store, job: Job): string | null {
+  if (job.state !== "failed") return null;
+  const next = nextRetryAt(job, ledger(store, job.id));
+  return next ? `auto-retry after ${next.toISOString().slice(0, 16).replace("T", " ")} UTC (when idle)`
+    : `auto-retries used up (${AUTO_RETRY_DELAYS_MS.length}); \`retry\` it by hand`;
+}

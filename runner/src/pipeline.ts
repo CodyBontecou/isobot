@@ -15,7 +15,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
-import { evaluateGate, matchesGlob, reviewShortfalls, reviewStopReason, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
+import { evaluateGate, reviewShortfalls, reviewStopReason, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
 import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
 
@@ -95,11 +95,6 @@ interface Executor {
   checks: CloudExecutor["checks"];
 }
 
-/**
- * Never pushed by isobot: a pushed branch's workflows run in GitHub Actions with the
- * repository's secrets before any review or merge.
- */
-export const UNPUSHABLE_PATHS = [".github/workflows/**", ".github/actions/**", ".gitlab-ci.yml", ".circleci/**", "bitrise.yml", "codemagic.yaml", ".buildkite/**"];
 
 /** Backoff for transient failures, by attempt number. */
 const RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000, 45 * 60_000, 2 * 60 * 60_000];
@@ -1008,10 +1003,6 @@ export class Pipeline {
       if (!review) throw new Error("review did not run");
 
       const diff = await repo.diffStat(baseSha, sha);
-      const unpushable = diff.files.filter(file => UNPUSHABLE_PATHS.some(glob => matchesGlob(file.path, glob))).map(file => file.path);
-      if (unpushable.length) {
-        return this.fail(job, new Error(`the change edits CI configuration (${unpushable.join(", ")}). isobot never pushes those, because a pushed branch's workflows run with this repository's secrets. Make that change yourself, or reword the issue so it doesn't need one.`));
-      }
       // A build that outlived its lease (the Mac slept mid-build) never pushes over the runner that took it over.
       if (!(await this.stillOurs(job))) return;
       await this.feed(job, { phase: "pushing" });

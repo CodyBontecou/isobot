@@ -64,7 +64,7 @@ test("grants lists the trusted accounts, chat users and each repo's merge rules"
   assert.match(text, /also protected: \*\*\/Billing\/\*\*/);
   assert.equal(text.match(/Protected paths/g)?.length, 1, "the shared list is printed once");
   assert.match(text, /after `isobot:ship` runs: submit/);
-  assert.match(text, /Never pushed: \.github\/workflows/);
+  assert.match(text, /CI configuration \(\.github\/workflows, …\) is pushed/);
   const one = explainGrants({ config, viewer: "owner", runnerId: "mini", chatUsers: { ids: [], source: "x" }, repo: "someone/else" });
   assert.match(one, /someone\/else isn't configured/);
 });

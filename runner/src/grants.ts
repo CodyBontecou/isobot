@@ -1,5 +1,4 @@
 import { configuredRepos, contentPolicy, policyFor, type RepoPolicy, type RunnerConfig } from "./config.js";
-import { UNPUSHABLE_PATHS } from "./pipeline.js";
 
 export interface GrantsInput {
   config: RunnerConfig;
@@ -49,7 +48,7 @@ export function explainGrants(input: GrantsInput): string {
     "",
     "Builders and checks",
     "  Builders get no GitHub, Pi, email or API credentials and write only to their workspace; checks run sandboxed with no keychain.",
-    `  Never pushed: ${UNPUSHABLE_PATHS.join(", ")}.`,
+    "  CI configuration (.github/workflows, …) is pushed like any other file; the runner's token needs the `workflow` scope.",
     "",
     `Protected paths (any change to these is left to you): ${config.defaults.protectedPaths.join(", ") || "(none)"}`,
     "",

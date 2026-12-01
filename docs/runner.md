@@ -455,6 +455,12 @@ over. Switch either Mac off and isobot carries on.
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
+- **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
+  retried automatically: while nothing is queued, the leader rebuilds it 1 h, 6 h and 24 h after each failure
+  (three retries), with the last error posted as a note so the builder tries a different approach
+  (`runner/src/autoRetry.ts`, at most two per 15-minute pass). `status` shows when each failed job retries next, or
+  that its retries are used up. A failed or stopped job whose issue or PR was closed on GitHub is marked closed.
+  Stopped jobs with an open issue are never retried: stopping is your call.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on

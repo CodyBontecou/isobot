@@ -39,6 +39,7 @@ import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
+import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
 import { runBoardAction } from "./boardActions.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
@@ -481,6 +482,8 @@ const CRASHES_EVERY_MS = 30 * 60_000;
 const ARTIFACTS_RETRY_MS = 30 * 60_000;
 /** How often the PR sweep looks; it sweeps every prSweep.everyHours itself. */
 const PR_SWEEP_POLL_MS = 10 * 60_000;
+/** How often the leader retries failed jobs while idle (autoRetry.ts); each job waits its own backoff. */
+const AUTO_RETRY_EVERY_MS = 15 * 60_000;
 /** How often the pricing train looks: reactions, outcomes, decisions (it reads store prices every 6 hours itself). */
 const PRICING_EVERY_MS = 15 * 60_000;
 
@@ -542,6 +545,8 @@ async function loop(rt: Runtime): Promise<void> {
   let scrawlRunning = false;
   let treePolling = false;
   let prSweepRunning = false;
+  let autoRetryRunning = false;
+  let lastAutoRetry = 0;
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
   let cycleStartedAt: number | null = null;
@@ -626,6 +631,8 @@ async function loop(rt: Runtime): Promise<void> {
         nextAt: last ? new Date(Date.parse(last) + rt.prSweep.everyMs()).toISOString() : null, running: prSweepRunning,
         detail: "every open PR: what to merge, what to land, release PRs a newer release replaced" });
     }
+    items.push(every("auto-retry", "Auto-retry", AUTO_RETRY_EVERY_MS, lastAutoRetry, autoRetryRunning,
+      `failed jobs with an open issue, while nothing is queued: ${AUTO_RETRY_DELAYS_MS.length} retries, ${AUTO_RETRY_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} after each failure`));
     if (rt.artifacts.enabled() && leads()) {
       const last = rt.artifacts.lastAt();
       items.push({ id: "artifacts", name: "Artifacts", cadence: `every ${rt.artifacts.everyMs() / 3_600_000} h`, lastAt: last,
@@ -696,7 +703,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -871,6 +878,16 @@ async function loop(rt: Runtime): Promise<void> {
             if (result) console.log(`[pr-sweep] ${result.pulls.length} open PRs, ${result.pulls.filter(p => p.action).length} need you, ${result.closed.length} closed`);
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
+        }
+        if (leads() && !autoRetryRunning && !rt.store.pausedUntil() && Date.now() - lastAutoRetry > AUTO_RETRY_EVERY_MS) {
+          lastAutoRetry = Date.now();
+          autoRetryRunning = true;
+          // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
+          void autoRetry({ store: rt.store, github: rt.github, rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
+            if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
+            for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
+          }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
+            .finally(() => { autoRetryRunning = false; });
         }
         if (leads() && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
           lastTriage = Date.now();
@@ -1265,7 +1282,7 @@ async function main(): Promise<void> {
           `${beat!.activeJobs.length ? `, building ${beat!.activeJobs.join(", ")}` : ""}${beat!.queued ? `, ${beat!.queued} queued` : ""}` +
           `${beat!.manuallyPaused ? ", PAUSED" : ""}${rt.store.pausedUntil() ? `, usage-limit pause until ${rt.store.pausedUntil()}` : ""}`);
       for (const job of rt.store.all(30)) {
-        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}`);
+        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}`);
       }
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
