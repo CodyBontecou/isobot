@@ -8,7 +8,16 @@ export type EventData =
   | { type: "builder"; v: 1; round: string; ok: boolean }
   | { type: "checks"; v: 1; passed: boolean; failed: string[] }
   // concerns and blockers were added later, so older review events lack them.
-  | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[] }
+  // nits, preExisting and incremental came later still (docs/review.md).
+  | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[]; nits?: string[]; preExisting?: string[]; incremental?: boolean }
+  // Verifiers checked a review's concerns before a builder round (Pipeline.verifyConcerns).
+  | { type: "verify"; v: 1; checked: number; rejected: number; verifiers: number }
+  // The per-change security pass (prSecurity.ts).
+  | { type: "security_review"; v: 1; findings: number; blocking: number; severities: string[] }
+  // A finding the nightly security audit filed (security.ts), so a merge that touched its files can be linked to it.
+  | { type: "finding"; v: 1; source: "security"; repo: string; files: string[]; severity: string; url: string }
+  // A merged change went bad (outcomes.ts): reverted, labelled by the owner, or a security finding in its files.
+  | { type: "bad_merge"; v: 1; repo: string; pr: number; kind: "reverted" | "labelled" | "security"; by: "isobot" | "owner"; evidence: string; held: boolean }
   | { type: "pr"; v: 1; number: number; files: number; lines: number }
   | { type: "ci"; v: 1; state: string; waitedMinutes: number }
   | { type: "gate"; v: 1; merge: boolean; reasons: string[] }
@@ -31,6 +40,10 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "builder": return `builder ${data.round}${data.ok ? "" : " (did not finish cleanly)"}`;
     case "checks": return data.passed ? "checks passed" : `checks failed: ${data.failed.join(", ") || "(unknown)"}`;
     case "review": return `review ${data.round}: ${data.verdict} · confidence ${data.confidence.toFixed(2)} · risk ${data.risk}${data.blockers?.length ? ` · ${data.blockers.length} for you` : ""}`;
+    case "finding": return `${data.source} finding (${data.severity}) in ${data.repo}: ${data.files.slice(0, 3).join(", ")}`;
+    case "verify": return `verifiers dropped ${data.rejected} of ${data.checked} concerns`;
+    case "security_review": return `security pass: ${data.findings} findings, ${data.blocking} blocking`;
+    case "bad_merge": return `bad merge: ${data.repo}#${data.pr} ${data.kind} (${data.evidence})${data.held ? "; automatic merges paused" : ""}`;
     case "pr": return `PR #${data.number} (${data.files} files, ${data.lines} lines)`;
     case "ci": return `CI ${data.state} after ${data.waitedMinutes} min`;
     case "gate": return data.merge ? "gate: merge" : `gate: left to you (${data.reasons.join("; ")})`;

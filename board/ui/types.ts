@@ -106,7 +106,7 @@ export interface BoardEvent { id: number; jobId: string | null; at: string; kind
 
 export interface Session { authenticated: boolean; oauthConfigured?: boolean; user?: { id: string; login: string; name: string | null }; csrfToken?: string }
 
-export type View = 'overview' | 'artifacts' | 'summary' | 'growth' | 'tasks' | 'activity' | 'schedule' | 'prs' | 'issues' | 'jobs' | 'agents';
+export type View = 'overview' | 'artifacts' | 'summary' | 'growth' | 'review' | 'tasks' | 'activity' | 'schedule' | 'prs' | 'issues' | 'jobs' | 'agents';
 
 // Mirrors board/src/agent.ts: agent conversations, served by /api/agent.
 
@@ -198,6 +198,32 @@ export interface Metrics {
   apps: MetricsApp[];
   sites: MetricsSite[];
   credits: { days: { day: string; spent: number }[]; balance: number | null };
+  /** The Review view; absent from runners older than it. */
+  review?: ReviewMetrics;
+}
+
+// Mirrors runner/src/reviewMetrics.ts.
+export interface ReviewMetrics {
+  at: string;
+  days: number;
+  gated: number;
+  autoMerged: number;
+  meanReviews: number | null;
+  firstPass: number | null;
+  fivePlus: number | null;
+  reviews: { label: string; n: number }[];
+  ownerWaitHours: number | null;
+  verify: { checked: number; rejected: number };
+  security: { runs: number; blocking: number };
+  merged: number;
+  badInWindow: number;
+  bad: { owner: string; repo: string; pr: number; title: string; kind: 'reverted' | 'labelled' | 'security'; by: 'isobot' | 'owner'; evidence: string; at: string; mergedAt: string }[];
+  holds: { repo: string; until: string; reason: string }[];
+  eval: {
+    last: { at: string; rules: string; caught: number; bad: number; passed: number; clean: number; score: number } | null;
+    runs: { at: string; score: number; caught: number; bad: number; passed: number; clean: number }[];
+  };
+  weeks: { week: string; gated: number; autoMerged: number; meanReviews: number | null; firstPass: number | null }[];
 }
 
 // Mirrors BoardStore.summary() (board/src/store.ts), served by /api/summary.

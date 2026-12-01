@@ -458,6 +458,8 @@ export interface RunnerConfig {
   crashes?: CrashLimits;
   /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
   security?: SecurityLimits;
+  /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
+  review?: ReviewConfig;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
   playRollout?: PlayRolloutLimits;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
@@ -518,6 +520,41 @@ export interface VoxConfig {
   maxProposalsPerNote?: number;
   /** How the owner's product names come out of speech-to-text, for the triage model. */
   hints?: string;
+}
+
+/** docs/review.md. Every field has a default (REVIEW_DEFAULTS). */
+export interface ReviewConfig {
+  /** Fresh agents that check each concern before it costs the builder a round; a concern most of them reject is dropped. 0 turns it off. */
+  verifiers?: number;
+  /** Reviews that see the whole change; later rounds see only what changed since the previous review. */
+  fullReviewRounds?: number;
+  /** The per-change security pass (prSecurity.ts) on changes that could merge without you. */
+  security?: "auto" | "always" | "off";
+  /** Findings of the security pass at or above this keep the merge to you until fixed. */
+  securityMinSeverity?: "critical" | "high" | "medium";
+  /** File pre-existing problems the reviewer noticed as one proposed issue per PR. */
+  fileFollowUps?: boolean;
+  /** How long a merge is watched for a revert, the bad-merge label or a security finding in its files. */
+  watchDays?: number;
+  /** After a bad isobot merge, automatic merges in that repository pause this long. 0 turns the breaker off. */
+  holdDays?: number;
+  /** The label that marks a merged PR as bad (on the PR or its issue). */
+  badMergeLabel?: string;
+  /** The review eval (reviewEval.ts): replay the reviewer on past PRs when its rules change, and at least this often. 0: only on demand. */
+  evalEveryDays?: number;
+  /** Cases one eval run replays: every bad merge (newest first) up to this, then clean merges. */
+  evalMaxCases?: number;
+  /** Clean merges (watched to the end, nothing went wrong) kept as cases, so the eval also counts false alarms. */
+  evalCleanCases?: number;
+}
+
+export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
+  verifiers: 1, fullReviewRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true,
+  watchDays: 14, holdDays: 7, badMergeLabel: "isobot:bad-merge", evalEveryDays: 7, evalMaxCases: 16, evalCleanCases: 8,
+};
+
+export function reviewLimits(config: Pick<RunnerConfig, "review">): Required<ReviewConfig> {
+  return { ...REVIEW_DEFAULTS, ...config.review };
 }
 
 export interface Labels {
@@ -736,6 +773,21 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("security.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]) fail(`security.repos: ${r} isn't in repos`);
   }
+  if (config.review) {
+    const r = config.review;
+    const whole = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
+    if (!whole(r.verifiers, 0, 5)) fail("review.verifiers must be 0-5");
+    if (!whole(r.fullReviewRounds, 1, 10)) fail("review.fullReviewRounds must be 1-10");
+    if (r.security !== undefined && !["auto", "always", "off"].includes(r.security)) fail("review.security must be auto, always or off");
+    if (r.securityMinSeverity !== undefined && !["critical", "high", "medium"].includes(r.securityMinSeverity)) fail("review.securityMinSeverity must be critical, high or medium");
+    if (r.fileFollowUps !== undefined && typeof r.fileFollowUps !== "boolean") fail("review.fileFollowUps must be true or false");
+    if (!whole(r.watchDays, 1, 90)) fail("review.watchDays must be 1-90");
+    if (!whole(r.holdDays, 0, 90)) fail("review.holdDays must be 0-90");
+    if (r.badMergeLabel !== undefined && !(typeof r.badMergeLabel === "string" && r.badMergeLabel.trim())) fail("review.badMergeLabel must be a label name");
+    if (!whole(r.evalEveryDays, 0, 90)) fail("review.evalEveryDays must be 0-90");
+    if (!whole(r.evalMaxCases, 1, 100)) fail("review.evalMaxCases must be 1-100");
+    if (!whole(r.evalCleanCases, 0, 100)) fail("review.evalCleanCases must be 0-100");
+  }
   if (config.prSweep) {
     const s = config.prSweep;
     if (s.enabled !== undefined && typeof s.enabled !== "boolean") fail("prSweep.enabled must be true or false");
@@ -934,7 +986,7 @@ export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
  */
 export const CONTENT_PROTECTED_PATHS = [
   ".github/**", "**/.env*", "**/wrangler.json*", "**/wrangler.toml", "**/vercel.json", "**/netlify.toml", "**/_headers",
-  "**/migrations/**", ".claude/**", "**/CLAUDE.md", "**/AGENTS.md", ".mcp.json", ".codex/**", ".agents/**", ".pi/**",
+  "**/migrations/**", ".claude/**", "**/CLAUDE.md", "**/AGENTS.md", "**/REVIEW.md", ".mcp.json", ".codex/**", ".agents/**", ".pi/**",
   ".gitmodules", "**/.githooks/**", "**/.husky/**", "**/package.json", "**/package-lock.json",
 ];
 

@@ -515,6 +515,10 @@ export class SecurityAudit {
           store.setCursor(`security:filed:${id}`, issue.url);
           store.setCursor(`security:known:${key}`, JSON.stringify([...this.known(key), `${f.title} (${f.files[0]})`].slice(-40)));
           store.event(null, "security_issue", `${repo}: ${title} ${issue.url}`);
+          // Lets the outcome watcher (outcomes.ts) tie the finding to a recent merge that changed these files.
+          store.event(null, "finding", `${repo}: ${f.severity} in ${f.files[0]}`, { type: "finding", v: 1, source: "security", repo, files: f.files, severity: f.severity, url: issue.url });
+          // Lets the outcome watcher (outcomes.ts) tie the finding to a recent merge that changed these files.
+          store.event(null, "finding", `${repo}: ${f.severity} in ${f.files[0]}`, { type: "finding", v: 1, source: "security", repo, files: f.files, severity: f.severity, url: issue.url });
           urls.set(f, issue.url);
           lines.push(`${repo}: ${f.title} (${f.severity}) <${issue.url}>`);
         },

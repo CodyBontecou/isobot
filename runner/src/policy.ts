@@ -1,6 +1,7 @@
 import type { RepoPolicy } from "./config.js";
-import type { Review } from "./builder.js";
+import type { Review, SecurityReview } from "./builder.js";
 import type { DiffStat } from "./git.js";
+import { blockingFindings, type Severity } from "./prSecurity.js";
 
 export interface CheckReport {
   configured: boolean;
@@ -16,6 +17,11 @@ export interface GateInput {
   /** Labels on the issue at decision time (the owner can add the stop label at any point). */
   issueLabels: string[];
   stopLabel: string;
+  /** The per-change security pass (prSecurity.ts); absent when it didn't run. Findings at `securityMinSeverity` or above block. */
+  security?: SecurityReview | null;
+  securityMinSeverity?: Severity;
+  /** The repository's merge breaker (outcomes.ts): set while a recent bad isobot merge holds automatic merges back. */
+  hold?: { until: string; reason: string } | null;
 }
 
 export interface GateDecision {
@@ -47,6 +53,9 @@ export function reviewStopReason(review: Review, confidences: number[]): string 
   const blockers = review.blockers ?? [];
   if (review.concerns.length === 0 && blockers.length > 0) {
     return "every remaining concern needs you, not more code";
+  }
+  if (review.concerns.length === 0 && (review.rejected?.length ?? 0) > 0) {
+    return "verifiers rejected every concern the reviewer raised, so the rest is yours to judge";
   }
   if (review.verdict === "approve" && confidences.length >= 3) {
     const recent = confidences.slice(-3);
@@ -88,6 +97,9 @@ export function evaluateGate(input: GateInput): GateDecision {
   // A same-size edit can still switch tests off; any new skip/ignore/focus marker leaves the merge to a human.
   const skips = diff.skipMarkers ?? [];
   if (skips.length) reasons.push(`disables or narrows tests: ${skips.slice(0, 5).map(s => `${s.marker} in ${s.path}`).join(", ")}`);
+  const open = blockingFindings(input.security, input.securityMinSeverity ?? "high");
+  if (open.length) reasons.push(`the security pass has open findings: ${open.slice(0, 3).map(f => `${f.title} (${f.severity})`).join("; ")}`);
+  if (input.hold) reasons.push(`automatic merges in this repository are paused until ${input.hold.until.slice(0, 10)}: ${input.hold.reason}`);
   return { merge: reasons.length === 0, reasons };
 }
 

@@ -4,6 +4,7 @@ import { asoApps, contentRepos, type RunnerConfig } from "./config.js";
 import { localDay, type SearchWeek } from "./content.js";
 import { playSales, storedRates, type PlayDay, type PlaySales } from "./playAnalytics.js";
 import { blankCounts, EVENT_COUNTS, eventDays, salesDaysRead, salesRead, salesRecords, subsSnapshots, sumRecords, type EventCounts, type PlanEvents, type PlanSnapshot, type Proceeds, type SalesRecord } from "./sales.js";
+import { reviewMetrics, type ReviewMetrics } from "./reviewMetrics.js";
 import type { Store } from "./store.js";
 
 /**
@@ -120,6 +121,8 @@ export interface BoardMetrics {
   apps: MetricsApp[];
   sites: MetricsSite[];
   credits: { days: { day: string; spent: number }[]; balance: number | null };
+  /** The Review view (reviewMetrics.ts). */
+  review?: ReviewMetrics;
 }
 
 /** Apple's per-day fields the board charts; subscription events are folded into trials and paid starts. */
@@ -341,5 +344,5 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
     play: store.cursor("playstats:synced"),
     playError: store.cursor("playstats:error"),
   };
-  return { at: now.toISOString(), checks, apps, sites, credits: { days: credits, balance: Number.isFinite(balance) && store.cursor("content:credits:balance") !== null ? balance : null } };
+  return { at: now.toISOString(), checks, apps, sites, credits: { days: credits, balance: Number.isFinite(balance) && store.cursor("content:credits:balance") !== null ? balance : null }, review: reviewMetrics(store, now) };
 }

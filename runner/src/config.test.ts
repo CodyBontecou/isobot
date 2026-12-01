@@ -178,3 +178,14 @@ test("each Mac can set its own job and device limits over the shared config", ()
   assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_MAX_CONCURRENT_JOBS: "0" }), /ISOBOT_MAX_CONCURRENT_JOBS must be a whole number from 1 to 8/);
   assert.throws(() => loadEnvironment({ GITHUB_TOKEN: "t", ISOBOT_DEVICES_IOS: "two" }), /ISOBOT_DEVICES_IOS/);
 });
+
+test("the review block is validated and fills in its defaults", async () => {
+  const { reviewLimits, REVIEW_DEFAULTS } = await import("./config.js");
+  const config = loadConfig();
+  assert.deepEqual(reviewLimits({}), REVIEW_DEFAULTS);
+  assert.equal(reviewLimits({ review: { verifiers: 0 } }).verifiers, 0);
+  for (const bad of [{ verifiers: 9 }, { security: "sometimes" }, { holdDays: -1 }, { securityMinSeverity: "low" }]) {
+    assert.throws(() => validateConfig({ ...config, review: bad as never }), /review\./);
+  }
+  assert.ok(policyFor(config, "codybontecou/time.md").protectedPaths.includes("**/REVIEW.md"));
+});

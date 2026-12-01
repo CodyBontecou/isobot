@@ -90,6 +90,8 @@ Per repository in `runner/config/isobot.json`:
   automatically when every gate passes.
 - Gates for an automatic merge: configured runner checks pass; the independent
   reviewer approves with confidence ≥ `minReviewConfidence` and not high risk;
+  the per-change security pass has no open finding at `review.securityMinSeverity`;
+  the repository's breaker isn't paused after a bad merge ([review.md](review.md));
   no protected paths (auth, sign-in,
   credentials, purchases, paywalls, entitlements, Info.plist, CI, migrations…,
   matched as folders and as file names); no net deletion of test lines and no

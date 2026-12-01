@@ -363,6 +363,16 @@ export class Store {
     return rows.map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
   }
 
+  /** Events of these kinds since `sinceIso` on every runner (this Mac's and its peers'), oldest first, with their typed data. */
+  eventsOfKind(kinds: string[], sinceIso: string, limit = 5000): (StoredEvent & { runner: string | null })[] {
+    const marks = kinds.map(() => "?").join(", ");
+    const local = (this.db.prepare(`SELECT * FROM events WHERE kind IN (${marks}) AND at >= ? ORDER BY at LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as EventRow[])
+      .map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: null }));
+    const peers = (this.db.prepare(`SELECT * FROM peer_events WHERE kind IN (${marks}) AND at >= ? ORDER BY at LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as (EventRow & { runner: string })[])
+      .map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
+    return [...local, ...peers].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
+  }
+
   /** Drops peer events older than `beforeIso`, so the copy of other runners' logs stays bounded. */
   prunePeerEvents(beforeIso: string): void {
     this.db.prepare("DELETE FROM peer_events WHERE at < ?").run(beforeIso);

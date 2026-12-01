@@ -240,6 +240,12 @@ export class Repo {
     return text.length > maxBytes ? `${text.slice(0, maxBytes)}\n… diff truncated (${text.length} bytes) …` : text;
   }
 
+  /** A file's text at a commit, or null when it isn't there. */
+  async show(sha: string, file: string): Promise<string | null> {
+    const result = await run("git", [...SAFE, "show", `${sha}:${file}`], { cwd: this.barePath, env: workerEnv(), maxBytes: 1024 * 1024 });
+    return result.code === 0 ? result.stdout : null;
+  }
+
   /** Commits between base and sha (0 means the builder changed nothing). */
   async ahead(baseSha: string, sha: string): Promise<number> {
     return Number((await this.git(["rev-list", "--count", `${baseSha}..${sha}`], this.barePath)).stdout.trim());
