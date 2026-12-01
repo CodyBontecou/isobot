@@ -280,7 +280,7 @@ export class Dashboard {
       const snapshot = buildSnapshot({
         now, runnerId: this.o.runnerId, live: this.o.live(), queued: this.o.queued(),
         buildsPausedUntil: this.o.store.pausedUntil(), repos: this.o.repos(), schedule: this.o.schedule(now),
-        jobs: this.o.store.all(JOBS_PER_PUSH), followUps: this.o.store.followUps(), events, github, metrics,
+        jobs: this.o.store.history(JOBS_PER_PUSH), followUps: this.o.store.followUps(), events, github, metrics,
       });
       const results = this.results;
       if (results.length) snapshot.actionResults = results;

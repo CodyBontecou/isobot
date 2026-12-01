@@ -179,14 +179,14 @@ async function dispatch(name: string, args: Record<string, unknown>, deps: ChatT
     case "job": {
       const { owner, repo } = resolveRepo(deps.config, args.repo);
       const number = num(args.number);
-      const job = deps.store.get(Store.jobId(owner, repo, number));
+      const job = deps.store.historyJob(Store.jobId(owner, repo, number));
       if (!job) return `No isobot job for ${owner}/${repo}#${number}.`;
       const card = deps.card(job.id);
       const pr = job.prNumber ? await deps.github.pullDetails(owner, repo, job.prNumber).catch(() => null) : null;
       const ci = pr ? await deps.github.ciState(owner, repo, pr.headSha).catch(() => "unknown") : null;
       return json({
         job: brief(job), lastError: job.lastError, card: card && { phase: card.phase, step: card.step, detail: card.detail, fixRounds: card.fixRounds, reviewRounds: card.reviewRounds, notes: card.notes },
-        pr: pr && { number: pr.number, url: pr.url, state: pr.state, merged: pr.merged, ci }, events: deps.store.events(job.id, 25),
+        pr: pr && { number: pr.number, url: pr.url, state: pr.state, merged: pr.merged, ci }, events: deps.store.historyEvents(job.id, 25), runner: job.runner,
       });
     }
     case "issues": {
@@ -302,14 +302,14 @@ export function status(deps: Pick<ChatToolDeps, "store" | "live">) {
   const live = deps.live();
   return {
     building: live.activeJobs,
-    queued: deps.store.inState("queued").map(j => j.id),
-    waitingForCi: deps.store.inState("awaiting_ci").map(j => j.id),
+    queued: deps.store.historyInState("queued").map(j => j.id),
+    waitingForCi: deps.store.historyInState("awaiting_ci").map(j => j.id),
     blocked: deps.store.followUps().filter(f => f.kind === "blocked").map(f => ({ id: f.jobId, on: (JSON.parse(f.payload) as { on?: string[] }).on ?? [] })),
     paused: live.manuallyPaused,
     usageLimitPauseUntil: deps.store.pausedUntil(),
     lastCycleError: live.lastCycleError,
     lastTriageAt: live.lastTriageAt,
-    recentJobs: deps.store.all(15).map(brief),
+    recentJobs: deps.store.history(15).map(brief),
   };
 }
 
@@ -333,13 +333,13 @@ export async function needsMe(deps: Pick<ChatToolDeps, "store" | "live" | "card"
     for (const issue of list) proposals.push({ repo: `${owner}/${repo}`, number: issue.number, title: issue.title });
   }
   return {
-    review: deps.store.inState("pr_open").map(job => {
+    review: deps.store.historyInState("pr_open").map(job => {
       const card = deps.card(job.id);
       return { id: job.id, title: job.title, pr: job.prNumber, phase: card?.phase ?? null, ...(card?.detail ? { detail: card.detail.slice(0, 300) } : {}) };
     }),
-    ship: deps.store.inState("awaiting_ship").map(job => ({ id: job.id, title: job.title })),
-    failed: deps.store.inState("failed").filter(job => Date.parse(job.updatedAt) > week).map(job => ({ id: job.id, title: job.title, error: job.lastError?.split("\n")[0].slice(0, 200) ?? null })),
-    releaseFailed: deps.store.inState("merged").filter(job => job.lastError && Date.parse(job.updatedAt) > week).map(job => ({ id: job.id, title: job.title })),
+    ship: deps.store.historyInState("awaiting_ship").map(job => ({ id: job.id, title: job.title })),
+    failed: deps.store.historyInState("failed").filter(job => Date.parse(job.updatedAt) > week).map(job => ({ id: job.id, title: job.title, error: job.lastError?.split("\n")[0].slice(0, 200) ?? null })),
+    releaseFailed: deps.store.historyInState("merged").filter(job => job.lastError && Date.parse(job.updatedAt) > week).map(job => ({ id: job.id, title: job.title })),
     proposals: proposals.slice(0, 20),
     pulls: checkInLines(latestSweep(deps.store)),
     runner: { paused: live.manuallyPaused, usageLimitPauseUntil: deps.store.pausedUntil(), lastCycleError: live.lastCycleError },
@@ -434,7 +434,7 @@ export async function prepareAction(args: Record<string, unknown>, deps: Pick<Ch
       return { action: { kind, repo: full, number, text: text.slice(0, 6000) }, summary: `💬 **Note to the builder of ${ref}** (${issue.title})\n${quote(text, 900)}` };
     }
     case "ship": {
-      const job = deps.store.get(Store.jobId(owner, repo, number));
+      const job = deps.store.historyJob(Store.jobId(owner, repo, number));
       if (!job || job.state !== "awaiting_ship") throw new ToolError(`${ref} isn't waiting to ship (its job is ${job ? job.state : "missing"})`);
       return { action: { kind, repo: full, number }, summary: `🚀 **Ship ${ref}**: ${issue.title}\nRuns the ship step: ${policyFor(deps.config, full).release.onShip.map(c => `\`${c.slice(0, 80)}\``).join(", ") || "(none configured)"}` };
     }
@@ -554,8 +554,8 @@ function num(value: unknown): number {
   return n;
 }
 
-function brief(job: Job) {
-  return { id: job.id, state: job.state, title: job.title, pr: job.prNumber, updatedAt: job.updatedAt, ...(job.lastError ? { error: job.lastError.split("\n")[0].slice(0, 160) } : {}) };
+function brief(job: Job & { runner?: string | null }) {
+  return { id: job.id, state: job.state, title: job.title, pr: job.prNumber, updatedAt: job.updatedAt, ...(job.runner ? { runner: job.runner } : {}), ...(job.lastError ? { error: job.lastError.split("\n")[0].slice(0, 160) } : {}) };
 }
 
 function json(value: unknown): string {

@@ -71,6 +71,32 @@ interface Row {
   last_error: string | null; created_at: string; updated_at: string; not_before: string | null; revising: number | null; kind: string | null;
 }
 
+/** A row of this Mac's job history as sent to the other runners (history.ts): a job or an event, as JSON. */
+export interface HistoryRow {
+  kind: "job" | "event";
+  key: string;
+  at: string;
+  value: string;
+}
+
+/** A history row from another runner. */
+export interface PeerHistoryRow extends HistoryRow {
+  runner: string;
+}
+
+/** A job as any runner last saw it: `runner` is the peer it came from, or null for this Mac's own. */
+export type HistoryJob = Job & { runner: string | null };
+
+/** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */
+export function latestPerJob(jobs: HistoryJob[]): HistoryJob[] {
+  const best = new Map<string, HistoryJob>();
+  for (const job of jobs) {
+    const current = best.get(job.id);
+    if (!current || job.updatedAt > current.updatedAt || (job.updatedAt === current.updatedAt && job.runner === null)) best.set(job.id, job);
+  }
+  return [...best.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 /** A row of the state the leader shares (leader.ts): a cursor, or a triage mark keyed `source␟item`. */
 export interface SharedRow {
   table: "cursors" | "seen";
@@ -140,6 +166,26 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS shared_seen_insert AFTER INSERT ON seen
         BEGIN INSERT INTO shared_outbox VALUES ('seen', NEW.source || char(31) || NEW.item, (SELECT coalesce(max(seq), 0) + 1 FROM shared_outbox)) ON CONFLICT (tbl, key) DO UPDATE SET seq = excluded.seq; END;
     `);
+    // Job history shared between runners (history.ts): every job and event this Mac writes is noted in
+    // history_outbox and sent to the watchdog; the other runners' copies land in peer_jobs and peer_events.
+    // Peer rows are only read (status, inspect, chat, the board, auto-retry), never built or followed up here.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS history_outbox (kind TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (kind, key));
+      CREATE TRIGGER IF NOT EXISTS history_job_insert AFTER INSERT ON jobs
+        BEGIN INSERT INTO history_outbox VALUES ('job', NEW.id, (SELECT coalesce(max(seq), 0) + 1 FROM history_outbox)) ON CONFLICT (kind, key) DO UPDATE SET seq = excluded.seq; END;
+      CREATE TRIGGER IF NOT EXISTS history_job_update AFTER UPDATE ON jobs
+        BEGIN INSERT INTO history_outbox VALUES ('job', NEW.id, (SELECT coalesce(max(seq), 0) + 1 FROM history_outbox)) ON CONFLICT (kind, key) DO UPDATE SET seq = excluded.seq; END;
+      CREATE TRIGGER IF NOT EXISTS history_event_insert AFTER INSERT ON events
+        BEGIN INSERT INTO history_outbox VALUES ('event', CAST(NEW.id AS TEXT), (SELECT coalesce(max(seq), 0) + 1 FROM history_outbox)) ON CONFLICT (kind, key) DO UPDATE SET seq = excluded.seq; END;
+      CREATE TABLE IF NOT EXISTS peer_jobs (runner TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (runner, id));
+      CREATE INDEX IF NOT EXISTS peer_jobs_updated ON peer_jobs (updated_at);
+      CREATE TABLE IF NOT EXISTS peer_events (
+        runner TEXT NOT NULL, id INTEGER NOT NULL, job_id TEXT, at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT, data TEXT,
+        PRIMARY KEY (runner, id)
+      );
+      CREATE INDEX IF NOT EXISTS peer_events_job ON peer_events (job_id, at);
+      CREATE INDEX IF NOT EXISTS peer_events_at ON peer_events (at);
+    `);
   }
 
   /** Shared rows written since they were last sent, oldest first, with the seq to acknowledge them by. */
@@ -202,6 +248,124 @@ export class Store {
     const [source, ...rest] = key.split("\u001f");
     const row = this.db.prepare("SELECT at FROM seen WHERE source = ? AND item = ?").get(source, rest.join("\u001f")) as { at: string } | undefined;
     return row?.at ?? null;
+  }
+
+  /** Job history written since it was last sent (history.ts), oldest first, with the seq to acknowledge it by. */
+  historyChanges(limit = 200): { rows: HistoryRow[]; seq: number } {
+    const outbox = this.db.prepare("SELECT kind, key, seq FROM history_outbox ORDER BY seq LIMIT ?").all(limit) as { kind: HistoryRow["kind"]; key: string; seq: number }[];
+    const rows: HistoryRow[] = [];
+    for (const { kind, key } of outbox) {
+      if (kind === "job") {
+        const job = this.get(key);
+        if (job) rows.push({ kind, key, at: job.updatedAt, value: JSON.stringify(job) });
+      } else {
+        const row = this.db.prepare("SELECT * FROM events WHERE id = ?").get(Number(key)) as EventRow | undefined;
+        if (row) rows.push({ kind, key, at: row.at, value: JSON.stringify({ jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: row.data }) });
+      }
+    }
+    return { rows, seq: outbox.at(-1)?.seq ?? 0 };
+  }
+
+  /** Marks history up to `seq` as sent; a job written again since keeps its newer seq and goes next time. */
+  historySent(seq: number): void {
+    this.db.prepare("DELETE FROM history_outbox WHERE seq <= ?").run(seq);
+  }
+
+  /** Queues every job and the events since `sinceIso` to send: the first sync after history sharing started. */
+  queueAllHistory(sinceIso: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      let seq = Number((this.db.prepare("SELECT coalesce(max(seq), 0) AS s FROM history_outbox").get() as { s: number }).s);
+      const put = this.db.prepare("INSERT INTO history_outbox VALUES (?, ?, ?) ON CONFLICT (kind, key) DO NOTHING");
+      for (const { id } of this.db.prepare("SELECT id FROM jobs ORDER BY updated_at").all() as { id: string }[]) put.run("job", id, ++seq);
+      for (const { id } of this.db.prepare("SELECT id FROM events WHERE at >= ? ORDER BY id").all(sinceIso) as { id: number }[]) put.run("event", String(id), ++seq);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Takes other runners' history (history.ts). A job row replaces that runner's older copy; events are kept once. */
+  applyPeerHistory(rows: PeerHistoryRow[]): void {
+    const job = this.db.prepare(`INSERT INTO peer_jobs (runner, id, data, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (runner, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at WHERE excluded.updated_at >= peer_jobs.updated_at`);
+    const event = this.db.prepare("INSERT OR IGNORE INTO peer_events (runner, id, job_id, at, kind, detail, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of rows) {
+        let value: Record<string, unknown>;
+        try {
+          value = JSON.parse(row.value) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (row.kind === "job") {
+          if (typeof value.id !== "string" || typeof value.updatedAt !== "string") continue;
+          job.run(row.runner, value.id, row.value, value.updatedAt);
+        } else {
+          const id = Number(row.key);
+          if (!Number.isFinite(id) || typeof value.at !== "string" || typeof value.kind !== "string") continue;
+          event.run(row.runner, id, typeof value.jobId === "string" ? value.jobId : null, value.at, value.kind,
+            typeof value.detail === "string" ? value.detail : null, typeof value.data === "string" ? value.data : null);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Every runner's jobs, newest first: this Mac's and its peers' (history.ts), one row per job, the most recently
+   * updated copy winning. `runner` is null for this Mac's own. Read-only: act only on jobs from `get`/`inState`.
+   */
+  history(limit = 50): HistoryJob[] {
+    const local = this.all(limit).map(job => ({ ...job, runner: null }));
+    const peers = (this.db.prepare("SELECT runner, data FROM peer_jobs ORDER BY updated_at DESC LIMIT ?").all(limit) as { runner: string; data: string }[])
+      .map(row => ({ ...(JSON.parse(row.data) as Job), runner: row.runner }));
+    return latestPerJob([...local, ...peers]).slice(0, limit);
+  }
+
+  /** One job's latest copy across runners (see history). */
+  historyJob(id: string): HistoryJob | null {
+    const local = this.get(id);
+    const peers = (this.db.prepare("SELECT runner, data FROM peer_jobs WHERE id = ?").all(id) as { runner: string; data: string }[])
+      .map(row => ({ ...(JSON.parse(row.data) as Job), runner: row.runner }));
+    return latestPerJob([...(local ? [{ ...local, runner: null }] : []), ...peers])[0] ?? null;
+  }
+
+  /** Jobs whose latest copy across runners is in one of `states` (see history), oldest first like inState. */
+  historyInState(...states: JobState[]): HistoryJob[] {
+    const marks = states.map(() => "?").join(", ");
+    const ids = new Set([
+      ...this.inState(...states).map(job => job.id),
+      ...(this.db.prepare(`SELECT DISTINCT id FROM peer_jobs WHERE json_extract(data, '$.state') IN (${marks})`).all(...states) as { id: string }[]).map(row => row.id),
+    ]);
+    return [...ids].map(id => this.historyJob(id)).filter((job): job is HistoryJob => Boolean(job && states.includes(job.state)))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  /** One job's events on every runner, newest first, like events(). */
+  historyEvents(jobId: string, limit = 20): { at: string; kind: string; detail: string | null; runner: string | null }[] {
+    const local = (this.db.prepare("SELECT at, kind, detail FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as { at: string; kind: string; detail: string | null }[])
+      .map(event => ({ ...event, runner: null }));
+    const peers = this.db.prepare("SELECT at, kind, detail, runner FROM peer_events WHERE job_id = ? ORDER BY at DESC LIMIT ?").all(jobId, limit) as { at: string; kind: string; detail: string | null; runner: string }[];
+    return [...local, ...peers].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
+  }
+
+  /** Other runners' events after `afterAt` (ISO), oldest first, for `runner inspect`. */
+  peerEventsSince(afterAt: string, options: { jobId?: string; limit?: number } = {}): (StoredEvent & { runner: string })[] {
+    const rows = (options.jobId
+      ? this.db.prepare("SELECT * FROM peer_events WHERE at > ? AND job_id = ? ORDER BY at LIMIT ?").all(afterAt, options.jobId, options.limit ?? 500)
+      : this.db.prepare("SELECT * FROM peer_events WHERE at > ? ORDER BY at LIMIT ?").all(afterAt, options.limit ?? 500)) as unknown as (EventRow & { runner: string })[];
+    return rows.map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
+  }
+
+  /** Drops peer events older than `beforeIso`, so the copy of other runners' logs stays bounded. */
+  prunePeerEvents(beforeIso: string): void {
+    this.db.prepare("DELETE FROM peer_events WHERE at < ?").run(beforeIso);
   }
 
   /** Puts a job back in the queue to retry after `delayMs` (transient failure). */

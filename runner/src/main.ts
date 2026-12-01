@@ -40,6 +40,7 @@ import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
+import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { runBoardAction } from "./boardActions.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
@@ -740,6 +741,18 @@ async function loop(rt: Runtime): Promise<void> {
   // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
   // another runner take over a job this one is still working on.
   setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
+  // Every runner shares its job history with the others through the watchdog (history.ts), on its own clock.
+  if (rt.env.heartbeatUrl) {
+    const history = new HistorySync({ client: httpHistory(rt.env.heartbeatUrl), store: rt.store, runnerId: rt.env.runnerId });
+    let syncing = false;
+    const sync = () => {
+      if (syncing || stopping) return;
+      syncing = true;
+      void history.tick().finally(() => { syncing = false; });
+    };
+    sync();
+    setInterval(sync, HISTORY_SYNC_MS).unref();
+  }
   // Prompt Tree on its own clock (tree.pollSeconds, default 15 s), so a sent turn doesn't wait for the main loop: every runner
   // resends tree results the Worker missed; the leader (unless paused) claims newly sent turns and opens their issues.
   if (rt.tree || rt.treeReporter) {
@@ -879,11 +892,12 @@ async function loop(rt: Runtime): Promise<void> {
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
         }
-        if (leads() && !autoRetryRunning && !rt.store.pausedUntil() && Date.now() - lastAutoRetry > AUTO_RETRY_EVERY_MS) {
+        // Every runner closes its own resolved jobs; only the leader retries, across every runner's history.
+        if (!autoRetryRunning && !rt.store.pausedUntil() && Date.now() - lastAutoRetry > AUTO_RETRY_EVERY_MS) {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, github: rt.github, rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
+          void autoRetry({ store: rt.store, github: rt.github, leading: leads(), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
             for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
           }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
@@ -1281,8 +1295,9 @@ async function main(): Promise<void> {
         : `runner: ${age < rt.config.pollSeconds * 3000 ? "alive" : "STALE"} (heartbeat ${Math.round(age / 1000)}s ago)` +
           `${beat!.activeJobs.length ? `, building ${beat!.activeJobs.join(", ")}` : ""}${beat!.queued ? `, ${beat!.queued} queued` : ""}` +
           `${beat!.manuallyPaused ? ", PAUSED" : ""}${rt.store.pausedUntil() ? `, usage-limit pause until ${rt.store.pausedUntil()}` : ""}`);
-      for (const job of rt.store.all(30)) {
-        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}`);
+      // Every runner's jobs (history.ts); another Mac's are marked @runner.
+      for (const job of rt.store.history(30)) {
+        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}${job.runner ? ` @${job.runner}` : ""}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}`);
       }
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);

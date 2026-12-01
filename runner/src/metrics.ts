@@ -320,7 +320,7 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
     });
   }
 
-  const jobs = store.all(1000);
+  const jobs = store.history(1000);
   const sites = contentRepos(config).map(site => {
     const repo = `${site.owner}/${site.repo}`;
     const published = jobs.flatMap(job => {
