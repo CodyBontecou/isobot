@@ -413,6 +413,44 @@ export class GitHub implements GitHubApi {
     return data.sha;
   }
 
+  /** Commits on the default branch since `since` (ISO time), newest first, at most 300: their SHAs and messages. */
+  async commitsSince(owner: string, repo: string, since: string): Promise<{ sha: string; message: string }[]> {
+    const data = await this.octokit.paginate(this.octokit.repos.listCommits, { owner, repo, since, per_page: 100 }, (response, done) => {
+      if (response.data.length < 100) done();
+      return response.data;
+    });
+    return data.slice(0, 300).map(c => ({ sha: c.sha, message: c.commit.message }));
+  }
+
+  /** Numbers of the issues and PRs, open or closed, that carry `label` and were updated since `since`. */
+  async labeledSince(owner: string, repo: string, label: string, since: string): Promise<number[]> {
+    const data = await this.octokit.paginate(this.octokit.issues.listForRepo, { owner, repo, labels: label, state: "all", since, per_page: 100 });
+    return data.map(item => item.number);
+  }
+
+  /** Paths a PR changed (at most 300). */
+  async pullFiles(owner: string, repo: string, number: number): Promise<string[]> {
+    const data = await this.octokit.paginate(this.octokit.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 });
+    return data.slice(0, 300).map(f => f.filename);
+  }
+
+  /** A PR's unified diff, cut at `maxBytes`. */
+  async pullDiff(owner: string, repo: string, number: number, maxBytes = 60_000): Promise<string> {
+    const { data } = await this.octokit.pulls.get({ owner, repo, pull_number: number, mediaType: { format: "diff" } });
+    const text = String(data as unknown);
+    return text.length > maxBytes ? `${text.slice(0, maxBytes)}\n… diff truncated (${text.length} bytes) …` : text;
+  }
+
+  /** Creates a label unless the repository has it. */
+  async ensureLabel(owner: string, repo: string, name: string, color: string, description: string): Promise<void> {
+    try {
+      await this.octokit.issues.getLabel({ owner, repo, name });
+    } catch (error) {
+      if ((error as { status?: number }).status !== 404) throw error;
+      await this.octokit.issues.createLabel({ owner, repo, name, color, description });
+    }
+  }
+
   async ensureLabels(owner: string, repo: string, labels: Labels): Promise<void> {
     const existing = new Set((await this.octokit.paginate(this.octokit.issues.listLabelsForRepo, { owner, repo, per_page: 100 }))
       .map(label => label.name.toLowerCase()));

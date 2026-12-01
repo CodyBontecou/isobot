@@ -177,6 +177,7 @@ export interface LocalClone {
   ahead(baseSha: string, sha: string): Promise<number>;
   diffStat(baseSha: string, sha: string): Promise<DiffStat>;
   diff(baseSha: string, sha: string): Promise<string>;
+  show?(sha: string, file: string): Promise<string | null>;
   push(sha: string, branch: string): Promise<void>;
   checkoutAt(sha: string, name: string): Promise<string>;
   removeWorkspace(name: string): Promise<void>;
@@ -335,6 +336,7 @@ export class CloudRepo implements RepoOps {
   ahead(baseSha: string, sha: string) { return this.local.ahead(baseSha, sha); }
   diffStat(baseSha: string, sha: string) { return this.local.diffStat(baseSha, sha); }
   diff(baseSha: string, sha: string) { return this.local.diff(baseSha, sha); }
+  show(sha: string, file: string) { return this.local.show ? this.local.show(sha, file) : Promise.resolve(null); }
   push(sha: string, branch: string) { return this.local.push(sha, branch); }
   checkoutAt(sha: string, name: string) { return this.local.checkoutAt(sha, name); }
   purge(number: number) { return this.local.purge(number); }

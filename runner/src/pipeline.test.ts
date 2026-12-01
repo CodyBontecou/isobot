@@ -1390,7 +1390,7 @@ test("a build records typed events for checks, review, PR, CI and the gate", asy
   const types = data.map(d => d.type);
   for (const type of ["claim", "state", "builder", "checks", "review", "pr", "ci", "gate"]) assert.ok(types.includes(type as never), `has ${type}`);
   const review = data.find(d => d.type === "review");
-  assert.deepEqual(review, { type: "review", v: 1, round: 1, verdict: "approve", confidence: 0.95, risk: "low", concerns: [], blockers: [] });
+  assert.deepEqual(review, { type: "review", v: 1, round: 1, verdict: "approve", confidence: 0.95, risk: "low", concerns: [], blockers: [], nits: [], preExisting: [] });
   assert.deepEqual(data.find(d => d.type === "gate"), { type: "gate", v: 1, merge: true, reasons: [] });
   assert.ok(data.some(d => d.type === "state" && d.from === "awaiting_ci" && d.to === "merged"));
 });
@@ -1698,4 +1698,132 @@ test("ordinary issues tell no tree", async () => {
   github.add(OWNER, NAME, 52, "Add CSV export", ["isobot:ready"]);
   await cycle(pipeline);
   assert.deepEqual([trees.seen, trees.opened, trees.ended], [[], [], []]);
+});
+
+// ---------- Review system (docs/review.md) ----------
+
+test("verifiers drop a false concern before it costs a round; the rest go back to the builder", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  builder.reviews = [{ verdict: "request_changes", confidence: 0.5, risk: "medium", summary: "Two problems", concerns: ["Empty list crashes at a.ts:3", "Null user at b.ts:9"] }];
+  builder.verify = async input => input.concerns.map(c => c.startsWith("Null") ? { real: false, reason: "b.ts:4 returns early for a null user" } : { real: true, reason: "a.ts:3 indexes [0]" });
+  github.add(OWNER, NAME, 80, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 1);
+  assert.match(builder.reviseFeedback[0], /Empty list crashes/);
+  assert.doesNotMatch(builder.reviseFeedback[0], /Null user/);
+  const verify = store.eventsSince(0, { jobId: `${REPO}#80` }).flatMap(e => e.data?.type === "verify" ? [e.data] : [])[0];
+  assert.deepEqual(verify, { type: "verify", v: 1, checked: 2, rejected: 1, verifiers: 1 });
+  assert.deepEqual(github.merged, [100]);
+});
+
+test("when verifiers reject every concern the rounds stop and the owner decides", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  builder.reviews = [{ verdict: "request_changes", confidence: 0.5, risk: "medium", summary: "Problem", concerns: ["Imagined race"] }];
+  builder.verify = async input => input.concerns.map(() => ({ real: false, reason: "single-threaded" }));
+  github.add(OWNER, NAME, 81, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 0);
+  assert.equal(github.merged.length, 0, "the gate still sees the change request");
+  assert.match(github.pulls.get(100)!.body, /Concerns verifiers dropped \(1\)[\s\S]*Imagined race/);
+});
+
+test("nits and pre-existing problems never cost a round; pre-existing ones become one proposal", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  builder.reviews = [{ verdict: "approve", confidence: 0.95, risk: "low", summary: "Good", concerns: [], nits: ["Rename x"], preExisting: ["parse() ignores BOMs (old code, util.ts:40)"] }];
+  github.add(OWNER, NAME, 82, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 0);
+  assert.deepEqual(github.merged, [100]);
+  const body = github.pulls.get(100)!.body;
+  assert.match(body, /\*\*Nit:\*\* Rename x/);
+  assert.match(body, /\*\*Pre-existing:\*\* parse\(\) ignores BOMs/);
+  const followUp = [...github.issues.values()].find(i => /Pre-existing problems noticed while reviewing #100/.test(i.title));
+  assert.ok(followUp, "files a proposal");
+  assert.deepEqual(followUp.labels, ["isobot:proposed"]);
+  assert.match(followUp.body ?? "", /parse\(\) ignores BOMs/);
+});
+
+test("later rounds review only what changed since the previous review, and the last round asks for a new approach", async () => {
+  const { github, pipeline, builder, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 3;
+  });
+  const ask = (n: number) => ({ verdict: "request_changes" as const, confidence: 0.5 + n / 100, risk: "medium" as const, summary: "Still wrong", concerns: [`Problem ${n}`] });
+  builder.reviews = [ask(1), ask(2), ask(3), ask(4)];
+  github.add(OWNER, NAME, 83, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 3);
+  assert.equal(builder.reviewInputs[0].sinceLast, undefined);
+  assert.equal(builder.reviewInputs[1].sinceLast, undefined, "the first two reviews see the whole change");
+  assert.deepEqual(builder.reviewInputs[2].sinceLast, { files: ["src/feature.ts"] });
+  assert.ok(repo.diffs.includes("sha2..sha3"), "the third review gets the increment since the second");
+  assert.doesNotMatch(builder.reviseFeedback[1], /last review round/);
+  assert.match(builder.reviseFeedback[2], /last review round[\s\S]*approach/);
+  assert.equal(github.merged.length, 0);
+});
+
+test("the reviewer reads the base commit's REVIEW.md", async () => {
+  const { github, pipeline, builder, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  repo.shown["REVIEW.md"] = "Health data never leaves the device.";
+  github.add(OWNER, NAME, 84, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviewInputs[0].guide, "Health data never leaves the device.");
+});
+
+test("the security pass sends findings back, and an open one keeps the merge to the owner", async () => {
+  const { github, pipeline, builder, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 1;
+  });
+  repo.diff_ = { files: [{ path: "worker/src/webhook.ts", added: 20, removed: 0, binary: false }], changedLines: 20 };
+  const hole = { severity: "high" as const, title: "Webhook accepts unsigned requests", files: ["worker/src/webhook.ts:12"], detail: "Anyone can post.", fix: "Verify the signature." };
+  const passes = [{ summary: "One hole", findings: [hole] }, { summary: "Still there", findings: [hole] }];
+  builder.securityReview = async () => passes.shift() ?? { summary: "", findings: [] };
+  github.add(OWNER, NAME, 85, "Webhook", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 1);
+  assert.match(builder.reviseFeedback[0], /security pass[\s\S]*Webhook accepts unsigned requests[\s\S]*Verify the signature/);
+  assert.equal(github.merged.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 85).at(-1)!, /security pass has open findings: Webhook accepts unsigned requests \(high\)/);
+});
+
+test("a clean security pass lets the change merge; docs-only changes skip it", async () => {
+  const { github, pipeline, builder, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  let calls = 0;
+  builder.securityReview = async () => { calls++; return { summary: "Nothing", findings: [{ severity: "low", title: "Could log less", files: ["api/x.ts"], detail: "", fix: "" }] }; };
+  repo.diff_ = { files: [{ path: "api/x.ts", added: 5, removed: 0, binary: false }], changedLines: 5 };
+  github.add(OWNER, NAME, 86, "API", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(calls, 1);
+  assert.deepEqual(github.merged, [100]);
+  assert.match(github.pulls.get(100)!.body, /Security pass:[\s\S]*low:\*\* Could log less/);
+
+  const docs = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  let docCalls = 0;
+  docs.builder.securityReview = async () => { docCalls++; return { summary: "", findings: [] }; };
+  docs.repo.diff_ = { files: [{ path: "docs/guide.md", added: 5, removed: 0, binary: false }], changedLines: 5 };
+  docs.github.add(OWNER, NAME, 87, "Docs", ["isobot:ready"]);
+  await cycle(docs.pipeline);
+  assert.equal(docCalls, 0);
+});
+
+test("a tripped breaker keeps isobot's PRs from merging until it ends", async () => {
+  const { github, pipeline, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  store.setCursor(`breaker:${REPO}`, JSON.stringify({ until: "2026-11-25T00:00:00Z", reason: "isobot's merge of #50 went bad (reverted by abc1234)", pr: 50, at: "2026-11-18T00:00:00Z" }));
+  github.add(OWNER, NAME, 88, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 88).at(-1)!, /paused until 2026-11-25: isobot's merge of #50 went bad/);
 });

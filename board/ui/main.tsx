@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, Bot, CalendarClock, CalendarRange, CircleDot, CircleX, ExternalLink, GitMerge, GitPullRequest,
-  Check, Hammer, Shapes, Inbox, KanbanSquare, LayoutDashboard, ListChecks, LogOut, Pause, RefreshCw, RotateCcw, Square, Trash2, TrendingUp, X,
+  Check, Hammer, Shapes, Inbox, KanbanSquare, LayoutDashboard, ListChecks, LogOut, Pause, RefreshCw, RotateCcw, ShieldCheck, Square, Trash2, TrendingUp, X,
 } from 'lucide-react';
 import {
   ATTENTION, Chip, Empty, getJson, ItemRow, JobLink, Labels, labelTone, prNeedsYou, refAttrs, rel, full, SearchBox, Section, short,
@@ -11,6 +11,7 @@ import {
 import { AgentDock, AgentsView, FocusProvider, threadTone, useAgent, useFocus, type Agent } from './agent';
 import { Artifacts } from './artifacts';
 import { Growth } from './growth';
+import { ReviewView } from './review';
 import { Summary, type Period } from './summary';
 import type { ActionKind, Board, BoardAction, BoardEvent, BoardItem, Job, RunnerState, Session, SourceKind, View } from './types';
 import './styles.css';
@@ -22,6 +23,7 @@ const VIEWS: { id: View; label: string; icon: typeof Activity }[] = [
   { id: 'agents', label: 'Agents', icon: Bot },
   { id: 'summary', label: 'Summary', icon: CalendarRange },
   { id: 'growth', label: 'Growth', icon: TrendingUp },
+  { id: 'review', label: 'Review', icon: ShieldCheck },
   { id: 'tasks', label: 'Tasks', icon: KanbanSquare },
   { id: 'activity', label: 'Activity', icon: Activity },
   { id: 'schedule', label: 'Schedule', icon: CalendarClock },
@@ -243,6 +245,7 @@ function App() {
                 date={params.date} go={(period, date) => setParams({ period: period === 'week' ? '' : period, date })} open={job => setParams({ job })} />}
               {params.view === 'growth' && <Growth repo={params.repo} range={params.range} setRange={range => setParams({ range: range === '90' ? '' : range })}
                 daily={params.daily === '1'} setDaily={daily => setParams({ daily: daily ? '1' : '' })} app={params.app} setApp={app => setParams({ app }, false)} />}
+              {params.view === 'review' && <ReviewView />}
               {params.view === 'tasks' && <Tasks items={items} jobs={jobs} actions={actions} act={act} now={now} open={job => setParams({ job })} />}
               {params.view === 'activity' && <ActivityView events={repoEvents} source={params.state} setSource={state => setParams({ state })} q={params.q} setQ={q => setParams({ q }, false)} open={job => setParams({ job })} />}
               {params.view === 'schedule' && <Schedule runner={runner} now={now} open={job => setParams({ job })} />}

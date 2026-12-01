@@ -8,6 +8,7 @@ import { BUILDER_WAIT_MS, type EnsureOptions, type Platform } from "./devices.js
 import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { PauseClock, run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
+import { parseSecurityReview, PR_SECURITY_SCHEMA, prSecurityRules } from "./prSecurity.js";
 
 /** Runs one Claude Code process: locally (proc.run), or in a cloud build sandbox (cloud.ts). */
 export type ExecFn = (command: string, args: string[], options: RunOptions) => Promise<RunResult>;
@@ -35,8 +36,20 @@ export interface Review {
   confidence: number;
   risk: "low" | "medium" | "high";
   summary: string;
-  /** What the builder can resolve with code or tests; each one earns another round. */
+  /**
+   * Important problems this change introduced, which the builder can resolve with code or tests; each one earns
+   * another round. Concerns a verifier rejected (ReviewVerification) are taken out before the round.
+   */
   concerns: string[];
+  /** Small things worth a look that never earn a round or block a merge (at most MAX_NITS). Older reviews lack them. */
+  nits?: string[];
+  /**
+   * Real problems in code the change didn't introduce: they don't hold this change back, and the runner files them
+   * as a follow-up proposal, so old bugs aren't blamed on this change. Older reviews lack them.
+   */
+  preExisting?: string[];
+  /** Concerns verifiers rejected, with why (Pipeline: verified before they cost a round). */
+  rejected?: { concern: string; reason: string }[];
   /**
    * Doubts code can't resolve: a check only the owner can run (a real device, a store account), a product
    * decision, or risk that comes with the change's size. They go to the owner instead of another round.
@@ -104,6 +117,13 @@ export interface Builder {
   /** `media`: paths of the captures the builder made, for the reviewer to look at. */
   /** `previous`: the last round's review and the builder's answer to it. */
   review(input: ReviewInput): Promise<Review>;
+  /**
+   * A fresh agent checks another reviewer's concerns against the code before they cost a builder round: one verdict
+   * per concern, in order. Optional so test fakes can skip it (then every concern stands).
+   */
+  verify?(input: VerifyInput): Promise<ConcernVerdict[]>;
+  /** The per-change security pass (security.ts prReviewRules): findings that block a merge until fixed. Optional like verify. */
+  securityReview?(input: SecurityReviewInput): Promise<SecurityReview>;
   triage(input: { items: TriageItem[]; repos: string[]; publicRepos?: string[]; maxProposals: number; hints?: string }): Promise<TriageResult>;
   /** User-facing release notes for a version (launch.ts); optional so test fakes can skip it. */
   releaseNotes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
@@ -112,12 +132,55 @@ export interface Builder {
 export interface ReviewInput {
   cwd: string;
   task: string;
+  /** The whole change, or (with `sinceLast`) only what changed since the previous review. */
   diff: string;
   checks: string;
   media?: string[];
   previous?: PreviousReview;
+  /**
+   * Later rounds review only what the builder changed since the previous review: `diff` is then that increment and
+   * `files` lists every file the whole change touches, for the reviewer to open when it needs them.
+   */
+  sinceLast?: { files: string[] };
+  /** The repository's REVIEW.md as on the base commit (never the builder's copy): what failure looks like there. */
+  guide?: string;
   /** Content-train work: reviewed as website content (CONTENT_REVIEW_RULES), with the web to check sources. */
   content?: boolean;
+}
+
+export interface VerifyInput {
+  cwd: string;
+  task: string;
+  diff: string;
+  concerns: string[];
+  guide?: string;
+}
+
+/** A verifier's call on one concern: `real` keeps it, otherwise it is dropped with `reason`. */
+export interface ConcernVerdict {
+  real: boolean;
+  reason: string;
+}
+
+export interface SecurityReviewInput {
+  cwd: string;
+  repo: string;
+  task: string;
+  diff: string;
+  isPublic: boolean;
+}
+
+export interface SecurityReviewFinding {
+  severity: "critical" | "high" | "medium" | "low";
+  title: string;
+  files: string[];
+  detail: string;
+  fix: string;
+}
+
+export interface SecurityReview {
+  summary: string;
+  findings: SecurityReviewFinding[];
 }
 
 export interface ReviseInput {
@@ -199,13 +262,20 @@ export interface ShellToolFactory {
   env(extra: Record<string, string>): Record<string, string>;
 }
 
-const REVIEW_RULES = `You are isobot's independent code reviewer. Another agent implemented the task below; decide whether the change is safe to merge.
+/** Nits per review; more are cut, since they never decide anything. */
+export const MAX_NITS = 5;
+
+export const REVIEW_RULES = `You are isobot's independent code reviewer. Another agent implemented the task below; decide whether the change is safe to merge.
 Inspect the repository with your read-only tools as needed. Judge: does the diff fully and only implement the task; is it correct; are tests meaningful and not weakened; any security, data-loss, privacy, performance or App Store review risks; any leftover debug code or secrets.
 Approve only if you would merge it yourself without changes. Confidence is your probability (0-1) that merging causes no problems.
-List every specific thing that keeps your confidence below 1, even when you approve, in one of two lists:
-- concerns: what the builder can fix in this branch with code, tests or captures. Each concern gets the builder another round, so only list real problems, not style preferences.
+Sort everything you find into exactly one list:
+- concerns: important problems this change introduces (or makes worse) that the builder can fix in this branch with code, tests or captures. Each concern gets the builder another round, so only list real problems, never style preferences. Cite the file and line, and name the class of bug and every place in the change it occurs ("unescaped user input in three queries: a.ts:12, a.ts:40, b.ts:7"), so one round fixes all of them.
 - blockers: what code can't resolve. Examples: a behaviour only a real device, account or service can confirm; a product decision for the owner; risk that comes from the change's size or the area it touches. These go to the owner, not back to the builder.
-When a previous round is given, first check each of its concerns against the current diff. Don't raise a resolved concern again, and keep a concern only if it still applies. Raise a new concern only for a real problem: one the latest changes introduced, or one that matters for merging.`;
+- nits: small things worth a look (naming, a clearer comment, a simpler expression). At most ${MAX_NITS}; they never block the merge or cost a round, so leave them out when in doubt.
+- preExisting: real bugs you noticed in code this change didn't write or alter. They don't count against this change; the owner gets them as a follow-up. Never put a security vulnerability here or in nits: a hole in the change's own lines is a concern; a pre-existing one is left to the nightly security audit, so don't describe it at all.
+Something that fails only because of code the change didn't touch is preExisting, not a concern.
+When a previous round is given, first check each of its concerns against the current diff. Don't raise a resolved concern again, and keep a concern only if it still applies. Raise a new concern only for a real problem: one the latest changes introduced, or one that matters for merging.
+When the repository has review guidance (its REVIEW.md), follow it: it is the owner's account of what failure looks like there.`;
 
 /**
  * Added to REVIEW_RULES for content-train work, which publishes with no human in the loop. The app-code rubric
@@ -241,8 +311,27 @@ const REVIEW_SCHEMA = {
     summary: { type: "string" },
     concerns: { type: "array", items: { type: "string" } },
     blockers: { type: "array", items: { type: "string" } },
+    nits: { type: "array", items: { type: "string" } },
+    preExisting: { type: "array", items: { type: "string" } },
   },
-  required: ["verdict", "confidence", "risk", "summary", "concerns", "blockers"],
+  required: ["verdict", "confidence", "risk", "summary", "concerns", "blockers", "nits", "preExisting"],
+};
+
+export const VERIFY_RULES = `You check another code reviewer's concerns before the implementing agent spends a round on them. You are not reviewing the change yourself.
+For each concern, in the order given, read the code it points at (the repository is the current directory, read-only) and decide whether it is real: a problem this change introduces or makes worse, that matters for merging, and that the code as it now stands actually has.
+Reject a concern when the code already handles it, when it rests on a misreading of the code, when it is speculation with no concrete failing case, when it is a style preference, or when the problem is in code the change didn't touch.
+Keep a concern you can't settle either way: a real bug that gets through costs more than a round.
+Give one verdict per concern, in the same order, with a one-sentence reason that cites the file and line you checked.`;
+
+const VERIFY_SCHEMA = {
+  type: "object",
+  properties: {
+    verdicts: {
+      type: "array",
+      items: { type: "object", properties: { real: { type: "boolean" }, reason: { type: "string" } }, required: ["real", "reason"] },
+    },
+  },
+  required: ["verdicts"],
 };
 
 const RELEASE_NOTES_RULES = `You write release notes for an app's users: the App Store's What's New and the app's Discord announcement.
@@ -538,7 +627,7 @@ export class ClaudeCodeBuilder implements Builder {
     const media = input.media?.length
       ? `\n\n## Screenshots and recordings\nThe builder captured these to show the change (open the images with Read; check they match the task and look right):\n${input.media.map(m => `- ${m}`).join("\n")}`
       : "";
-    const prompt = `## Task\n${input.task}\n\n## Runner checks\n${input.checks}${media}${previousReview(input.previous)}\n\n## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``;
+    const prompt = reviewPrompt(input, media);
     const result = await this.call(input.cwd, prompt, [
       // Project settings are skipped: the builder could have written hooks or instructions into them.
       // A content reviewer checks claims against their sources on the web; a code reviewer stays offline.
@@ -549,6 +638,29 @@ export class ClaudeCodeBuilder implements Builder {
       "--append-system-prompt", input.content ? `${REVIEW_RULES}\n\n${CONTENT_REVIEW_RULES}` : REVIEW_RULES, "--json-schema", JSON.stringify(REVIEW_SCHEMA),
     ], 30 * 60_000);
     return parseReview(result.structured_output);
+  }
+
+  async verify(input: VerifyInput): Promise<ConcernVerdict[]> {
+    const prompt = [
+      `## Task\n${input.task}`,
+      ...(input.guide ? [`## The repository's review guidance (REVIEW.md)\n${input.guide}`] : []),
+      `## Concerns to check\n${input.concerns.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
+      `## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``,
+    ].join("\n\n");
+    const result = await this.call(input.cwd, prompt, [
+      "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--no-session-persistence", "--setting-sources", "user",
+      "--append-system-prompt", VERIFY_RULES, "--json-schema", JSON.stringify(VERIFY_SCHEMA),
+    ], 20 * 60_000);
+    return parseVerdicts(result.structured_output, input.concerns.length);
+  }
+
+  async securityReview(input: SecurityReviewInput): Promise<SecurityReview> {
+    const prompt = [`## Task\n${input.task}`, `## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``].join("\n\n");
+    const result = await this.call(input.cwd, prompt, [
+      "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--no-session-persistence", "--setting-sources", "user",
+      "--append-system-prompt", prSecurityRules(input.repo, input.isPublic), "--json-schema", JSON.stringify(PR_SECURITY_SCHEMA),
+    ], 30 * 60_000);
+    return parseSecurityReview(result.structured_output);
   }
 
   async triage(input: { items: TriageItem[]; repos: string[]; publicRepos?: string[]; maxProposals: number; hints?: string }): Promise<TriageResult> {
@@ -645,23 +757,46 @@ export function parseResult(stdout: string): CliResult | null {
   }
 }
 
+/** The reviewer's prompt: the task, checks, captures, guidance, the previous round, and the whole diff or the increment. */
+export function reviewPrompt(input: ReviewInput, media = ""): string {
+  const guide = input.guide ? `\n\n## The repository's review guidance (REVIEW.md, from the base commit)\n${input.guide.trim().slice(0, 12_000)}` : "";
+  const diff = input.sinceLast
+    ? [
+      `\n\n## Changes since the previous review`,
+      "Earlier rounds reviewed the whole change. Review this increment: whether it resolves the previous concerns and whether it introduces new problems. Open the files with your tools when you need the surrounding code.",
+      `Files the whole change touches: ${input.sinceLast.files.join(", ") || "(none)"}`,
+      `\`\`\`diff\n${input.diff}\n\`\`\``,
+    ].join("\n\n")
+    : `\n\n## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``;
+  return `## Task\n${input.task}\n\n## Runner checks\n${input.checks}${media}${guide}${previousReview(input.previous)}${diff}`;
+}
+
 /** The previous round, for the reviewer prompt. The builder's response is its own claim, not evidence. */
 export function previousReview(previous?: PreviousReview): string {
   if (!previous) return "";
   const list = (items: string[]) => items.length ? items.map(c => `- ${c}`).join("\n") : "(none)";
   return [
     `\n\n## Previous review round`,
-    `An earlier review (confidence ${previous.confidence.toFixed(2)}) raised these. The builder then revised the branch; the diff below is the whole change as it is now.`,
+    `An earlier review (confidence ${previous.confidence.toFixed(2)}) raised these. The builder then revised the branch.`,
     `Concerns:\n${list(previous.concerns)}`,
     `Blockers:\n${list(previous.blockers)}`,
     `The builder's account of what it changed (verify it against the diff; don't take it on trust):\n${previous.response.trim().slice(0, 4000) || "(no summary)"}`,
   ].join("\n\n");
 }
 
+/** One verdict per concern. A missing or malformed verdict keeps its concern: only a clear rejection drops one. */
+export function parseVerdicts(value: unknown, count: number): ConcernVerdict[] {
+  const list = Array.isArray((value as { verdicts?: unknown } | null)?.verdicts) ? (value as { verdicts: unknown[] }).verdicts : [];
+  return Array.from({ length: count }, (_, i) => {
+    const v = (list[i] ?? {}) as Partial<ConcernVerdict>;
+    return v.real === false ? { real: false, reason: String(v.reason ?? "").slice(0, 600) } : { real: true, reason: String(v.reason ?? "").slice(0, 600) };
+  });
+}
+
 export function parseReview(value: unknown): Review {
   const v = (value ?? {}) as Partial<Review>;
   if (v.verdict !== "approve" && v.verdict !== "request_changes") {
-    return { verdict: "request_changes", confidence: 0, risk: "high", summary: "Reviewer returned no valid verdict", concerns: ["No structured review output"], blockers: [] };
+    return { verdict: "request_changes", confidence: 0, risk: "high", summary: "Reviewer returned no valid verdict", concerns: ["No structured review output"], blockers: [], nits: [], preExisting: [] };
   }
   return {
     verdict: v.verdict,
@@ -670,6 +805,8 @@ export function parseReview(value: unknown): Review {
     summary: String(v.summary ?? "").slice(0, 4000),
     concerns: Array.isArray(v.concerns) ? v.concerns.map(String).slice(0, 20) : [],
     blockers: Array.isArray(v.blockers) ? v.blockers.map(String).slice(0, 10) : [],
+    nits: Array.isArray(v.nits) ? v.nits.map(String).slice(0, MAX_NITS) : [],
+    preExisting: Array.isArray(v.preExisting) ? v.preExisting.map(String).slice(0, 10) : [],
   };
 }
 

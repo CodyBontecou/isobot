@@ -11,6 +11,8 @@ import { PlayAnalytics, ratingsText } from "./playAnalytics.js";
 import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
+import { MergeOutcomes } from "./outcomes.js";
+import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
@@ -97,6 +99,10 @@ interface Runtime {
   crashes: CrashAudit;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
+  /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
+  outcomes: MergeOutcomes;
+  /** Replays the reviewer on past PRs (reviewEval.ts). */
+  reviewEval: ReviewEval;
   /** Staged Play production rollouts moved forward on their own (playRollout.ts); null without config.playRollout. */
   playRollout: PlayRollout | null;
   /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
@@ -320,6 +326,15 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const reviewEval = new ReviewEval({
+    config, store, github, builder, repo: repoFor,
+    notify: text => notifier.discord(text),
+  });
+  const outcomes = new MergeOutcomes({
+    config, store, github,
+    notify: text => notifier.discord(text),
+    addCase: (merge, expect, why) => reviewEval.addCase(merge, expect, why),
+  });
   const playRollout = googleAuth && config.playRollout
     ? new PlayRollout({ config, store, google: googleAuth, notify: text => notifier.discord(text) })
     : null;
@@ -402,7 +417,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, playRollout, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, outcomes, reviewEval, playRollout, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -475,6 +490,8 @@ const ASO_EVERY_MS = 60 * 60_000;
 const ASO_POLL_MS = 5 * 60_000;
 /** How often the store reports are looked at; each source reads its store at most hourly itself. */
 const ANALYTICS_EVERY_MS = 5 * 60_000;
+/** How often the merge-outcome watcher looks; it reads GitHub every 6 hours itself (OUTCOMES_EVERY_MS). */
+const OUTCOMES_LOOK_MS = 30 * 60_000;
 /** How often the security audit looks; inside its night hours it audits one repository per look. */
 const SECURITY_EVERY_MS = 20 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
@@ -535,6 +552,8 @@ async function loop(rt: Runtime): Promise<void> {
   let crashesRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
+  let lastOutcomes = 0;
+  let outcomesRunning = false;
   let lastRollout = 0;
   let rolloutRunning = false;
   let lastBetas = 0;
@@ -620,6 +639,8 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.crashes.playApps().length} Play, ${rt.crashes.iosApps().length} App Store apps; stores read every 6 h`));
     if (rt.security.enabled()) items.push(every("security", "Security audit", SECURITY_EVERY_MS, lastSecurity, securityRunning,
       `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
+    items.push(every("outcomes", "Merge outcomes", OUTCOMES_LOOK_MS, lastOutcomes, outcomesRunning,
+      "watches isobot's merges for reverts, the bad-merge label and security findings; replays the reviewer when its rules change"));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
       `${rt.playRollout.apps().length} Play apps; production checked every 3 h`));
     if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
@@ -704,7 +725,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -852,6 +873,20 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.security.tick().then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
+        }
+        if (leads() && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
+          lastOutcomes = Date.now();
+          outcomesRunning = true;
+          // Beside the cycle: the watcher reads GitHub every 6 h itself; an eval (one review per case) only runs when due.
+          void (async () => {
+            const { bad } = await rt.outcomes.tick();
+            if (bad.length) console.log(`[outcomes] ${bad.length} bad merge(s): ${bad.map(b => `${b.owner}/${b.repo}#${b.pr}`).join(", ")}`);
+            if (rt.reviewEval.due() && rt.pipeline.activeJobs.length === 0) {
+              const run = await rt.reviewEval.run();
+              if (run) console.log(`[review-eval] score ${run.score}: caught ${run.caught}/${run.bad}, passed ${run.passed}/${run.clean}`);
+            }
+          })().catch(error => console.warn(`[outcomes] failed: ${(error as Error).message}`))
+            .finally(() => { outcomesRunning = false; });
         }
         if (leads() && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
           lastArtifactsTry = Date.now();
@@ -1260,6 +1295,13 @@ const HELP = `isobot runner
   crashes [sync | checkin]
                       Read Google Play, App Store and TestFlight crashes now and open issues for new ones (sync),
                       or print the check-in's crash section (checkin, the default)
+  outcomes [sync | mark <owner/repo#pr> <what went wrong> | resume <owner/repo>]
+                      What isobot's merges came to: merges watched, bad merges, repositories whose automatic merges
+                      are paused (default); read GitHub now (sync); mark a merged PR bad yourself (mark); end a
+                      repository's pause early (resume)
+  review-eval [run [max] | cases]
+                      The reviewer's last eval score (default), replay the reviewer on the stored cases now (run),
+                      or list the cases: bad merges it must block and clean ones it must let through (cases)
   security [sync [owner/repo] | checkin | show <id>]
                       Audit the next repository not audited today, or the one named, now (sync), print the
                       check-in's security section (checkin, the default), or print a finding's private details (show)`;
@@ -1519,6 +1561,40 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.crashes.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no crashes recorded: run `crashes sync`)");
+      return;
+    }
+    case "outcomes": {
+      const [what = "status", target, ...rest] = process.argv.slice(3);
+      if (what === "sync") {
+        const { watched, bad } = await rt.outcomes.tick(true);
+        console.log(`Watched ${watched} merges; ${bad.length ? `bad: ${bad.map(b => `${b.owner}/${b.repo}#${b.pr} (${b.evidence})`).join(", ")}` : "none went bad."}`);
+      } else if (what === "mark" || what === "resume") {
+        const m = /^([\w.-]+)\/([\w.-]+)(?:#(\d+))?$/.exec(target ?? "");
+        if (!m || (what === "mark" && !m[3])) { console.error(`usage: outcomes ${what === "mark" ? "mark <owner/repo#pr> <what went wrong>" : "resume <owner/repo>"}`); process.exitCode = 2; return; }
+        if (what === "mark") {
+          const bad = await rt.outcomes.mark(m[1], m[2], Number(m[3]), rest.join(" "));
+          console.log(`Recorded ${m[1]}/${m[2]}#${bad.pr} as bad (${bad.evidence}).`);
+        } else {
+          console.log(rt.outcomes.resume(m[1], m[2]) ? `Automatic merges in ${m[1]}/${m[2]} resume.` : `${m[1]}/${m[2]} wasn't paused.`);
+        }
+        return;
+      }
+      console.log(JSON.stringify(rt.outcomes.status(), null, 1));
+      return;
+    }
+    case "review-eval": {
+      const [what = "status", arg] = process.argv.slice(3);
+      if (what === "cases") {
+        for (const c of rt.reviewEval.cases()) console.log(`${c.expect === "block" ? "🚫" : "✅"} ${c.id} ${c.title}: ${c.why}`);
+        return;
+      }
+      if (what === "run") {
+        const run = await rt.reviewEval.run({ max: arg ? Number(arg) : undefined, quiet: true });
+        if (!run) { console.error("An eval is already running."); process.exitCode = 1; return; }
+        console.log(JSON.stringify(run, null, 1));
+        return;
+      }
+      console.log(JSON.stringify({ last: rt.reviewEval.last(), cases: rt.reviewEval.cases().length }, null, 1));
       return;
     }
     case "security": {

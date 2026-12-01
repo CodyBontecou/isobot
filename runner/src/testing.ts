@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { AgentRun, Builder, JobDevices, PreviousReview, Review, TriageItem, TriageResult } from "./builder.js";
+import type { AgentRun, Builder, ConcernVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
 import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull } from "./github.js";
@@ -228,7 +228,12 @@ export class FakeRepo implements RepoOps {
   async capture(): Promise<string> { this.commits++; return `sha${this.commits}`; }
   async ahead(): Promise<number> { return this.changes ? 1 : 0; }
   async diffStat(): Promise<DiffStat> { return this.diff_; }
-  async diff(): Promise<string> { return "diff --git a/x b/x"; }
+  /** Every diff asked for, as `base..sha`. */
+  diffs: string[] = [];
+  async diff(base: string, sha: string): Promise<string> { this.diffs.push(`${base}..${sha}`); return "diff --git a/x b/x"; }
+  /** Files `show` returns, by path (any commit). */
+  shown: Record<string, string> = {};
+  async show(_sha: string, file: string): Promise<string | null> { return this.shown[file] ?? null; }
   async push(sha: string, branch: string): Promise<void> { this.calls.push(`push ${sha} ${branch}`); }
   async fetchBranch(branch: string): Promise<string> { this.calls.push(`fetch ${branch}`); return `pr-head-${branch}`; }
   async mergeBase(a: string, b: string): Promise<string> { this.calls.push(`merge-base ${a} ${b}`); return "base"; }
@@ -292,7 +297,13 @@ export class FakeBuilder implements Builder {
   }
   /** Whether each review was asked to judge content (ReviewInput.content). */
   reviewContent: boolean[] = [];
-  async review(input: { task: string; media?: string[]; previous?: PreviousReview; content?: boolean }): Promise<Review> {
+  /** Every review's whole input. */
+  reviewInputs: ReviewInput[] = [];
+  /** Set to give the fake verifiers and a security pass (Builder.verify / securityReview are optional). */
+  verify?: (input: VerifyInput) => Promise<ConcernVerdict[]>;
+  securityReview?: (input: SecurityReviewInput) => Promise<SecurityReview>;
+  async review(input: ReviewInput): Promise<Review> {
+    this.reviewInputs.push(input);
     this.reviewTasks.push(input.task);
     this.reviewContent.push(Boolean(input.content));
     this.reviewPrevious.push(input.previous);

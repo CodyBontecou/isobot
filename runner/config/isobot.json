@@ -14,7 +14,7 @@
     "contentTimeoutMinutes": 120,
     "maxTurns": 300,
     "maxFixRounds": 3,
-    "maxReviewRounds": 5,
+    "maxReviewRounds": 3,
     "settings": {
       "permissions": {
         "deny": [
@@ -51,6 +51,7 @@
   "analytics": {},
   "crashes": { "autoApprove": true },
   "security": { "autoApprove": true },
+  "review": {},
   "playRollout": {},
   "betas": {},
   "pricing": {},
@@ -196,6 +197,7 @@
       ".claude/**",
       "**/CLAUDE.md",
       "**/AGENTS.md",
+      "**/REVIEW.md",
       ".mcp.json",
       ".codex/**",
       ".agents/**",

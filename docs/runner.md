@@ -16,11 +16,13 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    clone and commits.
 4. The runner runs the repo's `checks`. Failures go back to the builder
    (up to `maxFixRounds`).
-5. A separate read-only Claude Code reviewer judges the diff. Change requests go
-   back to the builder (up to `maxReviewRounds`). When the repo can merge, so does
-   an approval that misses the merge bar (confidence below `minReviewConfidence`,
-   or high risk): the builder gets the reviewer's concerns and another round,
-   sharing the same `maxReviewRounds` budget.
+5. A separate read-only Claude Code reviewer judges the diff, following the repo's
+   `REVIEW.md`. Its Important concerns are checked by a verifier, then go back to the
+   builder (up to `maxReviewRounds`); nits and pre-existing problems never cost a round.
+   When the repo can merge, so does an approval that misses the merge bar (confidence
+   below `minReviewConfidence`, or high risk): the builder gets the reviewer's concerns
+   and another round, sharing the same `maxReviewRounds` budget. Changes that could merge
+   without you and touch an attack surface get a security pass too. See [review.md](review.md).
 6. The runner pushes and opens a PR with the summary, check results and review.
 7. If every gate passes and the repo's autonomy is `merge`, it waits for GitHub
    CI, re-checks the gates, and squash-merges exactly the reviewed commit.
@@ -822,6 +824,14 @@ With `"crashes": {}`, the runner reads Google Play's crash and ANR clusters, App
 TestFlight crash submissions every 6 hours, files each new crash group that affects enough users as an
 `isobot:proposed` bug in the app's repo, and adds a **Crashes** section to the daily check-in. See
 [Crash audit](crashes.md).
+
+## Merge outcomes
+
+The leader watches every merged isobot PR for two weeks: a revert, the `isobot:bad-merge` label or a high security
+finding in its files marks it bad, keeps it as a review eval case, and pauses automatic merges in that repository
+for a week when isobot merged it. `npm run runner -- outcomes` shows what's watched and paused; `outcomes mark
+owner/repo#123 "why"` records one yourself; `outcomes resume owner/repo` ends a pause. `review-eval run` replays the
+reviewer on the cases. Details: [review.md](review.md).
 
 ## Security audit
 

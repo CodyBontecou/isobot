@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgentRun, Builder, JobDevices, PreviousReview, Review } from "./builder.js";
+import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
 import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
-import { configuredRepos, contentPolicy, policyFor, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
+import { configuredRepos, contentPolicy, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import type { DiffStat } from "./git.js";
@@ -16,6 +16,8 @@ import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { evaluateGate, reviewShortfalls, reviewStopReason, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
+import { activeHold } from "./outcomes.js";
+import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
 import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
 
@@ -34,6 +36,8 @@ export interface RepoOps {
   ahead(baseSha: string, sha: string): Promise<number>;
   diffStat(baseSha: string, sha: string): Promise<DiffStat>;
   diff(baseSha: string, sha: string): Promise<string>;
+  /** A file's text at a commit, or null when it isn't there (the base commit's REVIEW.md). Optional for fakes. */
+  show?(sha: string, file: string): Promise<string | null>;
   push(sha: string, branch: string): Promise<void>;
   checkoutAt(sha: string, name: string): Promise<string>;
   /** Removes leftover workspaces and refs for one issue (🧹); returns what went. */
@@ -169,6 +173,8 @@ interface MergeContext {
   diff: DiffStat;
   checks: CheckReport;
   review: Review;
+  /** The security pass on `sha`, when it ran (prSecurity.ts). */
+  security?: SecurityReview | null;
   fingerprint: string;
   trusted: boolean;
   author: string;
@@ -924,6 +930,13 @@ export class Pipeline {
       // Each review sees the last one and the builder's answer, so rounds converge instead of starting over.
       let previous: PreviousReview | undefined;
       const confidences: number[] = [];
+      const limits = reviewLimits(this.deps.config);
+      // The owner's REVIEW.md as on the base commit: the builder's branch can't rewrite its own review guidance.
+      const guide = await this.reviewGuide(repo, baseSha);
+      let lastReviewedSha: string | null = null;
+      let security: SecurityReview | null = null;
+      let securitySha: string | null = null;
+      const preExisting = new Set<string>();
       for (;;) {
         // The owner spoke up (Discord thread, issue comment, `runner say`): their note comes first.
         if (noteRounds < MAX_NOTE_ROUNDS) {
@@ -966,14 +979,22 @@ export class Pipeline {
         }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
+        const fullDiff = await repo.diff(baseSha, sha);
+        // Past the first rounds, a review sees only what changed since the last one: re-reading the whole change each
+        // round is how reviewers keep finding new things in code that was there from the start.
+        const incremental = Boolean(previous && lastReviewedSha && lastReviewedSha !== sha && reviewRounds >= limits.fullReviewRounds);
         review = await builder.review({
-          cwd: workspace, task, diff: await repo.diff(baseSha, sha), checks: formatChecks(checks),
-          media: collectMedia(mediaDir).files.map(f => f.file), previous, content: job.kind === "content",
+          cwd: workspace, task, diff: incremental ? await repo.diff(lastReviewedSha!, sha) : fullDiff, checks: formatChecks(checks),
+          media: collectMedia(mediaDir).files.map(f => f.file), previous, content: job.kind === "content", guide: guide ?? undefined,
+          ...(incremental ? { sinceLast: { files: (await repo.diffStat(baseSha, sha)).files.map(f => f.path) } } : {}),
         });
+        lastReviewedSha = sha;
+        for (const p of review.preExisting ?? []) preExisting.add(p);
         confidences.push(review.confidence);
         store.event(job.id, "review", `${review.verdict} ${review.confidence} ${review.risk}: ${review.summary}`, {
           type: "review", v: 1, round: reviewRounds + 1, verdict: review.verdict, confidence: review.confidence, risk: review.risk,
-          concerns: review.concerns, blockers: review.blockers ?? [],
+          concerns: review.concerns, blockers: review.blockers ?? [], nits: review.nits ?? [], preExisting: review.preExisting ?? [],
+          ...(incremental ? { incremental: true } : {}),
         });
         await this.deps.notifier.say(job, reviewLine(review));
         // A change request always goes back. An approval that misses the merge bar (confidence or risk)
@@ -981,12 +1002,17 @@ export class Pipeline {
         const shortfalls = reviewShortfalls(review, policy);
         const mayMerge = policy.autonomy === "merge" || policy.ownerAutonomy === "merge";
         const retry = review.verdict === "request_changes" || (mayMerge && shortfalls.length > 0);
+        // Concerns are checked by fresh agents before they cost a round; the merge gate is untouched by what they drop.
+        if (retry && review.concerns.length && reviewRounds < this.deps.config.builder.maxReviewRounds) {
+          review = await this.verifyConcerns(job, builder, review, { cwd: workspace, task, diff: fullDiff, guide: guide ?? undefined }, limits.verifiers);
+        }
         // More rounds can't fix what only the owner can settle, and a stalled score won't move with more code.
         const stop = retry ? reviewStopReason(review, confidences) : null;
         if (retry && !stop && reviewRounds < this.deps.config.builder.maxReviewRounds) {
           reviewRounds++;
           await this.feed(job, { phase: "addressing", reviewRounds });
-          const feedback = reviewFeedback(review, shortfalls);
+          // The last round, after several: patching the same kinds of problem again rarely converges, a different approach might.
+          const feedback = reviewFeedback(review, shortfalls, reviewRounds >= 3 && reviewRounds === this.deps.config.builder.maxReviewRounds);
           run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback, devices, media: builderMedia, timeoutMinutes }));
           laterRounds.push({ label: `Review round ${reviewRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
@@ -996,6 +1022,37 @@ export class Pipeline {
           continue;
         }
         if (stop) await this.deps.notifier.say(job, `⏸️ No more review rounds: ${stop}.`);
+        // The security pass, on a change the review would let merge. Its open findings go back like concerns and,
+        // while open, keep the merge to the owner (evaluateGate).
+        if (!shortfalls.length && mayMerge && job.kind === "issue" && builder.securityReview && securitySha !== sha) {
+          const stat = await repo.diffStat(baseSha, sha);
+          if (needsSecurityReview(limits.security, stat.files.map(f => f.path), fullDiff)) {
+            await this.feed(job, { phase: "reviewing" }, "🛡️ Security pass on the change…");
+            security = await builder.securityReview({
+              cwd: workspace, repo: `${job.owner}/${job.repo}`, task, diff: fullDiff,
+              isPublic: await github.isPublic(job.owner, job.repo).catch(() => true),
+            });
+            securitySha = sha;
+            const open = blockingFindings(security, limits.securityMinSeverity);
+            store.event(job.id, "security_review", `${security.findings.length} findings, ${open.length} blocking: ${security.summary}`, {
+              type: "security_review", v: 1, findings: security.findings.length, blocking: open.length, severities: security.findings.map(f => f.severity),
+            });
+            await this.deps.notifier.say(job, open.length
+              ? `🛡️ Security pass: ${open.length} finding${open.length === 1 ? "" : "s"} to fix:\n${open.map(f => `- ${f.title} (${f.severity})`).join("\n")}`
+              : `🛡️ Security pass: nothing blocking${security.findings.length ? ` (${security.findings.length} minor noted on the PR)` : ""}.`);
+            if (open.length && reviewRounds < this.deps.config.builder.maxReviewRounds) {
+              reviewRounds++;
+              await this.feed(job, { phase: "addressing", reviewRounds });
+              run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: securityFeedback(open.map(findingConcern)), devices, media: builderMedia, timeoutMinutes }));
+              laterRounds.push({ label: `Security round ${reviewRounds}`, summary: run.summary });
+              this.builderEvent(job, laterRounds.at(-1)!.label, run);
+              previous = { confidence: review.confidence, concerns: open.map(findingConcern), blockers: review.blockers ?? [], response: run.summary };
+              sha = await commit(`Address the security pass for #${issue.number}`);
+              checks = await runChecks(run.summary);
+              continue;
+            }
+          }
+        }
         // A note that arrived during the review goes in before anything is pushed.
         if (noteRounds < MAX_NOTE_ROUNDS && (await this.readNotes(job)).fresh.length) continue;
         break;
@@ -1008,14 +1065,15 @@ export class Pipeline {
       await this.feed(job, { phase: "pushing" });
       await repo.push(sha, branch);
       const media = await this.publishMedia(job, repo, mediaDir, sha);
-      const body = prBody({ issue, run: mainSummary, rounds: laterRounds, checks, review, diff, media: media.markdown });
+      const reviewed = securitySha === sha ? security : null;
+      const body = prBody({ issue, run: mainSummary, rounds: laterRounds, checks, review, security: reviewed, diff, media: media.markdown });
       let pr: PullRequest;
       let existing: PullRequest | null;
       if (landing) {
         // Someone else's PR: its description stays theirs; isobot's checks and review go in a comment.
         existing = pr = await github.pull(job.owner, job.repo, job.number);
         if (pr.state !== "open") return this.stop(job, await github.issue(job.owner, job.repo, job.number));
-        await github.comment(job.owner, job.repo, job.number, landComment({ run: mainSummary, rounds: laterRounds, checks, review, diff, media: media.markdown }));
+        await github.comment(job.owner, job.repo, job.number, landComment({ run: mainSummary, rounds: laterRounds, checks, review, security: reviewed, diff, media: media.markdown }));
       } else {
         existing = await github.findPull(job.owner, job.repo, branch);
         pr = existing && existing.state === "open"
@@ -1031,8 +1089,9 @@ export class Pipeline {
       if (media.notes.length) await this.deps.notifier.say(job, `📸 Some captures weren't published:\n${media.notes.map(n => `- ${n}`).join("\n")}`);
 
       store.event(job.id, "pr", pr.url, { type: "pr", v: 1, number: pr.number, files: diff.files.length, lines: diff.changedLines });
+      if (limits.fileFollowUps && preExisting.size && job.kind === "issue") await this.fileFollowUps(job, pr, [...preExisting]);
       const context: MergeContext = {
-        sha, prNumber: pr.number, prUrl: pr.url, title: issue.title, diff, checks, review,
+        sha, prNumber: pr.number, prUrl: pr.url, title: issue.title, diff, checks, review, security: reviewed,
         fingerprint: source.fingerprint, trusted: source.trusted, author: source.author,
       };
       const gate = await this.gate(job, policy, context);
@@ -1065,6 +1124,67 @@ export class Pipeline {
     }
   }
 
+  /** The repository's REVIEW.md on the base commit, or null. Read from the runner's clone, never the builder's workspace. */
+  private async reviewGuide(repo: RepoOps, baseSha: string): Promise<string | null> {
+    if (!repo.show) return null;
+    for (const file of ["REVIEW.md", ".github/REVIEW.md", "docs/REVIEW.md"]) {
+      const text = await repo.show(baseSha, file).catch(() => null);
+      if (text?.trim()) return text;
+    }
+    return null;
+  }
+
+  /**
+   * Fresh agents check each concern before it costs a builder round; one most of them reject is dropped (kept on the
+   * review as `rejected`, shown on the PR). A verifier that fails keeps every concern: only a clear rejection drops one.
+   */
+  private async verifyConcerns(job: Job, builder: Builder, review: Review, input: Omit<VerifyInput, "concerns">, verifiers: number): Promise<Review> {
+    if (!builder.verify || verifiers < 1 || !review.concerns.length) return review;
+    const concerns = review.concerns;
+    const runs = await Promise.all(Array.from({ length: verifiers }, () =>
+      builder.verify!({ ...input, concerns }).catch(error => {
+        console.warn(`[review] ${job.id}: verifier failed: ${(error as Error).message}`);
+        return concerns.map(() => ({ real: true, reason: "" }));
+      })));
+    const kept: string[] = [];
+    const rejected: { concern: string; reason: string }[] = [];
+    concerns.forEach((concern, i) => {
+      const no = runs.filter(r => r[i] && !r[i].real);
+      if (no.length * 2 > runs.length) rejected.push({ concern, reason: no.map(r => r[i].reason).filter(Boolean).join(" / ") || "rejected" });
+      else kept.push(concern);
+    });
+    this.deps.store.event(job.id, "verify", `${rejected.length} of ${concerns.length} concerns rejected`, {
+      type: "verify", v: 1, checked: concerns.length, rejected: rejected.length, verifiers,
+    });
+    if (rejected.length) {
+      await this.deps.notifier.say(job, `🔎 Verifiers dropped ${rejected.length} of ${concerns.length} concern${concerns.length === 1 ? "" : "s"}:\n${rejected.slice(0, 5).map(r => `- ~~${r.concern.slice(0, 160)}~~: ${r.reason.slice(0, 200)}`).join("\n")}`);
+    }
+    return { ...review, concerns: kept, rejected: [...(review.rejected ?? []), ...rejected] };
+  }
+
+  /**
+   * Pre-existing problems the reviewer noticed: one proposed issue per PR, for the owner to approve or dismiss. They
+   * never held the change back. Filed once (a restart doesn't file again).
+   */
+  private async fileFollowUps(job: Job, pr: PullRequest, items: string[]): Promise<void> {
+    const key = `followups:${job.id}:${pr.number}`;
+    if (this.deps.store.cursor(key)) return;
+    try {
+      const body = [
+        `While reviewing ${pr.url}, isobot's reviewer noticed these problems in code that change didn't write. They didn't hold it back; they're here so they aren't lost.`,
+        "",
+        ...items.slice(0, 10).map(i => `- ${i}`),
+        "",
+        `Add \`${this.labels.ready}\` to have isobot fix them, or close this issue.`,
+      ].join("\n");
+      const issue = await this.deps.github.createIssue(job.owner, job.repo, `Pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.proposed]);
+      this.deps.store.setCursor(key, issue.url);
+      await this.deps.notifier.say(job, `📝 Filed what the reviewer found in older code as a proposal: ${issue.url}`);
+    } catch (error) {
+      console.warn(`[review] ${job.id}: follow-up issue failed: ${(error as Error).message}`);
+    }
+  }
+
   private builderEvent(job: Job, round: string, run: AgentRun): void {
     this.deps.store.event(job.id, "builder", round, { type: "builder", v: 1, round, ok: run.ok });
   }
@@ -1074,7 +1194,13 @@ export class Pipeline {
     const current = await this.deps.github.issue(job.owner, job.repo, job.number);
     const owner = await this.ownerOriginated(current);
     const effective = owner ? { ...policy, autonomy: policy.ownerAutonomy ?? policy.autonomy } : policy;
-    const decision = evaluateGate({ policy: effective, diff: context.diff, checks: context.checks, review: context.review, issueLabels: current.labels, stopLabel: this.labels.stop });
+    const limits = reviewLimits(this.deps.config);
+    // The breaker (outcomes.ts) pauses automatic merges after a bad one; content publishes under its own policy.
+    const hold = job.kind === "issue" && effective.autonomy === "merge" ? activeHold(this.deps.store, job.owner, job.repo, this.now()) : null;
+    const decision = evaluateGate({
+      policy: effective, diff: context.diff, checks: context.checks, review: context.review, issueLabels: current.labels, stopLabel: this.labels.stop,
+      security: context.security, securityMinSeverity: limits.securityMinSeverity, hold,
+    });
     if (!owner && policy.autonomy !== "merge" && policy.ownerAutonomy === "merge") {
       decision.reasons.push(`it isn't marked as yours; when you add \`${this.labels.auto}\` yourself, isobot merges once every gate passes`);
     }
@@ -1822,7 +1948,7 @@ const LAND_FEEDBACK = "This branch is an existing pull request you were asked to
   "written (it needs a decision only its author can make), make no changes and say why.";
 
 /** isobot's report on a PR it is landing, posted as a comment so the author's description stays theirs. */
-function landComment(input: { run: string; rounds?: { label: string; summary: string }[]; checks: CheckReport; review: Review; diff: DiffStat; media?: string }): string {
+function landComment(input: { run: string; rounds?: { label: string; summary: string }[]; checks: CheckReport; review: Review; security?: SecurityReview | null; diff: DiffStat; media?: string }): string {
   const { run, checks, review, diff } = input;
   const rounds = (input.rounds ?? []).filter(r => r.summary.trim());
   return [
@@ -1835,11 +1961,11 @@ function landComment(input: { run: string; rounds?: { label: string; summary: st
     "### Runner checks",
     formatChecks(checks),
     "### Independent review",
-    `**${review.verdict}** · confidence ${review.confidence.toFixed(2)} · risk ${review.risk}\n\n${review.summary}${review.concerns.length ? `\n\n${review.concerns.map(c => `- ${c}`).join("\n")}` : ""}${needsYou(review)}`,
+    reviewSection(review, input.security),
   ].join("\n\n").slice(0, 65_000);
 }
 
-function prBody(input: { issue: Issue; run: string; rounds?: { label: string; summary: string }[]; checks: CheckReport; review: Review; diff: DiffStat; media?: string }): string {
+function prBody(input: { issue: Issue; run: string; rounds?: { label: string; summary: string }[]; checks: CheckReport; review: Review; security?: SecurityReview | null; diff: DiffStat; media?: string }): string {
   const { issue, run, checks, review, diff } = input;
   const rounds = (input.rounds ?? []).filter(r => r.summary.trim());
   return [
@@ -1851,9 +1977,28 @@ function prBody(input: { issue: Issue; run: string; rounds?: { label: string; su
     "## Runner checks",
     formatChecks(checks),
     "## Independent review",
-    `**${review.verdict}** · confidence ${review.confidence.toFixed(2)} · risk ${review.risk}\n\n${review.summary}${review.concerns.length ? `\n\n${review.concerns.map(c => `- ${c}`).join("\n")}` : ""}${needsYou(review)}`,
+    reviewSection(review, input.security),
     `<sub>${diff.files.length} files · ${diff.changedLines} lines changed · built by isobot</sub>`,
   ].join("\n\n");
+}
+
+/**
+ * The review on a PR: verdict, summary, concerns tagged by kind (Important blocks, Nit and Pre-existing never do),
+ * what verifiers dropped, and the security pass.
+ */
+export function reviewSection(review: Review, security?: SecurityReview | null): string {
+  const lines = [
+    ...review.concerns.map(c => `- **Important:** ${c}`),
+    ...(review.nits ?? []).map(n => `- **Nit:** ${n}`),
+    ...(review.preExisting ?? []).map(p => `- **Pre-existing:** ${p}`),
+  ];
+  const dropped = review.rejected?.length
+    ? `\n\n<details><summary>Concerns verifiers dropped (${review.rejected.length})</summary>\n\n${review.rejected.map(r => `- ${r.concern}\n  - ${r.reason}`).join("\n")}\n\n</details>`
+    : "";
+  const sec = security
+    ? `\n\n**Security pass:** ${security.summary || "done"}${security.findings.length ? `\n${security.findings.map(f => `- **${f.severity}:** ${f.title} (${f.files.join(", ")})`).join("\n")}` : ""}`
+    : "";
+  return `**${review.verdict}** · confidence ${review.confidence.toFixed(2)} · risk ${review.risk}\n\n${review.summary}${lines.length ? `\n\n${lines.join("\n")}` : ""}${dropped}${needsYou(review)}${sec}`;
 }
 
 /** The doubts only the owner can settle, as a section for a PR body or hand-off comment ("" when there are none). */
@@ -1886,7 +2031,17 @@ function pathFeedback(stray: { protected: string[]; outside: string[] }, allowed
   ].join("\n\n");
 }
 
-function reviewFeedback(review: Review, shortfalls: string[]): string {
+function securityFeedback(concerns: string[]): string {
+  return [
+    "A security pass on your change found problems that keep it from merging:",
+    concerns.map(c => `- ${c}`).join("\n"),
+    "Fix each at its root with the smallest change that closes it, and add a test that would have caught it where the code is testable. " +
+      "If a finding is wrong about the code, say so in your summary with the file and line that show it, instead of working around it. " +
+      "Never quote a secret's value, and never weaken or skip tests.",
+  ].join("\n\n");
+}
+
+function reviewFeedback(review: Review, shortfalls: string[], reconsider = false): string {
   const concerns = review.concerns.map(c => `- ${c}`).join("\n");
   const blockers = (review.blockers ?? []).map(b => `- ${b}`).join("\n");
   const head = review.verdict === "request_changes"
@@ -1894,7 +2049,10 @@ function reviewFeedback(review: Review, shortfalls: string[]): string {
     : [`An independent reviewer approved, but the change can't merge yet: ${shortfalls.join("; ")}.`, `Reviewer's summary:\n\n${review.summary}`];
   return [
     ...head,
-    concerns ? `Concerns to resolve:\n\n${concerns}` : "They listed no specific concerns; re-check correctness and edge cases, and add tests that prove the behaviour.",
+    ...(reconsider ? ["This is the last review round, after several that didn't settle it. Before patching again, step back: " +
+      "if the same kinds of problem keep coming back, the approach is the problem. Consider a simpler or different way to do the task, " +
+      "even if it means rewriting what you have, and say in your summary which you chose and why."] : []),
+    concerns ? `Concerns to resolve (each names a class of problem; fix every place it occurs, not only the line cited):\n\n${concerns}` : "They listed no specific concerns; re-check correctness and edge cases, and add tests that prove the behaviour.",
     ...(blockers ? [`These go to the owner; don't try to resolve them in code:\n\n${blockers}`] : []),
     "Resolve the concerns with real fixes or tests, in the simplest way that works: a smaller change is easier to trust than more machinery. " +
       "If a concern can't be resolved in code, say so in your summary instead of working around it. " +
