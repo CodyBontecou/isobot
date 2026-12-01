@@ -97,6 +97,8 @@ export interface GitHubApi {
   updateComment(owner: string, repo: string, commentId: number, body: string): Promise<void>;
   createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue>;
   closeIssue(owner: string, repo: string, number: number, reason?: "completed" | "not_planned"): Promise<void>;
+  /** Rewrites an issue's title and body. */
+  editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void>;
   findPull(owner: string, repo: string, branch: string): Promise<PullRequest | null>;
   pull(owner: string, repo: string, number: number): Promise<PullRequest>;
   createPull(owner: string, repo: string, input: { head: string; base: string; title: string; body: string }): Promise<PullRequest>;
@@ -342,6 +344,10 @@ export class GitHub implements GitHubApi {
 
   async closeIssue(owner: string, repo: string, number: number, reason: "completed" | "not_planned" = "completed"): Promise<void> {
     await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason });
+  }
+
+  async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
+    await this.octokit.issues.update({ owner, repo, issue_number: number, title: title.slice(0, 250), body: body.slice(0, 65_000) });
   }
 
   async createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue> {

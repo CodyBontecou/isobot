@@ -651,6 +651,11 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
 
 A repo's first train waits for you to add `isobot:ready` to its ship issue. Later trains don't.
 
+A ship issue that waits (a first train's approval, a version still in review) doesn't go stale: at most once an
+hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
+commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
+hold timer and your `isobot:ready` stay. While a first train waits for you, Discord gets a ⏳ reminder once a day.
+
 ### TestFlight instead of the App Store
 
 Add `testflight` to a train to send each build to external testers instead of App Review:
