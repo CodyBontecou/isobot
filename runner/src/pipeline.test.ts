@@ -474,14 +474,13 @@ test("only a trusted approver can start a build", async () => {
   assert.match(github.commentsFor(OWNER, NAME, 30)[0], /added by @collaborator/);
 });
 
-test("changes to CI workflows are never pushed", async () => {
+test("changes to CI workflows are pushed like any other change", async () => {
   const { github, pipeline, store, repo } = setup();
   repo.diff_ = { files: [{ path: ".github/workflows/ci.yml", added: 3, removed: 0, binary: false }], changedLines: 3 };
   github.add(OWNER, NAME, 31, "Speed up CI", ["isobot:ready"]);
   await cycle(pipeline);
-  assert.equal(store.get("codybontecou/time.md#31")!.state, "failed");
-  assert.ok(!repo.calls.some(c => c.startsWith("push")));
-  assert.match(github.commentsFor(OWNER, NAME, 31).at(-1)!, /never pushes those/);
+  assert.notEqual(store.get("codybontecou/time.md#31")!.state, "failed");
+  assert.ok(repo.calls.some(c => c.startsWith("push")));
 });
 
 test("claiming an issue removes isobot:failed only when the issue has it", async () => {
