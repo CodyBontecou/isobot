@@ -199,6 +199,31 @@ export class FakeGitHub implements GitHubApi {
     const commits = base === "main" ? [] : this.history.slice(from + 1, to + 1);
     return { head: tip, commits: commits.map(({ sha, message }) => ({ sha, message })), files: [...new Set(commits.flatMap(c => c.files))] };
   }
+  /** Files each PR changed, for pullFiles(). */
+  prFiles = new Map<number, string[]>();
+  async pullFiles(_owner: string, _repo: string, number: number): Promise<string[]> {
+    const files = this.prFiles.get(number);
+    if (!files) throw new Error(`no files for PR ${number}`);
+    return files;
+  }
+  /** Files at refs for fileAt(), by path (any ref). */
+  files = new Map<string, string>();
+  async fileAt(_owner: string, _repo: string, _ref: string, file: string): Promise<Buffer> {
+    const text = this.files.get(file);
+    if (text === undefined) throw new Error(`no file ${file}`);
+    return Buffer.from(text);
+  }
+  /** Commits commitFiles() made: branch, base, message, files. */
+  fileCommits: { branch: string; base: string; message: string; files: { path: string; content: string }[] }[] = [];
+  async commitFiles(_owner: string, _repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string> {
+    this.fileCommits.push({ branch, base, message, files });
+    return `bump-${this.fileCommits.length}`;
+  }
+  /** Artifact names by run id. */
+  artifacts = new Map<number, string[]>();
+  async runArtifacts(_owner: string, _repo: string, id: number): Promise<string[]> {
+    return this.artifacts.get(id) ?? [];
+  }
   dispatches: { owner: string; repo: string; workflow: string; ref: string; inputs: Record<string, string> }[] = [];
   dispatchError: Error | null = null;
   runs: WorkflowRun[] = [];

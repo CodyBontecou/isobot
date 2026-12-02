@@ -723,11 +723,14 @@ An urgent fix is an issue with the `isobot:hotfix` label (`labels.hotfix`). Add 
 after it merges. The crash audit adds it to crashes Google Play reports from the live app. Those are Android's, so
 they don't hurry an App Store train. TestFlight crash reports come from betas and don't get it.
 
-1. **Train.** Every 5 minutes between trains, the runner checks the merged work for urgent fixes. When it finds one,
+1. **Train.** Every 5 minutes between trains, the runner checks the merged work for urgent fixes. A fix whose PR
+   only changes files under `fastLane.skipPaths` (the Android app, for example) doesn't count for this train. When it finds one,
    it opens a ship issue right away, without waiting out `everyHours`, and ships it after `holdMinutes` (default 10,
    never longer than the train's own hold). The train carries everything merged so far. A train already waiting
    that picks up a fix (merged, or labeled later) switches to the shorter hold and says so on its issue.
-2. **App Store** (trains with `production`). The TestFlight build is recorded as carrying fixes. Once App Store
+2. **App Store** (trains with `production`). The build is uploaded for App Review only (`asc publish testflight
+   --upload-only`): it isn't sent to external testers, so Beta App Review neither delays it nor waits on an earlier
+   build. Testers get the fix with the next regular train. The build is recorded as carrying fixes. Once App Store
    Connect has processed it, a **Release x.y.z to the App Store** issue announces it. `releaseHoldMinutes` later
    (default 30), the build is staged and submitted for App Review like the weekly release. It skips the
    `minBetaHours` soak and doesn't wait for the weekly slot. A version already in App Review holds it, as it holds
@@ -739,8 +742,8 @@ they don't hurry an App Store train. TestFlight crash reports come from betas an
 
 A first train or first App Store release still waits for your `isobot:ready`. With `isobot:stop`, closing the issue,
 a failed submission, or a build TestFlight rejects or can't find within 6 hours, the fixes go out with the next
-weekly release. The fast lane doesn't try again on its own. A build waiting on Beta App Review still holds the
-next TestFlight train, fast lane included.
+weekly release. The fast lane doesn't try again on its own. A regular TestFlight build waiting on Beta App Review
+still holds the next regular train, but not a fast-lane upload.
 
 ### Release notes and launch posts
 
@@ -839,12 +842,17 @@ as a staged rollout (`runner/src/playTrain.ts`).
 1. **Build.** At most once every `everyHours`, when merged work touches `paths`, a **Ship Android** issue lists the
    changes (PRs since the last build, with their isobot issues) and model-written notes. Merges that don't touch
    `paths` are skipped. The first train starts from the default branch as it is when the train is switched on.
-   `holdMinutes` later the runner dispatches the repo's release workflow (`workflow`, default
+   `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
+   `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
+   and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
+   it). A version PR that fails CI is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
    the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
    full interface. Signing keys stay in the repo's GitHub environment. The runner follows the run (state is in
-   shared cursors, so a new leader carries on), then reports on the ship issue and the changes' issues. A failed run
+   shared cursors, so a new leader carries on), then reports on the ship issue and the changes' issues. A run that
+   failed after the phone upload (its `play-release` artifact exists: a Wear upload or listing sync failed) still
+   counts, with a warning. A failed run
    or a workflow that can't be dispatched leaves the changes for the next train.
 2. **Production** (with `production`). On `weekday` at `hour` (default Tuesday 10:00), the newest internal build
    out for `minInternalHours` (default 48) gets a **Release Android x.y.z to Google Play** issue. `holdHours` later

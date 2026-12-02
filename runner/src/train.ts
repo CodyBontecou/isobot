@@ -252,15 +252,29 @@ export function publishCommand(train: TrainConfig, version: string, buildNumber:
   ].join(" ");
 }
 
-export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string): string {
+export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string, uploadOnly = false): string {
   const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const target = train.workspace ? `--workspace ${q(train.workspace)}` : `--project ${q(train.project!)}`;
+  if (uploadOnly) {
+    // The fast lane: processed and ready for App Review, never sent to Beta App Review (which would hold it).
+    return [
+      "asc publish testflight", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
+      `--version ${q(version)}`,
+      `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+      "--upload-only --wait --timeout 90m --output json",
+    ].join(" ");
+  }
   return [
     "asc publish testflight", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
     `--version ${q(version)}`, `--group ${q(train.testflight!.group)}`, `--test-notes ${q(testNotes.slice(0, 3900))}`, "--locale en-US",
     `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
     "--wait --timeout 90m --submit --confirm --output json",
   ].join(" ");
+}
+
+/** A fast-lane TestFlight build with a production release: uploaded for App Review only, without external testers. */
+export function uploadOnly(train: TrainConfig, pending: { hotfix?: number[] }): boolean {
+  return Boolean(pending.hotfix?.length && train.fastLane && train.testflight && train.production);
 }
 
 export class ReleaseTrain {
@@ -361,13 +375,19 @@ export class ReleaseTrain {
    * The urgent fixes among `jobs`: issues with the hotfix label. Crash-audit issues from Google Play are Android's
    * and don't hurry an App Store train.
    */
-  private async hotfixes(owner: string, repo: string, jobs: Job[]): Promise<number[]> {
+  private async hotfixes(owner: string, repo: string, jobs: Job[], train?: TrainConfig): Promise<number[]> {
     const label = this.deps.config.labels.hotfix.toLowerCase();
+    const skip = train?.fastLane?.skipPaths;
     const found: number[] = [];
     for (const job of jobs) {
       const issue = await this.deps.github.issue(owner, repo, job.number).catch(() => null);
       if (!issue || !issue.labels.some(l => l.toLowerCase() === label)) continue;
       if (issue.body?.includes(`${CRASH_MARKER}play:`)) continue;
+      if (skip?.length && job.prNumber && this.deps.github.pullFiles) {
+        // Unknown files count as this app's: better an early train than a fix left waiting.
+        const files = await this.deps.github.pullFiles(owner, repo, job.prNumber).catch(() => null);
+        if (files?.length && files.every(file => underAny(file, skip))) continue;
+      }
       found.push(job.number);
     }
     return found;
@@ -430,10 +450,10 @@ export class ReleaseTrain {
       }
       const jobs = await this.shippable(owner, repo);
       if (jobs.length === 0) return null;
-      const hotfix = train.fastLane ? await this.hotfixes(owner, repo, jobs) : [];
+      const hotfix = train.fastLane ? await this.hotfixes(owner, repo, jobs, train) : [];
       if (!due && !hotfix.length) return null;
       const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS");
-      if (await this.busy(owner, repo, train, status)) return null;
+      if (!uploadOnly(train, { hotfix }) && await this.busy(owner, repo, train, status)) return null;
       const version = trainVersion(train, status);
       const sha = await this.deps.repo(owner, repo).sync(await github.defaultBranch(owner, repo));
       const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
@@ -476,7 +496,7 @@ export class ReleaseTrain {
       return null;
     }
     const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS");
-    if (await this.busy(owner, repo, train, status)) return null;
+    if (!uploadOnly(train, pending) && await this.busy(owner, repo, train, status)) return null;
     return async () => {
       const key = this.key(owner, repo, "shipping");
       store.setCursor(key, JSON.stringify({ runner: this.deps.runnerId ?? null, at: this.now().toISOString() }));
@@ -504,7 +524,8 @@ export class ReleaseTrain {
       : `Ships ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
     const fast = pending.hotfix?.length
       ? `🚑 **Fast lane** for ${pending.hotfix.map(n => `#${n}`).join(", ")} (\`${labels.hotfix}\`): this train didn't wait for the daily slot` +
-        `${beta && train.production ? ", and its build goes to App Review as soon as App Store Connect has processed it, without the beta soak" : ""}.\n\n`
+        `${beta && train.production ? ", and its build goes to App Review as soon as App Store Connect has processed it, without the beta soak. " +
+          "It's uploaded for App Review only: external testers get the fix with the next regular train" : ""}.\n\n`
       : "";
     return `## isobot release train\n\n${fast}Version **${version}** from \`${sha.slice(0, 12)}\` goes to ${where} with:\n\n${list}\n\n` +
       `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}\n\n${when}`;
@@ -527,7 +548,7 @@ export class ReleaseTrain {
     const sameJobs = ids.length === pending.jobs.length && ids.every(id => pending.jobs.includes(id));
     let next: Pending = { ...pending, refreshedAt: now.toISOString() };
     if (train.fastLane && jobs.length) {
-      const hotfix = await this.hotfixes(owner, repo, jobs);
+      const hotfix = await this.hotfixes(owner, repo, jobs, train);
       const added = hotfix.filter(n => !pending.hotfix?.includes(n));
       next = { ...next, hotfix: hotfix.length ? hotfix : undefined };
       if (added.length) {
@@ -903,10 +924,13 @@ export class ReleaseTrain {
     const jobs = pending.jobs.map(id => store.get(id)).filter((job): job is Job => Boolean(job));
     // Chosen at ship time, so a retry after an interrupted upload never reuses a build number.
     const buildNumber = timestampBuildNumber(this.now());
-    const beta = train.testflight;
-    const tag = beta ? `testflight/${pending.version}-${buildNumber}` : `v${pending.version}`;
+    const fast = uploadOnly(train, pending);
+    // An upload-only build reaches no testers: no Beta App Review to wait for, no beta launch post.
+    const beta = fast ? undefined : train.testflight;
+    const tag = train.testflight ? `testflight/${pending.version}-${buildNumber}` : `v${pending.version}`;
     await github.comment(owner, repo, pending.issue,
-      `🏗 Archiving, uploading and submitting ${pending.version} (build ${buildNumber})${beta ? ` to TestFlight (${beta.group})` : ""}.`);
+      fast ? `🏗 Archiving and uploading ${pending.version} (build ${buildNumber}) for App Review (fast lane, not sent to testers).`
+        : `🏗 Archiving, uploading and submitting ${pending.version} (build ${buildNumber})${beta ? ` to TestFlight (${beta.group})` : ""}.`);
     store.event(null, "train", `${name} ${pending.version} shipping`);
     let result: { ok: boolean; output: string };
     /** The changelog entry this ship wrote and the file's new text, when it wrote one. */
@@ -931,7 +955,8 @@ export class ReleaseTrain {
         if (!result.ok) break;
       }
       const notes = pending.notes?.whatsNew ?? whatsNew(jobs);
-      const command = beta ? testflightCommand(train, pending.version, buildNumber, notes) : publishCommand(train, pending.version, buildNumber, metadata);
+      const command = fast ? testflightCommand(train, pending.version, buildNumber, notes, true)
+        : beta ? testflightCommand(train, pending.version, buildNumber, notes) : publishCommand(train, pending.version, buildNumber, metadata);
       if (result.ok) result = await this.deps.run(dir, command, 3 * 60 * 60_000);
       if (result.ok) await git.pushTag(pending.sha, tag);
     } finally {
@@ -950,15 +975,15 @@ export class ReleaseTrain {
     store.setCursor(this.key(owner, repo, "confirmed"), "1");
     // A shared cursor, so whichever runner leads next knows what's out already (shippable()).
     store.setCursor(this.key(owner, repo, "shipped"), JSON.stringify({ sha: pending.sha, announcedAt: pending.announcedAt } satisfies Shipped));
-    if (beta) {
-      store.setCursor(this.key(owner, repo, "beta"), buildNumber);
+    if (beta) store.setCursor(this.key(owner, repo, "beta"), buildNumber);
+    if (train.testflight) {
       const history = JSON.parse(store.cursor(this.key(owner, repo, "betas")) || "[]") as BetaBuild[];
       history.push({ version: pending.version, build: buildNumber, at: this.now().toISOString(),
         jobs: jobs.map(job => ({ id: job.id, number: job.number, title: job.title, prNumber: job.prNumber })),
         ...(pending.hotfix?.length && train.fastLane ? { hotfix: pending.hotfix } : {}) });
       store.setCursor(this.key(owner, repo, "betas"), JSON.stringify(history.slice(-MAX_BETA_HISTORY)));
     }
-    if (train.launch) {
+    if (train.launch && !fast) {
       const launch: Launch = {
         version: pending.version, ...(beta ? { build: buildNumber } : {}), notes: pending.notes ?? fallbackNotes(jobs),
         jobs: jobs.map(job => ({ number: job.number, prNumber: job.prNumber })),
@@ -967,10 +992,11 @@ export class ReleaseTrain {
     }
     for (const job of jobs) {
       store.update(job.id, { state: "shipped" });
-      const where = beta ? `TestFlight in ${pending.version} (build ${buildNumber}, external testers after Beta App Review)` : `App Review in ${pending.version}`;
+      const where = fast ? `App Store Connect in ${pending.version} (build ${buildNumber}), on its way to App Review in the fast lane`
+        : beta ? `TestFlight in ${pending.version} (build ${buildNumber}, external testers after Beta App Review)` : `App Review in ${pending.version}`;
       await github.comment(owner, repo, job.number, `🚀 Submitted to ${where} (#${pending.issue}).`).catch(() => undefined);
     }
-    const review = beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
+    const review = fast ? "processed, and goes to App Review next (fast lane)" : beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
     await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.`);
     if (changelog) {
       // What shipped is the train's entry now: a later build of this version adds to it unless someone edits it.
@@ -979,9 +1005,14 @@ export class ReleaseTrain {
     }
     await github.closeIssue(owner, repo, pending.issue);
     store.event(null, "train", `${name} ${pending.version} submitted${beta ? ` to TestFlight (build ${buildNumber})` : ""}`);
-    await this.deps.notifier.discord(`${beta ? "🧪" : "🚀"} **${name} ${pending.version}** ${beta ? `(build ${buildNumber}) submitted to TestFlight for ${beta.group}` : "submitted for App Review"} ` +
+    await this.deps.notifier.discord(`${fast ? "🚑" : beta ? "🧪" : "🚀"} **${name} ${pending.version}** ${fast ? `(build ${buildNumber}) uploaded for App Review in the fast lane` : beta ? `(build ${buildNumber}) submitted to TestFlight for ${beta.group}` : "submitted for App Review"} ` +
       `with ${jobs.length} change${jobs.length === 1 ? "" : "s"}.`);
   }
+}
+
+/** Whether a file is under one of the path prefixes. */
+export function underAny(file: string, prefixes: string[]): boolean {
+  return prefixes.some(p => file === p || file.startsWith(p.endsWith("/") ? p : `${p}/`));
 }
 
 /** The changelog's bullets: the model's notes, or the job titles when it wrote none. */

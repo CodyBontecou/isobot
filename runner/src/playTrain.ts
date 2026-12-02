@@ -1,4 +1,4 @@
-import { configuredRepos, policyFor, type PlayTrainConfig, type RunnerConfig } from "./config.js";
+import { configuredRepos, policyFor, type PlayBumpConfig, type PlayTrainConfig, type RunnerConfig } from "./config.js";
 import type { GoogleJson } from "./crashes.js";
 import type { GitHubApi, WorkflowRun } from "./github.js";
 import { PUBLISHER_SCOPE } from "./google.js";
@@ -39,6 +39,11 @@ const FAST_RELEASE_HOLD_MINUTES = 30;
 const RUN_APPEAR_MS = 15 * 60_000;
 const RUN_TIMEOUT_MS = 4 * 3_600_000;
 const MAX_BUILD_HISTORY = 40;
+/** A version PR whose CI hasn't finished by then is given up on. */
+const BUMP_TIMEOUT_MS = 2 * 3_600_000;
+/** The artifact a release run writes once the phone build is on the internal track (docs/play-release-contract.md). */
+const RELEASE_ARTIFACT = "play-release";
+const VERSION_PR = /^Android \S+ \(\d+\): version for the Google Play release/;
 const PRODUCTION_DEFAULTS = { weekday: 2, hour: 10, minInternalHours: 48, holdHours: 4, userFraction: 0.2 };
 
 export interface PlayTrainDeps {
@@ -83,6 +88,8 @@ interface Running extends Pending {
   startedAt: string;
   runId?: number;
   runUrl?: string;
+  /** With `bump`: the version PR that merges before the workflow is dispatched. Unset once it merged. */
+  bump?: { pr: number; branch: string; sha: string; openedAt: string };
 }
 
 interface PendingPromotion {
@@ -121,6 +128,46 @@ export function highestName(names: string[]): string | null {
     if (m && (!best || compareVersions(m[0], best) > 0)) best = m[0];
   }
   return best;
+}
+
+const CHANGELOG_SECTIONS = { new: "Added", improved: "Changed", fixed: "Fixed" } as const;
+
+/** Sets `versionCode = N` and `versionName = "X.Y.Z"` in a Gradle file; throws when either line is missing. */
+export function bumpGradle(text: string, code: number, name: string): string {
+  const codeLine = /^(\s*versionCode\s*=\s*)\d+/m;
+  const nameLine = /^(\s*versionName\s*=\s*")[^"]*(")/m;
+  if (!codeLine.test(text) || !nameLine.test(text)) throw new Error("the Gradle file has no literal versionCode/versionName lines to update");
+  return text.replace(codeLine, `$1${code}`).replace(nameLine, `$1${name}$2`);
+}
+
+/** Sets dotted key paths in a JSON document, keeping two-space indentation and a final newline. */
+export function bumpJson(text: string, values: { key: string; value: string | number }[]): string {
+  const doc = JSON.parse(text) as Record<string, unknown>;
+  for (const { key, value } of values) {
+    const parts = key.split(".");
+    let node = doc as Record<string, unknown>;
+    for (const part of parts.slice(0, -1)) {
+      if (typeof node[part] !== "object" || node[part] === null) throw new Error(`${key} isn't in the JSON file`);
+      node = node[part] as Record<string, unknown>;
+    }
+    if (!(parts.at(-1)! in node)) throw new Error(`${key} isn't in the JSON file`);
+    node[parts.at(-1)!] = value;
+  }
+  return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+/** Adds a `## [X.Y.Z] - date` entry above the newest one, unless the version has one already. */
+export function changelogEntry(text: string, name: string, date: string, notes: ReleaseNotes): string {
+  if (new RegExp(`^## \\[${name.replaceAll(".", "\\.")}\\]`, "m").test(text)) return text;
+  const sections = (Object.keys(CHANGELOG_SECTIONS) as (keyof typeof CHANGELOG_SECTIONS)[])
+    .map(kind => ({ title: CHANGELOG_SECTIONS[kind], items: notes.items.filter(i => i.kind === kind).map(i => i.text.replace(/\s+/g, " ").trim()) }))
+    .filter(section => section.items.length);
+  const body = sections.length
+    ? sections.map(section => `### ${section.title}\n${section.items.map(item => `- ${item}`).join("\n")}`).join("\n\n")
+    : "### Changed\n- Bug fixes and improvements.";
+  const entry = `## [${name}] - ${date}\n\n${body}\n\n`;
+  const at = text.search(/^## \[/m);
+  return at < 0 ? `${text.trimEnd()}\n\n${entry}` : text.slice(0, at) + entry + text.slice(at);
 }
 
 export class PlayTrain {
@@ -218,8 +265,13 @@ export class PlayTrain {
       this.set(owner, repo, "shipped", { sha: diff.head, at: now.toISOString() } satisfies Shipped);
       return;
     }
+    if (diff.commits.length && diff.commits.every(c => VERSION_PR.test(c.message.split("\n")[0]))) {
+      // Only the train's own version PR since the last build (a run that failed after it merged): nothing new to ship.
+      this.set(owner, repo, "shipped", { sha: diff.head, at: shipped.at } satisfies Shipped);
+      return;
+    }
     const changes = await this.changes(owner, repo, shipped, diff.commits);
-    const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes) : [];
+    const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes, train) : [];
     if (!due && !hotfix.length) return;
     const firstTrain = !store.cursor(playKey(owner, repo, "confirmed"));
     const notes = await this.notesFor(owner, repo, train, changes);
@@ -244,6 +296,8 @@ export class PlayTrain {
     for (const commit of commits) {
       const pr = prFromMessage(commit.message);
       if (!pr || out.some(c => c.pr === pr)) continue;
+      // The train's own version PRs aren't changes to ship.
+      if (VERSION_PR.test(commit.message.split("\n")[0])) continue;
       const issue = issueOf.get(pr);
       out.push({ pr, issue: issue ? Number(issue) : null, title: commit.message.split("\n")[0].replace(/\s*\(#\d+\)\s*$/, "").replace(/^Merge pull request #\d+ from \S+/, "").trim() || `PR #${pr}` });
     }
@@ -251,13 +305,19 @@ export class PlayTrain {
   }
 
   /** Issues among the changes with the hotfix label (Play crash-audit issues included: they're this app's). */
-  private async hotfixes(owner: string, repo: string, changes: PlayChange[]): Promise<number[]> {
+  private async hotfixes(owner: string, repo: string, changes: PlayChange[], train: PlayTrainConfig): Promise<number[]> {
     const label = this.deps.config.labels.hotfix.toLowerCase();
     const found: number[] = [];
     for (const change of changes) {
       if (!change.issue) continue;
       const issue = await this.deps.github.issue(owner, repo, change.issue).catch(() => null);
-      if (issue?.labels.some(l => l.toLowerCase() === label)) found.push(change.issue);
+      if (!issue?.labels.some(l => l.toLowerCase() === label)) continue;
+      if (train.paths?.length && this.deps.github.pullFiles) {
+        // Another platform's fix doesn't hurry the Android build. Unknown files count: better early than left waiting.
+        const files = await this.deps.github.pullFiles(owner, repo, change.pr).catch(() => null);
+        if (files?.length && !touches(files, train.paths)) continue;
+      }
+      found.push(change.issue);
     }
     return found;
   }
@@ -309,7 +369,7 @@ export class PlayTrain {
     const shipped = this.cursor<Shipped>(owner, repo, "shipped")!;
     const diff = await github.compare!(owner, repo, shipped.sha, await github.defaultBranch(owner, repo));
     const changes = diff.head === pending.sha ? pending.changes : await this.changes(owner, repo, shipped, diff.commits);
-    const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes) : [];
+    const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes, train) : [];
     const added = hotfix.filter(n => !pending.hotfix?.includes(n));
     let next: Pending = { ...pending, sha: diff.head, changes, refreshedAt: now.toISOString(), hotfix: hotfix.length ? hotfix : undefined };
     if (diff.head !== pending.sha) {
@@ -348,6 +408,80 @@ export class PlayTrain {
     const versionCode = play.code + 1;
     const versionName = nextVersion(play.name);
     const isobotId = `isobot-${repo}-${versionCode}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+    const running: Running = { ...pending, versionCode, versionName, isobotId, startedAt: this.now().toISOString() };
+    if (!train.bump) return this.dispatch(owner, repo, train, running);
+    try {
+      running.bump = await this.openBump(owner, repo, train.bump, running);
+    } catch (error) {
+      this.set(owner, repo, "pending", null);
+      this.set(owner, repo, "last", this.now().toISOString());
+      const why = (error as Error).message.slice(0, 500);
+      store.event(null, "play_train", `${name} Android version PR failed: ${why}`);
+      await github.comment(owner, repo, pending.issue, `❌ Couldn't open the version PR for ${versionName}: ${why}\n\nThe changes stay queued for the next Play train in ${train.everyHours}h.`).catch(() => undefined);
+      await this.deps.notifier.discord(`❌ **${name}** Play train couldn't open its version PR: ${why.slice(0, 200)}`);
+      return;
+    }
+    this.set(owner, repo, "running", running);
+    this.set(owner, repo, "pending", null);
+    store.event(null, "play_train", `${name} Android ${versionName} (${versionCode}) version PR #${running.bump.pr}`);
+    await github.comment(owner, repo, pending.issue, `📝 Version PR #${running.bump.pr} sets ${versionName} (${versionCode}) in the repo; the build starts once its CI is green and it's merged.`);
+  }
+
+  /** A PR from the default branch's tip that commits the release's version (Gradle, JSON, changelog). */
+  private async openBump(owner: string, repo: string, bump: PlayBumpConfig, running: Running): Promise<NonNullable<Running["bump"]>> {
+    const { github } = this.deps;
+    if (!github.fileAt || !github.commitFiles) throw new Error("this GitHub client can't write files");
+    const branch = await github.defaultBranch(owner, repo);
+    const base = (await github.compare!(owner, repo, branch, branch)).head;
+    const read = async (file: string) => (await github.fileAt!(owner, repo, base, file)).toString("utf8");
+    const files: { path: string; content: string }[] = [];
+    files.push({ path: bump.gradle, content: bumpGradle(await read(bump.gradle), running.versionCode, running.versionName) });
+    for (const j of bump.json ?? []) {
+      const values = [...(j.name ? [{ key: j.name, value: running.versionName }] : []), ...(j.code ? [{ key: j.code, value: running.versionCode }] : [])];
+      files.push({ path: j.path, content: bumpJson(await read(j.path), values) });
+    }
+    if (bump.changelog) {
+      const text = await read(bump.changelog);
+      const next = changelogEntry(text, running.versionName, this.now().toISOString().slice(0, 10), running.notes);
+      if (next !== text) files.push({ path: bump.changelog, content: next });
+    }
+    const title = `Android ${running.versionName} (${running.versionCode}): version for the Google Play release`;
+    const head = `isobot/play-version-${running.versionCode}`;
+    const sha = await github.commitFiles(owner, repo, head, base, `${title}\n\nFor the Play train's release in #${running.issue}.`, files);
+    const pull = await github.createPull(owner, repo, { head, base: branch, title,
+      body: `The Play train commits the version it's about to release, so the tagged commit carries it (F-Droid, tag-based workflows and local builds read it). ` +
+        `isobot merges this once CI is green, then builds the release (#${running.issue}).` });
+    return { pr: pull.number, branch: head, sha, openedAt: this.now().toISOString() };
+  }
+
+  /** Waits for the version PR's CI, merges it, and starts the build. */
+  private async followBump(owner: string, repo: string, train: PlayTrainConfig, running: Running): Promise<void> {
+    const { github } = this.deps;
+    const bump = running.bump!;
+    const ci = await github.ciState(owner, repo, bump.sha);
+    if (ci === "pending") {
+      if (this.now().getTime() - Date.parse(bump.openedAt) < BUMP_TIMEOUT_MS) return;
+      await github.closePull(owner, repo, bump.pr).catch(() => undefined);
+      return this.failed(owner, repo, train, running, `version PR #${bump.pr}'s CI didn't finish in ${BUMP_TIMEOUT_MS / 3_600_000} h`);
+    }
+    if (ci === "failure") {
+      await github.closePull(owner, repo, bump.pr).catch(() => undefined);
+      return this.failed(owner, repo, train, running, `version PR #${bump.pr} failed CI`);
+    }
+    try {
+      await github.merge(owner, repo, bump.pr, bump.sha, `Android ${running.versionName} (${running.versionCode}): version for the Google Play release (#${bump.pr})`);
+    } catch (error) {
+      await github.closePull(owner, repo, bump.pr).catch(() => undefined);
+      return this.failed(owner, repo, train, running, `version PR #${bump.pr} couldn't merge: ${(error as Error).message.slice(0, 300)}`);
+    }
+    await this.dispatch(owner, repo, train, { ...running, bump: undefined, startedAt: this.now().toISOString() });
+  }
+
+  private async dispatch(owner: string, repo: string, train: PlayTrainConfig, running: Running): Promise<void> {
+    const { github, store } = this.deps;
+    const name = `${owner}/${repo}`;
+    const { versionCode, versionName, isobotId } = running;
+    const pending = running;
     const workflow = train.workflow ?? DEFAULT_WORKFLOW;
     try {
       await github.dispatchWorkflow!(owner, repo, workflow, await github.defaultBranch(owner, repo), {
@@ -356,6 +490,7 @@ export class PlayTrain {
     } catch (error) {
       // A missing or broken workflow isn't retried every pass: the work waits for the next train.
       this.set(owner, repo, "pending", null);
+      this.set(owner, repo, "running", null);
       this.set(owner, repo, "last", this.now().toISOString());
       const why = (error as Error).message.slice(0, 500);
       store.event(null, "play_train", `${name} Android dispatch failed: ${why}`);
@@ -363,7 +498,6 @@ export class PlayTrain {
       await this.deps.notifier.discord(`❌ **${name}** Play train couldn't start \`${workflow}\`: ${why.slice(0, 200)}`);
       return;
     }
-    const running: Running = { ...pending, versionCode, versionName, isobotId, startedAt: this.now().toISOString() };
     this.set(owner, repo, "running", running);
     this.set(owner, repo, "pending", null);
     store.event(null, "play_train", `${name} Android ${versionName} (${versionCode}) dispatched to ${workflow}`);
@@ -373,6 +507,7 @@ export class PlayTrain {
   /** Follows a dispatched release run to its end. */
   private async follow(owner: string, repo: string, train: PlayTrainConfig, running: Running): Promise<void> {
     const { github } = this.deps;
+    if (running.bump) return this.followBump(owner, repo, train, running);
     const now = this.now();
     const workflow = train.workflow ?? DEFAULT_WORKFLOW;
     let run: WorkflowRun | null = null;
@@ -391,11 +526,17 @@ export class PlayTrain {
       if (now.getTime() - Date.parse(running.startedAt) > RUN_TIMEOUT_MS) return this.failed(owner, repo, train, running, `the run took over ${RUN_TIMEOUT_MS / 3_600_000} h`, run?.url);
       return;
     }
-    if (run.conclusion !== "success") return this.failed(owner, repo, train, running, `the run ended ${run.conclusion ?? "without a result"}`, run.url);
+    if (run.conclusion !== "success") {
+      // The phone build reached the internal track (the contract's artifact exists) and something after it failed,
+      // like Vox.md's Wear upload or listing sync: the release happened, so it counts, with a warning.
+      const artifacts = await github.runArtifacts?.(owner, repo, run.id).catch(() => []) ?? [];
+      if (!artifacts.includes(RELEASE_ARTIFACT)) return this.failed(owner, repo, train, running, `the run ended ${run.conclusion ?? "without a result"}`, run.url);
+      return this.succeeded(owner, repo, train, running, run, `the run ended ${run.conclusion ?? "without a result"} after the upload`);
+    }
     await this.succeeded(owner, repo, train, running, run);
   }
 
-  private async succeeded(owner: string, repo: string, train: PlayTrainConfig, running: Running, run: WorkflowRun): Promise<void> {
+  private async succeeded(owner: string, repo: string, train: PlayTrainConfig, running: Running, run: WorkflowRun, warning?: string): Promise<void> {
     const { github, store } = this.deps;
     const name = `${owner}/${repo}`;
     const now = this.now();
@@ -414,10 +555,12 @@ export class PlayTrain {
       if (change.issue) await github.comment(owner, repo, change.issue, `🤖 On Google Play internal testing in Android ${running.versionName} (${running.versionCode}), #${running.issue}.`).catch(() => undefined);
     }
     await github.comment(owner, repo, running.issue, `✅ **${running.versionName}** (${running.versionCode}) is on the internal track: ${run.url}` +
+      `${warning ? `\n\n⚠️ But ${warning}: check the jobs after the phone upload (Wear, listing, tag).` : ""}` +
       `${train.production ? (build.hotfix ? "\n\n🚑 It carries urgent fixes, so it goes to production next, without the soak." : "\n\nThe weekly production release picks it up once it has been out for a while.") : ""}`);
     await github.closeIssue(owner, repo, running.issue).catch(() => undefined);
     store.event(null, "play_train", `${name} Android ${running.versionName} (${running.versionCode}) on internal`);
-    await this.deps.notifier.discord(`🤖 **${name}** Android ${running.versionName} (${running.versionCode}) is on Google Play internal testing with ${running.changes.length} change${running.changes.length === 1 ? "" : "s"}.`);
+    await this.deps.notifier.discord(`🤖 **${name}** Android ${running.versionName} (${running.versionCode}) is on Google Play internal testing with ${running.changes.length} change${running.changes.length === 1 ? "" : "s"}.` +
+      `${warning ? ` ⚠️ ${warning}: ${run.url}` : ""}`);
   }
 
   private async failed(owner: string, repo: string, train: PlayTrainConfig, running: Running, why: string, url?: string): Promise<void> {

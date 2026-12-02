@@ -298,7 +298,7 @@
         "prepare": ["make -C apps/apple prepare-healthmd-core-rust"],
         "everyHours": 24,
         "holdMinutes": 60,
-        "fastLane": {},
+        "fastLane": { "skipPaths": ["apps/android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4, "announce": false },
         "launch": {
           "channelId": "1498086736465760458",
@@ -313,6 +313,7 @@
         "holdMinutes": 60,
         "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],
         "production": {},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
         "fastLane": {}
       }
     },
@@ -370,7 +371,7 @@
         "changelog": "Sync.md/CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,
-        "fastLane": {},
+        "fastLane": { "skipPaths": ["android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
         "launch": {
           "channelId": "1498086728475480226",
@@ -385,6 +386,7 @@
         "holdMinutes": 60,
         "paths": ["android/"],
         "production": {},
+        "bump": {"gradle": "android/app/build.gradle.kts", "changelog": "android/CHANGELOG.android.md"},
         "fastLane": {}
       }
     },
@@ -460,7 +462,7 @@
         "changelog": "CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,
-        "fastLane": {},
+        "fastLane": { "skipPaths": ["android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
         "launch": {
           "channelId": "1498086745336447078",
@@ -566,7 +568,7 @@
         "changelog": "Voxboard/CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,
-        "fastLane": {},
+        "fastLane": { "skipPaths": ["apps/android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
         "launch": {
           "channelId": "1498086776181362848",
@@ -581,6 +583,7 @@
         "holdMinutes": 60,
         "paths": ["apps/android/"],
         "production": {},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md"},
         "fastLane": {}
       }
     },

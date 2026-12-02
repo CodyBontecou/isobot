@@ -285,3 +285,111 @@ test("Play train config is validated", async () => {
   config.repos[REPO] = { checks: ["x"], playTrain: base };
   assert.throws(() => validateConfig(config), /Play train only makes sense where isobot merges/);
 });
+
+test("each repo's Play train ships that repo's own Play app", async () => {
+  const { loadConfig } = await import("./config.js");
+  const config = loadConfig();
+  const trains = Object.entries(config.repos).filter(([, policy]) => policy.playTrain);
+  assert.ok(trains.length >= 4);
+  for (const [repo, policy] of trains) {
+    assert.equal(policy.playTrain!.packageName, policy.aso?.play?.packageName, `${repo}'s playTrain is another app's`);
+  }
+});
+
+const GRADLE = "android {\n    defaultConfig {\n        versionCode = 41\n        versionName = \"2.0.6\"\n    }\n}\n";
+const CHANGELOG = "# Changelog\n\n## [2.0.6] - 2026-11-20\n\n### Fixed\n- Old fix.\n";
+
+test("with bump, a version PR merges once CI is green, then the build starts from it", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts", changelog: "android/CHANGELOG.android.md", json: [{ path: "android/scope.json", name: "release.name", code: "release.code" }] } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE).set("android/CHANGELOG.android.md", CHANGELOG)
+    .set("android/scope.json", "{\n  \"release\": {\n    \"name\": \"2.0.6\",\n    \"code\": 41\n  }\n}\n");
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "pending";
+  await t.run();
+  assert.equal(t.github.dispatches.length, 0, "the build waits for the version PR");
+  const commit = t.github.fileCommits[0];
+  assert.equal(commit.branch, "isobot/play-version-42");
+  const files = Object.fromEntries(commit.files.map(f => [f.path, f.content]));
+  assert.match(files["android/app/build.gradle.kts"], /versionCode = 42\n\s+versionName = "2\.0\.7"/);
+  assert.match(files["android/CHANGELOG.android.md"], /^## \[2\.0\.7\] - \d{4}-\d\d-\d\d\n\n### Changed\n- Fix Android sync\n\n## \[2\.0\.6\]/m);
+  assert.deepEqual(JSON.parse(files["android/scope.json"]), { release: { name: "2.0.7", code: 42 } });
+  const pr = [...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!;
+  assert.ok(pr);
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /Version PR #\d+ sets 2\.0\.7 \(42\)/);
+
+  t.github.ci = "success";
+  t.advance(3);
+  await t.run();
+  assert.ok(t.github.merged.includes(pr.number), "merged once green");
+  assert.equal(t.github.dispatches.length, 1);
+  assert.deepEqual([t.github.dispatches[0].inputs.version_code, t.github.dispatches[0].inputs.version_name], ["42", "2.0.7"]);
+  t.finish("success");
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.get(OWNER, NAME, t.ship()[0].number).state, "closed");
+});
+
+test("a version PR that fails CI is closed and the build doesn't start", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts" } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE);
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "failure";
+  await t.run();
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 0);
+  assert.equal([...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!.state, "closed");
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /didn't reach Google Play: version PR #\d+ failed CI/);
+  assert.equal(t.store.cursor(key("running")), "");
+});
+
+test("a run that failed after the phone upload still counts, with a warning", async () => {
+  const t = setup();
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  await t.run();
+  t.finish("failure");
+  t.github.artifacts.set(t.github.runs[0].id, ["play-release"]);
+  t.advance(3);
+  await t.run();
+  const comment = t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!;
+  assert.match(comment, /is on the internal track[\s\S]*⚠️ But the run ended failure after the upload/);
+  assert.equal((JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[]).length, 1);
+});
+
+test("an iOS-only urgent fix doesn't hurry the Android build", async () => {
+  const t = setup({ fastLane: {} });
+  await t.run();
+  t.confirm();
+  t.store.setCursor(key("last"), new Date("2026-11-16T11:00:00Z").toISOString());
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.merge(7, "Fix iOS crash", ["IsoMe/Crash.swift"], ["isobot:hotfix"]);
+  t.github.prFiles.set(107, ["IsoMe/Crash.swift"]);
+  t.advance(10);
+  await t.run();
+  assert.equal(t.ship().length, 0);
+});
+
+test("the train's own version PR isn't listed as a change", async () => {
+  const t = setup();
+  await t.run();
+  t.confirm();
+  t.merge(6, "Android 2.0.7 (42): version for the Google Play release", ["android/app/build.gradle.kts"]);
+  t.advance(30);
+  await t.run();
+  assert.equal(t.ship().length, 0);
+});
