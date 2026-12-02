@@ -194,10 +194,12 @@ Attach screenshots or logs and it reads them.
   | "give #vox-inbox a webhook" | create_webhook | creates it and saves its URL to `webhooks/<channel>-<name>.url` in the runner's home (mode 600), never posting it |
 
 - **Changing isobot itself:** isobot's own code is a configured repository (`codybontecou/isobot`,
-  autonomy `pr`), so "let the issues tool read closed issues" or "add a tool for X" works like any
-  other fix. isobot checks out its own code, proposes create_issue with build, and the builder opens a
-  PR. The PR never merges by itself, whoever asked for it: you merge it (say "merge it" and approve).
-  The live runner then [updates itself](#self-update) within about five minutes.
+  autonomy `pr`, `ownerAutonomy` `merge`), so "let the issues tool read closed issues" or "add a tool
+  for X" works like any other fix. isobot checks out its own code, proposes create_issue with build, and
+  the builder opens a PR. Work that is yours (`isobot:auto` added by your account, which includes the
+  nightly security issues it files and auto-approves) merges by itself once every gate passes; anything
+  else waits for you (say "merge it" and approve). The live runner then [updates itself](#self-update)
+  within about five minutes.
 
 - **App Store Connect:** it reads App Store Connect with the runner's `asc` CLI (review and submission
   state, builds, TestFlight, customer reviews, metadata, sales and analytics) with `ASC_READ_ONLY=1`,
