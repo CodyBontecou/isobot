@@ -146,7 +146,7 @@ itself, or `npm run runner -- say time.md#12 "use the system font"`.
   required check hasn't reported or finished yet ("is expected", "is in progress") or another PR
   merged into the base the same moment ("Base branch was modified"), the job goes back to waiting
   for CI and tries again 2 minutes later, up to 5 times per PR (`MAX_MERGE_RETRIES`), within the
-  usual 90-minute CI limit. A repository that only merges up-to-date branches gets main merged in
+  usual 90-minute CI limit (a repository that doesn't require CI only waits for checks still running). A repository that only merges up-to-date branches gets main merged in
   and a new build, as for a conflict. Any other refusal still goes to you.
 - **After it's merged, closed or failed**, a note that starts with `retry`, "try again", "rebuild"
   or "build it again" builds the issue again: the runner adds `isobot:ready` itself and every note

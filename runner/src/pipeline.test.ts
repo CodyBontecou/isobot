@@ -596,6 +596,26 @@ test("a merge raced by another PR (base branch modified) is retried at most a fe
   assert.match(t.github.commentsFor(OWNER, NAME, 71).at(-1)!, /refused the merge \(Base branch was modified/);
 });
 
+test("a raced merge in a repo that doesn't require CI is retried without waiting for CI", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false }; });
+  t.github.ci = "none";
+  const merge = t.github.merge.bind(t.github);
+  let merges = 0;
+  t.github.merge = async (...args) => {
+    if (++merges === 1) throw new Error("Base branch was modified. Review and try the merge again.");
+    return merge(...args);
+  };
+  t.github.add(OWNER, NAME, 73, "Bump ws", ["isobot:ready"]);
+  await cycle(t.pipeline);
+  const id = `${REPO}#73`;
+  t.clock.t += 2 * 60_000 + 1_000;
+  await t.pipeline.followUp();
+  await t.pipeline.settled();
+  assert.equal(merges, 2);
+  assert.equal(t.store.get(id)!.state, "merged");
+  assert.ok(!t.github.commentsFor(OWNER, NAME, 73).some(c => /no GitHub CI reported/.test(c)));
+});
+
 test("a merge refused because the PR is behind main (strict branch protection) brings main in and builds again", async () => {
   const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false }; });
   t.github.merge = async (_o, _r, number) => {

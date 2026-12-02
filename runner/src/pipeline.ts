@@ -191,6 +191,8 @@ interface MergeContext {
   author: string;
   /** Follow-up errors so far (see runFollowUps). */
   errors?: number;
+  /** Set when the wait is a retry of a merge GitHub refused for a race (retryRefusedMerge), not the first CI wait. */
+  mergeRetry?: boolean;
 }
 
 const leaseKey = (id: string) => `lease:${id}`;
@@ -1339,8 +1341,12 @@ export class Pipeline {
     const context = JSON.parse(followUp.payload) as MergeContext;
     const waited = this.now().getTime() - Date.parse(followUp.createdAt);
     const state = await github.ciState(job.owner, job.repo, context.sha);
+    const policy = this.policyOf(job.owner, job.repo, job.kind);
     let outcome: string | null = null;
-    if (state === "success" || state === "failure") outcome = state;
+    // A raced merge in a repo that doesn't require CI only waits out checks still running (GitHub may require them);
+    // the first merge didn't wait for CI, so the retry doesn't either.
+    if (context.mergeRetry && !policy.requireCi && state !== "pending") outcome = "success";
+    else if (state === "success" || state === "failure") outcome = state;
     // Check suites can take minutes to register; "none" is only final after the grace period.
     else if (state === "none" && waited > CI_GRACE_MS) outcome = "none";
     else if (waited > CI_WAIT_MS) outcome = "still pending after 90 minutes";
@@ -1349,7 +1355,6 @@ export class Pipeline {
     // build again, rather than count it as missing CI.
     if (outcome === "none" && await this.conflictsWithMain(job, context)) return;
     store.event(job.id, "ci", outcome, { type: "ci", v: 1, state: outcome, waitedMinutes: Math.round(waited / 60_000) });
-    const policy = this.policyOf(job.owner, job.repo, job.kind);
     // The merge and release run beside the cycle, like a build, so a long release doesn't hold up claiming.
     const work = (async () => {
       try {
@@ -1407,7 +1412,7 @@ export class Pipeline {
     store.event(job.id, "merge_retry", `#${context.prNumber} ${retries + 1}: ${error.message}`.slice(0, 500), { type: "merge_retry", v: 1, pr: context.prNumber, attempt: retries + 1, reason: error.message.slice(0, 300) });
     store.update(job.id, { state: "awaiting_ci" });
     // Keeps the deadline clock of a CI follow-up that is already running, so a stuck check still times out.
-    store.schedule(job.id, "ci", new Date(this.now().getTime() + MERGE_RETRY_MS), context, this.now());
+    store.schedule(job.id, "ci", new Date(this.now().getTime() + MERGE_RETRY_MS), { ...context, errors: 0, mergeRetry: true }, this.now());
     await this.feed(job, { phase: "ci", detail: "GitHub wasn't ready to merge yet; trying again" },
       `⏳ GitHub refused the merge for now (${error.message.slice(0, 200)}). isobot will wait for CI and try again.`);
     return true;
