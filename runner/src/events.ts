@@ -28,6 +28,8 @@ export type EventData =
   | { type: "already_done"; v: 1 }
   // Job devices that stopped mid-job and were booted again before checks (DeviceLease.revive).
   | { type: "devices_revived"; v: 1; devices: string[] }
+  // GitHub refused a merge for a race (a required check not reported yet, a base that just moved); isobot waits for CI and tries again (Pipeline.retryRefusedMerge).
+  | { type: "merge_retry"; v: 1; pr: number; attempt: number; reason: string }
   | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string };
 
 export type EventType = EventData["type"];
@@ -50,6 +52,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "blocked": return `waiting on ${data.on.join(", ")}`;
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";
+    case "merge_retry": return `GitHub refused merging PR #${data.pr} for now (${firstLine(data.reason)}); retry ${data.attempt}`;
     case "devices_revived": return `devices booted again: ${data.devices.join("; ")}`;
     case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
   }

@@ -26,6 +26,8 @@ export interface PullRequest {
   mergeCommitSha: string | null;
   /** False when it conflicts with its base; null while GitHub is still working it out (or unknown). */
   mergeable?: boolean | null;
+  /** GitHub's `mergeable_state`: "behind" when branch protection wants it up to date with its base first. */
+  mergeableState?: string;
   /** The head branch, and the repository it lives in (`owner/repo`; another one for a fork). */
   headRef?: string;
   headRepo?: string | null;
@@ -365,7 +367,7 @@ export class GitHub implements GitHubApi {
     const { data } = await this.octokit.pulls.get({ owner, repo, pull_number: number });
     return {
       number: data.number, url: data.html_url, state: data.state as "open" | "closed", merged: data.merged,
-      headSha: data.head.sha, mergeCommitSha: data.merged ? data.merge_commit_sha : null, mergeable: data.mergeable,
+      headSha: data.head.sha, mergeCommitSha: data.merged ? data.merge_commit_sha : null, mergeable: data.mergeable, mergeableState: data.mergeable_state,
       headRef: data.head.ref, headRepo: data.head.repo?.full_name ?? null,
     };
   }
