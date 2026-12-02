@@ -379,6 +379,21 @@ export interface PlayTrainConfig {
   production?: PlayProductionConfig;
   /** Urgent fixes skip the daily slot and the soak (same labels and holds as the App Store fast lane). */
   fastLane?: FastLaneConfig;
+  /**
+   * Commit the release's version before building it, through a PR merged once CI is green, so the tagged commit
+   * carries the version Play gets (F-Droid, tag-based workflows and local builds read it). Off where the version
+   * only ever comes from the workflow's inputs.
+   */
+  bump?: PlayBumpConfig;
+}
+
+export interface PlayBumpConfig {
+  /** Gradle file with `versionCode = N` and `versionName = "X.Y.Z"`. */
+  gradle: string;
+  /** Keep-a-changelog file that needs an entry for the version (`## [X.Y.Z] - date`). */
+  changelog?: string;
+  /** JSON files holding the version: dotted key paths for the name and the code. */
+  json?: { path: string; name?: string; code?: string }[];
 }
 
 export interface PlayProductionConfig {
@@ -399,6 +414,11 @@ export interface FastLaneConfig {
   holdMinutes?: number;
   /** Warning time between announcing a fix's App Store release and submitting it. Default 30. */
   releaseHoldMinutes?: number;
+  /**
+   * App Store trains: a fix whose PR only changes files under these path prefixes (another platform's code, such as
+   * the Android app) doesn't hurry this train. A Play train uses its own `paths` instead.
+   */
+  skipPaths?: string[];
 }
 
 export interface ProductionConfig {
@@ -958,6 +978,7 @@ export function validateConfig(config: RunnerConfig): void {
         if (typeof f !== "object" || Array.isArray(f)) fail(`${name}: train.fastLane must be an object`);
         if (f.holdMinutes !== undefined && !(f.holdMinutes >= 0 && f.holdMinutes <= 24 * 60)) fail(`${name}: train.fastLane.holdMinutes must be 0–1440`);
         if (f.releaseHoldMinutes !== undefined && !(f.releaseHoldMinutes >= 0 && f.releaseHoldMinutes <= 24 * 60)) fail(`${name}: train.fastLane.releaseHoldMinutes must be 0–1440`);
+        if (f.skipPaths !== undefined && !(Array.isArray(f.skipPaths) && f.skipPaths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: train.fastLane.skipPaths must be repo-relative path prefixes`);
       }
       if (t.testflight) {
         if (!t.testflight.group?.trim()) fail(`${name}: train.testflight.group must name an external beta group`);
@@ -982,10 +1003,17 @@ export function validateConfig(config: RunnerConfig): void {
         if (q.holdHours !== undefined && !(q.holdHours >= 0)) fail(`${name}: playTrain.production.holdHours must be 0 or more`);
         if (q.userFraction !== undefined && !(q.userFraction > 0 && q.userFraction <= 1)) fail(`${name}: playTrain.production.userFraction must be above 0 and at most 1`);
       }
+      if (p.bump) {
+        const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && !x.startsWith("/") && !x.split("/").includes("..");
+        if (!rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
+        if (p.bump.changelog !== undefined && !rel(p.bump.changelog)) fail(`${name}: playTrain.bump.changelog must be a repo-relative file`);
+        for (const j of p.bump.json ?? []) if (!rel(j.path) || (!j.name && !j.code)) fail(`${name}: playTrain.bump.json entries need a repo-relative path and a name or code key`);
+      }
       if (p.fastLane) {
         const f = p.fastLane;
         if (f.holdMinutes !== undefined && !(f.holdMinutes >= 0 && f.holdMinutes <= 24 * 60)) fail(`${name}: playTrain.fastLane.holdMinutes must be 0–1440`);
         if (f.releaseHoldMinutes !== undefined && !(f.releaseHoldMinutes >= 0 && f.releaseHoldMinutes <= 24 * 60)) fail(`${name}: playTrain.fastLane.releaseHoldMinutes must be 0–1440`);
+        if (f.skipPaths !== undefined && !(Array.isArray(f.skipPaths) && f.skipPaths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: playTrain.fastLane.skipPaths must be repo-relative path prefixes`);
       }
     }
     if (policy.betas) {

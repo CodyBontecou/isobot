@@ -928,6 +928,49 @@ test("a TestFlight build with an urgent fix is marked for the production fast la
   assert.equal(t.commands.length, 1);
   const history = JSON.parse(t.store.cursor(`train:${REPO}:betas`.toLowerCase())!);
   assert.deepEqual(history[0].hotfix, [91]);
+  assert.match(t.commands[0], /--upload-only --wait/, "uploaded for App Review only");
+  assert.doesNotMatch(t.commands[0], /--group|--submit/, "never sent to testers or Beta App Review");
+  assert.equal(t.store.cursor(`train:${REPO}:beta`.toLowerCase()), null, "nothing waits on Beta App Review");
+  assert.equal(t.store.cursor(`train:${REPO}:launch`.toLowerCase()), null, "no beta launch post");
+  assert.match(t.github.commentsFor(OWNER, NAME, 91).at(-1)!, /on its way to App Review in the fast lane/);
+});
+
+test("a build waiting on Beta App Review doesn't hold a fast-lane upload", async () => {
+  const t = betaSetup();
+  t.config.repos[REPO].train!.fastLane = { holdMinutes: 0 };
+  t.config.repos[REPO].train!.production = {};
+  t.store.setCursor(`train:${REPO}:beta`.toLowerCase(), "202611150000");
+  t.beta.state = "WAITING_FOR_BETA_REVIEW";
+  t.merged(90, "Routine tweak");
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0, "a regular train waits for Beta App Review");
+  t.merged(91, "Fix crash on launch");
+  await t.github.addLabels(OWNER, NAME, 91, ["isobot:hotfix"]);
+  t.advance(6);
+  await t.run();
+  t.advance(1);
+  await t.run();
+  assert.equal(t.commands.length, 1);
+  assert.match(t.commands[0], /--upload-only/);
+});
+
+test("a fix that only changes another platform's files doesn't hurry the App Store train", async () => {
+  const t = fastSetup();
+  t.config.repos[REPO].train!.fastLane = { skipPaths: ["apps/android/"] };
+  t.merged(91, "Fix Android crash");
+  await t.github.addLabels(OWNER, NAME, 91, ["isobot:hotfix"]);
+  t.github.prFiles.set(191, ["apps/android/app/src/Main.kt"]);
+  t.advance(10);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0);
+  t.merged(92, "Fix shared crash");
+  await t.github.addLabels(OWNER, NAME, 92, ["isobot:hotfix"]);
+  t.github.prFiles.set(192, ["apps/android/app/src/Main.kt", "Voxboard/Recorder.swift"]);
+  t.advance(6);
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title.startsWith("Ship"))!;
+  assert.match(ship.body, /Fast lane\*\* for #92/);
+  assert.doesNotMatch(ship.body, /Fast lane\*\* for #91/);
 });
 
 test("fast lane config is validated", async () => {

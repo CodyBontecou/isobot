@@ -139,6 +139,14 @@ export interface GitHubApi {
   /** Dispatched runs of `workflow` created at or after `since`, newest first. */
   workflowRuns?(owner: string, repo: string, workflow: string, since: string): Promise<WorkflowRun[]>;
   workflowRun?(owner: string, repo: string, id: number): Promise<WorkflowRun>;
+  /** Names of a run's artifacts. */
+  runArtifacts?(owner: string, repo: string, id: number): Promise<string[]>;
+  /** Paths a PR changed (at most 300). */
+  pullFiles?(owner: string, repo: string, number: number): Promise<string[]>;
+  /** A file at a ref. */
+  fileAt?(owner: string, repo: string, ref: string, file: string): Promise<Buffer>;
+  /** Creates `branch` from `base` (a SHA) with one commit that writes `files`; returns the commit's SHA. */
+  commitFiles?(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string>;
 }
 
 /** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
@@ -532,6 +540,28 @@ export class GitHub implements GitHubApi {
   async workflowRuns(owner: string, repo: string, workflow: string, since: string): Promise<WorkflowRun[]> {
     const { data } = await this.octokit.actions.listWorkflowRuns({ owner, repo, workflow_id: workflow, event: "workflow_dispatch", created: `>=${since.slice(0, 19)}Z`, per_page: 20 });
     return data.workflow_runs.map(toRun);
+  }
+
+  async runArtifacts(owner: string, repo: string, id: number): Promise<string[]> {
+    const { data } = await this.octokit.actions.listWorkflowRunArtifacts({ owner, repo, run_id: id, per_page: 100 });
+    return data.artifacts.map(a => a.name);
+  }
+
+  async commitFiles(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string> {
+    const { data: parent } = await this.octokit.git.getCommit({ owner, repo, commit_sha: base });
+    const { data: tree } = await this.octokit.git.createTree({
+      owner, repo, base_tree: parent.tree.sha,
+      tree: files.map(f => ({ path: f.path, mode: "100644" as const, type: "blob" as const, content: f.content })),
+    });
+    const { data: commit } = await this.octokit.git.createCommit({ owner, repo, message, tree: tree.sha, parents: [base] });
+    try {
+      await this.octokit.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha });
+    } catch (error) {
+      if ((error as { status?: number }).status !== 422) throw error;
+      // The branch is left from an earlier attempt: point it at the new commit.
+      await this.octokit.git.updateRef({ owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true });
+    }
+    return commit.sha;
   }
 
   async workflowRun(owner: string, repo: string, id: number): Promise<WorkflowRun> {
