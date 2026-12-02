@@ -680,7 +680,7 @@ titled as a beta, with `joinUrl` (the group's public link) in place of the App S
 staff channel hears about it.
 
 GitSync.md, Health.md, Whereday and Vox.md trains ship to TestFlight, and their weekly production release
-(below) puts the tested builds on the App Store.
+(below) puts the tested builds on the App Store. All four have the [fast lane](#fast-lane-for-urgent-fixes) for urgent fixes.
 
 ### Weekly App Store release
 
@@ -710,6 +710,37 @@ Only builds uploaded after this shipped are on record, so the first week after d
 A failed step leaves the work for next week and says on the issue which step failed; a half-staged version
 may be left in App Store Connect to fix or delete. Pausing, resuming or finishing a phased rollout early is
 still yours (`asc versions phased-release update`).
+
+### Fast lane for urgent fixes
+
+Add `fastLane` to a train so urgent fixes don't wait for the daily train or the weekly App Store release:
+
+```json
+"train": { "...": "...", "fastLane": { "holdMinutes": 10, "releaseHoldMinutes": 30 } }
+```
+
+An urgent fix is an issue with the `isobot:hotfix` label (`labels.hotfix`). Add it yourself to any issue, before or
+after it merges. The crash audit adds it to crashes Google Play reports from the live app. Those are Android's, so
+they don't hurry an App Store train. TestFlight crash reports come from betas and don't get it.
+
+1. **Train.** Every 5 minutes between trains, the runner checks the merged work for urgent fixes. When it finds one,
+   it opens a ship issue right away, without waiting out `everyHours`, and ships it after `holdMinutes` (default 10,
+   never longer than the train's own hold). The train carries everything merged so far. A train already waiting
+   that picks up a fix (merged, or labeled later) switches to the shorter hold and says so on its issue.
+2. **App Store** (trains with `production`). The TestFlight build is recorded as carrying fixes. Once App Store
+   Connect has processed it, a **Release x.y.z to the App Store** issue announces it. `releaseHoldMinutes` later
+   (default 30), the build is staged and submitted for App Review like the weekly release. It skips the
+   `minBetaHours` soak and doesn't wait for the weekly slot. A version already in App Review holds it, as it holds
+   the weekly release.
+3. **Phased release.** It stays on by default. To release to everyone once approved, add `isobot:hotfix` to the
+   release issue before it submits. The issue and the Discord post ask about this. On a weekly release issue the label
+   does nothing. The issue also links Apple's
+   [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
+
+A first train or first App Store release still waits for your `isobot:ready`. With `isobot:stop`, closing the issue,
+a failed submission, or a build TestFlight rejects or can't find within 6 hours, the fixes go out with the next
+weekly release. The fast lane doesn't try again on its own. A build waiting on Beta App Review still holds the
+next TestFlight train, fast lane included.
 
 ### Release notes and launch posts
 

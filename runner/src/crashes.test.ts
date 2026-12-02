@@ -159,7 +159,7 @@ test("a Play pass files the biggest groups as proposals, once, capped per pass",
   assert.equal(filed.length, 2);
   const issues = [...t.github.issues.values()].filter(i => i.owner === owner && i.repo === repo);
   assert.deepEqual(issues.map(i => i.title), ["Android IllegalStateException in Occurrence.toWorkData", "Android OutOfMemoryError in JsonExporter"]);
-  assert.deepEqual(issues[0].labels, [t.config.labels.proposed, "bug"]);
+  assert.deepEqual(issues[0].labels, [t.config.labels.proposed, "bug", t.config.labels.hotfix], "a crash in the live Play build is a hotfix");
   assert.match(issues[0].body, /63 reports from about 6 users/);
   assert.match(issues[0].body, /at com\.example\.Foo\.bar/);
   assert.equal(itemSource(issues[0].body).kind, "crash");
@@ -209,7 +209,7 @@ test("autoApprove queues crash fixes to build without waiting", async () => {
   t.google.issues.set(t.play.pkg, ISSUES);
   await t.audit.tick(true);
   const filed = [...t.github.issues.values()][0];
-  assert.deepEqual(filed.labels, [t.config.labels.ready, t.config.labels.auto, "bug"]);
+  assert.deepEqual(filed.labels, [t.config.labels.ready, t.config.labels.auto, "bug", t.config.labels.hotfix]);
   assert.match(filed.body, /approved automatically .*isobot:stop/);
   assert.equal(t.posted.length, 1);
   assert.match(t.posted[0], /queued to fix, merge and ship/);

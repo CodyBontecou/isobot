@@ -351,6 +351,19 @@ export interface TrainConfig {
    * (production.ts). Needs `testflight`. Each version is submitted with a 7-day phased release.
    */
   production?: ProductionConfig;
+  /**
+   * The fast lane for urgent fixes (issues with the hotfix label, and crash-audit issues from the live app): a merged
+   * fix leaves on the next train without waiting out `everyHours`, after `holdMinutes`, and with `production` set its
+   * build goes to App Review as soon as App Store Connect has processed it, with no beta soak and no weekly slot.
+   */
+  fastLane?: FastLaneConfig;
+}
+
+export interface FastLaneConfig {
+  /** Warning time before a train carrying a fix ships. Default 10. */
+  holdMinutes?: number;
+  /** Warning time between announcing a fix's App Store release and submitting it. Default 30. */
+  releaseHoldMinutes?: number;
 }
 
 export interface ProductionConfig {
@@ -580,6 +593,11 @@ export interface Labels {
   land: string;
   /** Marks content-train issues: they build with the site's content policy. Default isobot:content. */
   content: string;
+  /**
+   * An urgent fix for the live app: once merged it takes the train's fast lane (TestFlight right away, then App
+   * Review without the beta soak). On a fast-lane release issue it means "skip the phased release". Default isobot:hotfix.
+   */
+  hotfix: string;
 }
 
 /**
@@ -697,6 +715,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.labels && !config.labels.cleanup) config.labels.cleanup = "isobot:cleanup";
   if (config.labels && !config.labels.content) config.labels.content = "isobot:content";
   if (config.labels && !config.labels.land) config.labels.land = "isobot:land";
+  if (config.labels && !config.labels.hotfix) config.labels.hotfix = "isobot:hotfix";
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
   }
@@ -898,6 +917,12 @@ export function validateConfig(config: RunnerConfig): void {
         if (p.hour !== undefined && !(Number.isInteger(p.hour) && p.hour >= 0 && p.hour <= 23)) fail(`${name}: train.production.hour must be 0–23`);
         if (p.minBetaHours !== undefined && !(p.minBetaHours >= 0)) fail(`${name}: train.production.minBetaHours must be 0 or more`);
         if (p.holdHours !== undefined && !(p.holdHours >= 0)) fail(`${name}: train.production.holdHours must be 0 or more`);
+      }
+      if (t.fastLane) {
+        const f = t.fastLane;
+        if (typeof f !== "object" || Array.isArray(f)) fail(`${name}: train.fastLane must be an object`);
+        if (f.holdMinutes !== undefined && !(f.holdMinutes >= 0 && f.holdMinutes <= 24 * 60)) fail(`${name}: train.fastLane.holdMinutes must be 0–1440`);
+        if (f.releaseHoldMinutes !== undefined && !(f.releaseHoldMinutes >= 0 && f.releaseHoldMinutes <= 24 * 60)) fail(`${name}: train.fastLane.releaseHoldMinutes must be 0–1440`);
       }
       if (t.testflight) {
         if (!t.testflight.group?.trim()) fail(`${name}: train.testflight.group must name an external beta group`);

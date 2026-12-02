@@ -215,9 +215,11 @@ export class CrashAudit {
   private get limits() { return { minUsers: 2, issuesPerPass: 3, fileIssues: true, autoApprove: false, ...this.deps.config.crashes }; }
 
   /** The labels a new crash issue gets: queued to build straight away with autoApprove, else a proposal. */
-  private issueLabels(): string[] {
+  /** `live`: the crash is in the store build users have (Play vitals), so its fix takes the train's fast lane. */
+  private issueLabels(live = false): string[] {
     const l = this.deps.config.labels;
-    return this.limits.autoApprove ? [l.ready, l.auto, "bug"] : [l.proposed, "bug"];
+    const base = this.limits.autoApprove ? [l.ready, l.auto, "bug"] : [l.proposed, "bug"];
+    return live ? [...base, l.hotfix] : base;
   }
 
   private footer(): string {
@@ -441,7 +443,7 @@ export class CrashAudit {
         this.footer(),
         `${CRASH_MARKER}play:${pkg}:${g.key.replace(/[^\w.|-]+/g, "_")} -->`,
       ].join("\n");
-      const issue = await this.deps.github.createIssue(owner, name, title, body, this.issueLabels());
+      const issue = await this.deps.github.createIssue(owner, name, title, body, this.issueLabels(true));
       store.setCursor(`crashes:filed:${pkg}:${g.key}`, issue.url);
       store.event(null, "crash_issue", `${repo}: ${title} ${issue.url}`);
       filed.push(`${this.name(repo)} (Android): ${title} <${issue.url}>`);
