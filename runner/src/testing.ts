@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AgentRun, Builder, ConcernVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
-import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull } from "./github.js";
+import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull, Comparison, WorkflowRun } from "./github.js";
 import { RUNNER_MARKER } from "./notes.js";
 import type { RepoOps } from "./pipeline.js";
 
@@ -183,6 +183,36 @@ export class FakeGitHub implements GitHubApi {
   async latestDeploy(owner: string, repo: string): Promise<string | null> { return this.deploys.get(`${owner}/${repo}`) ?? null; }
   async contains(_owner: string, _repo: string, base: string, head: string): Promise<boolean> {
     return base === head || (this.descendants.get(base) ?? []).includes(head);
+  }
+
+  /** The default branch's history for compare(), oldest first, with the files each commit touched. */
+  history: { sha: string; message: string; files: string[] }[] = [{ sha: "c0", message: "Initial commit", files: [] }];
+  commit(message: string, files: string[]): string {
+    const sha = `c${this.history.length}`;
+    this.history.push({ sha, message, files });
+    return sha;
+  }
+  async compare(_owner: string, _repo: string, base: string, head: string): Promise<Comparison> {
+    const tip = head === "main" ? this.history.at(-1)!.sha : head;
+    const from = this.history.findIndex(c => c.sha === base);
+    const to = this.history.findIndex(c => c.sha === tip);
+    const commits = base === "main" ? [] : this.history.slice(from + 1, to + 1);
+    return { head: tip, commits: commits.map(({ sha, message }) => ({ sha, message })), files: [...new Set(commits.flatMap(c => c.files))] };
+  }
+  dispatches: { owner: string; repo: string; workflow: string; ref: string; inputs: Record<string, string> }[] = [];
+  dispatchError: Error | null = null;
+  runs: WorkflowRun[] = [];
+  async dispatchWorkflow(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void> {
+    if (this.dispatchError) throw this.dispatchError;
+    this.dispatches.push({ owner, repo, workflow, ref, inputs });
+  }
+  async workflowRuns(_owner: string, _repo: string, _workflow: string, since: string): Promise<WorkflowRun[]> {
+    return this.runs.filter(r => r.createdAt >= since);
+  }
+  async workflowRun(_owner: string, _repo: string, id: number): Promise<WorkflowRun> {
+    const run = this.runs.find(r => r.id === id);
+    if (!run) throw new Error(`no run ${id}`);
+    return run;
   }
 }
 
