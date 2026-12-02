@@ -82,3 +82,100 @@ export function withChangelogEntry(text: string, version: string, entry: string 
 export function changelogDate(at: Date): string {
   return at.toISOString().slice(0, 10);
 }
+
+/** Any level-2 heading ends an entry. */
+const ENTRY_END = /^##[ \t]/;
+
+/** The lines of the version's entry, [start, end), or null when the file has none. */
+function entryRange(lines: string[], version: string): [number, number] | null {
+  const start = lines.findIndex(line => {
+    const v = VERSION_HEADING.exec(line.replace(/\r$/, ""))?.[1];
+    return v !== undefined && compare(v, version) === 0;
+  });
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && !ENTRY_END.test(lines[end])) end++;
+  while (end > start + 1 && !lines[end - 1].trim()) end--;
+  return [start, end];
+}
+
+/** The version's entry as it stands in the file (heading through its last non-blank line), or null. */
+export function changelogEntryText(text: string, version: string): string | null {
+  const lines = text.split("\n");
+  const range = entryRange(lines, version);
+  return range ? `${lines.slice(range[0], range[1]).join("\n").replace(/\r/g, "")}\n` : null;
+}
+
+/** Whether two entries say the same thing, ignoring line endings and trailing whitespace. */
+export function sameEntry(a: string, b: string): boolean {
+  const norm = (s: string) => s.replace(/\r/g, "").split("\n").map(line => line.trimEnd()).join("\n").trim();
+  return norm(a) === norm(b);
+}
+
+/**
+ * The entry with the items it doesn't have yet added under their sections (a section it lacks is added in
+ * Added, Changed, Fixed order). An item counts as present when any bullet in the entry has the same text,
+ * ignoring case. The heading, and so its date, stays.
+ */
+export function extendChangelogEntry(entry: string, items: ReleaseNotes["items"]): string {
+  const fresh = changelogEntry("0", "0", items);
+  if (!fresh) return entry;
+  const lines = entry.replace(/\n+$/, "").split("\n");
+  const have = new Set(lines.filter(line => line.startsWith("- ")).map(line => line.slice(2).trim().toLowerCase()));
+  for (const [, title] of SECTIONS) {
+    const bullets = fresh.split("\n### ").find(block => block.startsWith(`${title}\n`))?.split("\n").slice(1)
+      .filter(line => line.startsWith("- ") && !have.has(line.slice(2).trim().toLowerCase())) ?? [];
+    if (!bullets.length) continue;
+    bullets.forEach(line => have.add(line.slice(2).trim().toLowerCase()));
+    const at = lines.findIndex(line => line.trim() === `### ${title}`);
+    if (at >= 0) {
+      let end = at + 1;
+      while (end < lines.length && !/^#{2,3}[ \t]/.test(lines[end])) end++;
+      while (end > at + 1 && !lines[end - 1].trim()) end--;
+      lines.splice(end, 0, ...bullets);
+      continue;
+    }
+    // A missing section goes before the first section that comes after it in the order, else at the end.
+    const later = SECTIONS.slice(SECTIONS.findIndex(([, t]) => t === title) + 1).map(([, t]) => `### ${t}`);
+    const next = lines.findIndex(line => later.includes(line.trim()));
+    if (next >= 0) lines.splice(next, 0, `### ${title}`, ...bullets, "");
+    else lines.push("", `### ${title}`, ...bullets);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** The file with the version's entry replaced by `entry` (the file must have one). */
+export function replaceChangelogEntry(text: string, version: string, entry: string): string {
+  const lines = text.split("\n");
+  const range = entryRange(lines, version);
+  if (!range) throw new Error(`no entry for ${version}`);
+  lines.splice(range[0], range[1] - range[0], ...entry.replace(/\n+$/, "").split("\n"));
+  return lines.join("\n");
+}
+
+export type ChangelogPlan =
+  /** The owner's entry (never the train's, or the train's edited by hand): the file is left alone. */
+  | { action: "owner"; entry: string }
+  /** Nothing to write: no items, or the train's entry already has every one. */
+  | { action: "none"; entry: string | null }
+  /** The file gets `text`, holding `entry`; `extended` when it adds to an entry the train wrote before. */
+  | { action: "write"; entry: string; text: string; extended: boolean };
+
+/**
+ * What a ship does to the changelog. `recorded` is the entry the train last wrote for this version (a store
+ * cursor, since the file itself carries no marker). An entry in the file that matches it is the train's and gets
+ * new items added; any other entry is the owner's. Without an entry in the file (the PR carrying the train's
+ * earlier entry hasn't merged yet), the recorded entry is extended and inserted, so no earlier build's notes are lost.
+ */
+export function planChangelog(text: string, version: string, date: string, items: ReleaseNotes["items"], recorded: string | null): ChangelogPlan {
+  const existing = changelogEntryText(text, version);
+  if (existing) {
+    if (!recorded || !sameEntry(existing, recorded)) return { action: "owner", entry: existing };
+    const entry = extendChangelogEntry(existing, items);
+    return sameEntry(entry, existing) ? { action: "none", entry: existing }
+      : { action: "write", entry, text: replaceChangelogEntry(text, version, entry), extended: true };
+  }
+  const entry = recorded ? extendChangelogEntry(recorded, items) : changelogEntry(version, date, items);
+  const next = withChangelogEntry(text, version, entry);
+  return entry && next !== null ? { action: "write", entry, text: next, extended: Boolean(recorded) } : { action: "none", entry: null };
+}

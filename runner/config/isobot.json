@@ -532,7 +532,6 @@
         "testflight": { "group": "Public beta", "joinUrl": "https://testflight.apple.com/join/dQXXSTxv" },
         "project": "Voxboard.xcodeproj",
         "scheme": "Voxboard",
-        "prepare": ["python3 scripts/check-changelog-versions.py"],
         "changelog": "Voxboard/CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,

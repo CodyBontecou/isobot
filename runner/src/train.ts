@@ -1,8 +1,10 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { changelogDate, changelogEntry, hasChangelogEntry, withChangelogEntry } from "./changelog.js";
+import { changelogDate, planChangelog } from "./changelog.js";
 import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from "./config.js";
 import type { GitHubApi } from "./github.js";
+import { activeHold } from "./outcomes.js";
+import { strayPaths } from "./policy.js";
 import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
@@ -31,8 +33,9 @@ import { Store, type Job } from "./store.js";
  *
  * A repo's first train waits for the owner to add the ready label to the ship issue; later ones don't.
  *
- * With `changelog` set, the ship adds the version's entry to the app's bundled What's New file before `prepare`
- * (unless the owner wrote one), and after the upload opens a PR with that entry, labeled for isobot to land.
+ * With `changelog` set, the ship writes the version's entry into the app's bundled What's New file before `prepare`
+ * (unless the owner wrote one; a later build of the same version adds to the train's own entry), and after the upload
+ * opens or updates a PR with it, which the train merges once its checks pass (landChangelogPulls).
  */
 
 /** App Store version states in which a new version must not be submitted. */
@@ -64,6 +67,19 @@ export function changelogBranch(version: string): string {
   return `isobot/changelog-${version}`;
 }
 
+/** A changelog PR the train opened and merges itself once its checks pass (landChangelogPulls). */
+interface ChangelogPull {
+  number: number;
+  version: string;
+  /** The commit the train pushed; any other head means someone else pushed. */
+  sha: string;
+  openedAt: string;
+}
+/** How often open changelog PRs are looked at (a few GitHub calls each). */
+const CHANGELOG_CHECK_MS = 2 * 60_000;
+const CHANGELOG_CI_GRACE_MS = 5 * 60_000;
+const CHANGELOG_CI_WAIT_MS = 90 * 60_000;
+
 /** TestFlight external build states in which Apple is still deciding: the next build waits. */
 const BETA_BUSY_STATES = new Set(["PROCESSING", "IN_EXPORT_COMPLIANCE_REVIEW", "WAITING_FOR_BETA_REVIEW", "IN_BETA_REVIEW"]);
 /** External testers can install the build. */
@@ -94,6 +110,10 @@ export interface TrainDeps {
   notes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
   /** A merged PR's description: context for the notes, and where its captures are linked. */
   pullBody?(owner: string, repo: string, number: number): Promise<string>;
+  /** A PR's author's login: the train merges its own changelog PRs only (landChangelogPulls). */
+  pullAuthor?(owner: string, repo: string, number: number): Promise<string>;
+  /** The paths a PR changes, as GitHub lists them. */
+  pullFiles?(owner: string, repo: string, number: number): Promise<string[]>;
   /** A file at a commit, for the captures on the isobot/media branch. */
   fileAt?(owner: string, repo: string, ref: string, file: string): Promise<Buffer>;
 }
@@ -234,6 +254,7 @@ export class ReleaseTrain {
   private lastBusyNote = new Map<string, number>();
   private lastLaunchCheck = new Map<string, number>();
   private lastForeign = new Map<string, number>();
+  private lastChangelogCheck = new Map<string, number>();
 
   constructor(private deps: TrainDeps) {}
 
@@ -253,6 +274,9 @@ export class ReleaseTrain {
       const name = `${owner}/${repo}`;
       const train = policyFor(this.deps.config, name).train;
       if (!train || this.running.has(name)) continue;
+      if (train.changelog || this.changelogPulls(owner, repo).length) {
+        await this.landChangelogPulls(owner, repo, train).catch(error => console.warn(`[train] ${name} changelog PRs: ${(error as Error).message}`));
+      }
       for (const which of LAUNCH_KEYS) {
         try {
           await this.launchStep(owner, repo, train, which);
@@ -494,14 +518,19 @@ export class ReleaseTrain {
     }
   }
 
+  /** The entry the train last wrote for a version (planChangelog). Shared between runners: no `#n` in the key. */
+  private recordedEntry(owner: string, repo: string, version: string): string | null {
+    return this.deps.store.cursor(this.key(owner, repo, `changelog:${version}`)) || null;
+  }
+
   /**
-   * The ship issue's "In-app changelog" section: the entry the ship will add to `train.changelog`, or a note that
+   * The ship issue's "In-app changelog" section: the entry the ship will write to `train.changelog`, or a note that
    * the owner's own entry for the version is kept. Reading the file is best effort: without it, the entry is shown.
    */
   private async changelogPreview(owner: string, repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes): Promise<string> {
     if (!train.changelog) return "";
     const title = `\n\n**In-app changelog** (\`${train.changelog}\`)\n\n`;
-    let current: string | null = null;
+    let current = "";
     if (this.deps.fileAt) {
       try {
         current = (await this.deps.fileAt(owner, repo, sha, train.changelog)).toString("utf8");
@@ -509,36 +538,51 @@ export class ReleaseTrain {
         console.warn(`[train] ${owner}/${repo}: couldn't read ${train.changelog} at ${sha.slice(0, 12)}: ${(error as Error).message}`);
       }
     }
-    if (current !== null && hasChangelogEntry(current, version)) {
-      return `${title}The file already has an entry for ${version}; it ships as written and nothing is generated.`;
+    const plan = planChangelog(current, version, changelogDate(this.now()), changelogItems(notes, jobs), this.recordedEntry(owner, repo, version));
+    if (plan.action === "owner") return `${title}The file already has your entry for ${version}; it ships as written and nothing is generated.`;
+    if (plan.action === "none") {
+      return plan.entry ? `${title}The train's entry for ${version} already lists every change; it ships unchanged.` : `${title}No user-facing items, so no entry is added.`;
     }
-    const entry = changelogEntry(version, changelogDate(this.now()), changelogItems(notes, jobs));
-    if (!entry) return `${title}No user-facing items, so no entry is added.`;
-    return `${title}Added above the newest entry (dated the day it ships), and opened as a PR to the default branch after the upload:\n\n` +
-      `\`\`\`markdown\n${entry.trimEnd()}\n\`\`\``;
+    const how = plan.extended
+      ? "The train's earlier entry for this version, with this build's changes added (its date stays)"
+      : "Added above the newest entry (dated the day it ships)";
+    return `${title}${how}, and sent to the default branch in a PR after the upload:\n\n\`\`\`markdown\n${plan.entry.trimEnd()}\n\`\`\``;
   }
 
   /**
-   * Adds the version's entry to the checkout's changelog before `prepare` and the archive, so the app's What's New
-   * sheet has it. Returns the new text when the file changed (null when the owner's entry is kept). Throws when the
-   * file can't be read or written.
+   * Writes the version's entry into the checkout's changelog before `prepare` and the archive, so the app's What's
+   * New sheet has it (planChangelog decides what). Returns the entry and the file's new text when it changed. Throws
+   * when the file can't be read or written.
    */
-  private writeChangelog(dir: string, file: string, pending: Pending, jobs: Job[]): string | null {
+  private writeChangelog(owner: string, repo: string, dir: string, file: string, pending: Pending, jobs: Job[]): { entry: string; text: string } | null {
     const target = path.resolve(dir, file);
     if (!target.startsWith(`${path.resolve(dir)}${path.sep}`)) throw new Error(`${file} is outside the repository`);
     if (!existsSync(target)) throw new Error(`${file} doesn't exist at ${pending.sha.slice(0, 12)}`);
     // Written outside any sandbox: never follow a link out of the checkout.
     if (lstatSync(target).isSymbolicLink()) throw new Error(`${file} is a symbolic link`);
-    const next = withChangelogEntry(readFileSync(target, "utf8"), pending.version,
-      changelogEntry(pending.version, changelogDate(this.now()), changelogItems(pending.notes, jobs)));
-    if (next !== null) writeFileSync(target, next);
-    return next;
+    const plan = planChangelog(readFileSync(target, "utf8"), pending.version, changelogDate(this.now()),
+      changelogItems(pending.notes, jobs), this.recordedEntry(owner, repo, pending.version));
+    if (plan.action !== "write") return null;
+    writeFileSync(target, plan.text);
+    return { entry: plan.entry, text: plan.text };
+  }
+
+  private changelogPulls(owner: string, repo: string): ChangelogPull[] {
+    try {
+      return JSON.parse(this.deps.store.cursor(this.key(owner, repo, "changelog-pulls")) || "[]") as ChangelogPull[];
+    } catch {
+      return [];
+    }
+  }
+
+  private setChangelogPulls(owner: string, repo: string, pulls: ChangelogPull[]): void {
+    this.deps.store.setCursor(this.key(owner, repo, "changelog-pulls"), pulls.length ? JSON.stringify(pulls) : "");
   }
 
   /**
-   * Brings the default branch's changelog in line with what shipped: commits the entry on `pending.sha`, opens a PR
-   * and labels it `isobot:land`, so isobot takes it through its usual checks, review and merge gates (pipeline.ts
-   * discoverLand). Never fails the ship: problems are logged and said on the ship issue.
+   * Brings the default branch's changelog in line with what shipped: commits the file on `pending.sha` to
+   * `isobot/changelog-<version>` and opens a PR, or updates the open one for that version. landChangelogPulls then
+   * merges it. Never fails the ship: problems are logged and said on the ship issue.
    */
   private async syncChangelog(owner: string, repo: string, train: TrainConfig, pending: Pending, text: string): Promise<void> {
     const { github, store } = this.deps;
@@ -546,36 +590,125 @@ export class ReleaseTrain {
     const file = train.changelog!;
     const branch = changelogBranch(pending.version);
     const title = `Changelog: ${pending.version} release notes`;
+    const body = `The release train shipped ${pending.version} (#${pending.issue}) with this entry in \`${file}\`, the app's What's New sheet. ` +
+      `This brings the default branch in line, so the apps' changelog checks pass and the next train sees it.\n\n` +
+      `The runner merges it once GitHub's checks pass, as long as it changes only \`${file}\` and nobody else pushed to it ` +
+      `(docs/runner.md, "In-app changelog"); otherwise it goes through \`${this.deps.config.labels.land}\`. ` +
+      `Keep the entry's wording: it is what users of ${pending.version} see.`;
     try {
       const git = this.deps.repo(owner, repo);
       if (!git.commitFile) throw new Error("this runner's git can't commit files");
       const open = await github.findPull(owner, repo, branch);
-      if (open && open.state === "open") {
-        await github.comment(owner, repo, pending.issue,
-          `📝 The in-app changelog entry for ${pending.version} shipped in the build, but PR #${open.number} for this version's changelog is still open, ` +
-          `so this build's entry isn't on the default branch. Add it to \`${file}\` there by hand if it should be.`);
-        return;
-      }
       const base = await github.defaultBranch(owner, repo);
-      await git.commitFile(pending.sha, branch, file, text, title);
-      const pull = await github.createPull(owner, repo, {
-        head: branch, base, title,
-        body: `The release train shipped ${pending.version} (#${pending.issue}) with this entry in \`${file}\`, the app's What's New sheet. ` +
-          `This brings the default branch in line, so the apps' changelog checks pass and the next train sees it.\n\n` +
-          `Keep the entry's wording: it is what users of ${pending.version} see. When this conflicts with the default branch, keep both ` +
-          `entries, newest version first.`,
-      });
-      await github.addLabels(owner, repo, pull.number, [this.deps.config.labels.land]);
-      store.event(null, "train", `${name} ${pending.version} changelog PR #${pull.number}`);
+      const sha = await git.commitFile(pending.sha, branch, file, text, title);
+      let number: number;
+      if (open && open.state === "open") {
+        number = open.number;
+        await github.updatePull(owner, repo, number, body);
+        await github.comment(owner, repo, number, `🔄 Updated for ${pending.version}'s newer build (#${pending.issue}).`);
+      } else {
+        number = (await github.createPull(owner, repo, { head: branch, base, title, body })).number;
+      }
+      const pulls = this.changelogPulls(owner, repo).filter(p => p.number !== number);
+      pulls.push({ number, version: pending.version, sha, openedAt: this.now().toISOString() });
+      this.setChangelogPulls(owner, repo, pulls);
+      store.event(null, "train", `${name} ${pending.version} changelog PR #${number}${open?.state === "open" ? " updated" : ""}`);
       await github.comment(owner, repo, pending.issue,
-        `📝 The in-app changelog entry for ${pending.version} goes to \`${base}\` in #${pull.number}, which isobot lands (\`${this.deps.config.labels.land}\`).`);
+        `📝 The in-app changelog entry for ${pending.version} goes to \`${base}\` in #${number}${open?.state === "open" ? " (updated)" : ""}; ` +
+        `the runner merges it once its checks pass.`);
     } catch (error) {
       const message = (error as Error).message.slice(0, 500);
       console.warn(`[train] ${name} ${pending.version}: changelog PR failed: ${message}`);
       await github.comment(owner, repo, pending.issue,
-        `⚠️ ${pending.version} shipped with its in-app changelog entry, but the PR that adds it to the default branch couldn't be opened: ${message}\n\n` +
+        `⚠️ ${pending.version} shipped with its in-app changelog entry, but the PR that adds it to the default branch couldn't be opened or updated: ${message}\n\n` +
         `Add the ${pending.version} entry to \`${file}\` by hand, or the apps' changelog check fails on the next build.`).catch(() => undefined);
     }
+  }
+
+  /**
+   * Merges the train's own changelog PRs without a builder or reviewer: a narrow exception the owner approved,
+   * for a PR that only records release notes already shipped. Every condition is checked against GitHub right
+   * before merging; any miss hands the PR to the normal land path (`isobot:land`), which builds, reviews and gates it:
+   *
+   * - it's still the train's: on `isobot/changelog-<version>`, opened by the runner's token, its head the exact
+   *   commit the train pushed (nobody else pushed to it), and not conflicting with the default branch;
+   * - GitHub lists exactly one changed file, `train.changelog`, and the policy doesn't protect it or keep it out;
+   * - the repo lets isobot merge the owner's work (`ownerAutonomy`, else `autonomy`, is "merge") and no breaker
+   *   hold is on;
+   * - GitHub's checks on that commit passed (no checks at all, a failure, or 90 minutes pending is a miss).
+   *
+   * A PR with the stop label, or one closed or merged by hand, is dropped. While builds are paused nothing merges.
+   */
+  private async landChangelogPulls(owner: string, repo: string, train: TrainConfig): Promise<void> {
+    const pulls = this.changelogPulls(owner, repo);
+    if (!pulls.length) return;
+    const last = this.lastChangelogCheck.get(`${owner}/${repo}`) ?? -Infinity;
+    if (this.now().getTime() - last < CHANGELOG_CHECK_MS) return;
+    this.lastChangelogCheck.set(`${owner}/${repo}`, this.now().getTime());
+    const { github, store } = this.deps;
+    const labels = this.deps.config.labels;
+    const name = `${owner}/${repo}`;
+    const now = this.now();
+    const keep: ChangelogPull[] = [];
+    for (const entry of pulls) {
+      try {
+        const verdict = await this.changelogPullVerdict(owner, repo, train, entry, now);
+        if (verdict.action === "wait") { keep.push(entry); continue; }
+        if (verdict.action === "drop") continue;
+        if (verdict.action === "merge") {
+          await github.merge(owner, repo, entry.number, entry.sha, `Changelog: ${entry.version} release notes (#${entry.number})`);
+          store.event(null, "train", `${name} ${entry.version} changelog PR #${entry.number} merged`);
+          await github.comment(owner, repo, entry.number,
+            `✅ Merged: it changes only \`${train.changelog}\`, came from the release train and GitHub's checks passed.`).catch(() => undefined);
+          continue;
+        }
+        await github.addLabels(owner, repo, entry.number, [labels.land]);
+        store.event(null, "train", `${name} ${entry.version} changelog PR #${entry.number} handed to ${labels.land}: ${verdict.reason}`);
+        await github.comment(owner, repo, entry.number,
+          `🛬 The runner doesn't merge this directly (${verdict.reason}), so it goes through \`${labels.land}\`: build, review and the merge gates.`).catch(() => undefined);
+      } catch (error) {
+        console.warn(`[train] ${name} changelog PR #${entry.number}: ${(error as Error).message}`);
+        keep.push(entry);
+      }
+    }
+    // Ships may have added PRs meanwhile; only the ones looked at here change.
+    const looked = new Set(pulls.map(p => `${p.number}:${p.sha}`));
+    this.setChangelogPulls(owner, repo, [...this.changelogPulls(owner, repo).filter(p => !looked.has(`${p.number}:${p.sha}`)), ...keep]);
+  }
+
+  private async changelogPullVerdict(owner: string, repo: string, train: TrainConfig, entry: ChangelogPull, now: Date):
+    Promise<{ action: "wait" } | { action: "drop" } | { action: "merge" } | { action: "land"; reason: string }> {
+    const { github, store } = this.deps;
+    const pull = await github.pull(owner, repo, entry.number);
+    if (pull.state !== "open" || pull.merged) return { action: "drop" };
+    const issue = await github.issue(owner, repo, entry.number);
+    if (issue.labels.some(l => l.toLowerCase() === this.deps.config.labels.stop.toLowerCase())) return { action: "drop" };
+    if (store.pausedUntil()) return { action: "wait" };
+    const land = (reason: string) => ({ action: "land" as const, reason });
+    if (!train.changelog) return land("the train no longer has a changelog");
+    if (pull.headRef !== changelogBranch(entry.version)) return land(`its branch is ${pull.headRef ?? "unknown"}`);
+    if (pull.headSha !== entry.sha) return land("its branch has commits the release train didn't push");
+    if (pull.mergeable === false) return land("it conflicts with the default branch");
+    const policy = policyFor(this.deps.config, `${owner}/${repo}`);
+    const stray = strayPaths(policy, { files: [{ path: train.changelog, added: 0, removed: 0, binary: false }] });
+    if (stray.protected.length || stray.outside.length) return land(`the policy keeps \`${train.changelog}\` out of automatic merges`);
+    if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge") return land("this repository doesn't let isobot merge the owner's work");
+    const hold = activeHold(store, owner, repo, now);
+    if (hold) return land(`automatic merges here are paused until ${hold.until.slice(0, 10)}`);
+    const ci = await github.ciState(owner, repo, entry.sha);
+    const waited = now.getTime() - Date.parse(entry.openedAt);
+    if (ci === "failure") return land("GitHub's checks failed");
+    if (ci === "none" && waited > CHANGELOG_CI_GRACE_MS) return land("GitHub reported no checks");
+    if (ci !== "success") return waited > CHANGELOG_CI_WAIT_MS ? land("GitHub's checks are still pending after 90 minutes") : { action: "wait" };
+    // Checked on GitHub right before merging: who opened it, and every file it changes.
+    if (!this.deps.pullAuthor || !this.deps.pullFiles) return land("this runner can't check its author and files");
+    const author = await this.deps.pullAuthor(owner, repo, entry.number);
+    if (author.toLowerCase() !== (await github.viewer()).toLowerCase()) return land(`it was opened by @${author}, not the runner`);
+    const files = await this.deps.pullFiles(owner, repo, entry.number);
+    if (files.length !== 1 || files[0] !== train.changelog) {
+      return land(`it changes ${files.length === 1 ? `\`${files[0]}\`` : `${files.length} files`}, not only \`${train.changelog}\``);
+    }
+    return { action: "merge" };
   }
 
   /** User-facing notes for a version, falling back to the job titles. */
@@ -713,8 +846,8 @@ export class ReleaseTrain {
       `🏗 Archiving, uploading and submitting ${pending.version} (build ${buildNumber})${beta ? ` to TestFlight (${beta.group})` : ""}.`);
     store.event(null, "train", `${name} ${pending.version} shipping`);
     let result: { ok: boolean; output: string };
-    /** The changelog's text with this version's entry, when the ship added one. */
-    let changelog: string | null = null;
+    /** The changelog entry this ship wrote and the file's new text, when it wrote one. */
+    let changelog: { entry: string; text: string } | null = null;
     try {
       const metadata = path.join(dir, ".isobot-release");
       rmSync(metadata, { recursive: true, force: true });
@@ -722,7 +855,7 @@ export class ReleaseTrain {
       writeFileSync(path.join(metadata, "version", pending.version, "en-US.json"), JSON.stringify({ whatsNew: pending.notes?.whatsNew ?? whatsNew(jobs) }, null, 2));
       if (train.changelog) {
         try {
-          changelog = this.writeChangelog(dir, train.changelog, pending, jobs);
+          changelog = this.writeChangelog(owner, repo, dir, train.changelog, pending, jobs);
         } catch (error) {
           const message = (error as Error).message.slice(0, 500);
           console.warn(`[train] ${name} ${pending.version}: no changelog entry: ${message}`);
@@ -775,7 +908,11 @@ export class ReleaseTrain {
     }
     const review = beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
     await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.`);
-    if (changelog !== null) await this.syncChangelog(owner, repo, train, pending, changelog);
+    if (changelog) {
+      // What shipped is the train's entry now: a later build of this version adds to it unless someone edits it.
+      store.setCursor(this.key(owner, repo, `changelog:${pending.version}`), changelog.entry);
+      await this.syncChangelog(owner, repo, train, pending, changelog.text);
+    }
     await github.closeIssue(owner, repo, pending.issue);
     store.event(null, "train", `${name} ${pending.version} submitted${beta ? ` to TestFlight (build ${buildNumber})` : ""}`);
     await this.deps.notifier.discord(`${beta ? "🧪" : "🚀"} **${name} ${pending.version}** ${beta ? `(build ${buildNumber}) submitted to TestFlight for ${beta.group}` : "submitted for App Review"} ` +

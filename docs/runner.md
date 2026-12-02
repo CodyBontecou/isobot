@@ -757,19 +757,43 @@ version that never ships. Set `changelog` to the file's repo-relative path and t
    single-line bullet per item of the model's notes (the job titles, under Changed, when the model wrote none).
    Empty sections are left out, and no media lines are written.
 2. At ship time, after the checkout and before `prepare`, the entry goes into the checkout's file above the newest
-   version heading older than the one shipping (normally the first, below the file's intro). If the file already
-   has a heading for that version (`## [3.0]`, `## 3.0.0 - …`: compared numerically), it is left as it is: your own
-   notes win, and nothing else below happens. A missing file is said on the ship issue and the ship goes on without it.
-3. After a successful upload the runner commits the entry on the shipped commit to `isobot/changelog-<version>`,
-   opens **Changelog: <version> release notes** against the default branch and labels it `isobot:land`, so isobot
-   takes it through checks, review and the merge gates like any [landed PR](#landing-someone-elses-pr) (one builder
-   and one reviewer run per shipped train). The default branch then has the entry, which the apps' changelog checks
-   require and the next train sees. That landed job never starts a train of its own. If the PR can't be opened (or one
-   for the same version is still open), the ship still counts and the ship issue says to add the entry by hand.
+   version heading older than the one shipping (normally the first, below the file's intro). A missing file is said
+   on the ship issue and the ship goes on without it.
+3. **Your entries win.** If the file already has a heading for that version (`## [3.0]`, `## 3.0.0 - …`: compared
+   numerically) that the train didn't write, it is left as it is and nothing below happens.
+4. **The train's own entries grow.** TestFlight builds pile up under one version, so after each upload the runner
+   remembers the entry it wrote (store cursor `train:<owner>/<repo>:changelog:<version>`, shared between runners; the
+   file carries no marker because the apps render it). When a later build ships the same version and the file's
+   entry still matches that record, the build's new items are added to their sections (an item whose text is already
+   there, ignoring case, is skipped) and the date stays. If the default branch doesn't have the entry yet (its PR
+   hasn't merged), the recorded entry is extended and inserted, so no earlier build's notes are lost. An entry
+   edited by hand no longer matches the record and counts as yours.
+5. After a successful upload the runner commits the file on the shipped commit to `isobot/changelog-<version>` and
+   opens **Changelog: <version> release notes** against the default branch, or, when that PR is still open,
+   force-pushes the new commit to its branch and updates it. The default branch then gets the entry, which the
+   apps' changelog checks require and the next train sees. If this fails, the ship still counts and the ship issue
+   says to add the entry by hand.
+
+**Merging the changelog PR (an owner-approved exception to the land path).** A PR like this only records release
+notes users already have, so the runner merges it itself, without a builder session or a reviewer, when all of
+these hold, checked again against GitHub right before the merge (`landChangelogPulls` in `runner/src/train.ts`,
+every 2 minutes while one is open):
+
+- the PR is on `isobot/changelog-<version>`, was opened by the runner's own token, and its head is exactly the
+  commit the train pushed (nobody else pushed to it); it doesn't conflict with the default branch;
+- GitHub lists exactly one changed file, the configured `changelog`, and `protectedPaths` / `allowedPaths` don't
+  keep it out;
+- the repo lets isobot merge your work (`ownerAutonomy`, else `autonomy`, is `merge`) and no breaker hold is on;
+- GitHub's checks on that commit passed. The merge is pinned to that commit.
+
+Any miss (a failed check, no checks after 5 minutes, still pending after 90, another file, another author, a
+conflict, a push by someone else) hands the PR to the normal path: the runner adds `isobot:land`, and isobot builds,
+reviews and gates it like any [landed PR](#landing-someone-elses-pr). That landed job never starts a train of its
+own. `isobot:stop` on the PR, or closing it, drops it, and nothing merges while builds are paused.
 
 Health.md (`apps/apple/CHANGELOG.md`), Vox.md (`Voxboard/CHANGELOG.md`), Whereday (`CHANGELOG.md`) and GitSync.md
-(`Sync.md/CHANGELOG.md`) have it set. Vox.md's `prepare` also runs `scripts/check-changelog-versions.py`, which reads
-the version from `.isobot-release/version/<version>/` and fails the ship if the file has no entry for it.
+(`Sync.md/CHANGELOG.md`) have it set. Vox.md's `scripts/check-changelog-versions.py` isn't run at ship time: it also
+requires an Android entry, which could hold up an iOS ship, and the train now writes the iOS entry itself.
 
 ## Content train
 

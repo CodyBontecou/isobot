@@ -333,8 +333,9 @@ export interface TrainConfig {
   prepare?: string[];
   /**
    * The Keep a Changelog file the app bundles as its What's New sheet, relative to the repo root. Before `prepare`,
-   * a ship adds an entry for the version it builds from the train's notes, unless the file already has one, and
-   * after the upload opens a PR with that entry for isobot to land (changelog.ts).
+   * a ship writes the entry for the version it builds from the train's notes (the owner's own entry is kept; the
+   * train's grows with later builds), and after the upload opens a PR with it that the train merges once GitHub's
+   * checks pass (changelog.ts, train.ts landChangelogPulls).
    */
   changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
