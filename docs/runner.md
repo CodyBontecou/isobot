@@ -826,6 +826,38 @@ Health.md (`apps/apple/CHANGELOG.md`), Vox.md (`Voxboard/CHANGELOG.md`), Whereda
 (`Sync.md/CHANGELOG.md`) have it set. Vox.md's `scripts/check-changelog-versions.py` isn't run at ship time: it also
 requires an Android entry, which could hold up an iOS ship, and the train now writes the iOS entry itself.
 
+## Play train
+
+A repo with `playTrain` ships merged work to Google Play: built in the repo's own CI, then promoted to production
+as a staged rollout (`runner/src/playTrain.ts`).
+
+```json
+"playTrain": { "packageName": "com.bontecou.whereday", "name": "Whereday", "everyHours": 24, "holdMinutes": 60,
+  "paths": ["android/"], "production": {}, "fastLane": {} }
+```
+
+1. **Build.** At most once every `everyHours`, when merged work touches `paths`, a **Ship Android** issue lists the
+   changes (PRs since the last build, with their isobot issues) and model-written notes. Merges that don't touch
+   `paths` are skipped. The first train starts from the default branch as it is when the train is switched on.
+   `holdMinutes` later the runner dispatches the repo's release workflow (`workflow`, default
+   `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
+   the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
+   **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
+   full interface. Signing keys stay in the repo's GitHub environment. The runner follows the run (state is in
+   shared cursors, so a new leader carries on), then reports on the ship issue and the changes' issues. A failed run
+   or a workflow that can't be dispatched leaves the changes for the next train.
+2. **Production** (with `production`). On `weekday` at `hour` (default Tuesday 10:00), the newest internal build
+   out for `minInternalHours` (default 48) gets a **Release Android x.y.z to Google Play** issue. `holdHours` later
+   (default 4) the runner puts it on production as a staged rollout at `userFraction` (default 20%). It sits beside
+   the completed release and replaces any older staged one. The [Play rollout train](#play-rollouts) then moves it on.
+3. **Fast lane** (with `fastLane`). This works as on the App Store (see
+   [Fast lane for urgent fixes](#fast-lane-for-urgent-fixes)), and crash-audit issues from Google Play count. A fix
+   builds without waiting for the daily slot. Once it's on the internal track it's promoted after
+   `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
+
+The first build and the first production release of each app wait for your `isobot:ready`. The runner's Play key
+needs release rights for production (the same as Play rollouts).
+
 ## Content train
 
 A repo with `content` in its policy gets website content written for search, every day, by the

@@ -41,6 +41,25 @@ export interface MergedPull {
   mergedAt: string;
 }
 
+/** A GitHub Actions run, as the Play train follows it. */
+export interface WorkflowRun {
+  id: number;
+  /** The run's display title (its run-name). */
+  name: string;
+  status: string;
+  conclusion: string | null;
+  headSha: string;
+  url: string;
+  createdAt: string;
+}
+
+/** What changed between two commits: the head's SHA, the commits (oldest first) and the files, or null when too many to list. */
+export interface Comparison {
+  head: string;
+  commits: { sha: string; message: string }[];
+  files: string[] | null;
+}
+
 export interface IssueComment {
   id: number;
   author: string;
@@ -113,6 +132,13 @@ export interface GitHubApi {
   latestDeploy(owner: string, repo: string, deploy: DeploySignal): Promise<string | null>;
   /** Whether `head` contains `base` (the same commit, or a descendant of it). */
   contains(owner: string, repo: string, base: string, head: string): Promise<boolean>;
+  /** Commits and files from `base` to `head` (SHAs or branch names). */
+  compare?(owner: string, repo: string, base: string, head: string): Promise<Comparison>;
+  /** Starts a workflow_dispatch run of `workflow` (its file name) on `ref`. */
+  dispatchWorkflow?(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void>;
+  /** Dispatched runs of `workflow` created at or after `since`, newest first. */
+  workflowRuns?(owner: string, repo: string, workflow: string, since: string): Promise<WorkflowRun[]>;
+  workflowRun?(owner: string, repo: string, id: number): Promise<WorkflowRun>;
 }
 
 /** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
@@ -490,6 +516,29 @@ export class GitHub implements GitHubApi {
     return null;
   }
 
+  async compare(owner: string, repo: string, base: string, head: string): Promise<Comparison> {
+    const { data } = await this.octokit.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${base}...${head}`, per_page: 100 });
+    const commits = data.commits.map(c => ({ sha: c.sha, message: c.commit.message }));
+    // GitHub lists at most 300 files and 250 commits; past that the file list can't be trusted to be complete.
+    const files = (data.files?.length ?? 0) >= 300 || data.total_commits > commits.length ? null : (data.files ?? []).map(f => f.filename);
+    const headSha = commits.at(-1)?.sha ?? data.merge_base_commit.sha;
+    return { head: data.status === "identical" ? data.merge_base_commit.sha : headSha, commits, files };
+  }
+
+  async dispatchWorkflow(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void> {
+    await this.octokit.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref, inputs });
+  }
+
+  async workflowRuns(owner: string, repo: string, workflow: string, since: string): Promise<WorkflowRun[]> {
+    const { data } = await this.octokit.actions.listWorkflowRuns({ owner, repo, workflow_id: workflow, event: "workflow_dispatch", created: `>=${since.slice(0, 19)}Z`, per_page: 20 });
+    return data.workflow_runs.map(toRun);
+  }
+
+  async workflowRun(owner: string, repo: string, id: number): Promise<WorkflowRun> {
+    const { data } = await this.octokit.actions.getWorkflowRun({ owner, repo, run_id: id });
+    return toRun(data);
+  }
+
   async contains(owner: string, repo: string, base: string, head: string): Promise<boolean> {
     if (base === head) return true;
     const { data } = await this.octokit.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${base}...${head}`, per_page: 1 });
@@ -608,4 +657,8 @@ function toIssue(owner: string, repo: string, item: {
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
   };
+}
+
+function toRun(run: { id: number; display_title?: string; name?: string | null; status: string | null; conclusion: string | null; head_sha: string; html_url: string; created_at: string }): WorkflowRun {
+  return { id: run.id, name: run.display_title ?? run.name ?? "", status: run.status ?? "", conclusion: run.conclusion, headSha: run.head_sha, url: run.html_url, createdAt: run.created_at };
 }

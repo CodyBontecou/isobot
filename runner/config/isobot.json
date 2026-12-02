@@ -305,6 +305,15 @@
           "name": "Health.md",
           "storeUrl": "https://apps.apple.com/app/id6757763969"
         }
+      },
+      "playTrain": {
+        "packageName": "com.healthmd.android",
+        "name": "Health.md",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],
+        "production": {},
+        "fastLane": {}
       }
     },
     "codybontecou/GitSync.md": {
@@ -368,6 +377,15 @@
           "name": "GitSync.md",
           "storeUrl": "https://apps.apple.com/us/app/gitsync-md/id6758960270"
         }
+      },
+      "playTrain": {
+        "packageName": "com.bontecou.syncmd",
+        "name": "GitSync.md",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["android/"],
+        "production": {},
+        "fastLane": {}
       }
     },
     "codybontecou/Instarep.ly": {
@@ -449,6 +467,15 @@
           "name": "Whereday",
           "storeUrl": "https://apps.apple.com/app/id6761960794"
         }
+      },
+      "playTrain": {
+        "packageName": "com.bontecou.whereday",
+        "name": "Whereday",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["android/"],
+        "production": {},
+        "fastLane": {}
       }
     },
     "codybontecou/vox.md": {
@@ -546,6 +573,15 @@
           "name": "Vox.md",
           "storeUrl": "https://apps.apple.com/us/app/voxboard/id6758967337"
         }
+      },
+      "playTrain": {
+        "packageName": "md.vox.android",
+        "name": "Vox.md",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["apps/android/"],
+        "production": {},
+        "fastLane": {}
       }
     },
     "codybontecou/screentime.md": {

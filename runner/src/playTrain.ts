@@ -1,0 +1,624 @@
+import { configuredRepos, policyFor, type PlayTrainConfig, type RunnerConfig } from "./config.js";
+import type { GoogleJson } from "./crashes.js";
+import type { GitHubApi, WorkflowRun } from "./github.js";
+import { PUBLISHER_SCOPE } from "./google.js";
+import { cleanNotes, fallbackNotes, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import type { Notifier } from "./notify.js";
+import { lastSlot, nextSlot } from "./production.js";
+import type { Store } from "./store.js";
+import { compareVersions, nextVersion } from "./train.js";
+
+/**
+ * The Play train: merged work reaches Google Play the way the TestFlight train and the weekly App Store release
+ * bring it to iPhones.
+ *
+ *   1. Build. When work that touches `paths` merged since the last Android build, the last train left
+ *      `everyHours` ago (or the work includes an urgent fix: the fast lane), a "Ship Android x.y.z" issue
+ *      announces it. `holdMinutes` later the runner dispatches the repo's release workflow (`workflow`, default
+ *      android-play-release.yml) with the next versionCode (Play's highest plus one) and versionName; the workflow
+ *      qualifies, signs and uploads it to the internal track (docs/play-release-contract.md). The runner follows the
+ *      run and reports it.
+ *   2. Production. On `production.weekday` at `hour`, the newest internal build that has been out for
+ *      `minInternalHours` is promoted to production as a staged rollout at `userFraction`, after `holdHours`;
+ *      playRollout.ts takes it from there (20% → 50% → everyone, halting on new crashes). A build carrying an
+ *      urgent fix goes as soon as it's uploaded, after `fastLane.releaseHoldMinutes`; the hotfix label on that
+ *      release issue sends it to everyone at once.
+ *
+ * First trains and first promotions wait for the owner's ready label. Signing keys stay in the repo's GitHub
+ * environment; the runner only uses its Play key to read version codes and to promote.
+ */
+
+const PUBLISHER = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
+const DEFAULT_WORKFLOW = "android-play-release.yml";
+const CHECK_EVERY_MS = 2 * 60_000;
+const FAST_CHECK_MS = 5 * 60_000;
+const REFRESH_EVERY_MS = 60 * 60_000;
+const FAST_HOLD_MINUTES = 10;
+const FAST_RELEASE_HOLD_MINUTES = 30;
+/** A dispatched run that hasn't shown up by then never started. */
+const RUN_APPEAR_MS = 15 * 60_000;
+const RUN_TIMEOUT_MS = 4 * 3_600_000;
+const MAX_BUILD_HISTORY = 40;
+const PRODUCTION_DEFAULTS = { weekday: 2, hour: 10, minInternalHours: 48, holdHours: 4, userFraction: 0.2 };
+
+export interface PlayTrainDeps {
+  config: RunnerConfig;
+  store: Store;
+  github: GitHubApi;
+  notifier: Notifier;
+  google: GoogleJson;
+  notes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
+  pullBody?(owner: string, repo: string, number: number): Promise<string>;
+  now?: () => Date;
+}
+
+/** One merged change: its PR and, for isobot's work, the issue it fixed. */
+export interface PlayChange { pr: number; issue: number | null; title: string }
+
+/** A build the train put on the internal track. */
+export interface PlayBuild {
+  versionCode: number;
+  versionName: string;
+  sha: string;
+  at: string;
+  changes: PlayChange[];
+  hotfix?: number[];
+}
+
+interface Pending {
+  issue: number;
+  /** The default branch when it was announced. */
+  sha: string;
+  changes: PlayChange[];
+  notes: ReleaseNotes;
+  announcedAt: string;
+  refreshedAt?: string;
+  hotfix?: number[];
+}
+
+interface Running extends Pending {
+  versionCode: number;
+  versionName: string;
+  isobotId: string;
+  startedAt: string;
+  runId?: number;
+  runUrl?: string;
+}
+
+interface PendingPromotion {
+  issue: number;
+  build: PlayBuild;
+  changes: PlayChange[];
+  notes: ReleaseNotes;
+  announcedAt: string;
+  fast?: number[];
+}
+
+interface Shipped { sha: string; at: string }
+
+export function playKey(owner: string, repo: string, what: string): string {
+  return `play:${owner}/${repo}:${what}`.toLowerCase();
+}
+
+/** The PR number a squash or merge commit names: "Title (#123)" or "Merge pull request #123". */
+export function prFromMessage(message: string): number | null {
+  const first = message.split("\n")[0];
+  const m = /\(#(\d+)\)\s*$/.exec(first) ?? /^Merge pull request #(\d+)/.exec(first);
+  return m ? Number(m[1]) : null;
+}
+
+/** Whether a file is under one of the train's paths (prefixes; no paths means every file). */
+export function touches(files: string[], paths: string[] | undefined): boolean {
+  if (!paths?.length) return true;
+  return files.some(file => paths.some(p => file === p || file.startsWith(p.endsWith("/") ? p : `${p}/`)));
+}
+
+/** The highest MAJOR.MINOR.PATCH in Play's release names ("3.5.8", "42 (3.5.8)"). */
+export function highestName(names: string[]): string | null {
+  let best: string | null = null;
+  for (const name of names) {
+    const m = /(\d+)\.(\d+)\.(\d+)/.exec(name);
+    if (m && (!best || compareVersions(m[0], best) > 0)) best = m[0];
+  }
+  return best;
+}
+
+export class PlayTrain {
+  private lastCheck = new Map<string, number>();
+  private lastFast = new Map<string, number>();
+  private promoting = new Set<string>();
+
+  constructor(private deps: PlayTrainDeps) {}
+
+  private now(): Date {
+    return this.deps.now?.() ?? new Date();
+  }
+
+  repos(): { owner: string; repo: string; train: PlayTrainConfig }[] {
+    return configuredRepos(this.deps.config)
+      .map(({ owner, repo }) => ({ owner, repo, train: policyFor(this.deps.config, `${owner}/${repo}`).playTrain }))
+      .filter((r): r is { owner: string; repo: string; train: PlayTrainConfig } => Boolean(r.train));
+  }
+
+  /**
+   * Whether a promotion is being committed (a leader hands over only when none is). A dispatched build doesn't count:
+   * its state is in shared cursors, so the next leader follows the run.
+   */
+  busy(): boolean {
+    return this.promoting.size > 0;
+  }
+
+  async tick(): Promise<void> {
+    for (const { owner, repo, train } of this.repos()) {
+      const name = `${owner}/${repo}`;
+      const at = this.now().getTime();
+      if (at - (this.lastCheck.get(name) ?? -Infinity) < CHECK_EVERY_MS) continue;
+      this.lastCheck.set(name, at);
+      try {
+        await this.buildStep(owner, repo, train);
+      } catch (error) {
+        console.warn(`[play-train] ${name}: ${(error as Error).message}`);
+      }
+      if (!train.production) continue;
+      try {
+        await this.productionStep(owner, repo, train);
+      } catch (error) {
+        console.warn(`[play-train] ${name} production: ${(error as Error).message}`);
+      }
+    }
+  }
+
+  // ---- Build: merged work → internal track ----
+
+  private cursor<T>(owner: string, repo: string, what: string): T | null {
+    const raw = this.deps.store.cursor(playKey(owner, repo, what));
+    return raw ? JSON.parse(raw) as T : null;
+  }
+
+  private set(owner: string, repo: string, what: string, value: unknown): void {
+    this.deps.store.setCursor(playKey(owner, repo, what), value === null ? "" : typeof value === "string" ? value : JSON.stringify(value));
+  }
+
+  private appName(train: PlayTrainConfig, repo: string): string {
+    return train.name ?? repo;
+  }
+
+  private holdMinutes(train: PlayTrainConfig, pending: Pick<Pending, "hotfix">): number {
+    return pending.hotfix?.length && train.fastLane ? Math.min(train.holdMinutes, train.fastLane.holdMinutes ?? FAST_HOLD_MINUTES) : train.holdMinutes;
+  }
+
+  private async buildStep(owner: string, repo: string, train: PlayTrainConfig): Promise<void> {
+    const running = this.cursor<Running>(owner, repo, "running");
+    if (running) return this.follow(owner, repo, train, running);
+    const pending = this.cursor<Pending>(owner, repo, "pending");
+    if (pending) return this.waitOrStart(owner, repo, train, pending);
+
+    const { github, store } = this.deps;
+    const name = `${owner}/${repo}`;
+    const now = this.now();
+    const last = store.cursor(playKey(owner, repo, "last"));
+    const due = !last || now.getTime() - Date.parse(last) >= train.everyHours * 3_600_000;
+    if (!due) {
+      if (!train.fastLane || now.getTime() - (this.lastFast.get(name) ?? -Infinity) < FAST_CHECK_MS) return;
+      this.lastFast.set(name, now.getTime());
+    }
+    const shipped = this.cursor<Shipped>(owner, repo, "shipped");
+    const branch = await github.defaultBranch(owner, repo);
+    if (!shipped) {
+      // Nothing on record yet: start from today's default branch, so the first train carries only new work.
+      const head = await github.compare!(owner, repo, branch, branch);
+      this.set(owner, repo, "shipped", { sha: head.head, at: now.toISOString() } satisfies Shipped);
+      store.event(null, "play_train", `${name}: Play train starts from ${head.head.slice(0, 12)}`);
+      return;
+    }
+    const diff = await github.compare!(owner, repo, shipped.sha, branch);
+    if (diff.head === shipped.sha) return;
+    if (diff.files && !touches(diff.files, train.paths)) {
+      // Merged work that doesn't touch the Android app: nothing to build, and later notes shouldn't list it.
+      this.set(owner, repo, "shipped", { sha: diff.head, at: now.toISOString() } satisfies Shipped);
+      return;
+    }
+    const changes = await this.changes(owner, repo, shipped, diff.commits);
+    const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes) : [];
+    if (!due && !hotfix.length) return;
+    const firstTrain = !store.cursor(playKey(owner, repo, "confirmed"));
+    const notes = await this.notesFor(owner, repo, train, changes);
+    const next: Pending = { issue: 0, sha: diff.head, changes, notes, announcedAt: now.toISOString(), ...(hotfix.length ? { hotfix } : {}) };
+    const issue = await github.createIssue(owner, repo, `Ship Android ${this.appName(train, repo)}`, this.issueBody(train, next, firstTrain), []);
+    next.issue = issue.number;
+    this.set(owner, repo, "pending", next);
+    store.event(null, "play_train", `${name} Android announced in #${issue.number}${hotfix.length ? " (fast lane)" : ""}`);
+    const labels = this.deps.config.labels;
+    await this.deps.notifier.discord(`${hotfix.length ? "🚑" : "🤖"} **${name}** Android build is next: ${changes.length} change${changes.length === 1 ? "" : "s"}` +
+      `${hotfix.length ? `, fast lane for ${hotfix.map(n => `#${n}`).join(", ")}` : ""}. ` +
+      `${firstTrain ? `First Play train, so it waits for \`${labels.ready}\` on` : `Builds in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+  }
+
+  /** The changes in `commits`, newest last, with the isobot issue each fixed (from its `isobot/<n>-…` branch). */
+  private async changes(owner: string, repo: string, shipped: Shipped, commits: { sha: string; message: string }[]): Promise<PlayChange[]> {
+    // A day's margin: only the mapping from PR to issue comes from here; which changes count comes from the commits.
+    const since = new Date(Date.parse(shipped.at) - 86_400_000).toISOString();
+    const pulls = await this.deps.github.mergedPulls?.(owner, repo, since).catch(() => []) ?? [];
+    const issueOf = new Map(pulls.map(p => [p.number, /^isobot\/(\d+)-/.exec(p.headRef)?.[1]]));
+    const out: PlayChange[] = [];
+    for (const commit of commits) {
+      const pr = prFromMessage(commit.message);
+      if (!pr || out.some(c => c.pr === pr)) continue;
+      const issue = issueOf.get(pr);
+      out.push({ pr, issue: issue ? Number(issue) : null, title: commit.message.split("\n")[0].replace(/\s*\(#\d+\)\s*$/, "").replace(/^Merge pull request #\d+ from \S+/, "").trim() || `PR #${pr}` });
+    }
+    return out;
+  }
+
+  /** Issues among the changes with the hotfix label (Play crash-audit issues included: they're this app's). */
+  private async hotfixes(owner: string, repo: string, changes: PlayChange[]): Promise<number[]> {
+    const label = this.deps.config.labels.hotfix.toLowerCase();
+    const found: number[] = [];
+    for (const change of changes) {
+      if (!change.issue) continue;
+      const issue = await this.deps.github.issue(owner, repo, change.issue).catch(() => null);
+      if (issue?.labels.some(l => l.toLowerCase() === label)) found.push(change.issue);
+    }
+    return found;
+  }
+
+  private issueBody(train: PlayTrainConfig, pending: Pick<Pending, "sha" | "changes" | "notes" | "hotfix">, firstTrain: boolean): string {
+    const labels = this.deps.config.labels;
+    const list = pending.changes.length
+      ? pending.changes.map(c => `- ${c.issue ? `#${c.issue} ` : ""}${c.title} (PR #${c.pr})${pending.hotfix?.includes(c.issue ?? -1) ? " 🚑" : ""}`).join("\n")
+      : "- (changes without a PR)";
+    const fast = pending.hotfix?.length
+      ? `🚑 **Fast lane** for ${pending.hotfix.map(n => `#${n}`).join(", ")} (\`${labels.hotfix}\`): this build didn't wait for the daily slot` +
+        `${train.production ? ", and it goes to production as soon as it's on the internal track, without the soak" : ""}.\n\n`
+      : "";
+    const when = firstTrain
+      ? `This is the first Play train for this app, so it waits for you: add \`${labels.ready}\` to this issue to build it. Later trains go on their own.`
+      : `Builds ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
+    return `## isobot Play train\n\n${fast}The Android app from \`${pending.sha.slice(0, 12)}\` is built by \`${train.workflow ?? DEFAULT_WORKFLOW}\`, ` +
+      `signed and uploaded to the Google Play **internal** track, with the next version code. Changes:\n\n${list}\n\n` +
+      `**What's new**\n\n${quote(pending.notes.whatsNew)}\n\n${when}`;
+  }
+
+  private async waitOrStart(owner: string, repo: string, train: PlayTrainConfig, pending: Pending): Promise<void> {
+    const { github, store } = this.deps;
+    const labels = this.deps.config.labels;
+    const now = this.now();
+    const issue = await github.issue(owner, repo, pending.issue);
+    if (issue.state === "closed" || issue.labels.some(l => l.toLowerCase() === labels.stop.toLowerCase())) {
+      this.set(owner, repo, "pending", null);
+      this.set(owner, repo, "last", now.toISOString());
+      await github.comment(owner, repo, pending.issue, `🛑 Held. The changes stay queued for the next Play train in ${train.everyHours}h.`).catch(() => undefined);
+      return;
+    }
+    pending = await this.refresh(owner, repo, train, pending);
+    if (!store.cursor(playKey(owner, repo, "confirmed"))) {
+      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+      if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return;
+    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) {
+      return;
+    }
+    await this.start(owner, repo, train, pending);
+  }
+
+  /** Brings a waiting train up to date: newer commits, and urgent fixes merged or marked since (fast lane). */
+  private async refresh(owner: string, repo: string, train: PlayTrainConfig, pending: Pending): Promise<Pending> {
+    const every = train.fastLane && !pending.hotfix?.length ? FAST_CHECK_MS : REFRESH_EVERY_MS;
+    const now = this.now();
+    if (now.getTime() - Date.parse(pending.refreshedAt ?? pending.announcedAt) < every) return pending;
+    const { github, store } = this.deps;
+    const shipped = this.cursor<Shipped>(owner, repo, "shipped")!;
+    const diff = await github.compare!(owner, repo, shipped.sha, await github.defaultBranch(owner, repo));
+    const changes = diff.head === pending.sha ? pending.changes : await this.changes(owner, repo, shipped, diff.commits);
+    const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes) : [];
+    const added = hotfix.filter(n => !pending.hotfix?.includes(n));
+    let next: Pending = { ...pending, sha: diff.head, changes, refreshedAt: now.toISOString(), hotfix: hotfix.length ? hotfix : undefined };
+    if (diff.head !== pending.sha) {
+      next = { ...next, notes: await this.notesFor(owner, repo, train, changes) };
+      const firstTrain = !store.cursor(playKey(owner, repo, "confirmed"));
+      await github.editIssue(owner, repo, pending.issue, `Ship Android ${this.appName(train, repo)}`, this.issueBody(train, next, firstTrain));
+    }
+    if (added.length) {
+      await github.comment(owner, repo, pending.issue, `🚑 Now carries the urgent fix${added.length === 1 ? "" : "es"} ${added.map(n => `#${n}`).join(", ")}: ` +
+        `it takes the fast lane and builds ${this.holdMinutes(train, next)} minutes after it was announced.`);
+    }
+    this.set(owner, repo, "pending", next);
+    return next;
+  }
+
+  /** Reads Play's highest version code and name across tracks, inside a throwaway edit. */
+  async playVersions(pkg: string): Promise<{ code: number; name: string | null }> {
+    const g = this.deps.google;
+    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
+    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    try {
+      const r = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks`) as { tracks?: { track?: string; releases?: { name?: string; versionCodes?: string[] }[] }[] } | null;
+      // Phone tracks only: form-factor tracks ("wear:internal") use their own code range (Vox.md's Wear codes are the phone's + 1,000,000).
+      const releases = (r?.tracks ?? []).filter(t => !t.track?.includes(":")).flatMap(t => t.releases ?? []);
+      const code = Math.max(0, ...releases.flatMap(rel => (rel.versionCodes ?? []).map(Number)).filter(Number.isFinite));
+      return { code, name: highestName(releases.map(rel => rel.name ?? "")) };
+    } finally {
+      await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}`, { method: "DELETE" }).catch(() => undefined);
+    }
+  }
+
+  private async start(owner: string, repo: string, train: PlayTrainConfig, pending: Pending): Promise<void> {
+    const { github, store } = this.deps;
+    const name = `${owner}/${repo}`;
+    const play = await this.playVersions(train.packageName);
+    const versionCode = play.code + 1;
+    const versionName = nextVersion(play.name);
+    const isobotId = `isobot-${repo}-${versionCode}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+    const workflow = train.workflow ?? DEFAULT_WORKFLOW;
+    try {
+      await github.dispatchWorkflow!(owner, repo, workflow, await github.defaultBranch(owner, repo), {
+        version_code: String(versionCode), version_name: versionName, release_notes: pending.notes.whatsNew.slice(0, 500), isobot_id: isobotId,
+      });
+    } catch (error) {
+      // A missing or broken workflow isn't retried every pass: the work waits for the next train.
+      this.set(owner, repo, "pending", null);
+      this.set(owner, repo, "last", this.now().toISOString());
+      const why = (error as Error).message.slice(0, 500);
+      store.event(null, "play_train", `${name} Android dispatch failed: ${why}`);
+      await github.comment(owner, repo, pending.issue, `❌ Couldn't start \`${workflow}\`: ${why}\n\nThe changes stay queued for the next Play train in ${train.everyHours}h.`).catch(() => undefined);
+      await this.deps.notifier.discord(`❌ **${name}** Play train couldn't start \`${workflow}\`: ${why.slice(0, 200)}`);
+      return;
+    }
+    const running: Running = { ...pending, versionCode, versionName, isobotId, startedAt: this.now().toISOString() };
+    this.set(owner, repo, "running", running);
+    this.set(owner, repo, "pending", null);
+    store.event(null, "play_train", `${name} Android ${versionName} (${versionCode}) dispatched to ${workflow}`);
+    await github.comment(owner, repo, pending.issue, `🏗 Dispatched \`${workflow}\` for **${versionName}** (version code ${versionCode}): it builds, signs and uploads to the internal track.`);
+  }
+
+  /** Follows a dispatched release run to its end. */
+  private async follow(owner: string, repo: string, train: PlayTrainConfig, running: Running): Promise<void> {
+    const { github } = this.deps;
+    const now = this.now();
+    const workflow = train.workflow ?? DEFAULT_WORKFLOW;
+    let run: WorkflowRun | null = null;
+    if (running.runId) {
+      run = await github.workflowRun!(owner, repo, running.runId);
+    } else {
+      // A little before the dispatch: GitHub's clock and this Mac's can differ by a few seconds.
+      const runs = await github.workflowRuns!(owner, repo, workflow, new Date(Date.parse(running.startedAt) - 120_000).toISOString());
+      run = runs.find(r => r.name.includes(running.isobotId)) ?? null;
+      if (run) this.set(owner, repo, "running", { ...running, runId: run.id, runUrl: run.url } satisfies Running);
+      else if (now.getTime() - Date.parse(running.startedAt) > RUN_APPEAR_MS) {
+        return this.failed(owner, repo, train, running, `the \`${workflow}\` run never showed up (does the workflow exist on the default branch?)`);
+      }
+    }
+    if (!run || run.status !== "completed") {
+      if (now.getTime() - Date.parse(running.startedAt) > RUN_TIMEOUT_MS) return this.failed(owner, repo, train, running, `the run took over ${RUN_TIMEOUT_MS / 3_600_000} h`, run?.url);
+      return;
+    }
+    if (run.conclusion !== "success") return this.failed(owner, repo, train, running, `the run ended ${run.conclusion ?? "without a result"}`, run.url);
+    await this.succeeded(owner, repo, train, running, run);
+  }
+
+  private async succeeded(owner: string, repo: string, train: PlayTrainConfig, running: Running, run: WorkflowRun): Promise<void> {
+    const { github, store } = this.deps;
+    const name = `${owner}/${repo}`;
+    const now = this.now();
+    const build: PlayBuild = {
+      versionCode: running.versionCode, versionName: running.versionName, sha: run.headSha, at: now.toISOString(), changes: running.changes,
+      ...(running.hotfix?.length && train.fastLane ? { hotfix: running.hotfix } : {}),
+    };
+    const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
+    builds.push(build);
+    this.set(owner, repo, "builds", builds.slice(-MAX_BUILD_HISTORY));
+    this.set(owner, repo, "shipped", { sha: run.headSha, at: running.announcedAt } satisfies Shipped);
+    this.set(owner, repo, "last", now.toISOString());
+    this.set(owner, repo, "confirmed", "1");
+    this.set(owner, repo, "running", null);
+    for (const change of running.changes) {
+      if (change.issue) await github.comment(owner, repo, change.issue, `🤖 On Google Play internal testing in Android ${running.versionName} (${running.versionCode}), #${running.issue}.`).catch(() => undefined);
+    }
+    await github.comment(owner, repo, running.issue, `✅ **${running.versionName}** (${running.versionCode}) is on the internal track: ${run.url}` +
+      `${train.production ? (build.hotfix ? "\n\n🚑 It carries urgent fixes, so it goes to production next, without the soak." : "\n\nThe weekly production release picks it up once it has been out for a while.") : ""}`);
+    await github.closeIssue(owner, repo, running.issue).catch(() => undefined);
+    store.event(null, "play_train", `${name} Android ${running.versionName} (${running.versionCode}) on internal`);
+    await this.deps.notifier.discord(`🤖 **${name}** Android ${running.versionName} (${running.versionCode}) is on Google Play internal testing with ${running.changes.length} change${running.changes.length === 1 ? "" : "s"}.`);
+  }
+
+  private async failed(owner: string, repo: string, train: PlayTrainConfig, running: Running, why: string, url?: string): Promise<void> {
+    const { github, store } = this.deps;
+    const name = `${owner}/${repo}`;
+    this.set(owner, repo, "running", null);
+    this.set(owner, repo, "last", this.now().toISOString());
+    store.event(null, "play_train", `${name} Android ${running.versionName} failed: ${why}`);
+    await github.comment(owner, repo, running.issue, `❌ Android ${running.versionName} (${running.versionCode}) didn't reach Google Play: ${why}.${url ? ` Run: ${url}` : ""} ` +
+      `The changes stay queued for the next Play train in ${train.everyHours}h.`).catch(() => undefined);
+    await this.deps.notifier.discord(`❌ **${name}** Android ${running.versionName} didn't reach Google Play: ${why}. <https://github.com/${name}/issues/${running.issue}>`);
+  }
+
+  private async notesFor(owner: string, repo: string, train: PlayTrainConfig, changes: PlayChange[]): Promise<ReleaseNotes> {
+    const jobs = changes.map(c => ({ title: c.title }));
+    if (!this.deps.notes || !changes.length) return changes.length ? fallbackNotes(jobs) : { headline: "", items: [], whatsNew: "Bug fixes and improvements." };
+    try {
+      const input = await Promise.all(changes.map(async c => ({
+        number: c.issue ?? c.pr, title: c.title,
+        summary: this.deps.pullBody ? summaryText(await this.deps.pullBody(owner, repo, c.pr).catch(() => "")) : "",
+      })));
+      return cleanNotes(await this.deps.notes({ app: this.appName(train, repo), version: "Android", changes: input }));
+    } catch (error) {
+      console.warn(`[play-train] ${owner}/${repo}: release notes fell back to PR titles: ${(error as Error).message}`);
+      return fallbackNotes(jobs);
+    }
+  }
+
+  // ---- Production: internal → staged production rollout ----
+
+  private settings(train: PlayTrainConfig) {
+    return { ...PRODUCTION_DEFAULTS, ...train.production };
+  }
+
+  private async productionStep(owner: string, repo: string, train: PlayTrainConfig): Promise<void> {
+    const { github, store } = this.deps;
+    const labels = this.deps.config.labels;
+    const name = `${owner}/${repo}`;
+    const s = this.settings(train);
+    const now = this.now();
+    const pending = this.cursor<PendingPromotion>(owner, repo, "production-pending");
+    if (pending) {
+      const issue = await github.issue(owner, repo, pending.issue);
+      if (issue.state === "closed" || issue.labels.some(l => l.toLowerCase() === labels.stop.toLowerCase())) {
+        this.set(owner, repo, "production-pending", null);
+        if (pending.fast) this.clearFast(owner, repo, pending.build.versionCode);
+        await github.comment(owner, repo, pending.issue, `🛑 Not promoted. The build waits for the ${pending.fast ? "" : "next "}weekly production release.`).catch(() => undefined);
+        return;
+      }
+      if (!store.cursor(playKey(owner, repo, "production-confirmed"))) {
+        const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+        if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return;
+      } else {
+        const hold = pending.fast ? (train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES) * 60_000 : s.holdHours * 3_600_000;
+        if (now.getTime() - Date.parse(pending.announcedAt) < hold) return;
+      }
+      const everyone = Boolean(pending.fast) && issue.labels.some(l => l.toLowerCase() === labels.hotfix.toLowerCase());
+      this.promoting.add(name);
+      try {
+        await this.promote(owner, repo, train, pending, everyone);
+      } finally {
+        this.promoting.delete(name);
+      }
+      return;
+    }
+
+    const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
+    if (!builds.length) return;
+    const production = await this.productionCode(train.packageName);
+    const ahead = builds.filter(b => b.versionCode > production);
+    if (ahead.length !== builds.length) this.set(owner, repo, "builds", ahead);
+    let pick: PlayBuild | undefined;
+    let fast: number[] | undefined;
+    if (train.fastLane) {
+      pick = [...ahead].reverse().find(b => b.hotfix?.length);
+      if (pick) fast = [...new Set(ahead.filter(b => b.versionCode <= pick!.versionCode).flatMap(b => b.hotfix ?? []))];
+    }
+    if (!pick) {
+      const slot = lastSlot(now, s.weekday, s.hour);
+      const handled = store.cursor(playKey(owner, repo, "production-slot"));
+      if (handled && Date.parse(handled) >= slot.getTime()) return;
+      this.set(owner, repo, "production-slot", slot.toISOString());
+      const cutoff = now.getTime() - s.minInternalHours * 3_600_000;
+      pick = [...ahead].reverse().find(b => Date.parse(b.at) <= cutoff);
+      if (!pick) {
+        if (ahead.length) await this.deps.notifier.discord(`🤖 **${name}**: no Google Play production release this week; no internal build has been out ${s.minInternalHours} h yet. Next look: ${nextSlot(now, s.weekday, s.hour).toDateString()}.`);
+        return;
+      }
+    }
+    const covered = ahead.filter(b => b.versionCode <= pick!.versionCode);
+    const changes = dedupeChanges(covered.flatMap(b => b.changes));
+    const notes = await this.notesFor(owner, repo, train, changes);
+    const first = !store.cursor(playKey(owner, repo, "production-confirmed"));
+    const pct = `${Math.round(s.userFraction * 100)}%`;
+    const hold = fast ? `${train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES} min` : `${s.holdHours} h`;
+    const list = changes.length ? changes.map(c => `- ${c.issue ? `#${c.issue} ` : ""}${c.title} (PR #${c.pr})${fast?.includes(c.issue ?? -1) ? " 🚑" : ""}`).join("\n") : "- (no tracked changes)";
+    const when = first
+      ? `This is the first Google Play production release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to promote it. Later ones go on their own.`
+      : `Promotes ${hold} after this issue was opened. Add \`${labels.stop}\` or close the issue to ${fast ? "leave it for the weekly release" : "skip this week"}.`;
+    const issue = await github.createIssue(owner, repo, `Release Android ${pick.versionName} to Google Play`,
+      `## isobot ${fast ? "fast-lane " : "weekly "}Google Play release${fast ? " 🚑" : ""}\n\n` +
+      `Internal build **${pick.versionName} (${pick.versionCode})** goes to production as a **staged rollout at ${pct}**; the Play rollout train moves it on ` +
+      `(and halts it on new crashes).${fast ? ` It carries urgent fixes (${fast.map(n => `#${n}`).join(", ")}), so there's no ${s.minInternalHours} h soak.` : ""}\n\n` +
+      `Changes since the last production release:\n\n${list}\n\n**What's new**\n\n${quote(notes.whatsNew)}\n\n` +
+      `${fast ? `To send it to everyone at once instead of ${pct}, add \`${labels.hotfix}\` to this issue before it's promoted.\n\n` : ""}${when}`, []);
+    this.set(owner, repo, "production-pending", { issue: issue.number, build: pick, changes, notes, announcedAt: now.toISOString(), ...(fast ? { fast } : {}) } satisfies PendingPromotion);
+    store.event(null, "play_train", `${name} Android ${pick.versionName} production announced in #${issue.number}${fast ? " (fast lane)" : ""}`);
+    await this.deps.notifier.discord(`${fast ? "🚑" : "🤖"} **${name}** Android ${pick.versionName} (${pick.versionCode}) is ${fast ? "taking the fast lane" : "this week's release"} to Google Play production at ${pct}. ` +
+      `${first ? `First one, so it waits for \`${labels.ready}\` on` : `Promotes in ${hold} unless \`${labels.stop}\` lands on`} <${issue.url}>.` +
+      `${fast ? ` Everyone at once instead? Add \`${labels.hotfix}\` to that issue.` : ""}`);
+  }
+
+  /** The newest version code on the production track (0 without one). */
+  private async productionCode(pkg: string): Promise<number> {
+    const g = this.deps.google;
+    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
+    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    try {
+      const t = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks/production`) as { releases?: { versionCodes?: string[] }[] } | null;
+      return Math.max(0, ...(t?.releases ?? []).flatMap(r => (r.versionCodes ?? []).map(Number)).filter(Number.isFinite));
+    } finally {
+      await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}`, { method: "DELETE" }).catch(() => undefined);
+    }
+  }
+
+  /** Puts the build on production: a staged rollout beside the completed release users have, or everyone at once. */
+  private async promote(owner: string, repo: string, train: PlayTrainConfig, pending: PendingPromotion, everyone: boolean): Promise<void> {
+    const { github, store } = this.deps;
+    const g = this.deps.google;
+    const name = `${owner}/${repo}`;
+    const pkg = train.packageName;
+    const s = this.settings(train);
+    const pct = `${Math.round(s.userFraction * 100)}%`;
+    let saved = false;
+    try {
+      const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
+      if (!edit?.id) throw new Error("couldn't open a Play edit");
+      const url = `${PUBLISHER}/${pkg}/edits/${edit.id}`;
+      let committed = false;
+      try {
+        const t = await g.json(PUBLISHER_SCOPE, `${url}/tracks/production`) as { releases?: Record<string, unknown>[] } | null;
+        // Users outside a staged rollout keep the completed release; superseded staged rollouts are dropped.
+        const keep = everyone ? [] : (t?.releases ?? []).filter(r => r.status === "completed");
+        const release = {
+          name: pending.build.versionName, versionCodes: [String(pending.build.versionCode)],
+          status: everyone ? "completed" : "inProgress", ...(everyone ? {} : { userFraction: s.userFraction }),
+          releaseNotes: [{ language: "en-US", text: pending.notes.whatsNew.slice(0, 500) }],
+        };
+        await g.json(PUBLISHER_SCOPE, `${url}/tracks/production`, { method: "PUT", body: { track: "production", releases: [...keep, release] } });
+        try {
+          await g.json(PUBLISHER_SCOPE, `${url}:commit`, { method: "POST" });
+        } catch (error) {
+          // Managed publishing: Play only saves the change until someone sends it for review.
+          if (!/changesNotSentForReview/i.test((error as Error).message)) throw error;
+          await g.json(PUBLISHER_SCOPE, `${url}:commit?changesNotSentForReview=true`, { method: "POST" });
+          saved = true;
+        }
+        committed = true;
+      } finally {
+        if (!committed) await g.json(PUBLISHER_SCOPE, url, { method: "DELETE" }).catch(() => undefined);
+      }
+    } catch (error) {
+      this.set(owner, repo, "production-pending", null);
+      if (pending.fast) this.clearFast(owner, repo, pending.build.versionCode);
+      const message = (error as Error).message.slice(0, 1500);
+      store.event(null, "play_train", `${name} Android ${pending.build.versionName} promotion failed: ${message.slice(0, 200)}`);
+      await github.comment(owner, repo, pending.issue, `❌ Couldn't promote ${pending.build.versionName} to production; the ${pending.fast ? "" : "next "}weekly release tries again.\n\n\`\`\`\n${message}\n\`\`\``).catch(() => undefined);
+      await this.deps.notifier.discord(`❌ **${name}** Android ${pending.build.versionName} production promotion failed. <https://github.com/${name}/issues/${pending.issue}>`);
+      return;
+    }
+    this.set(owner, repo, "production-pending", null);
+    this.set(owner, repo, "production-confirmed", "1");
+    const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
+    this.set(owner, repo, "builds", builds.filter(b => b.versionCode > pending.build.versionCode));
+    const where = everyone ? "to **everyone**" : `as a staged rollout at **${pct}** (the Play rollout train moves it on)`;
+    const review = saved ? " Play saved it, but managed publishing is on: send it for review in Play Console." : " Google reviews it first.";
+    for (const change of pending.changes) {
+      if (change.issue) await github.comment(owner, repo, change.issue, `🚀 Released on Google Play in Android ${pending.build.versionName} (#${pending.issue}), ${everyone ? "to everyone" : `starting at ${pct}`}.`).catch(() => undefined);
+    }
+    await github.comment(owner, repo, pending.issue, `🚀 ${pending.build.versionName} (${pending.build.versionCode}) is on production ${where}.${review}`);
+    await github.closeIssue(owner, repo, pending.issue).catch(() => undefined);
+    store.event(null, "play_train", `${name} Android ${pending.build.versionName} promoted to production${everyone ? " (everyone)" : ` at ${pct}`}`);
+    await this.deps.notifier.discord(`${pending.fast ? "🚑" : "🚀"} **${name}** Android ${pending.build.versionName} (${pending.build.versionCode}) promoted to Google Play production ${where}.${review}`);
+  }
+
+  /** Drops the fast-lane mark from builds up to `code`: they wait for the weekly release instead. */
+  private clearFast(owner: string, repo: string, code: number): void {
+    const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
+    this.set(owner, repo, "builds", builds.map(b => {
+      if (b.versionCode > code || !b.hotfix) return b;
+      const { hotfix: _, ...rest } = b;
+      return rest;
+    }));
+  }
+}
+
+function dedupeChanges(changes: PlayChange[]): PlayChange[] {
+  const seen = new Set<number>();
+  return changes.filter(c => !seen.has(c.pr) && Boolean(seen.add(c.pr)));
+}
+
+function quote(text: string): string {
+  return text.split("\n").map(line => `> ${line}`).join("\n");
+}

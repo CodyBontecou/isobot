@@ -14,6 +14,7 @@ import { SecurityAudit, securityDetailKey } from "./security.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
+import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
 import type { CheckReport } from "./policy.js";
@@ -105,6 +106,8 @@ interface Runtime {
   reviewEval: ReviewEval;
   /** Staged Play production rollouts moved forward on their own (playRollout.ts); null without config.playRollout. */
   playRollout: PlayRollout | null;
+  /** Merged work built for Google Play and promoted to production (playTrain.ts); null without a Google key. */
+  playTrain: PlayTrain | null;
   /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
   betas: BetaPosts;
   /** isobot's own price changes on the App Store and Google Play (pricing.ts); off without config.pricing. */
@@ -340,6 +343,13 @@ function runtime(): Runtime {
   const playRollout = googleAuth && config.playRollout
     ? new PlayRollout({ config, store, google: googleAuth, notify: text => notifier.discord(text) })
     : null;
+  const playTrain = googleAuth
+    ? new PlayTrain({
+      config, store, github, notifier, google: googleAuth,
+      notes: input => builder.releaseNotes(input),
+      pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
+    })
+    : null;
   const betas = new BetaPosts({
     config, store, google: googleAuth,
     asc: analyticsAsc,
@@ -419,7 +429,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, outcomes, reviewEval, playRollout, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -726,7 +736,7 @@ async function loop(rt: Runtime): Promise<void> {
   const leadership = rt.leadership;
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
-    leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
+    leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
       && !crashesRunning && !securityRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
@@ -816,6 +826,7 @@ async function loop(rt: Runtime): Promise<void> {
           try {
             await rt.train.tick();
             await rt.production.tick();
+            await rt.playTrain?.tick();
           } finally {
             trainTicking = false;
           }

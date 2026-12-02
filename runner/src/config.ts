@@ -52,6 +52,8 @@ export interface RepoPolicy {
   ownerAutonomy?: Autonomy;
   /** Ship merged isobot work to the App Store, or to TestFlight, on a schedule (see train.ts). */
   train?: TrainConfig;
+  /** Build merged work for Google Play and promote it to production on a schedule (see playTrain.ts). */
+  playTrain?: PlayTrainConfig;
   /**
    * Devices the runner boots for each job (devices.ts). Checks and the builder's isobot shell
    * see them as $ISOBOT_IOS_SIMULATOR and $ANDROID_SERIAL; the builder can also drive them with argent.
@@ -357,6 +359,39 @@ export interface TrainConfig {
    * build goes to App Review as soon as App Store Connect has processed it, with no beta soak and no weekly slot.
    */
   fastLane?: FastLaneConfig;
+}
+
+/** The Play train (playTrain.ts): merged work → the repo's Play release workflow → internal → staged production. */
+export interface PlayTrainConfig {
+  /** Google Play package name. */
+  packageName: string;
+  /** Display name in issues and posts; default the repo name. */
+  name?: string;
+  /** The workflow that builds, signs and uploads to the internal track (docs/play-release-contract.md). Default android-play-release.yml. */
+  workflow?: string;
+  /** At most one build per this many hours (the fast lane aside). */
+  everyHours: number;
+  /** Warning time between announcing a build and dispatching it. */
+  holdMinutes: number;
+  /** Only merged work touching these paths (prefixes) starts a build. Default: any change. */
+  paths?: string[];
+  /** Weekly promotion of a soaked internal build to production as a staged rollout. Off without it. */
+  production?: PlayProductionConfig;
+  /** Urgent fixes skip the daily slot and the soak (same labels and holds as the App Store fast lane). */
+  fastLane?: FastLaneConfig;
+}
+
+export interface PlayProductionConfig {
+  /** Local weekday (0 = Sunday). Default 2. */
+  weekday?: number;
+  /** Local hour. Default 10. */
+  hour?: number;
+  /** How long a build must have been on the internal track. Default 48. */
+  minInternalHours?: number;
+  /** Time between the announcement and the promotion. Default 4. */
+  holdHours?: number;
+  /** The staged rollout's starting fraction (playRollout.ts moves it on). Default 0.2. */
+  userFraction?: number;
 }
 
 export interface FastLaneConfig {
@@ -929,6 +964,28 @@ export function validateConfig(config: RunnerConfig): void {
         if (t.testflight.joinUrl !== undefined && !/^https:\/\/testflight\.apple\.com\/join\/\w+$/.test(t.testflight.joinUrl)) {
           fail(`${name}: train.testflight.joinUrl must be a https://testflight.apple.com/join/… link`);
         }
+      }
+    }
+    if (policy.playTrain) {
+      const p = policy.playTrain;
+      if (!/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(p.packageName ?? "")) fail(`${name}: playTrain.packageName must be a Play package name`);
+      if (p.workflow !== undefined && !/^[\w.-]+\.ya?ml$/.test(p.workflow)) fail(`${name}: playTrain.workflow must be a workflow file name`);
+      if (!(p.everyHours >= 1)) fail(`${name}: playTrain.everyHours must be at least 1`);
+      if (!(p.holdMinutes >= 0)) fail(`${name}: playTrain.holdMinutes must be 0 or more`);
+      if (p.paths !== undefined && !(Array.isArray(p.paths) && p.paths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: playTrain.paths must be repo-relative path prefixes`);
+      if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge" && policy.autonomy !== "merge") fail(`${name}: a Play train only makes sense where isobot merges`);
+      if (p.production) {
+        const q = p.production;
+        if (q.weekday !== undefined && !(Number.isInteger(q.weekday) && q.weekday >= 0 && q.weekday <= 6)) fail(`${name}: playTrain.production.weekday must be 0–6`);
+        if (q.hour !== undefined && !(Number.isInteger(q.hour) && q.hour >= 0 && q.hour <= 23)) fail(`${name}: playTrain.production.hour must be 0–23`);
+        if (q.minInternalHours !== undefined && !(q.minInternalHours >= 0)) fail(`${name}: playTrain.production.minInternalHours must be 0 or more`);
+        if (q.holdHours !== undefined && !(q.holdHours >= 0)) fail(`${name}: playTrain.production.holdHours must be 0 or more`);
+        if (q.userFraction !== undefined && !(q.userFraction > 0 && q.userFraction <= 1)) fail(`${name}: playTrain.production.userFraction must be above 0 and at most 1`);
+      }
+      if (p.fastLane) {
+        const f = p.fastLane;
+        if (f.holdMinutes !== undefined && !(f.holdMinutes >= 0 && f.holdMinutes <= 24 * 60)) fail(`${name}: playTrain.fastLane.holdMinutes must be 0–1440`);
+        if (f.releaseHoldMinutes !== undefined && !(f.releaseHoldMinutes >= 0 && f.releaseHoldMinutes <= 24 * 60)) fail(`${name}: playTrain.fastLane.releaseHoldMinutes must be 0–1440`);
       }
     }
     if (policy.betas) {
