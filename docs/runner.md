@@ -465,6 +465,14 @@ over. Switch either Mac off and isobot carries on.
 
 ## When things go wrong
 
+**GitHub rate limit.** Every runner, the board refresh and `gh` share one account's 5,000 REST calls an hour, and the
+runners poll every minute (labels per repository, each open PR's state and comments). Polling GETs are sent as
+conditional requests (`runner/src/github.ts`): when nothing changed GitHub answers 304, which doesn't count against
+the limit, and the cached response is used. The runner logs `[github] last hour: N requests, M answered "not modified"`
+once an hour. `gh api rate_limit` shows what's left. When the limit is hit anyway, everything that polls fails until
+the hour resets and carries on by itself.
+
+
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
@@ -642,6 +650,11 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
    for the next train.
 
 A repo's first train waits for you to add `isobot:ready` to its ship issue. Later trains don't.
+
+A ship issue that waits (a first train's approval, a version still in review) doesn't go stale: at most once an
+hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
+commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
+hold timer and your `isobot:ready` stay. While a first train waits for you, Discord gets a ⏳ reminder once a day.
 
 ### TestFlight instead of the App Store
 

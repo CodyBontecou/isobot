@@ -90,7 +90,8 @@ class OutcomesFake implements OutcomesGitHub {
   async mergedPulls() { return this.merged; }
   async commitsSince() { return this.commits; }
   async labeledSince() { return this.labelled; }
-  async pullFiles() { return ["src/a.ts", "worker/hook.ts"]; }
+  fileReads = 0;
+  async pullFiles() { this.fileReads++; return ["src/a.ts", "worker/hook.ts"]; }
   async ensureLabel() {}
 }
 
@@ -144,11 +145,14 @@ test("the bad-merge label on the issue, or a high security finding in its files,
 
   const sec = outcomesSetup();
   await sec.outcomes.tick(true);
+  assert.equal(sec.github.fileReads, 0, "watching a merge reads no file list");
   sec.store.event(null, "finding", "x", { type: "finding", v: 1, source: "security", repo: `${OWNER}/${NAME}`, files: ["worker/hook.ts:9"], severity: "medium", url: "u1" });
   assert.equal((await sec.outcomes.tick(true)).bad.length, 0, "medium findings don't count");
+  assert.equal(sec.github.fileReads, 0, "nor does a finding that couldn't count");
   sec.store.event(null, "finding", "x", { type: "finding", v: 1, source: "security", repo: `${OWNER}/${NAME}`, files: ["worker/hook.ts:9"], severity: "high", url: "u2" });
   const { bad } = await sec.outcomes.tick(true);
   assert.equal(bad[0]?.kind, "security");
+  assert.equal(sec.github.fileReads, 1, "a high finding reads the merge's files once");
   assert.match(bad[0].evidence, /worker\/hook\.ts \(u2\)/);
 });
 

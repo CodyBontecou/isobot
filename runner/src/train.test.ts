@@ -24,6 +24,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   const posted: string[] = [];
   let outcome = { ok: true, output: "uploaded" };
   const app = { status };
+  let head = "abc123def4567890";
   const notifier = new Notifier({ webhookUrl: "https://discord.test/hook", fetcher: (async (_url: string, init: RequestInit) => {
     posted.push(JSON.parse(String(init.body)).content);
     return new Response(null, { status: 204 });
@@ -32,7 +33,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
     config, store, github, notifier, runnerId,
     now: () => now,
     repo: () => ({
-      sync: async () => "abc123def4567890",
+      sync: async () => head,
       checkoutAt: async () => "/tmp/isobot-train-test",
       removeWorkspace: async () => {},
       pushTag: async (sha, tag) => { tags.push(`${tag}@${sha}`); },
@@ -50,6 +51,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
     config, store, github, train, commands, tags, posted, app, merged, run,
     advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); },
     fail: (output: string) => { outcome = { ok: false, output }; },
+    moveHead: (sha: string) => { head = sha; },
   };
 }
 
@@ -114,6 +116,64 @@ test("the first train waits for the owner's ready label, then ships, tags and re
   assert.equal(t.github.get(OWNER, NAME, ship.number).state, "closed");
   assert.match(t.github.commentsFor(OWNER, NAME, 86).at(-1)!, /Submitted to App Review in 3\.0\.1/);
   assert.match(t.posted.at(-1)!, /🚀 \*\*codybontecou\/vox.md 3\.0\.1\*\* submitted/);
+});
+
+test("a waiting train is brought up to date with main and new work before it ships", async () => {
+  const t = setup();
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(ship.body, /from `abc123def456`/);
+
+  // Days pass waiting for approval; more work merges and main moves on.
+  t.merged(86, "One-tap recording");
+  t.moveHead("fedcba9876543210");
+  t.app.status = { version: "3.0.1", state: "READY_FOR_DISTRIBUTION" };
+  t.advance(30);
+  await t.run();
+  assert.doesNotMatch(t.github.get(OWNER, NAME, ship.number).body, /One-tap recording/, "refreshes at most hourly");
+  t.advance(31);
+  await t.run();
+  const refreshed = t.github.get(OWNER, NAME, ship.number);
+  assert.equal(refreshed.title, "Ship 3.0.2", "the version due now");
+  assert.match(refreshed.body, /from `fedcba987654`/);
+  assert.match(refreshed.body, /#85 Lock screen capture fix/);
+  assert.match(refreshed.body, /#86 One-tap recording/);
+  assert.match(refreshed.body, /first release train, so it waits for you/);
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /Brought up to date: 3\.0\.2 now ships `fedcba987654` with 2 changes \(1 merged since/);
+
+  // Nothing new: no second rewrite.
+  const comments = t.github.commentsFor(OWNER, NAME, ship.number).length;
+  t.advance(61);
+  await t.run();
+  assert.equal(t.github.commentsFor(OWNER, NAME, ship.number).length, comments);
+
+  await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
+  await t.run();
+  assert.equal(t.commands.length, 1);
+  assert.match(t.commands[0], /--version '3\.0\.2'/);
+  assert.deepEqual(t.tags, ["v3.0.2@fedcba9876543210"], "ships the refreshed commit, not the announced one");
+  assert.equal(t.store.get(`${REPO}#86`)!.state, "shipped");
+});
+
+test("a first train waiting for approval reminds the owner once a day", async () => {
+  const t = setup();
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  const before = t.posted.length;
+  t.advance(23 * 60);
+  await t.run();
+  assert.equal(t.posted.length, before, "no reminder inside the first day");
+  t.advance(61);
+  await t.run();
+  assert.equal(t.posted.length, before + 1);
+  assert.match(t.posted.at(-1)!, /⏳ \*\*codybontecou\/vox.md 3\.0\.1\*\* has waited 1 day for you: .*`isobot:ready`/);
+  t.advance(60);
+  await t.run();
+  assert.equal(t.posted.length, before + 1, "at most one reminder a day");
+  t.advance(24 * 60);
+  await t.run();
+  assert.match(t.posted.at(-1)!, /has waited 2 days/);
 });
 
 test("later trains ship on their own after the hold, at most once per interval", async () => {

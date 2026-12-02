@@ -39,6 +39,7 @@ function pair() {
 test("each runner sees the other's jobs and events, marked with the runner", async () => {
   const { mini, laptop, sync } = pair();
   mini.enqueue("o", "r", 1, "Built on the mini");
+  await new Promise(resolve => setTimeout(resolve, 5)); // #2 must be newer: in the same millisecond, the local copy sorts first
   laptop.enqueue("o", "r", 2, "Built on the laptop");
   laptop.update("o/r#2", { state: "failed", lastError: "the builder made no changes." });
   await sync.mini.tick();

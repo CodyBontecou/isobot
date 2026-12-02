@@ -1687,7 +1687,9 @@ export class Pipeline {
       const ok = await this.answerFinishedJobs(jobs.filter(job => commented.has(job.number)));
       // A minute of overlap for clock skew: notes already acted on are skipped by each job's own cursor.
       // When a job failed, the window stays put so its comment is looked at again on the next poll.
-      if (ok) this.deps.store.setCursor(cursorKey, new Date(checkedAt - 60_000).toISOString());
+      // The window moves only when comments came back: an unchanged `since` keeps the URL the same, so a quiet repository
+      // costs a free 304 (github.ts) instead of a counted call every poll.
+      if (ok && commented.size) this.deps.store.setCursor(cursorKey, new Date(checkedAt - 60_000).toISOString());
     }
   }
 

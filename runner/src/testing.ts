@@ -139,6 +139,11 @@ export class FakeGitHub implements GitHubApi {
     this.get(owner, repo, number).state = "closed";
     this.closedAs.set(`${owner}/${repo}#${number}`, reason);
   }
+  async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
+    const issue = this.get(owner, repo, number);
+    issue.title = title;
+    issue.body = body;
+  }
   async createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue> {
     const number = this.issues.size + 1;
     return this.add(owner, repo, number, title, labels, body);
