@@ -5,7 +5,7 @@ import type { Labels } from "./config.js";
 
 const labels: Labels = {
   proposed: "isobot:proposed", ready: "isobot:ready", building: "isobot:building", review: "isobot:review", failed: "isobot:failed",
-  ship: "isobot:ship", stop: "isobot:stop", auto: "isobot:auto", cleanup: "isobot:cleanup", land: "isobot:land", content: "isobot:content",
+  ship: "isobot:ship", stop: "isobot:stop", auto: "isobot:auto", cleanup: "isobot:cleanup", land: "isobot:land", content: "isobot:content", hotfix: "isobot:hotfix",
 };
 const open = (...names: string[]) => ({ state: "open", labels: names.map(n => `isobot:${n}`) });
 

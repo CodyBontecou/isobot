@@ -426,7 +426,7 @@ function betaSetup() {
     github.add(OWNER, NAME, number, title, []);
   };
   const run = async () => { for (const ship of await train.tick()) await ship; };
-  return { store, github, commands, tags, staff, launches, beta, merged, run, advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); } };
+  return { config, store, github, commands, tags, staff, launches, beta, merged, run, advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); } };
 }
 
 test("a TestFlight train uploads to the external group, waits out Beta App Review, then posts the beta", async () => {
@@ -832,4 +832,110 @@ test("train.changelog must be a repo-relative Markdown path", async () => {
   }
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, changelog: "Sync.md/CHANGELOG.md" } };
   validateConfig(config);
+});
+
+// Fast lane: urgent fixes don't wait for the daily train.
+
+function fastSetup() {
+  const t = setup();
+  t.config.repos[REPO].train!.fastLane = {};
+  t.store.setCursor(`train:${REPO}:confirmed`.toLowerCase(), "1");
+  // A train left an hour ago, so the next regular one is 23 h away.
+  t.store.setCursor(`train:${REPO}:last`.toLowerCase(), new Date("2026-11-16T11:00:00Z").toISOString());
+  return t;
+}
+
+test("an urgent fix leaves without waiting out everyHours, after the fast-lane hold", async () => {
+  const t = fastSetup();
+  t.merged(90, "Routine tweak");
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0, "regular work waits for the daily train");
+
+  t.merged(91, "Fix crash on launch");
+  await t.github.addLabels(OWNER, NAME, 91, ["isobot:hotfix"]);
+  t.advance(2);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0, "looks for urgent fixes every few minutes, not every tick");
+  t.advance(4);
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.ok(ship, "the fast lane announces a train");
+  assert.match(ship.body, /🚑 \*\*Fast lane\*\* for #91/);
+  assert.match(ship.body, /#90 Routine tweak[\s\S]*#91 Fix crash on launch/, "it carries everything merged");
+  assert.match(ship.body, /Ships 10 minutes after/);
+  assert.match(t.posted.at(-1)!, /🚑 .*Fast lane for #91.*Ships in 10 min/);
+
+  t.advance(9);
+  await t.run();
+  assert.equal(t.commands.length, 0, "inside the fast-lane hold");
+  t.advance(2);
+  await t.run();
+  assert.equal(t.commands.length, 1);
+  assert.equal(t.store.get(`${REPO}#91`)!.state, "shipped");
+});
+
+test("without fastLane, the hotfix label doesn't hurry the train", async () => {
+  const t = fastSetup();
+  delete t.config.repos[REPO].train!.fastLane;
+  t.merged(91, "Fix crash on launch");
+  await t.github.addLabels(OWNER, NAME, 91, ["isobot:hotfix"]);
+  t.advance(10);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0);
+});
+
+test("a Google Play crash fix doesn't hurry the App Store train", async () => {
+  const t = fastSetup();
+  t.store.enqueue(OWNER, NAME, 92, "Android crash in Sync");
+  t.store.update(`${REPO}#92`, { state: "merged", prNumber: 192 });
+  t.github.add(OWNER, NAME, 92, "Android crash in Sync", ["isobot:hotfix"], "Google Play reports…\n<!-- isobot:crash:play:md.vox.android:x -->");
+  t.advance(10);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0);
+});
+
+test("a waiting train that picks up an urgent fix takes the fast lane", async () => {
+  const t = fastSetup();
+  t.config.repos[REPO].train!.holdMinutes = 60;
+  t.store.setCursor(`train:${REPO}:last`.toLowerCase(), "");
+  t.merged(90, "Routine tweak");
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(ship.body, /Ships 60 minutes after/);
+
+  t.merged(91, "Fix crash on launch");
+  await t.github.addLabels(OWNER, NAME, 91, ["isobot:hotfix"]);
+  t.advance(6);
+  await t.run();
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).join("\n"), /Now carries the urgent fix #91: it takes the fast lane/);
+  t.advance(5);
+  await t.run();
+  assert.equal(t.commands.length, 1, "ships once the fast-lane hold has passed since the announcement");
+  assert.match(t.commands[0], /^asc publish appstore/);
+});
+
+test("a TestFlight build with an urgent fix is marked for the production fast lane", async () => {
+  const t = betaSetup();
+  t.config.repos[REPO].train!.fastLane = { holdMinutes: 0 };
+  t.config.repos[REPO].train!.production = {};
+  t.merged(91, "Fix crash on launch");
+  await t.github.addLabels(OWNER, NAME, 91, ["isobot:hotfix"]);
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(ship.body, /goes to App Review as soon as App Store Connect has processed it/);
+  t.advance(1);
+  await t.run();
+  assert.equal(t.commands.length, 1);
+  const history = JSON.parse(t.store.cursor(`train:${REPO}:betas`.toLowerCase())!);
+  assert.deepEqual(history[0].hotfix, [91]);
+});
+
+test("fast lane config is validated", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const train = { appId: "123456", project: "a", scheme: "s", everyHours: 24, holdMinutes: 60 };
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, fastLane: { holdMinutes: -1 } } };
+  assert.throws(() => validateConfig(config), /train.fastLane.holdMinutes/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, fastLane: { releaseHoldMinutes: 5000 } } };
+  assert.throws(() => validateConfig(config), /train.fastLane.releaseHoldMinutes/);
 });

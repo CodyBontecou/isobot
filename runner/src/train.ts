@@ -2,6 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import path from "node:path";
 import { changelogDate, planChangelog } from "./changelog.js";
 import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from "./config.js";
+import { CRASH_MARKER } from "./crashes.js";
 import type { GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
 import { strayPaths } from "./policy.js";
@@ -36,6 +37,9 @@ import { Store, type Job } from "./store.js";
  * With `changelog` set, the ship writes the version's entry into the app's bundled What's New file before `prepare`
  * (unless the owner wrote one; a later build of the same version adds to the train's own entry), and after the upload
  * opens or updates a PR with it, which the train merges once its checks pass (landChangelogPulls).
+ * Fast lane (`fastLane`): when the waiting work includes an urgent fix (its issue has the hotfix label), the train
+ * doesn't wait out `everyHours`, holds only `fastLane.holdMinutes`, and records the build as a hotfix so the
+ * production release (production.ts) takes it to App Review without the beta soak.
  */
 
 /** App Store version states in which a new version must not be submitted. */
@@ -85,7 +89,7 @@ const BETA_BUSY_STATES = new Set(["PROCESSING", "IN_EXPORT_COMPLIANCE_REVIEW", "
 /** External testers can install the build. */
 export const BETA_LIVE_STATES = new Set(["BETA_APPROVED", "IN_BETA_TESTING"]);
 /** The build will never reach external testers. */
-const BETA_DEAD_STATES = new Set(["BETA_REJECTED", "EXPIRED", "PROCESSING_EXCEPTION"]);
+export const BETA_DEAD_STATES = new Set(["BETA_REJECTED", "EXPIRED", "PROCESSING_EXCEPTION"]);
 
 export interface TrainDeps {
   config: RunnerConfig;
@@ -130,6 +134,8 @@ interface Pending {
   refreshedAt?: string;
   /** When the owner was last reminded that a first train waits for approval. */
   remindedAt?: string;
+  /** Issue numbers of the urgent fixes it carries: the train takes the fast lane. */
+  hotfix?: number[];
 }
 
 /** A submitted version waiting to go live, so its launch post can go out. */
@@ -160,6 +166,12 @@ const FOREIGN_FIRST_LOOK_MS = 14 * 24 * 60 * 60_000;
  * six days on a week-old commit while fifteen merges queued behind it).
  */
 const REFRESH_EVERY_MS = 60 * 60_000;
+/**
+ * With a fast lane, how often waiting work is checked for urgent fixes between trains (it reads each job's issue),
+ * and how often a waiting train is brought up to date while it carries none.
+ */
+const FAST_CHECK_MS = 5 * 60_000;
+const FAST_HOLD_MINUTES = 10;
 /** How often the owner hears that a first train still waits for `isobot:ready`. */
 const REMIND_EVERY_MS = 24 * 60 * 60_000;
 
@@ -175,6 +187,8 @@ export interface BetaBuild {
   /** When it was submitted to Beta App Review. */
   at: string;
   jobs: { id: string; number: number; title: string; prNumber: number | null }[];
+  /** Issue numbers of urgent fixes in this build: production.ts sends it to App Review without the beta soak. */
+  hotfix?: number[];
 }
 
 /** Store key for a repo's train cursors; production.ts shares them. */
@@ -255,6 +269,7 @@ export class ReleaseTrain {
   private lastLaunchCheck = new Map<string, number>();
   private lastForeign = new Map<string, number>();
   private lastChangelogCheck = new Map<string, number>();
+  private lastFastCheck = new Map<string, number>();
 
   constructor(private deps: TrainDeps) {}
 
@@ -342,6 +357,27 @@ export class ReleaseTrain {
     return left;
   }
 
+  /**
+   * The urgent fixes among `jobs`: issues with the hotfix label. Crash-audit issues from Google Play are Android's
+   * and don't hurry an App Store train.
+   */
+  private async hotfixes(owner: string, repo: string, jobs: Job[]): Promise<number[]> {
+    const label = this.deps.config.labels.hotfix.toLowerCase();
+    const found: number[] = [];
+    for (const job of jobs) {
+      const issue = await this.deps.github.issue(owner, repo, job.number).catch(() => null);
+      if (!issue || !issue.labels.some(l => l.toLowerCase() === label)) continue;
+      if (issue.body?.includes(`${CRASH_MARKER}play:`)) continue;
+      found.push(job.number);
+    }
+    return found;
+  }
+
+  /** How long an announced train waits before shipping. */
+  private holdMinutes(train: TrainConfig, pending: Pick<Pending, "hotfix">): number {
+    return pending.hotfix?.length && train.fastLane ? Math.min(train.holdMinutes, train.fastLane.holdMinutes ?? FAST_HOLD_MINUTES) : train.holdMinutes;
+  }
+
   private shipped(owner: string, repo: string): Shipped | null {
     const raw = this.deps.store.cursor(this.key(owner, repo, "shipped"));
     return raw ? JSON.parse(raw) as Shipped : null;
@@ -385,9 +421,17 @@ export class ReleaseTrain {
 
     if (!pending) {
       const last = store.cursor(this.key(owner, repo, "last"));
-      if (last && now.getTime() - Date.parse(last) < train.everyHours * 3_600_000) return null;
+      const due = !last || now.getTime() - Date.parse(last) >= train.everyHours * 3_600_000;
+      const name = `${owner}/${repo}`;
+      if (!due) {
+        // Between trains only the fast lane can start one, and it looks every few minutes, not every tick.
+        if (!train.fastLane || now.getTime() - (this.lastFastCheck.get(name) ?? -Infinity) < FAST_CHECK_MS) return null;
+        this.lastFastCheck.set(name, now.getTime());
+      }
       const jobs = await this.shippable(owner, repo);
       if (jobs.length === 0) return null;
+      const hotfix = train.fastLane ? await this.hotfixes(owner, repo, jobs) : [];
+      if (!due && !hotfix.length) return null;
       const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS");
       if (await this.busy(owner, repo, train, status)) return null;
       const version = trainVersion(train, status);
@@ -395,12 +439,14 @@ export class ReleaseTrain {
       const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
       const notes = await this.notesFor(owner, repo, train, version, jobs);
       const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
-      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, changelog), []);
-      const next: Pending = { issue: issue.number, sha, version, jobs: jobs.map(job => job.id), announcedAt: now.toISOString(), notes };
+      const next: Pending = { issue: 0, sha, version, jobs: jobs.map(job => job.id), announcedAt: now.toISOString(), notes, ...(hotfix.length ? { hotfix } : {}) };
+      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, next, changelog), []);
+      next.issue = issue.number;
       store.setCursor(pendingKey, JSON.stringify(next));
-      store.event(null, "train", `${owner}/${repo} ${version} announced in #${issue.number}`);
-      await this.deps.notifier.discord(`🚂 **${owner}/${repo} ${version}** is next: ${jobs.length} change${jobs.length === 1 ? "" : "s"}. ` +
-        `${firstTrain ? `First train, so it waits for \`${labels.ready}\` on` : `Ships in ${train.holdMinutes} min unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+      store.event(null, "train", `${owner}/${repo} ${version} announced in #${issue.number}${hotfix.length ? " (fast lane)" : ""}`);
+      const fast = hotfix.length ? `🚑 Fast lane for ${hotfix.map(n => `#${n}`).join(", ")}. ` : "";
+      await this.deps.notifier.discord(`${hotfix.length ? "🚑" : "🚂"} **${owner}/${repo} ${version}** is next: ${jobs.length} change${jobs.length === 1 ? "" : "s"}. ${fast}` +
+        `${firstTrain ? `First train, so it waits for \`${labels.ready}\` on` : `Ships in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on`} <${issue.url}>`);
       return null;
     }
 
@@ -421,7 +467,7 @@ export class ReleaseTrain {
         await this.remind(owner, repo, pending);
         return null;
       }
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < train.holdMinutes * 60_000) {
+    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) {
       return null;
     }
     const shipping = this.shippingBy(owner, repo, now);
@@ -443,7 +489,8 @@ export class ReleaseTrain {
   }
 
   /** The ship issue's text: what goes out, where, and when. */
-  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes, firstTrain: boolean, changelog = ""): string {
+  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes, firstTrain: boolean,
+    pending: Pick<Pending, "hotfix">, changelog = ""): string {
     const labels = this.deps.config.labels;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n");
     const beta = train.testflight;
@@ -454,8 +501,12 @@ export class ReleaseTrain {
     const where = beta ? `TestFlight (external group **${beta.group}**, after Beta App Review)` : "App Review";
     const when = firstTrain
       ? `This is ${repo}'s first release train, so it waits for you: add \`${labels.ready}\` to this issue to ship it. Later trains go on their own.`
-      : `Ships ${train.holdMinutes} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
-    return `## isobot release train\n\nVersion **${version}** from \`${sha.slice(0, 12)}\` goes to ${where} with:\n\n${list}\n\n` +
+      : `Ships ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
+    const fast = pending.hotfix?.length
+      ? `🚑 **Fast lane** for ${pending.hotfix.map(n => `#${n}`).join(", ")} (\`${labels.hotfix}\`): this train didn't wait for the daily slot` +
+        `${beta && train.production ? ", and its build goes to App Review as soon as App Store Connect has processed it, without the beta soak" : ""}.\n\n`
+      : "";
+    return `## isobot release train\n\n${fast}Version **${version}** from \`${sha.slice(0, 12)}\` goes to ${where} with:\n\n${list}\n\n` +
       `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}\n\n${when}`;
   }
 
@@ -467,12 +518,24 @@ export class ReleaseTrain {
   private async refreshPending(owner: string, repo: string, train: TrainConfig, pending: Pending, firstTrain: boolean): Promise<Pending> {
     const { store, github } = this.deps;
     const now = this.now();
-    if (now.getTime() - Date.parse(pending.refreshedAt ?? pending.announcedAt) < REFRESH_EVERY_MS) return pending;
+    // A train with a fast lane looks more often, so an urgent fix that merges (or is marked) while it waits hurries it.
+    const every = train.fastLane && !pending.hotfix?.length ? FAST_CHECK_MS : REFRESH_EVERY_MS;
+    if (now.getTime() - Date.parse(pending.refreshedAt ?? pending.announcedAt) < every) return pending;
     const sha = await this.deps.repo(owner, repo).sync(await github.defaultBranch(owner, repo));
     const jobs = await this.shippable(owner, repo);
     const ids = jobs.map(job => job.id);
     const sameJobs = ids.length === pending.jobs.length && ids.every(id => pending.jobs.includes(id));
     let next: Pending = { ...pending, refreshedAt: now.toISOString() };
+    if (train.fastLane && jobs.length) {
+      const hotfix = await this.hotfixes(owner, repo, jobs);
+      const added = hotfix.filter(n => !pending.hotfix?.includes(n));
+      next = { ...next, hotfix: hotfix.length ? hotfix : undefined };
+      if (added.length) {
+        await github.comment(owner, repo, pending.issue, `🚑 Now carries the urgent fix${added.length === 1 ? "" : "es"} ${added.map(n => `#${n}`).join(", ")}: ` +
+          `it takes the fast lane and ships ${this.holdMinutes(train, next)} minutes after it was announced.`);
+        store.event(null, "train", `${owner}/${repo} ${pending.version} takes the fast lane for ${added.map(n => `#${n}`).join(", ")}`);
+      }
+    }
     if (sha !== pending.sha || !sameJobs) {
       // Nothing left to ship (another runner's train carried it all): keep the announced train as it was.
       if (jobs.length) {
@@ -480,7 +543,7 @@ export class ReleaseTrain {
         const notes = await this.notesFor(owner, repo, train, version, jobs);
         next = { ...next, sha, version, jobs: ids, notes };
         const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
-        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, changelog));
+        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, next, changelog));
         const added = ids.filter(id => !pending.jobs.includes(id)).length;
         await github.comment(owner, repo, pending.issue,
           `🔄 Brought up to date: ${version} now ships \`${sha.slice(0, 12)}\` with ${jobs.length} change${jobs.length === 1 ? "" : "s"}` +
@@ -891,7 +954,8 @@ export class ReleaseTrain {
       store.setCursor(this.key(owner, repo, "beta"), buildNumber);
       const history = JSON.parse(store.cursor(this.key(owner, repo, "betas")) || "[]") as BetaBuild[];
       history.push({ version: pending.version, build: buildNumber, at: this.now().toISOString(),
-        jobs: jobs.map(job => ({ id: job.id, number: job.number, title: job.title, prNumber: job.prNumber })) });
+        jobs: jobs.map(job => ({ id: job.id, number: job.number, title: job.title, prNumber: job.prNumber })),
+        ...(pending.hotfix?.length && train.fastLane ? { hotfix: pending.hotfix } : {}) });
       store.setCursor(this.key(owner, repo, "betas"), JSON.stringify(history.slice(-MAX_BETA_HISTORY)));
     }
     if (train.launch) {
