@@ -334,9 +334,9 @@ const VERIFY_SCHEMA = {
   required: ["verdicts"],
 };
 
-const RELEASE_NOTES_RULES = `You write release notes for an app's users: the App Store's What's New and the app's Discord announcement.
+const RELEASE_NOTES_RULES = `You write release notes for an app's users: the App Store's What's New, the app's Discord announcement and its in-app What's New list.
 - Write for people who use the app, not developers: plain, warm, concrete language about what they can now do or what works better. No issue or PR numbers, file names, code, or internal jargon.
-- Each item is one short sentence. kind "new" for something users couldn't do before, "fixed" for a bug they may have hit, "improved" for a change to something that already existed.
+- Each item is one short sentence on a single line that stands on its own (it also becomes a bullet in the app's changelog). kind "new" for something users couldn't do before, "fixed" for a bug they may have hit, "improved" for a change to something that already existed.
 - Leave out changes users can't notice (tests, CI, refactors, build tooling, internal docs). Merge changes that amount to the same thing.
 - headline: one upbeat line (under 100 characters) about the biggest change. Empty if nothing users would notice changed.
 - whatsNew: plain text for the App Store, no markdown or links, at most 1500 characters: a short opening line, then one "• " line per item. If nothing users would notice changed, "Bug fixes and improvements."

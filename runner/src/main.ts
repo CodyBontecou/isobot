@@ -224,6 +224,8 @@ function runtime(): Runtime {
     stopping: () => shuttingDown,
     notes: input => builder.releaseNotes(input),
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
+    pullAuthor: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).author,
+    pullFiles: (owner, repo, number) => github.pullFiles(owner, repo, number),
     fileAt: (owner, repo, ref, file) => github.fileAt(owner, repo, ref, file),
     run: async (cwd, command, timeoutMs) => {
       const result = await sh(command, { cwd, env: workerEnv(), timeoutMs });

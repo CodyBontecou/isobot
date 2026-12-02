@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
+import type { ReleaseNotes } from "./launch.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
@@ -533,4 +535,301 @@ test("work the last train already carried is marked shipped, not shipped again (
   assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).length, 0);
   assert.equal(t.store.get(`${REPO}#96`)!.state, "shipped");
   assert.equal(t.store.get(`${REPO}#98`), null);
+});
+
+const CHANGELOG = "Voxboard/CHANGELOG.md";
+const CHANGELOG_TEXT = "# Changelog\n\nWhat changed in Vox.md.\n\n## [3.0.0] - 2026-11-01\n\n### Added\n- Voice notes\n";
+type Item = ReleaseNotes["items"][number];
+const NOTES: Item[] = [
+  { kind: "fixed", text: "Lock screen captures no longer stop early" },
+  { kind: "new", text: "Start recording with one tap" },
+];
+
+/**
+ * A confirmed train with `changelog`, in a real checkout directory so the file can be read. The App Store stays on
+ * 3.0, so every train ships 3.0.1 (as TestFlight builds pile up under one version).
+ */
+function changelogSetup(opts: { text?: string; notes?: boolean; commitError?: Error; holdMinutes?: number } = {}) {
+  const config: RunnerConfig = testConfig();
+  config.repos = {
+    [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: {
+      appId: "6758967337", project: "Voxboard.xcodeproj", scheme: "Voxboard", everyHours: 1, holdMinutes: opts.holdMinutes ?? 60,
+      prepare: ["make prepare"], changelog: CHANGELOG,
+    } },
+  };
+  const store = new Store(":memory:");
+  store.setCursor(`train:${REPO}:confirmed`.toLowerCase(), "1");
+  const github = new FakeGitHub();
+  let now = new Date("2026-11-16T12:00:00Z");
+  const state = { main: opts.text ?? CHANGELOG_TEXT, notes: NOTES, author: "owner", files: [CHANGELOG] as string[] };
+  const dir = mkdtempSync(path.join(tmpdir(), "isobot-train-changelog-"));
+  const order: string[] = [];
+  const atPrepare: string[] = [];
+  const commits: { base: string; branch: string; file: string; text: string; message: string }[] = [];
+  const tags: string[] = [];
+  const notifier = new Notifier({ webhookUrl: "https://discord.test/hook", fetcher: (async () => new Response(null, { status: 204 })) as typeof fetch });
+  // The fake PR's head is whatever the train pushed to its branch last, as on GitHub.
+  const heads = new Map<string, string>();
+  const createPull = github.createPull.bind(github);
+  github.createPull = async (o, r, input) => Object.assign(await createPull(o, r, input), { headSha: heads.get(input.head) ?? "head", headRef: input.head });
+  const train = new ReleaseTrain({
+    config, store, github, notifier,
+    now: () => now,
+    repo: () => ({
+      sync: async () => "abc123def4567890",
+      checkoutAt: async () => {
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(path.join(dir, "Voxboard"), { recursive: true });
+        writeFileSync(path.join(dir, CHANGELOG), state.main);
+        order.push("checkout");
+        return dir;
+      },
+      removeWorkspace: async () => {},
+      pushTag: async (sha, tag) => { tags.push(`${tag}@${sha}`); },
+      commitFile: async (base, branch, file, text, message) => {
+        order.push("commit");
+        if (opts.commitError) throw opts.commitError;
+        commits.push({ base, branch, file, text, message });
+        const sha = `pushed${commits.length}`;
+        heads.set(branch, sha);
+        for (const pull of t.github.pulls.values()) if (pull.branch === branch) pull.headSha = sha;
+        return sha;
+      },
+    }),
+    run: async (cwd, command) => {
+      order.push(command.split(" ")[0]);
+      if (command === "make prepare") atPrepare.push(readFileSync(path.join(cwd, CHANGELOG), "utf8"));
+      return { ok: true, output: "uploaded" };
+    },
+    appStatus: async () => ({ version: "3.0", state: "READY_FOR_DISTRIBUTION" }),
+    fileAt: async (_o, _r, _ref, file) => { assert.equal(file, CHANGELOG); return Buffer.from(state.main); },
+    pullAuthor: async () => state.author,
+    pullFiles: async () => state.files,
+    ...(opts.notes === false ? {} : { notes: async () => ({ headline: "", items: state.notes, whatsNew: "Faster recording." }) }),
+  });
+  let nextJob = 85;
+  const run = async () => { for (const ship of await train.tick()) await ship; };
+  const t = {
+    config, store, github, run, order, atPrepare, commits, tags, state,
+    advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); },
+    merged: (title: string) => {
+      const number = nextJob++;
+      store.enqueue(OWNER, NAME, number, title);
+      store.update(`${REPO}#${number}`, { state: "merged", prNumber: number + 100 });
+      github.add(OWNER, NAME, number, title, []);
+    },
+    shipIssues: () => [...github.issues.values()].filter(i => i.title.startsWith("Ship ")),
+    changelogPull: () => [...github.pulls.values()].find(p => p.branch === "isobot/changelog-3.0.1"),
+    /** Announces a train for a newly merged job, waits out the hold and ships it. */
+    ship: async (title: string) => {
+      t.merged(title);
+      t.advance(61);
+      await t.run();
+      t.advance(opts.holdMinutes ?? 61);
+      await t.run();
+    },
+  };
+  return t;
+}
+
+const ENTRY = "## [3.0.1] - 2026-11-16\n\n### Added\n- Start recording with one tap\n\n### Fixed\n- Lock screen captures no longer stop early\n";
+
+test("with a changelog, the ship writes the version's entry before prepare, shows it on the issue, and merges its PR once checks pass", async () => {
+  const t = changelogSetup();
+  t.merged("Lock screen capture fix");
+  await t.run();
+  const ship = t.shipIssues()[0];
+  assert.match(ship.body, /\*\*In-app changelog\*\* \(`Voxboard\/CHANGELOG\.md`\)/);
+  assert.ok(ship.body.includes(`\`\`\`markdown\n${ENTRY.trimEnd()}\n\`\`\``), ship.body);
+
+  t.github.ci = "pending";
+  t.advance(61);
+  await t.run();
+  assert.deepEqual(t.order, ["checkout", "make", "asc", "commit"], "written in the checkout before prepare; committed after the upload");
+  const expected = CHANGELOG_TEXT.replace("## [3.0.0]", `${ENTRY}\n## [3.0.0]`);
+  assert.deepEqual(t.atPrepare, [expected], "prepare (and the archive) see the entry");
+  assert.deepEqual(t.commits, [{ base: "abc123def4567890", branch: "isobot/changelog-3.0.1", file: CHANGELOG, text: expected, message: "Changelog: 3.0.1 release notes" }]);
+  const pull = t.changelogPull()!;
+  assert.equal(pull.base, "main");
+  assert.equal(t.github.get(OWNER, NAME, pull.number).title, "Changelog: 3.0.1 release notes");
+  assert.deepEqual(t.github.get(OWNER, NAME, pull.number).labels, [], "no land label: the train merges it itself");
+  assert.ok(t.github.commentsFor(OWNER, NAME, ship.number).some(c => c.includes(`goes to \`main\` in #${pull.number}`)));
+  assert.equal(t.store.get(`${REPO}#85`)!.state, "shipped");
+  assert.deepEqual(t.tags, ["v3.0.1@abc123def4567890"]);
+  assert.equal(t.store.cursor(`train:${REPO}:changelog:3.0.1`.toLowerCase()), ENTRY, "the train remembers the entry it wrote");
+
+  // Checks still running: it waits.
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.github.merged, []);
+  t.github.ci = "success";
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.github.merged, [pull.number], "merged with no builder or reviewer");
+  assert.ok(t.github.commentsFor(OWNER, NAME, pull.number).some(c => c.startsWith("✅ Merged")));
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.github.merged, [pull.number], "merged once");
+});
+
+/** Ships 3.0.1 with its changelog PR open, checks pending, and returns the PR. */
+async function shippedWithOpenPull(t: ReturnType<typeof changelogSetup>) {
+  t.github.ci = "pending";
+  await t.ship("Lock screen capture fix");
+  return t.changelogPull()!;
+}
+
+for (const [what, change, reason] of [
+  ["another file is in the diff", (t: ReturnType<typeof changelogSetup>) => { t.state.files = [CHANGELOG, "Voxboard/App.swift"]; }, /changes 2 files/],
+  ["someone else opened it", (t: ReturnType<typeof changelogSetup>) => { t.state.author = "mallory"; }, /opened by @mallory/],
+  ["someone else pushed to it", (t: ReturnType<typeof changelogSetup>) => { t.changelogPull()!.headSha = "theirs"; }, /commits the release train didn't push/],
+  ["GitHub's checks failed", (t: ReturnType<typeof changelogSetup>) => { t.github.ci = "failure"; }, /checks failed/],
+  ["the repo doesn't let isobot merge the owner's work", (t: ReturnType<typeof changelogSetup>) => {
+    t.config.repos[REPO].ownerAutonomy = "pr"; t.config.repos[REPO].autonomy = "pr";
+  }, /doesn't let isobot merge/],
+  ["it conflicts with main", (t: ReturnType<typeof changelogSetup>) => { t.changelogPull()!.mergeable = false; }, /conflicts/],
+] as const) {
+  test(`a changelog PR goes to the normal land path when ${what}`, async () => {
+    const t = changelogSetup();
+    const pull = await shippedWithOpenPull(t);
+    t.github.ci = "success";
+    change(t);
+    t.advance(3);
+    await t.run();
+    assert.deepEqual(t.github.merged, [], "not merged directly");
+    assert.deepEqual(t.github.get(OWNER, NAME, pull.number).labels, ["isobot:land"]);
+    assert.match(t.github.commentsFor(OWNER, NAME, pull.number).at(-1)!, reason);
+    t.advance(3);
+    await t.run();
+    assert.deepEqual(t.github.merged, [], "handed over once, then left to the land path");
+  });
+}
+
+test("a changelog PR with no checks goes to the land path after the grace period; a stopped one is dropped", async () => {
+  const t = changelogSetup();
+  const pull = await shippedWithOpenPull(t);
+  t.github.ci = "none";
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.github.get(OWNER, NAME, pull.number).labels, [], "checks can take minutes to register");
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.github.get(OWNER, NAME, pull.number).labels, ["isobot:land"]);
+  assert.match(t.github.commentsFor(OWNER, NAME, pull.number).at(-1)!, /no checks/);
+
+  const u = changelogSetup();
+  const stopped = await shippedWithOpenPull(u);
+  await u.github.addLabels(OWNER, NAME, stopped.number, ["isobot:stop"]);
+  u.github.ci = "success";
+  u.advance(3);
+  await u.run();
+  assert.deepEqual(u.github.merged, []);
+  assert.deepEqual(u.github.get(OWNER, NAME, stopped.number).labels, ["isobot:stop"]);
+});
+
+test("a later build of the same version adds its changes to the train's entry and updates the open PR", async () => {
+  const t = changelogSetup();
+  const pull = await shippedWithOpenPull(t);
+  // The next build: one change already listed (in other case), one new fix, one improvement. Days later.
+  t.state.notes = [
+    { kind: "new", text: "start recording with ONE tap" },
+    { kind: "fixed", text: "Exports finish on slow networks" },
+    { kind: "improved", text: "Transcripts load faster" },
+  ];
+  t.advance(2 * 24 * 60);
+  await t.ship("Export fix");
+  assert.equal(t.shipIssues().length, 2);
+  assert.equal(t.shipIssues()[1].title, "Ship 3.0.1");
+  const extended = "## [3.0.1] - 2026-11-16\n\n### Added\n- Start recording with one tap\n\n### Changed\n- Transcripts load faster\n\n" +
+    "### Fixed\n- Lock screen captures no longer stop early\n- Exports finish on slow networks\n";
+  assert.match(t.shipIssues()[1].body, /earlier entry for this version, with this build's changes added/);
+  assert.equal(t.atPrepare[1], CHANGELOG_TEXT.replace("## [3.0.0]", `${extended}\n## [3.0.0]`), "main lacks the entry (its PR is open): the recorded one is extended");
+  assert.equal(t.commits.length, 2);
+  assert.equal(t.commits[1].branch, "isobot/changelog-3.0.1");
+  assert.equal(t.github.pulls.size, 1, "the open PR is updated, not replaced");
+  assert.equal(pull.headSha, "pushed2");
+  assert.equal(t.store.cursor(`train:${REPO}:changelog:3.0.1`.toLowerCase()), extended);
+  t.github.ci = "success";
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.github.merged, [pull.number], "the updated PR merges at its new head");
+});
+
+test("once merged, the train's entry on main is extended in place; an entry edited by hand is the owner's", async () => {
+  const t = changelogSetup();
+  await t.ship("Lock screen capture fix");
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.merged.length, 1);
+  t.state.main = t.commits[0].text;
+
+  t.state.notes = [{ kind: "fixed", text: "Exports finish on slow networks" }];
+  await t.ship("Export fix");
+  const extended = ENTRY.replace("early\n", "early\n- Exports finish on slow networks\n");
+  assert.equal(t.atPrepare[1], t.commits[0].text.replace(ENTRY, extended));
+  assert.equal(t.commits[1].text, t.atPrepare[1]);
+
+  // Nothing new in the next build: nothing to write or send.
+  t.advance(3);
+  await t.run();
+  t.state.main = t.commits[1].text;
+  await t.ship("Same thing again");
+  assert.equal(t.atPrepare[2], t.state.main);
+  assert.equal(t.commits.length, 2);
+  assert.match(t.shipIssues()[2].body, /already lists every change; it ships unchanged/);
+
+  // The owner rewords the train's entry: from now on it's theirs.
+  t.state.main = t.state.main.replace("- Exports finish on slow networks", "- Exports now finish, even on slow Wi-Fi");
+  t.state.notes = [{ kind: "new", text: "Widgets" }];
+  await t.ship("Widgets");
+  assert.match(t.shipIssues()[3].body, /already has your entry for 3\.0\.1/);
+  assert.equal(t.atPrepare[3], t.state.main, "untouched");
+  assert.equal(t.commits.length, 2);
+});
+
+test("an entry the owner already wrote for the version is kept, and no PR is opened", async () => {
+  const text = CHANGELOG_TEXT.replace("## [3.0.0]", "## 3.0.1\n\n### Changed\n- My own words\n\n## [3.0.0]");
+  const t = changelogSetup({ text });
+  await t.ship("Lock screen capture fix");
+  assert.match(t.shipIssues()[0].body, /already has your entry for 3\.0\.1; it ships as written/);
+  assert.deepEqual(t.atPrepare, [text], "the file is untouched");
+  assert.deepEqual(t.commits, []);
+  assert.equal(t.github.pulls.size, 0);
+  assert.equal(t.store.get(`${REPO}#85`)!.state, "shipped");
+  assert.equal(t.store.cursor(`train:${REPO}:changelog:3.0.1`.toLowerCase()), null, "the owner's entry is never recorded as the train's");
+});
+
+test("without model notes the entry comes from the job titles, and a failed changelog PR doesn't fail the ship", async () => {
+  const t = changelogSetup({ notes: false, commitError: new Error("push rejected") });
+  await t.ship("Lock screen capture fix");
+  assert.match(t.atPrepare[0], /## \[3\.0\.1\] - 2026-11-16\n\n### Changed\n- Lock screen capture fix\n\n## \[3\.0\.0\]/);
+  assert.equal(t.github.pulls.size, 0);
+  const ship = t.shipIssues()[0];
+  assert.equal(t.store.get(`${REPO}#85`)!.state, "shipped", "the ship still succeeds");
+  assert.deepEqual(t.tags, ["v3.0.1@abc123def4567890"]);
+  assert.equal(ship.state, "closed");
+  const comments = t.github.commentsFor(OWNER, NAME, ship.number);
+  assert.ok(comments.some(c => c.startsWith("🚀 3.0.1")));
+  assert.ok(comments.some(c => /couldn't be opened or updated: push rejected/.test(c) && /Add the 3\.0\.1 entry to `Voxboard\/CHANGELOG\.md` by hand/.test(c)));
+});
+
+test("a changelog PR landed through isobot:land never starts a train of its own", async () => {
+  const t = changelogSetup();
+  t.store.enqueue(OWNER, NAME, 300, "Changelog: 3.0.1 release notes");
+  t.store.update(`${REPO}#300`, { state: "merged", prNumber: 300, branch: "isobot/changelog-3.0.1" });
+  await t.run();
+  assert.equal(t.shipIssues().length, 0);
+  assert.equal(t.store.get(`${REPO}#300`)!.state, "shipped");
+});
+
+test("train.changelog must be a repo-relative Markdown path", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const train = { appId: "123456", project: "a", scheme: "s", everyHours: 24, holdMinutes: 60 };
+  for (const bad of ["", "/abs/CHANGELOG.md", "../CHANGELOG.md", "a/../../CHANGELOG.md", "CHANGELOG.txt", " CHANGELOG.md"]) {
+    config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, changelog: bad } };
+    assert.throws(() => validateConfig(config), /train.changelog must be a repo-relative path/, bad);
+  }
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, changelog: "Sync.md/CHANGELOG.md" } };
+  validateConfig(config);
 });

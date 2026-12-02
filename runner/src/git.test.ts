@@ -29,6 +29,19 @@ function fixture() {
   return { root, origin, repo };
 }
 
+test("commitFile commits one file on a base commit and pushes it to a branch", async () => {
+  const { origin, repo } = fixture();
+  const base = await repo.sync("main");
+  const sha = await repo.commitFile(base, "isobot/changelog-1.2.3", "docs/CHANGELOG.md", "# Changelog\n", "Changelog: 1.2.3");
+  assert.equal(git(origin, "rev-parse", "isobot/changelog-1.2.3"), sha);
+  assert.equal(git(origin, "rev-parse", `${sha}^`), base);
+  assert.equal(git(origin, "show", `${sha}:docs/CHANGELOG.md`), "# Changelog");
+  assert.equal(git(origin, "show", `${sha}:README.md`), "hello");
+  assert.equal(git(origin, "log", "-1", "--format=%s", sha), "Changelog: 1.2.3");
+  assert.equal(git(origin, "rev-parse", "main"), base, "the default branch is untouched");
+  await assert.rejects(repo.commitFile(base, "isobot/changelog-x", "../escape.md", "x", "m"), /outside the repository/);
+});
+
 test("workspace lifecycle: build in a throwaway clone, judge and push from the runner's clone", async () => {
   const { origin, repo } = fixture();
   const base = await repo.sync("main");

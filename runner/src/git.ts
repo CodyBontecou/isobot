@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { removeDerivedData } from "./cleanup.js";
@@ -288,6 +288,30 @@ export class Repo {
       await this.git(["push", "--quiet", "origin", `${commit}:refs/heads/${MEDIA_BRANCH}`], this.barePath, true);
       return Object.fromEntries(files.map(f => [f.name, `https://github.com/${this.owner}/${this.repo}/blob/${commit}/${prefix}/${f.name}?raw=true`]));
     });
+  }
+
+  /**
+   * Commits one file's new text on top of `baseSha` and pushes it to `branch` on GitHub (an isobot/* branch, so it
+   * may be overwritten). Built in a throwaway clone and copied into the bare clone first, like a builder's work;
+   * no hooks run. Returns the commit.
+   */
+  async commitFile(baseSha: string, branch: string, file: string, text: string, message: string): Promise<string> {
+    const name = `commit__${branch}`;
+    const dir = await this.createWorkspace(name, baseSha);
+    try {
+      const target = path.resolve(dir, file);
+      if (!target.startsWith(`${dir}${path.sep}`)) throw new Error(`${file} is outside the repository`);
+      if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`${file} is a symbolic link`);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, text);
+      await this.git(["add", "--", file], dir);
+      await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
+      const sha = await this.capture(dir, branch);
+      await this.push(sha, branch);
+      return sha;
+    } finally {
+      await this.removeWorkspace(name).catch(() => undefined);
+    }
   }
 
   /** Tags a released commit on GitHub (never moves an existing tag). */

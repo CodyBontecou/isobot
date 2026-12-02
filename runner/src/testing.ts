@@ -57,8 +57,11 @@ export class FakeGitHub implements GitHubApi {
     return issue;
   }
 
+  /** PRs createPull opened, as issues (their labels and title). */
+  pullIssues = new Map<string, Issue>();
+
   get(owner: string, repo: string, number: number): Issue {
-    const issue = this.issues.get(`${owner}/${repo}#${number}`);
+    const issue = this.issues.get(`${owner}/${repo}#${number}`) ?? this.pullIssues.get(`${owner}/${repo}#${number}`);
     if (!issue) throw Object.assign(new Error("Not Found"), { status: 404 });
     return issue;
   }
@@ -160,6 +163,8 @@ export class FakeGitHub implements GitHubApi {
     const number = this.nextPull++;
     const pull = { owner, repo, branch: input.head, base: input.base, body: input.body, number, url: `https://github.com/${owner}/${repo}/pull/${number}`, state: "open" as const, merged: false, headSha: "head", mergeCommitSha: null };
     this.pulls.set(number, pull);
+    // GitHub lists a PR as an issue too (labels, comments); kept apart from `issues` so issue numbering stays as it was.
+    this.pullIssues.set(`${owner}/${repo}#${number}`, { owner, repo, number, title: input.title, body: input.body, labels: [], state: "open", url: pull.url, author: this.login });
     return pull;
   }
   async updatePull(_owner: string, _repo: string, number: number, body: string): Promise<void> { this.pulls.get(number)!.body = body; }
