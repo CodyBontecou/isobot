@@ -10,6 +10,7 @@ import { GoogleAuth, PlayPublisher } from "./google.js";
 import { PlayAnalytics, ratingsText } from "./playAnalytics.js";
 import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
+import { StoreReviewWatch } from "./storeReviews.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
@@ -98,6 +99,7 @@ interface Runtime {
   playAnalytics: PlayAnalytics | null;
   /** Crashes from Google Play, the App Store and TestFlight (crashes.ts); off without config.crashes. */
   crashes: CrashAudit;
+  storeReviews: StoreReviewWatch;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
@@ -325,6 +327,7 @@ function runtime(): Runtime {
     google: googleAuth,
     notify: (text, reactions) => notifier.discord(text, reactions),
   });
+  const storeReviews = new StoreReviewWatch({ config, store, github, asc: analyticsAsc, notify: text => notifier.discord(text) });
   const security = new SecurityAudit({
     config, store, github, repo: repoFor,
     exec: (cmd, args, cwd) => run(cmd, args, { cwd, env: workerEnv(), timeoutMs: 15 * 60_000, maxBytes: 128 * 1024 * 1024 }),
@@ -429,7 +432,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, storeReviews, security, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -562,6 +565,7 @@ async function loop(rt: Runtime): Promise<void> {
   let analyticsRunning = false;
   let lastCrashes = 0;
   let crashesRunning = false;
+  let storeReviewsRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
   let lastOutcomes = 0;
@@ -878,6 +882,13 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.crashes.tick().then(({ filed }) => { if (filed.length) console.log(`[crashes] opened ${filed.length} issue(s)`); })
             .catch(error => console.warn(`[crashes] failed: ${(error as Error).message}`))
             .finally(() => { crashesRunning = false; });
+        }
+        if (leads() && !storeReviewsRunning && rt.storeReviews.enabled()) {
+          storeReviewsRunning = true;
+          // Reads App Store submissions at most hourly itself; a missing fix issue reaches the owner once.
+          void rt.storeReviews.tick().then(({ missing }) => { if (missing.length) console.log(`[store-reviews] ${missing.length} rejection(s) without an issue`); })
+            .catch(error => console.warn(`[store-reviews] failed: ${(error as Error).message}`))
+            .finally(() => { storeReviewsRunning = false; });
         }
         if (leads() && !securityRunning && Date.now() - lastSecurity > SECURITY_EVERY_MS && rt.security.enabled()) {
           lastSecurity = Date.now();

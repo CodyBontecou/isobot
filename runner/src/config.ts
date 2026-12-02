@@ -531,6 +531,8 @@ export interface RunnerConfig {
   analytics?: AnalyticsLimits;
   /** The crash audit (crashes.ts): App Store, TestFlight and Google Play crashes. Off without this block. */
   crashes?: CrashLimits;
+  /** The store-review backstop (storeReviews.ts) over appStore.apps; false turns it off. */
+  storeReviews?: boolean;
   /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
   security?: SecurityLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
@@ -802,6 +804,7 @@ export function validateConfig(config: RunnerConfig): void {
   for (const [category, repo] of Object.entries(config.discordCategories ?? {})) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) fail(`discordCategories.${category} must be owner/repo`);
   }
+  if (config.storeReviews !== undefined && typeof config.storeReviews !== "boolean") fail("storeReviews must be true or false");
   if (config.vox) {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(config.vox.conversation ?? "")) fail("vox.conversation must be 1-100 letters, digits, underscores or hyphens");
     if (typeof config.vox.autoApprove !== "boolean") fail("vox.autoApprove must be true or false");

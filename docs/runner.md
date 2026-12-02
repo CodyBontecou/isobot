@@ -972,6 +972,23 @@ for a week when isobot merged it. `npm run runner -- outcomes` shows what's watc
 owner/repo#123 "why"` records one yourself; `outcomes resume owner/repo` ends a pause. `review-eval run` replays the
 reviewer on the cases. Details: [review.md](review.md).
 
+## Store review rejections
+
+When App Review or Google Play rejects an update, the rejection becomes an issue isobot fixes right away, so the next
+release resubmits without the owner in the loop.
+
+- **Filing** happens outside the runner, in the `store-review` agents-cron task (`~/dev/store-review`, every 3 h from
+  08:30 to 20:30 local). Neither store's API gives the reviewer's reasons, so it reads them in the owner's Chrome:
+  Play Console's Policy status, and App Store Connect's App Review messages for submissions `asc review history`
+  reports as rejected. Each rejection becomes one issue labelled `isobot:ready`, `isobot:auto`, `isobot:hotfix` and
+  `bug` (fast lane: the fix ships on the next train). Fixes only the owner can make (a reply to App Review, a Play
+  Console declaration) get `isobot:proposed` and `needs-owner` instead. The issue ends with
+  `<!-- store-review:<key> -->`: `appstore:<submissionId>` or `play:<package>:<date>`.
+- **Backstop** (`storeReviews.ts`): hourly, the runner reads each `appStore.apps` app's recent submissions. One rejected
+  more than 3 h ago with no open issue carrying its marker means the task is down or blocked (Chrome closed or signed
+  out), and the owner hears about it once in Discord. Play has no API for rejections, so only the task covers Play.
+  `"storeReviews": false` turns the backstop off.
+
 ## Security audit
 
 With `"security": {}`, the runner audits each repository it builds once a night: osv-scanner over every
