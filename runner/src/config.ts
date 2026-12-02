@@ -331,6 +331,12 @@ export interface TrainConfig {
   holdMinutes: number;
   /** Commands run in the checkout before archiving (e.g. building a Rust core). */
   prepare?: string[];
+  /**
+   * The Keep a Changelog file the app bundles as its What's New sheet, relative to the repo root. Before `prepare`,
+   * a ship adds an entry for the version it builds from the train's notes, unless the file already has one, and
+   * after the upload opens a PR with that entry for isobot to land (changelog.ts).
+   */
+  changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
   launch?: LaunchConfig;
   /**
@@ -874,6 +880,12 @@ export function validateConfig(config: RunnerConfig): void {
       if (!(t.everyHours >= 1)) fail(`${name}: train.everyHours must be at least 1`);
       if (!(t.holdMinutes >= 0)) fail(`${name}: train.holdMinutes must be 0 or more`);
       if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge" && policy.autonomy !== "merge") fail(`${name}: a train only makes sense where isobot merges`);
+      if (t.changelog !== undefined) {
+        const file = typeof t.changelog === "string" ? t.changelog.trim() : "";
+        if (!file || file !== t.changelog || file.startsWith("/") || file.split(/[\\/]/).includes("..") || !/\.md$/i.test(file)) {
+          fail(`${name}: train.changelog must be a repo-relative path to a Markdown file`);
+        }
+      }
       if (t.launch) {
         if (!/^\d{17,20}$/.test(t.launch.channelId ?? "")) fail(`${name}: train.launch.channelId must be a Discord channel id`);
         if (t.launch.storeUrl !== undefined && !/^https:\/\/\S+$/.test(t.launch.storeUrl)) fail(`${name}: train.launch.storeUrl must be an https URL`);

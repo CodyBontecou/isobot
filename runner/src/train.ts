@@ -1,5 +1,6 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { changelogDate, changelogEntry, hasChangelogEntry, withChangelogEntry } from "./changelog.js";
 import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from "./config.js";
 import type { GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
@@ -29,6 +30,9 @@ import { Store, type Job } from "./store.js";
  * takes it to the App Store.
  *
  * A repo's first train waits for the owner to add the ready label to the ship issue; later ones don't.
+ *
+ * With `changelog` set, the ship adds the version's entry to the app's bundled What's New file before `prepare`
+ * (unless the owner wrote one), and after the upload opens a PR with that entry, labeled for isobot to land.
  */
 
 /** App Store version states in which a new version must not be submitted. */
@@ -51,6 +55,13 @@ export interface TrainRepo {
   checkoutAt(sha: string, name: string): Promise<string>;
   removeWorkspace(name: string): Promise<void>;
   pushTag(sha: string, tag: string): Promise<void>;
+  /** Commits one file's new text on `baseSha` and pushes it to `branch` (git.ts Repo.commitFile). */
+  commitFile?(baseSha: string, branch: string, file: string, text: string, message: string): Promise<string>;
+}
+
+/** Where a ship's in-app changelog entry goes to the default branch: one PR per version. */
+export function changelogBranch(version: string): string {
+  return `isobot/changelog-${version}`;
 }
 
 /** TestFlight external build states in which Apple is still deciding: the next build waits. */
@@ -281,7 +292,13 @@ export class ReleaseTrain {
   private async shippable(owner: string, repo: string): Promise<Job[]> {
     const { store, github } = this.deps;
     await this.importForeign(owner, repo).catch(error => console.warn(`[train] ${owner}/${repo}: couldn't read merged PRs: ${(error as Error).message}`));
-    const jobs = this.waiting(owner, repo);
+    const jobs = this.waiting(owner, repo).filter(job => {
+      // A train's own changelog PR, landed through isobot:land, only records what already shipped.
+      if (!job.branch?.startsWith(changelogBranch(""))) return true;
+      store.update(job.id, { state: "shipped" });
+      store.event(job.id, "train", "the release train's changelog entry; nothing to ship");
+      return false;
+    });
     const shipped = this.shipped(owner, repo);
     if (!shipped || !jobs.length) return jobs;
     const left: Job[] = [];
@@ -353,7 +370,8 @@ export class ReleaseTrain {
       const sha = await this.deps.repo(owner, repo).sync(await github.defaultBranch(owner, repo));
       const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
       const notes = await this.notesFor(owner, repo, train, version, jobs);
-      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain), []);
+      const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
+      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, changelog), []);
       const next: Pending = { issue: issue.number, sha, version, jobs: jobs.map(job => job.id), announcedAt: now.toISOString(), notes };
       store.setCursor(pendingKey, JSON.stringify(next));
       store.event(null, "train", `${owner}/${repo} ${version} announced in #${issue.number}`);
@@ -401,7 +419,7 @@ export class ReleaseTrain {
   }
 
   /** The ship issue's text: what goes out, where, and when. */
-  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes, firstTrain: boolean): string {
+  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes, firstTrain: boolean, changelog = ""): string {
     const labels = this.deps.config.labels;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n");
     const beta = train.testflight;
@@ -414,7 +432,7 @@ export class ReleaseTrain {
       ? `This is ${repo}'s first release train, so it waits for you: add \`${labels.ready}\` to this issue to ship it. Later trains go on their own.`
       : `Ships ${train.holdMinutes} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
     return `## isobot release train\n\nVersion **${version}** from \`${sha.slice(0, 12)}\` goes to ${where} with:\n\n${list}\n\n` +
-      `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${preview}\n\n${when}`;
+      `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}\n\n${when}`;
   }
 
   /**
@@ -437,7 +455,8 @@ export class ReleaseTrain {
         const version = trainVersion(train, await this.deps.appStatus(train.appId, train.platform ?? "IOS"));
         const notes = await this.notesFor(owner, repo, train, version, jobs);
         next = { ...next, sha, version, jobs: ids, notes };
-        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain));
+        const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
+        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, changelog));
         const added = ids.filter(id => !pending.jobs.includes(id)).length;
         await github.comment(owner, repo, pending.issue,
           `🔄 Brought up to date: ${version} now ships \`${sha.slice(0, 12)}\` with ${jobs.length} change${jobs.length === 1 ? "" : "s"}` +
@@ -472,6 +491,90 @@ export class ReleaseTrain {
       return claim?.runner && now.getTime() - Date.parse(claim.at) < SHIP_CLAIM_MS ? claim.runner : null;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * The ship issue's "In-app changelog" section: the entry the ship will add to `train.changelog`, or a note that
+   * the owner's own entry for the version is kept. Reading the file is best effort: without it, the entry is shown.
+   */
+  private async changelogPreview(owner: string, repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes): Promise<string> {
+    if (!train.changelog) return "";
+    const title = `\n\n**In-app changelog** (\`${train.changelog}\`)\n\n`;
+    let current: string | null = null;
+    if (this.deps.fileAt) {
+      try {
+        current = (await this.deps.fileAt(owner, repo, sha, train.changelog)).toString("utf8");
+      } catch (error) {
+        console.warn(`[train] ${owner}/${repo}: couldn't read ${train.changelog} at ${sha.slice(0, 12)}: ${(error as Error).message}`);
+      }
+    }
+    if (current !== null && hasChangelogEntry(current, version)) {
+      return `${title}The file already has an entry for ${version}; it ships as written and nothing is generated.`;
+    }
+    const entry = changelogEntry(version, changelogDate(this.now()), changelogItems(notes, jobs));
+    if (!entry) return `${title}No user-facing items, so no entry is added.`;
+    return `${title}Added above the newest entry (dated the day it ships), and opened as a PR to the default branch after the upload:\n\n` +
+      `\`\`\`markdown\n${entry.trimEnd()}\n\`\`\``;
+  }
+
+  /**
+   * Adds the version's entry to the checkout's changelog before `prepare` and the archive, so the app's What's New
+   * sheet has it. Returns the new text when the file changed (null when the owner's entry is kept). Throws when the
+   * file can't be read or written.
+   */
+  private writeChangelog(dir: string, file: string, pending: Pending, jobs: Job[]): string | null {
+    const target = path.resolve(dir, file);
+    if (!target.startsWith(`${path.resolve(dir)}${path.sep}`)) throw new Error(`${file} is outside the repository`);
+    if (!existsSync(target)) throw new Error(`${file} doesn't exist at ${pending.sha.slice(0, 12)}`);
+    // Written outside any sandbox: never follow a link out of the checkout.
+    if (lstatSync(target).isSymbolicLink()) throw new Error(`${file} is a symbolic link`);
+    const next = withChangelogEntry(readFileSync(target, "utf8"), pending.version,
+      changelogEntry(pending.version, changelogDate(this.now()), changelogItems(pending.notes, jobs)));
+    if (next !== null) writeFileSync(target, next);
+    return next;
+  }
+
+  /**
+   * Brings the default branch's changelog in line with what shipped: commits the entry on `pending.sha`, opens a PR
+   * and labels it `isobot:land`, so isobot takes it through its usual checks, review and merge gates (pipeline.ts
+   * discoverLand). Never fails the ship: problems are logged and said on the ship issue.
+   */
+  private async syncChangelog(owner: string, repo: string, train: TrainConfig, pending: Pending, text: string): Promise<void> {
+    const { github, store } = this.deps;
+    const name = `${owner}/${repo}`;
+    const file = train.changelog!;
+    const branch = changelogBranch(pending.version);
+    const title = `Changelog: ${pending.version} release notes`;
+    try {
+      const git = this.deps.repo(owner, repo);
+      if (!git.commitFile) throw new Error("this runner's git can't commit files");
+      const open = await github.findPull(owner, repo, branch);
+      if (open && open.state === "open") {
+        await github.comment(owner, repo, pending.issue,
+          `📝 The in-app changelog entry for ${pending.version} shipped in the build, but PR #${open.number} for this version's changelog is still open, ` +
+          `so this build's entry isn't on the default branch. Add it to \`${file}\` there by hand if it should be.`);
+        return;
+      }
+      const base = await github.defaultBranch(owner, repo);
+      await git.commitFile(pending.sha, branch, file, text, title);
+      const pull = await github.createPull(owner, repo, {
+        head: branch, base, title,
+        body: `The release train shipped ${pending.version} (#${pending.issue}) with this entry in \`${file}\`, the app's What's New sheet. ` +
+          `This brings the default branch in line, so the apps' changelog checks pass and the next train sees it.\n\n` +
+          `Keep the entry's wording: it is what users of ${pending.version} see. When this conflicts with the default branch, keep both ` +
+          `entries, newest version first.`,
+      });
+      await github.addLabels(owner, repo, pull.number, [this.deps.config.labels.land]);
+      store.event(null, "train", `${name} ${pending.version} changelog PR #${pull.number}`);
+      await github.comment(owner, repo, pending.issue,
+        `📝 The in-app changelog entry for ${pending.version} goes to \`${base}\` in #${pull.number}, which isobot lands (\`${this.deps.config.labels.land}\`).`);
+    } catch (error) {
+      const message = (error as Error).message.slice(0, 500);
+      console.warn(`[train] ${name} ${pending.version}: changelog PR failed: ${message}`);
+      await github.comment(owner, repo, pending.issue,
+        `⚠️ ${pending.version} shipped with its in-app changelog entry, but the PR that adds it to the default branch couldn't be opened: ${message}\n\n` +
+        `Add the ${pending.version} entry to \`${file}\` by hand, or the apps' changelog check fails on the next build.`).catch(() => undefined);
     }
   }
 
@@ -610,11 +713,22 @@ export class ReleaseTrain {
       `🏗 Archiving, uploading and submitting ${pending.version} (build ${buildNumber})${beta ? ` to TestFlight (${beta.group})` : ""}.`);
     store.event(null, "train", `${name} ${pending.version} shipping`);
     let result: { ok: boolean; output: string };
+    /** The changelog's text with this version's entry, when the ship added one. */
+    let changelog: string | null = null;
     try {
       const metadata = path.join(dir, ".isobot-release");
       rmSync(metadata, { recursive: true, force: true });
       mkdirSync(path.join(metadata, "version", pending.version), { recursive: true });
       writeFileSync(path.join(metadata, "version", pending.version, "en-US.json"), JSON.stringify({ whatsNew: pending.notes?.whatsNew ?? whatsNew(jobs) }, null, 2));
+      if (train.changelog) {
+        try {
+          changelog = this.writeChangelog(dir, train.changelog, pending, jobs);
+        } catch (error) {
+          const message = (error as Error).message.slice(0, 500);
+          console.warn(`[train] ${name} ${pending.version}: no changelog entry: ${message}`);
+          await github.comment(owner, repo, pending.issue, `⚠️ Couldn't add the ${pending.version} entry to \`${train.changelog}\`: ${message}`).catch(() => undefined);
+        }
+      }
       result = { ok: true, output: "" };
       for (const command of train.prepare ?? []) {
         result = await this.deps.run(dir, command, 60 * 60_000);
@@ -661,11 +775,17 @@ export class ReleaseTrain {
     }
     const review = beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
     await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.`);
+    if (changelog !== null) await this.syncChangelog(owner, repo, train, pending, changelog);
     await github.closeIssue(owner, repo, pending.issue);
     store.event(null, "train", `${name} ${pending.version} submitted${beta ? ` to TestFlight (build ${buildNumber})` : ""}`);
     await this.deps.notifier.discord(`${beta ? "🧪" : "🚀"} **${name} ${pending.version}** ${beta ? `(build ${buildNumber}) submitted to TestFlight for ${beta.group}` : "submitted for App Review"} ` +
       `with ${jobs.length} change${jobs.length === 1 ? "" : "s"}.`);
   }
+}
+
+/** The changelog's bullets: the model's notes, or the job titles when it wrote none. */
+function changelogItems(notes: ReleaseNotes | undefined, jobs: Pick<Job, "title">[]): ReleaseNotes["items"] {
+  return notes?.items.length ? notes.items : fallbackNotes(jobs).items;
 }
 
 function appName(train: TrainConfig): string {

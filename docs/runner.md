@@ -742,6 +742,35 @@ Google Play testing releases, are posted by [beta posts](beta-posts.md) in the s
 The runner uses the App Store Connect key `asc` already has in the keychain, and signs with this
 Mac's keychain, so it must run as a user who can archive and sign the app in Xcode.
 
+### In-app changelog
+
+Apps that bundle a [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) file as their What's New sheet show
+only entries up to the version they run. The train picks the version itself, so a hand-written entry often names a
+version that never ships. Set `changelog` to the file's repo-relative path and the train writes the entry:
+
+```json
+"train": { "...": "...", "changelog": "Voxboard/CHANGELOG.md" }
+```
+
+1. The ship issue shows the entry under **In-app changelog** during the hold: `## [<version>] - <YYYY-MM-DD>`
+   (UTC, the day it ships), then `### Added` (new), `### Changed` (improved) and `### Fixed` (fixed), one
+   single-line bullet per item of the model's notes (the job titles, under Changed, when the model wrote none).
+   Empty sections are left out, and no media lines are written.
+2. At ship time, after the checkout and before `prepare`, the entry goes into the checkout's file above the newest
+   version heading older than the one shipping (normally the first, below the file's intro). If the file already
+   has a heading for that version (`## [3.0]`, `## 3.0.0 - …`: compared numerically), it is left as it is: your own
+   notes win, and nothing else below happens. A missing file is said on the ship issue and the ship goes on without it.
+3. After a successful upload the runner commits the entry on the shipped commit to `isobot/changelog-<version>`,
+   opens **Changelog: <version> release notes** against the default branch and labels it `isobot:land`, so isobot
+   takes it through checks, review and the merge gates like any [landed PR](#landing-someone-elses-pr) (one builder
+   and one reviewer run per shipped train). The default branch then has the entry, which the apps' changelog checks
+   require and the next train sees. That landed job never starts a train of its own. If the PR can't be opened (or one
+   for the same version is still open), the ship still counts and the ship issue says to add the entry by hand.
+
+Health.md (`apps/apple/CHANGELOG.md`), Vox.md (`Voxboard/CHANGELOG.md`), Whereday (`CHANGELOG.md`) and GitSync.md
+(`Sync.md/CHANGELOG.md`) have it set. Vox.md's `prepare` also runs `scripts/check-changelog-versions.py`, which reads
+the version from `.isobot-release/version/<version>/` and fails the ship if the file has no entry for it.
+
 ## Content train
 
 A repo with `content` in its policy gets website content written for search, every day, by the
