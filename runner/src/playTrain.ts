@@ -331,8 +331,9 @@ export class PlayTrain {
     const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
     if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
     try {
-      const r = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks`) as { tracks?: { releases?: { name?: string; versionCodes?: string[] }[] }[] } | null;
-      const releases = (r?.tracks ?? []).flatMap(t => t.releases ?? []);
+      const r = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks`) as { tracks?: { track?: string; releases?: { name?: string; versionCodes?: string[] }[] }[] } | null;
+      // Phone tracks only: form-factor tracks ("wear:internal") use their own code range (Vox.md's Wear codes are the phone's + 1,000,000).
+      const releases = (r?.tracks ?? []).filter(t => !t.track?.includes(":")).flatMap(t => t.releases ?? []);
       const code = Math.max(0, ...releases.flatMap(rel => (rel.versionCodes ?? []).map(Number)).filter(Number.isFinite));
       return { code, name: highestName(releases.map(rel => rel.name ?? "")) };
     } finally {

@@ -18,6 +18,7 @@ function fakePlay() {
   const tracks: { track: string; releases: Record<string, unknown>[] }[] = [
     { track: "production", releases: [{ name: "2.0.5", versionCodes: ["40"], status: "completed" }] },
     { track: "internal", releases: [{ name: "2.0.6", versionCodes: ["41"], status: "completed" }] },
+    { track: "wear:internal", releases: [{ name: "2.0.6", versionCodes: ["1000041"], status: "completed" }] },
   ];
   const puts: unknown[] = [];
   const commits: string[] = [];
@@ -122,7 +123,7 @@ test("the first Play train starts from today's main, waits for the owner, dispat
   const d = t.github.dispatches[0];
   assert.equal(d.workflow, "android-play-release.yml");
   assert.equal(d.ref, "main");
-  assert.deepEqual([d.inputs.version_code, d.inputs.version_name], ["42", "2.0.7"], "Play's highest code + 1, its highest name bumped");
+  assert.deepEqual([d.inputs.version_code, d.inputs.version_name], ["42", "2.0.7"], "Play's highest phone code + 1 (Wear tracks have their own range), its highest name bumped");
   assert.match(d.inputs.isobot_id, /^isobot-whereday-42$/);
 
   t.finish(null, "in_progress");
