@@ -18,8 +18,8 @@ import type { Store } from "./store.js";
  *     unverified hints; the agent reports only what it can tie to a concrete attack
  *
  * Each finding at or above `minSeverity` becomes one GitHub issue labelled `security`, approved straight away with
- * `autoApprove` (isobot:ready + isobot:auto) so isobot builds, reviews, merges and ships the fix. Fixes that touch
- * protected paths (sign-in, payments, entitlements, CI) still wait for the owner's review, as any build does.
+ * `autoApprove` (isobot:ready + isobot:auto) so isobot builds, reviews, merges and ships the fix. Only fixes that touch
+ * protected paths (agent instructions and tooling config) wait for the owner's review, as any build does.
  *
  * Most of isobot's repositories are public, and a public issue that describes an unfixed hole is a disclosure. On a
  * public repository a code finding's issue says only where and how bad; the details (what's wrong, how it's
