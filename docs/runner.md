@@ -987,6 +987,32 @@ built straight away with `autoApprove`; on a public repository a code finding's 
 go to the builder privately. Leaked keys to rotate show in the check-in's **Security** section. See
 [Security audit](security.md).
 
+## Site audit
+
+With `"siteAudit": {}` and a repo's `siteAudit` block, the runner checks once a week (`weekday`, default Monday,
+`hours` default 2–8; a missed day catches up the next day) that each app's marketing site says the same thing as the
+app. A read-only agent compares the site's source (`paths`) with the app's facts (`sources`: paywall code, StoreKit
+files, store metadata, pricing docs) and the live store listings (`storeUrls`). It looks at pricing and plans,
+trials, platforms and store channels, features, requirements, privacy claims and release status. Its web access is
+limited to the site and the store hosts.
+
+Each mismatch becomes one `site-audit` issue that lists every page, translation and JSON-LD block repeating the
+claim, so one build fixes it everywhere. The builder gets fix rules too (siteAudit.ts `SITE_AUDIT_BUILD_RULES`).
+
+- **Approval:** with `autoApprove`, an issue where the site is the side to fix is approved straight away. Issues where
+  the app's own copy is wrong, where the sources disagree, or that touch a legal page always wait for you.
+- **Repeats:** an open finding isn't filed again, and a closed one isn't filed again for 28 days.
+
+Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's last result.
+
+| `siteAudit` (per repo) | |
+| --- | --- |
+| `site` | The site's host, e.g. `healthmd.app` |
+| `paths` | Where the site's source lives |
+| `sources` | Where the app's facts start |
+| `storeUrls` | Live App Store, Google Play and F-Droid pages |
+| `notes` | What the agent should know about the site |
+
 ## Play rollouts
 
 With `"playRollout": {}`, the runner moves staged Google Play production rollouts forward on its own (20% for 2 days,

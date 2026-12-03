@@ -11,6 +11,7 @@ import { failureFeedback, formatChecks } from "./checks.js";
 import { configuredRepos, contentPolicy, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
+import { siteAuditTask } from "./siteAudit.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
@@ -727,6 +728,9 @@ export class Pipeline {
     // A security audit finding: its rules, and on a public repository the details the issue leaves out.
     const security = securityTask(issue.body, this.deps.store);
     if (security) task = [task, security].join("\n\n");
+    // A site audit finding: how to bring every page, locale and test in line.
+    const siteAudit = siteAuditTask(issue.body);
+    if (siteAudit) task = [task, siteAudit].join("\n\n");
     const fingerprint = createHash("sha256").update(`${issue.title}\n${issue.body}\n${proposal?.body ?? ""}`).digest("hex");
     // A stranger's issue that isobot's own proposal replaced, and that isobot itself approved as small,
     // builds from the vetted proposal, so it may go as far as the owner's own work.
