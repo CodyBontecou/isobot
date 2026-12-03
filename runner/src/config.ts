@@ -52,6 +52,8 @@ export interface RepoPolicy {
   ownerAutonomy?: Autonomy;
   /** Ship merged isobot work to the App Store, or to TestFlight, on a schedule (see train.ts). */
   train?: TrainConfig;
+  /** Build merged work for Google Play and promote it to production on a schedule (see playTrain.ts). */
+  playTrain?: PlayTrainConfig;
   /**
    * Devices the runner boots for each job (devices.ts). Checks and the builder's isobot shell
    * see them as $ISOBOT_IOS_SIMULATOR and $ANDROID_SERIAL; the builder can also drive them with argent.
@@ -331,6 +333,13 @@ export interface TrainConfig {
   holdMinutes: number;
   /** Commands run in the checkout before archiving (e.g. building a Rust core). */
   prepare?: string[];
+  /**
+   * The Keep a Changelog file the app bundles as its What's New sheet, relative to the repo root. Before `prepare`,
+   * a ship writes the entry for the version it builds from the train's notes (the owner's own entry is kept; the
+   * train's grows with later builds), and after the upload opens a PR with it that the train merges once GitHub's
+   * checks pass (changelog.ts, train.ts landChangelogPulls).
+   */
+  changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
   launch?: LaunchConfig;
   /**
@@ -344,6 +353,72 @@ export interface TrainConfig {
    * (production.ts). Needs `testflight`. Each version is submitted with a 7-day phased release.
    */
   production?: ProductionConfig;
+  /**
+   * The fast lane for urgent fixes (issues with the hotfix label, and crash-audit issues from the live app): a merged
+   * fix leaves on the next train without waiting out `everyHours`, after `holdMinutes`, and with `production` set its
+   * build goes to App Review as soon as App Store Connect has processed it, with no beta soak and no weekly slot.
+   */
+  fastLane?: FastLaneConfig;
+}
+
+/** The Play train (playTrain.ts): merged work → the repo's Play release workflow → internal → staged production. */
+export interface PlayTrainConfig {
+  /** Google Play package name. */
+  packageName: string;
+  /** Display name in issues and posts; default the repo name. */
+  name?: string;
+  /** The workflow that builds, signs and uploads to the internal track (docs/play-release-contract.md). Default android-play-release.yml. */
+  workflow?: string;
+  /** At most one build per this many hours (the fast lane aside). */
+  everyHours: number;
+  /** Warning time between announcing a build and dispatching it. */
+  holdMinutes: number;
+  /** Only merged work touching these paths (prefixes) starts a build. Default: any change. */
+  paths?: string[];
+  /** Weekly promotion of a soaked internal build to production as a staged rollout. Off without it. */
+  production?: PlayProductionConfig;
+  /** Urgent fixes skip the daily slot and the soak (same labels and holds as the App Store fast lane). */
+  fastLane?: FastLaneConfig;
+  /**
+   * Commit the release's version before building it, through a PR merged once CI is green, so the tagged commit
+   * carries the version Play gets (F-Droid, tag-based workflows and local builds read it). Off where the version
+   * only ever comes from the workflow's inputs.
+   */
+  bump?: PlayBumpConfig;
+}
+
+export interface PlayBumpConfig {
+  /** Gradle file with `versionCode = N` and `versionName = "X.Y.Z"`. */
+  gradle: string;
+  /** Keep-a-changelog file that needs an entry for the version (`## [X.Y.Z] - date`). */
+  changelog?: string;
+  /** JSON files holding the version: dotted key paths for the name and the code. */
+  json?: { path: string; name?: string; code?: string }[];
+}
+
+export interface PlayProductionConfig {
+  /** Local weekday (0 = Sunday). Default 2. */
+  weekday?: number;
+  /** Local hour. Default 10. */
+  hour?: number;
+  /** How long a build must have been on the internal track. Default 48. */
+  minInternalHours?: number;
+  /** Time between the announcement and the promotion. Default 4. */
+  holdHours?: number;
+  /** The staged rollout's starting fraction (playRollout.ts moves it on). Default 0.2. */
+  userFraction?: number;
+}
+
+export interface FastLaneConfig {
+  /** Warning time before a train carrying a fix ships. Default 10. */
+  holdMinutes?: number;
+  /** Warning time between announcing a fix's App Store release and submitting it. Default 30. */
+  releaseHoldMinutes?: number;
+  /**
+   * App Store trains: a fix whose PR only changes files under these path prefixes (another platform's code, such as
+   * the Android app) doesn't hurry this train. A Play train uses its own `paths` instead.
+   */
+  skipPaths?: string[];
 }
 
 export interface ProductionConfig {
@@ -573,6 +648,11 @@ export interface Labels {
   land: string;
   /** Marks content-train issues: they build with the site's content policy. Default isobot:content. */
   content: string;
+  /**
+   * An urgent fix for the live app: once merged it takes the train's fast lane (TestFlight right away, then App
+   * Review without the beta soak). On a fast-lane release issue it means "skip the phased release". Default isobot:hotfix.
+   */
+  hotfix: string;
 }
 
 /**
@@ -690,6 +770,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.labels && !config.labels.cleanup) config.labels.cleanup = "isobot:cleanup";
   if (config.labels && !config.labels.content) config.labels.content = "isobot:content";
   if (config.labels && !config.labels.land) config.labels.land = "isobot:land";
+  if (config.labels && !config.labels.hotfix) config.labels.hotfix = "isobot:hotfix";
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
   }
@@ -874,6 +955,12 @@ export function validateConfig(config: RunnerConfig): void {
       if (!(t.everyHours >= 1)) fail(`${name}: train.everyHours must be at least 1`);
       if (!(t.holdMinutes >= 0)) fail(`${name}: train.holdMinutes must be 0 or more`);
       if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge" && policy.autonomy !== "merge") fail(`${name}: a train only makes sense where isobot merges`);
+      if (t.changelog !== undefined) {
+        const file = typeof t.changelog === "string" ? t.changelog.trim() : "";
+        if (!file || file !== t.changelog || file.startsWith("/") || file.split(/[\\/]/).includes("..") || !/\.md$/i.test(file)) {
+          fail(`${name}: train.changelog must be a repo-relative path to a Markdown file`);
+        }
+      }
       if (t.launch) {
         if (!/^\d{17,20}$/.test(t.launch.channelId ?? "")) fail(`${name}: train.launch.channelId must be a Discord channel id`);
         if (t.launch.storeUrl !== undefined && !/^https:\/\/\S+$/.test(t.launch.storeUrl)) fail(`${name}: train.launch.storeUrl must be an https URL`);
@@ -886,11 +973,47 @@ export function validateConfig(config: RunnerConfig): void {
         if (p.minBetaHours !== undefined && !(p.minBetaHours >= 0)) fail(`${name}: train.production.minBetaHours must be 0 or more`);
         if (p.holdHours !== undefined && !(p.holdHours >= 0)) fail(`${name}: train.production.holdHours must be 0 or more`);
       }
+      if (t.fastLane) {
+        const f = t.fastLane;
+        if (typeof f !== "object" || Array.isArray(f)) fail(`${name}: train.fastLane must be an object`);
+        if (f.holdMinutes !== undefined && !(f.holdMinutes >= 0 && f.holdMinutes <= 24 * 60)) fail(`${name}: train.fastLane.holdMinutes must be 0–1440`);
+        if (f.releaseHoldMinutes !== undefined && !(f.releaseHoldMinutes >= 0 && f.releaseHoldMinutes <= 24 * 60)) fail(`${name}: train.fastLane.releaseHoldMinutes must be 0–1440`);
+        if (f.skipPaths !== undefined && !(Array.isArray(f.skipPaths) && f.skipPaths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: train.fastLane.skipPaths must be repo-relative path prefixes`);
+      }
       if (t.testflight) {
         if (!t.testflight.group?.trim()) fail(`${name}: train.testflight.group must name an external beta group`);
         if (t.testflight.joinUrl !== undefined && !/^https:\/\/testflight\.apple\.com\/join\/\w+$/.test(t.testflight.joinUrl)) {
           fail(`${name}: train.testflight.joinUrl must be a https://testflight.apple.com/join/… link`);
         }
+      }
+    }
+    if (policy.playTrain) {
+      const p = policy.playTrain;
+      if (!/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(p.packageName ?? "")) fail(`${name}: playTrain.packageName must be a Play package name`);
+      if (p.workflow !== undefined && !/^[\w.-]+\.ya?ml$/.test(p.workflow)) fail(`${name}: playTrain.workflow must be a workflow file name`);
+      if (!(p.everyHours >= 1)) fail(`${name}: playTrain.everyHours must be at least 1`);
+      if (!(p.holdMinutes >= 0)) fail(`${name}: playTrain.holdMinutes must be 0 or more`);
+      if (p.paths !== undefined && !(Array.isArray(p.paths) && p.paths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: playTrain.paths must be repo-relative path prefixes`);
+      if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge" && policy.autonomy !== "merge") fail(`${name}: a Play train only makes sense where isobot merges`);
+      if (p.production) {
+        const q = p.production;
+        if (q.weekday !== undefined && !(Number.isInteger(q.weekday) && q.weekday >= 0 && q.weekday <= 6)) fail(`${name}: playTrain.production.weekday must be 0–6`);
+        if (q.hour !== undefined && !(Number.isInteger(q.hour) && q.hour >= 0 && q.hour <= 23)) fail(`${name}: playTrain.production.hour must be 0–23`);
+        if (q.minInternalHours !== undefined && !(q.minInternalHours >= 0)) fail(`${name}: playTrain.production.minInternalHours must be 0 or more`);
+        if (q.holdHours !== undefined && !(q.holdHours >= 0)) fail(`${name}: playTrain.production.holdHours must be 0 or more`);
+        if (q.userFraction !== undefined && !(q.userFraction > 0 && q.userFraction <= 1)) fail(`${name}: playTrain.production.userFraction must be above 0 and at most 1`);
+      }
+      if (p.bump) {
+        const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && !x.startsWith("/") && !x.split("/").includes("..");
+        if (!rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
+        if (p.bump.changelog !== undefined && !rel(p.bump.changelog)) fail(`${name}: playTrain.bump.changelog must be a repo-relative file`);
+        for (const j of p.bump.json ?? []) if (!rel(j.path) || (!j.name && !j.code)) fail(`${name}: playTrain.bump.json entries need a repo-relative path and a name or code key`);
+      }
+      if (p.fastLane) {
+        const f = p.fastLane;
+        if (f.holdMinutes !== undefined && !(f.holdMinutes >= 0 && f.holdMinutes <= 24 * 60)) fail(`${name}: playTrain.fastLane.holdMinutes must be 0–1440`);
+        if (f.releaseHoldMinutes !== undefined && !(f.releaseHoldMinutes >= 0 && f.releaseHoldMinutes <= 24 * 60)) fail(`${name}: playTrain.fastLane.releaseHoldMinutes must be 0–1440`);
+        if (f.skipPaths !== undefined && !(Array.isArray(f.skipPaths) && f.skipPaths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/")))) fail(`${name}: playTrain.fastLane.skipPaths must be repo-relative path prefixes`);
       }
     }
     if (policy.betas) {

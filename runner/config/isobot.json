@@ -66,7 +66,8 @@
     "auto": "isobot:auto",
     "cleanup": "isobot:cleanup",
     "content": "isobot:content",
-    "land": "isobot:land"
+    "land": "isobot:land",
+    "hotfix": "isobot:hotfix"
   },
   "trustedAuthors": [],
   "discordCategories": {
@@ -293,15 +294,27 @@
         "testflight": { "group": "Liquid Glass Beta", "joinUrl": "https://testflight.apple.com/join/upA2Ux2E" },
         "project": "apps/apple/HealthMd.xcodeproj",
         "scheme": "HealthMd",
+        "changelog": "apps/apple/CHANGELOG.md",
         "prepare": ["make -C apps/apple prepare-healthmd-core-rust"],
         "everyHours": 24,
         "holdMinutes": 60,
+        "fastLane": { "skipPaths": ["apps/android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4, "announce": false },
         "launch": {
           "channelId": "1498086736465760458",
           "name": "Health.md",
           "storeUrl": "https://apps.apple.com/app/id6757763969"
         }
+      },
+      "playTrain": {
+        "packageName": "com.healthmd.android",
+        "name": "Health.md",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],
+        "production": {},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
+        "fastLane": {}
       }
     },
     "codybontecou/GitSync.md": {
@@ -355,14 +368,26 @@
         "testflight": { "group": "External" },
         "project": "Sync.md.xcodeproj",
         "scheme": "Sync.md",
+        "changelog": "Sync.md/CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,
+        "fastLane": { "skipPaths": ["android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
         "launch": {
           "channelId": "1498086728475480226",
           "name": "GitSync.md",
           "storeUrl": "https://apps.apple.com/us/app/gitsync-md/id6758960270"
         }
+      },
+      "playTrain": {
+        "packageName": "com.bontecou.syncmd",
+        "name": "GitSync.md",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["android/"],
+        "production": {},
+        "bump": {"gradle": "android/app/build.gradle.kts", "changelog": "android/CHANGELOG.android.md"},
+        "fastLane": {}
       }
     },
     "codybontecou/Instarep.ly": {
@@ -434,14 +459,25 @@
         "testflight": { "group": "Beta Testers", "joinUrl": "https://testflight.apple.com/join/Tn2hDXRG" },
         "project": "IsoMe.xcodeproj",
         "scheme": "IsoMe",
+        "changelog": "CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,
+        "fastLane": { "skipPaths": ["android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
         "launch": {
           "channelId": "1498086745336447078",
           "name": "Whereday",
           "storeUrl": "https://apps.apple.com/app/id6761960794"
         }
+      },
+      "playTrain": {
+        "packageName": "com.bontecou.whereday",
+        "name": "Whereday",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["android/"],
+        "production": {},
+        "fastLane": {}
       }
     },
     "codybontecou/vox.md": {
@@ -529,14 +565,26 @@
         "testflight": { "group": "Public beta", "joinUrl": "https://testflight.apple.com/join/dQXXSTxv" },
         "project": "Voxboard.xcodeproj",
         "scheme": "Voxboard",
+        "changelog": "Voxboard/CHANGELOG.md",
         "everyHours": 24,
         "holdMinutes": 60,
+        "fastLane": { "skipPaths": ["apps/android/"] },
         "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
         "launch": {
           "channelId": "1498086776181362848",
           "name": "Vox.md",
           "storeUrl": "https://apps.apple.com/us/app/voxboard/id6758967337"
         }
+      },
+      "playTrain": {
+        "packageName": "md.vox.android",
+        "name": "Vox.md",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["apps/android/"],
+        "production": {},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md"},
+        "fastLane": {}
       }
     },
     "codybontecou/screentime.md": {
@@ -553,7 +601,7 @@
     },
     "codybontecou/isobot": {
       "autonomy": "pr",
-      "ownerAutonomy": "pr",
+      "ownerAutonomy": "merge",
       "checks": [
         "npm ci --no-audit --no-fund && npm ci --prefix runner --no-audit --no-fund && npm ci --prefix cloudflare --no-audit --no-fund && npm ci --prefix bridge --no-audit --no-fund && npm ci --prefix watchdog --no-audit --no-fund && npm ci --prefix sandbox --no-audit --no-fund && npm ci --prefix board --no-audit --no-fund",
         "npm run typecheck && npm run runner:typecheck && npm run agent:typecheck && npm run bridge:typecheck && npm run watchdog:typecheck && npm run sandbox:typecheck && npm run board:typecheck",

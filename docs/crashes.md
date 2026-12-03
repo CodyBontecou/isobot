@@ -28,6 +28,8 @@ Play apps are the repos with `aso.play`; App Store apps are `appStore.apps`.
   on an issue cancels it. Without it, issues are `isobot:proposed` and wait: the staff channel gets a 💥 summary
   and one 🗳 message per issue with ✅ (build it) and 🧹 (dismiss) reactions, or add `isobot:ready` on GitHub.
   Triage's `autoApprove` doesn't apply to crash issues; only `crashes.autoApprove` does.
+  Play crash issues (from the live app) also get `isobot:hotfix`, so their fix takes the release train's
+  [fast lane](runner.md#fast-lane-for-urgent-fixes). TestFlight crash issues don't: they come from betas.
 - **Check-in.** The daily check-in gets a **Crashes** section: per app, the last 7 days on Play (reports, users,
   ANRs, the top group) and Apple's latest App Crashes period. A flag posts a check-in on its own: reports doubling
   week over week, a new crash group only in the newest version code (what the last release brought), a 28-day

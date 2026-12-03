@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AgentRun, Builder, ConcernVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
-import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull } from "./github.js";
+import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull, Comparison, WorkflowRun } from "./github.js";
 import { RUNNER_MARKER } from "./notes.js";
 import type { RepoOps } from "./pipeline.js";
 
@@ -57,8 +57,11 @@ export class FakeGitHub implements GitHubApi {
     return issue;
   }
 
+  /** PRs createPull opened, as issues (their labels and title). */
+  pullIssues = new Map<string, Issue>();
+
   get(owner: string, repo: string, number: number): Issue {
-    const issue = this.issues.get(`${owner}/${repo}#${number}`);
+    const issue = this.issues.get(`${owner}/${repo}#${number}`) ?? this.pullIssues.get(`${owner}/${repo}#${number}`);
     if (!issue) throw Object.assign(new Error("Not Found"), { status: 404 });
     return issue;
   }
@@ -160,6 +163,8 @@ export class FakeGitHub implements GitHubApi {
     const number = this.nextPull++;
     const pull = { owner, repo, branch: input.head, base: input.base, body: input.body, number, url: `https://github.com/${owner}/${repo}/pull/${number}`, state: "open" as const, merged: false, headSha: "head", mergeCommitSha: null };
     this.pulls.set(number, pull);
+    // GitHub lists a PR as an issue too (labels, comments); kept apart from `issues` so issue numbering stays as it was.
+    this.pullIssues.set(`${owner}/${repo}#${number}`, { owner, repo, number, title: input.title, body: input.body, labels: [], state: "open", url: pull.url, author: this.login });
     return pull;
   }
   async updatePull(_owner: string, _repo: string, number: number, body: string): Promise<void> { this.pulls.get(number)!.body = body; }
@@ -178,6 +183,61 @@ export class FakeGitHub implements GitHubApi {
   async latestDeploy(owner: string, repo: string): Promise<string | null> { return this.deploys.get(`${owner}/${repo}`) ?? null; }
   async contains(_owner: string, _repo: string, base: string, head: string): Promise<boolean> {
     return base === head || (this.descendants.get(base) ?? []).includes(head);
+  }
+
+  /** The default branch's history for compare(), oldest first, with the files each commit touched. */
+  history: { sha: string; message: string; files: string[] }[] = [{ sha: "c0", message: "Initial commit", files: [] }];
+  commit(message: string, files: string[]): string {
+    const sha = `c${this.history.length}`;
+    this.history.push({ sha, message, files });
+    return sha;
+  }
+  async compare(_owner: string, _repo: string, base: string, head: string): Promise<Comparison> {
+    const tip = head === "main" ? this.history.at(-1)!.sha : head;
+    const from = this.history.findIndex(c => c.sha === base);
+    const to = this.history.findIndex(c => c.sha === tip);
+    const commits = base === "main" ? [] : this.history.slice(from + 1, to + 1);
+    return { head: tip, commits: commits.map(({ sha, message }) => ({ sha, message })), files: [...new Set(commits.flatMap(c => c.files))] };
+  }
+  /** Files each PR changed, for pullFiles(). */
+  prFiles = new Map<number, string[]>();
+  async pullFiles(_owner: string, _repo: string, number: number): Promise<string[]> {
+    const files = this.prFiles.get(number);
+    if (!files) throw new Error(`no files for PR ${number}`);
+    return files;
+  }
+  /** Files at refs for fileAt(), by path (any ref). */
+  files = new Map<string, string>();
+  async fileAt(_owner: string, _repo: string, _ref: string, file: string): Promise<Buffer> {
+    const text = this.files.get(file);
+    if (text === undefined) throw new Error(`no file ${file}`);
+    return Buffer.from(text);
+  }
+  /** Commits commitFiles() made: branch, base, message, files. */
+  fileCommits: { branch: string; base: string; message: string; files: { path: string; content: string }[] }[] = [];
+  async commitFiles(_owner: string, _repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string> {
+    this.fileCommits.push({ branch, base, message, files });
+    return `bump-${this.fileCommits.length}`;
+  }
+  /** Artifact names by run id. */
+  artifacts = new Map<number, string[]>();
+  async runArtifacts(_owner: string, _repo: string, id: number): Promise<string[]> {
+    return this.artifacts.get(id) ?? [];
+  }
+  dispatches: { owner: string; repo: string; workflow: string; ref: string; inputs: Record<string, string> }[] = [];
+  dispatchError: Error | null = null;
+  runs: WorkflowRun[] = [];
+  async dispatchWorkflow(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void> {
+    if (this.dispatchError) throw this.dispatchError;
+    this.dispatches.push({ owner, repo, workflow, ref, inputs });
+  }
+  async workflowRuns(_owner: string, _repo: string, _workflow: string, since: string): Promise<WorkflowRun[]> {
+    return this.runs.filter(r => r.createdAt >= since);
+  }
+  async workflowRun(_owner: string, _repo: string, id: number): Promise<WorkflowRun> {
+    const run = this.runs.find(r => r.id === id);
+    if (!run) throw new Error(`no run ${id}`);
+    return run;
   }
 }
 

@@ -200,10 +200,12 @@ Attach screenshots or logs and it reads them.
   | "give #vox-inbox a webhook" | create_webhook | creates it and saves its URL to `webhooks/<channel>-<name>.url` in the runner's home (mode 600), never posting it |
 
 - **Changing isobot itself:** isobot's own code is a configured repository (`codybontecou/isobot`,
-  autonomy `pr`), so "let the issues tool read closed issues" or "add a tool for X" works like any
-  other fix. isobot checks out its own code, proposes create_issue with build, and the builder opens a
-  PR. The PR never merges by itself, whoever asked for it: you merge it (say "merge it" and approve).
-  The live runner then [updates itself](#self-update) within about five minutes.
+  autonomy `pr`, `ownerAutonomy` `merge`), so "let the issues tool read closed issues" or "add a tool
+  for X" works like any other fix. isobot checks out its own code, proposes create_issue with build, and
+  the builder opens a PR. Work that is yours (`isobot:auto` added by your account, which includes the
+  nightly security issues it files and auto-approves) merges by itself once every gate passes; anything
+  else waits for you (say "merge it" and approve). The live runner then [updates itself](#self-update)
+  within about five minutes.
 
 - **App Store Connect:** it reads App Store Connect with the runner's `asc` CLI (review and submission
   state, builds, TestFlight, customer reviews, metadata, sales and analytics) with `ASC_READ_ONLY=1`,
@@ -684,7 +686,7 @@ titled as a beta, with `joinUrl` (the group's public link) in place of the App S
 staff channel hears about it.
 
 GitSync.md, Health.md, Whereday and Vox.md trains ship to TestFlight, and their weekly production release
-(below) puts the tested builds on the App Store.
+(below) puts the tested builds on the App Store. All four have the [fast lane](#fast-lane-for-urgent-fixes) for urgent fixes.
 
 ### Weekly App Store release
 
@@ -714,6 +716,40 @@ Only builds uploaded after this shipped are on record, so the first week after d
 A failed step leaves the work for next week and says on the issue which step failed; a half-staged version
 may be left in App Store Connect to fix or delete. Pausing, resuming or finishing a phased rollout early is
 still yours (`asc versions phased-release update`).
+
+### Fast lane for urgent fixes
+
+Add `fastLane` to a train so urgent fixes don't wait for the daily train or the weekly App Store release:
+
+```json
+"train": { "...": "...", "fastLane": { "holdMinutes": 10, "releaseHoldMinutes": 30 } }
+```
+
+An urgent fix is an issue with the `isobot:hotfix` label (`labels.hotfix`). Add it yourself to any issue, before or
+after it merges. The crash audit adds it to crashes Google Play reports from the live app. Those are Android's, so
+they don't hurry an App Store train. TestFlight crash reports come from betas and don't get it.
+
+1. **Train.** Every 5 minutes between trains, the runner checks the merged work for urgent fixes. A fix whose PR
+   only changes files under `fastLane.skipPaths` (the Android app, for example) doesn't count for this train. When it finds one,
+   it opens a ship issue right away, without waiting out `everyHours`, and ships it after `holdMinutes` (default 10,
+   never longer than the train's own hold). The train carries everything merged so far. A train already waiting
+   that picks up a fix (merged, or labeled later) switches to the shorter hold and says so on its issue.
+2. **App Store** (trains with `production`). The build is uploaded for App Review only (`asc publish testflight
+   --upload-only`): it isn't sent to external testers, so Beta App Review neither delays it nor waits on an earlier
+   build. Testers get the fix with the next regular train. The build is recorded as carrying fixes. Once App Store
+   Connect has processed it, a **Release x.y.z to the App Store** issue announces it. `releaseHoldMinutes` later
+   (default 30), the build is staged and submitted for App Review like the weekly release. It skips the
+   `minBetaHours` soak and doesn't wait for the weekly slot. A version already in App Review holds it, as it holds
+   the weekly release.
+3. **Phased release.** It stays on by default. To release to everyone once approved, add `isobot:hotfix` to the
+   release issue before it submits. The issue and the Discord post ask about this. On a weekly release issue the label
+   does nothing. The issue also links Apple's
+   [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
+
+A first train or first App Store release still waits for your `isobot:ready`. With `isobot:stop`, closing the issue,
+a failed submission, or a build TestFlight rejects or can't find within 6 hours, the fixes go out with the next
+weekly release. The fast lane doesn't try again on its own. A regular TestFlight build waiting on Beta App Review
+still holds the next regular train, but not a fast-lane upload.
 
 ### Release notes and launch posts
 
@@ -745,6 +781,96 @@ gets no post; Vox.md's Mac releases are still the worker's. TestFlight builds up
 Google Play testing releases, are posted by [beta posts](beta-posts.md) in the same format.
 The runner uses the App Store Connect key `asc` already has in the keychain, and signs with this
 Mac's keychain, so it must run as a user who can archive and sign the app in Xcode.
+
+### In-app changelog
+
+Apps that bundle a [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) file as their What's New sheet show
+only entries up to the version they run. The train picks the version itself, so a hand-written entry often names a
+version that never ships. Set `changelog` to the file's repo-relative path and the train writes the entry:
+
+```json
+"train": { "...": "...", "changelog": "Voxboard/CHANGELOG.md" }
+```
+
+1. The ship issue shows the entry under **In-app changelog** during the hold: `## [<version>] - <YYYY-MM-DD>`
+   (UTC, the day it ships), then `### Added` (new), `### Changed` (improved) and `### Fixed` (fixed), one
+   single-line bullet per item of the model's notes (the job titles, under Changed, when the model wrote none).
+   Empty sections are left out, and no media lines are written.
+2. At ship time, after the checkout and before `prepare`, the entry goes into the checkout's file above the newest
+   version heading older than the one shipping (normally the first, below the file's intro). A missing file is said
+   on the ship issue and the ship goes on without it.
+3. **Your entries win.** If the file already has a heading for that version (`## [3.0]`, `## 3.0.0 - …`: compared
+   numerically) that the train didn't write, it is left as it is and nothing below happens.
+4. **The train's own entries grow.** TestFlight builds pile up under one version, so after each upload the runner
+   remembers the entry it wrote (store cursor `train:<owner>/<repo>:changelog:<version>`, shared between runners; the
+   file carries no marker because the apps render it). When a later build ships the same version and the file's
+   entry still matches that record, the build's new items are added to their sections (an item whose text is already
+   there, ignoring case, is skipped) and the date stays. If the default branch doesn't have the entry yet (its PR
+   hasn't merged), the recorded entry is extended and inserted, so no earlier build's notes are lost. An entry
+   edited by hand no longer matches the record and counts as yours.
+5. After a successful upload the runner commits the file on the shipped commit to `isobot/changelog-<version>` and
+   opens **Changelog: <version> release notes** against the default branch, or, when that PR is still open,
+   force-pushes the new commit to its branch and updates it. The default branch then gets the entry, which the
+   apps' changelog checks require and the next train sees. If this fails, the ship still counts and the ship issue
+   says to add the entry by hand.
+
+**Merging the changelog PR (an owner-approved exception to the land path).** A PR like this only records release
+notes users already have, so the runner merges it itself, without a builder session or a reviewer, when all of
+these hold, checked again against GitHub right before the merge (`landChangelogPulls` in `runner/src/train.ts`,
+every 2 minutes while one is open):
+
+- the PR is on `isobot/changelog-<version>`, was opened by the runner's own token, and its head is exactly the
+  commit the train pushed (nobody else pushed to it); it doesn't conflict with the default branch;
+- GitHub lists exactly one changed file, the configured `changelog`, and `protectedPaths` / `allowedPaths` don't
+  keep it out;
+- the repo lets isobot merge your work (`ownerAutonomy`, else `autonomy`, is `merge`) and no breaker hold is on;
+- GitHub's checks on that commit passed. The merge is pinned to that commit.
+
+Any miss (a failed check, no checks after 5 minutes, still pending after 90, another file, another author, a
+conflict, a push by someone else) hands the PR to the normal path: the runner adds `isobot:land`, and isobot builds,
+reviews and gates it like any [landed PR](#landing-someone-elses-pr). That landed job never starts a train of its
+own. `isobot:stop` on the PR, or closing it, drops it, and nothing merges while builds are paused.
+
+Health.md (`apps/apple/CHANGELOG.md`), Vox.md (`Voxboard/CHANGELOG.md`), Whereday (`CHANGELOG.md`) and GitSync.md
+(`Sync.md/CHANGELOG.md`) have it set. Vox.md's `scripts/check-changelog-versions.py` isn't run at ship time: it also
+requires an Android entry, which could hold up an iOS ship, and the train now writes the iOS entry itself.
+
+## Play train
+
+A repo with `playTrain` ships merged work to Google Play: built in the repo's own CI, then promoted to production
+as a staged rollout (`runner/src/playTrain.ts`).
+
+```json
+"playTrain": { "packageName": "com.bontecou.whereday", "name": "Whereday", "everyHours": 24, "holdMinutes": 60,
+  "paths": ["android/"], "production": {}, "fastLane": {} }
+```
+
+1. **Build.** At most once every `everyHours`, when merged work touches `paths`, a **Ship Android** issue lists the
+   changes (PRs since the last build, with their isobot issues) and model-written notes. Merges that don't touch
+   `paths` are skipped. The first train starts from the default branch as it is when the train is switched on.
+   `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
+   `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
+   and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
+   it). A version PR that fails CI is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
+   `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
+   the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
+   **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
+   full interface. Signing keys stay in the repo's GitHub environment. The runner follows the run (state is in
+   shared cursors, so a new leader carries on), then reports on the ship issue and the changes' issues. A run that
+   failed after the phone upload (its `play-release` artifact exists: a Wear upload or listing sync failed) still
+   counts, with a warning. A failed run
+   or a workflow that can't be dispatched leaves the changes for the next train.
+2. **Production** (with `production`). On `weekday` at `hour` (default Tuesday 10:00), the newest internal build
+   out for `minInternalHours` (default 48) gets a **Release Android x.y.z to Google Play** issue. `holdHours` later
+   (default 4) the runner puts it on production as a staged rollout at `userFraction` (default 20%). It sits beside
+   the completed release and replaces any older staged one. The [Play rollout train](#play-rollouts) then moves it on.
+3. **Fast lane** (with `fastLane`). This works as on the App Store (see
+   [Fast lane for urgent fixes](#fast-lane-for-urgent-fixes)), and crash-audit issues from Google Play count. A fix
+   builds without waiting for the daily slot. Once it's on the internal track it's promoted after
+   `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
+
+The first build and the first production release of each app wait for your `isobot:ready`. The runner's Play key
+needs release rights for production (the same as Play rollouts).
 
 ## Content train
 

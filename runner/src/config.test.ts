@@ -8,9 +8,9 @@ test("the shipped config is valid and lets every app repo merge behind its check
   assert.ok(repos.length >= 7);
   for (const { owner, repo } of repos) {
     const policy = policyFor(config, `${owner}/${repo}`);
-    // isobot itself only opens PRs: the owner merges every change to the runner.
+    // isobot itself merges only the owner's own work (isobot:auto added by the owner); anything else waits for them.
     assert.equal(policy.autonomy, repo === "isobot" ? "pr" : "merge");
-    if (repo === "isobot") assert.equal(policy.ownerAutonomy, "pr");
+    if (repo === "isobot") assert.equal(policy.ownerAutonomy, "merge");
     assert.ok(policy.checks.length > 0);
     assert.ok(policy.requireCi);
   }

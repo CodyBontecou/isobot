@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { RunnerConfig, ProductionConfig } from "./config.js";
+import type { FastLaneConfig, RunnerConfig, ProductionConfig } from "./config.js";
 import { Notifier } from "./notify.js";
 import { lastSlot, nextSlot, ProductionRelease } from "./production.js";
 import { Store } from "./store.js";
@@ -14,13 +14,14 @@ const key = (what: string) => `train:${REPO}:${what}`.toLowerCase();
 /** Local times, so the weekday and hour match however the machine's clock is set. Nov 24 2026 is a Tuesday. */
 const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
 
-function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date } = {}) {
+function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date; fastLane?: FastLaneConfig } = {}) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: {
       appId: "6758967337", project: "Voxboard.xcodeproj", scheme: "Voxboard", everyHours: 24, holdMinutes: 60,
       testflight: { group: "Public beta" }, launch: { channelId: "123456789012345678", name: "Vox.md" },
       production: opts.production ?? {},
+      ...(opts.fastLane ? { fastLane: opts.fastLane } : {}),
     } },
   };
   const store = new Store(":memory:");
@@ -64,7 +65,8 @@ function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: 
 }
 
 const job = (number: number, title: string) => ({ id: `${REPO}#${number}`, number, title, prNumber: number + 100 });
-const entry = (version: string, build: string, at: Date, jobs: BetaBuild["jobs"]): BetaBuild => ({ version, build, at: at.toISOString(), jobs });
+const entry = (version: string, build: string, at: Date, jobs: BetaBuild["jobs"], hotfix?: number[]): BetaBuild =>
+  ({ version, build, at: at.toISOString(), jobs, ...(hotfix ? { hotfix } : {}) });
 
 test("weekly slots are local weekday and hour", () => {
   assert.deepEqual(lastSlot(local(24, 10, 5), 2, 10), local(24, 10));
@@ -222,4 +224,120 @@ test("production config is validated", async () => {
   assert.throws(() => validateConfig(config), /weekday must be 0–6/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, testflight: { group: "Beta" }, production: { weekday: 2, hour: 10 } } };
   validateConfig(config);
+});
+
+// Fast lane: a build with urgent fixes goes to App Review without the soak or the weekly slot.
+
+/** Thursday, far from Tuesday's slot, with the weekly release already handled. */
+function fastSetup(fastLane: FastLaneConfig = {}) {
+  const t = setup({ fastLane, now: local(26, 15) });
+  t.store.setCursor(key("production-confirmed"), "1");
+  t.store.setCursor(key("production-slot"), local(24, 10).toISOString());
+  t.betas([
+    entry("3.0.5", "202611251000", local(25, 10), [job(85, "One-tap recording")]),
+    entry("3.0.5", "202611261400", local(26, 14), [job(91, "Fix crash on launch")], [91]),
+  ]);
+  return t;
+}
+
+test("a fast-lane build goes to App Review once processed, with a phased release, after the short hold", async () => {
+  const t = fastSetup();
+  t.beta.set("202611261400", "PROCESSING");
+  await t.run();
+  assert.equal(t.releaseIssue(), undefined, "App Review needs a processed build");
+
+  t.beta.set("202611261400", "WAITING_FOR_BETA_REVIEW");
+  t.advance(6);
+  await t.run();
+  const issue = t.releaseIssue()!;
+  assert.equal(issue.title, "Release 3.0.5 to the App Store");
+  assert.match(issue.body, /fast-lane App Store release/);
+  assert.match(issue.body, /carries urgent fixes \(#91\)/);
+  assert.match(issue.body, /#85 One-tap recording[\s\S]*#91 Fix crash on launch \(PR #191\) 🚑/, "everything since the last App Store release goes with it");
+  assert.match(issue.body, /add `isobot:hotfix` to this issue before it submits/);
+  assert.match(issue.body, /expedite/);
+  assert.match(t.posted.at(-1)!, /🚑 .*takes the fast lane.*Goes to App Review in 30 min with a 7-day phased release/);
+
+  t.advance(20);
+  await t.run();
+  assert.equal(t.calls.length, 0, "inside the hold");
+  t.advance(11);
+  await t.run();
+  const verbs = t.calls.map(c => c.slice(0, 3).join(" "));
+  assert.ok(verbs.includes("versions phased-release create"));
+  assert.ok(verbs.includes("review submit --app"));
+  assert.ok(t.calls[0].join(" ").includes("--build-number 202611261400"));
+  assert.deepEqual(JSON.parse(t.store.cursor(key("betas"))!), [], "released builds leave the history");
+  assert.ok(t.posted.some(m => /🚑 .*submitted for App Review with a 7-day phased release/.test(m)));
+});
+
+test("the hotfix label on a fast-lane release issue skips the phased release", async () => {
+  const t = fastSetup({ releaseHoldMinutes: 0 });
+  t.beta.set("202611261400", "IN_BETA_TESTING");
+  await t.run();
+  const issue = t.releaseIssue()!;
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:hotfix"]);
+  t.advance(6);
+  await t.run();
+  const verbs = t.calls.map(c => c.slice(0, 3).join(" "));
+  assert.ok(!verbs.some(v => v.startsWith("versions phased-release")), "no phased release");
+  assert.ok(verbs.includes("review submit --app"));
+  assert.match(t.github.commentsFor(OWNER, NAME, 91).at(-1)!, /released to everyone once approved \(no phased release\)/);
+});
+
+test("the hotfix label means nothing on a weekly release issue", async () => {
+  const t = setup({ production: { holdHours: 0 } });
+  t.store.setCursor(key("production-confirmed"), "1");
+  t.betas([entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")])]);
+  t.beta.set("202611201000", "IN_BETA_TESTING");
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.releaseIssue()!.number, ["isobot:hotfix"]);
+  t.advance(6);
+  await t.run();
+  assert.ok(t.calls.some(c => c.slice(0, 3).join(" ") === "versions phased-release create"));
+});
+
+test("a stopped, rejected or failed fast lane leaves its fixes for the weekly release, without retrying", async () => {
+  const stopped = fastSetup();
+  stopped.beta.set("202611261400", "IN_BETA_TESTING");
+  await stopped.run();
+  await stopped.github.addLabels(OWNER, NAME, stopped.releaseIssue()!.number, ["isobot:stop"]);
+  stopped.advance(6);
+  await stopped.run();
+  stopped.advance(6);
+  await stopped.run();
+  assert.equal([...stopped.github.issues.values()].filter(i => i.title.startsWith("Release ")).length, 1, "not announced again");
+  assert.equal(stopped.calls.length, 0);
+  assert.ok(JSON.parse(stopped.store.cursor(key("betas"))!).every((e: BetaBuild) => !e.hotfix));
+
+  const rejected = fastSetup();
+  rejected.beta.set("202611261400", "BETA_REJECTED");
+  await rejected.run();
+  assert.equal(rejected.releaseIssue(), undefined);
+  assert.match(rejected.posted.at(-1)!, /can't take the fast lane .*TestFlight says BETA_REJECTED/);
+
+  const failed = fastSetup({ releaseHoldMinutes: 0 });
+  failed.beta.set("202611261400", "IN_BETA_TESTING");
+  failed.failing.add("review submit");
+  await failed.run();
+  failed.advance(6);
+  await failed.run();
+  const calls = failed.calls.length;
+  assert.ok(calls > 0);
+  failed.advance(6);
+  await failed.run();
+  assert.equal(failed.calls.length, calls, "no retry loop");
+  assert.match(failed.github.commentsFor(OWNER, NAME, failed.releaseIssue()!.number).at(-1)!, /the weekly release tries again/);
+});
+
+test("a fast-lane build waits while a version is in App Review", async () => {
+  const t = fastSetup();
+  t.beta.set("202611261400", "IN_BETA_TESTING");
+  t.app.status = { version: "3.0.4", state: "WAITING_FOR_REVIEW" };
+  await t.run();
+  assert.equal(t.releaseIssue(), undefined);
+  t.app.status = { version: "3.0.4", state: "READY_FOR_DISTRIBUTION" };
+  t.advance(6);
+  await t.run();
+  assert.ok(t.releaseIssue());
 });

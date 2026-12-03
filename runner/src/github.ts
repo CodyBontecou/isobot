@@ -43,6 +43,25 @@ export interface MergedPull {
   mergedAt: string;
 }
 
+/** A GitHub Actions run, as the Play train follows it. */
+export interface WorkflowRun {
+  id: number;
+  /** The run's display title (its run-name). */
+  name: string;
+  status: string;
+  conclusion: string | null;
+  headSha: string;
+  url: string;
+  createdAt: string;
+}
+
+/** What changed between two commits: the head's SHA, the commits (oldest first) and the files, or null when too many to list. */
+export interface Comparison {
+  head: string;
+  commits: { sha: string; message: string }[];
+  files: string[] | null;
+}
+
 export interface IssueComment {
   id: number;
   author: string;
@@ -51,7 +70,7 @@ export interface IssueComment {
 
 const LABEL_COLORS: Record<keyof Labels, string> = {
   proposed: "c5def5", ready: "0e8a16", building: "fbca04", review: "1d76db",
-  failed: "b60205", ship: "5319e7", stop: "000000", auto: "0b7285", cleanup: "d4c5f9", content: "bfdadc", land: "0e8a16",
+  failed: "b60205", ship: "5319e7", stop: "000000", auto: "0b7285", cleanup: "d4c5f9", content: "bfdadc", land: "0e8a16", hotfix: "d93f0b",
 };
 
 export const LABEL_DESCRIPTIONS: Record<keyof Labels, string> = {
@@ -66,6 +85,7 @@ export const LABEL_DESCRIPTIONS: Record<keyof Labels, string> = {
   cleanup: "Dismiss: isobot removes its local workspaces, strips its labels and closes the issue",
   content: "Website content from isobot's SEO research: builds and merges under the site's content policy",
   land: "On a PR: isobot takes it over, updates it, fixes checks and CI, and merges under the usual gates",
+  hotfix: "Urgent fix for the live app: ships in the release train's fast lane (no daily wait, no beta soak)",
 };
 
 /** The subset of GitHub the runner needs; an interface so tests can fake it. */
@@ -114,6 +134,21 @@ export interface GitHubApi {
   latestDeploy(owner: string, repo: string, deploy: DeploySignal): Promise<string | null>;
   /** Whether `head` contains `base` (the same commit, or a descendant of it). */
   contains(owner: string, repo: string, base: string, head: string): Promise<boolean>;
+  /** Commits and files from `base` to `head` (SHAs or branch names). */
+  compare?(owner: string, repo: string, base: string, head: string): Promise<Comparison>;
+  /** Starts a workflow_dispatch run of `workflow` (its file name) on `ref`. */
+  dispatchWorkflow?(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void>;
+  /** Dispatched runs of `workflow` created at or after `since`, newest first. */
+  workflowRuns?(owner: string, repo: string, workflow: string, since: string): Promise<WorkflowRun[]>;
+  workflowRun?(owner: string, repo: string, id: number): Promise<WorkflowRun>;
+  /** Names of a run's artifacts. */
+  runArtifacts?(owner: string, repo: string, id: number): Promise<string[]>;
+  /** Paths a PR changed (at most 300). */
+  pullFiles?(owner: string, repo: string, number: number): Promise<string[]>;
+  /** A file at a ref. */
+  fileAt?(owner: string, repo: string, ref: string, file: string): Promise<Buffer>;
+  /** Creates `branch` from `base` (a SHA) with one commit that writes `files`; returns the commit's SHA. */
+  commitFiles?(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string>;
 }
 
 /** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
@@ -491,6 +526,51 @@ export class GitHub implements GitHubApi {
     return null;
   }
 
+  async compare(owner: string, repo: string, base: string, head: string): Promise<Comparison> {
+    const { data } = await this.octokit.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${base}...${head}`, per_page: 100 });
+    const commits = data.commits.map(c => ({ sha: c.sha, message: c.commit.message }));
+    // GitHub lists at most 300 files and 250 commits; past that the file list can't be trusted to be complete.
+    const files = (data.files?.length ?? 0) >= 300 || data.total_commits > commits.length ? null : (data.files ?? []).map(f => f.filename);
+    const headSha = commits.at(-1)?.sha ?? data.merge_base_commit.sha;
+    return { head: data.status === "identical" ? data.merge_base_commit.sha : headSha, commits, files };
+  }
+
+  async dispatchWorkflow(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void> {
+    await this.octokit.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref, inputs });
+  }
+
+  async workflowRuns(owner: string, repo: string, workflow: string, since: string): Promise<WorkflowRun[]> {
+    const { data } = await this.octokit.actions.listWorkflowRuns({ owner, repo, workflow_id: workflow, event: "workflow_dispatch", created: `>=${since.slice(0, 19)}Z`, per_page: 20 });
+    return data.workflow_runs.map(toRun);
+  }
+
+  async runArtifacts(owner: string, repo: string, id: number): Promise<string[]> {
+    const { data } = await this.octokit.actions.listWorkflowRunArtifacts({ owner, repo, run_id: id, per_page: 100 });
+    return data.artifacts.map(a => a.name);
+  }
+
+  async commitFiles(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string> {
+    const { data: parent } = await this.octokit.git.getCommit({ owner, repo, commit_sha: base });
+    const { data: tree } = await this.octokit.git.createTree({
+      owner, repo, base_tree: parent.tree.sha,
+      tree: files.map(f => ({ path: f.path, mode: "100644" as const, type: "blob" as const, content: f.content })),
+    });
+    const { data: commit } = await this.octokit.git.createCommit({ owner, repo, message, tree: tree.sha, parents: [base] });
+    try {
+      await this.octokit.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha });
+    } catch (error) {
+      if ((error as { status?: number }).status !== 422) throw error;
+      // The branch is left from an earlier attempt: point it at the new commit.
+      await this.octokit.git.updateRef({ owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true });
+    }
+    return commit.sha;
+  }
+
+  async workflowRun(owner: string, repo: string, id: number): Promise<WorkflowRun> {
+    const { data } = await this.octokit.actions.getWorkflowRun({ owner, repo, run_id: id });
+    return toRun(data);
+  }
+
   async contains(owner: string, repo: string, base: string, head: string): Promise<boolean> {
     if (base === head) return true;
     const { data } = await this.octokit.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${base}...${head}`, per_page: 1 });
@@ -609,4 +689,8 @@ function toIssue(owner: string, repo: string, item: {
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
   };
+}
+
+function toRun(run: { id: number; display_title?: string; name?: string | null; status: string | null; conclusion: string | null; head_sha: string; html_url: string; created_at: string }): WorkflowRun {
+  return { id: run.id, name: run.display_title ?? run.name ?? "", status: run.status ?? "", conclusion: run.conclusion, headSha: run.head_sha, url: run.html_url, createdAt: run.created_at };
 }

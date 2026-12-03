@@ -3,7 +3,7 @@ import type { GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
 import type { Store } from "./store.js";
-import { BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
+import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
 
 /**
  * The weekly production release: the TestFlight train's builds go to the App Store once a week.
@@ -19,10 +19,19 @@ import { BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, ty
  * No build is made: the binary is the one testers had. A repo's first production release waits for the
  * owner's ready label, like a first train. A missed week (runner down, a version already in review)
  * catches up as soon as it can; a week with nothing soaked says so once and waits for the next.
+ *
+ * Fast lane (the train's `fastLane`): a TestFlight build the train marked as carrying urgent fixes doesn't wait for
+ * the weekly slot or the beta soak. Once App Store Connect has processed it, a release issue announces it and,
+ * `fastLane.releaseHoldMinutes` later, it is submitted the same way. The phased release stays on unless the owner
+ * adds the hotfix label to that issue (phased release only slows automatic updates; a crash fix may need everyone).
  */
 
 const CHECK_EVERY_MS = 5 * 60_000;
 const DEFAULTS: Required<ProductionConfig> = { weekday: 2, hour: 10, minBetaHours: 48, holdHours: 4, announce: true };
+const FAST_RELEASE_HOLD_MINUTES = 30;
+/** A fast-lane build App Store Connect still can't find this long after upload is given up on (it waits for the week). */
+const FAST_MISSING_HOURS = 6;
+const EXPEDITE_URL = "https://developer.apple.com/contact/app-store/?topic=expedite";
 
 export interface AscResult {
   ok: boolean;
@@ -56,6 +65,8 @@ interface PendingRelease {
   jobs: BetaBuild["jobs"];
   notes: ReleaseNotes;
   announcedAt: string;
+  /** A fast-lane release: the urgent fixes (issue numbers) it carries. */
+  fast?: number[];
 }
 
 export function productionSettings(train: TrainConfig): Required<ProductionConfig> {
@@ -136,6 +147,7 @@ export class ProductionRelease {
     const now = this.now();
 
     if (!pending) {
+      if (train.fastLane && await this.fastStep(owner, repo, train)) return null;
       const slot = lastSlot(now, settings.weekday, settings.hour);
       const handled = store.cursor(trainKey(owner, repo, "production-slot"));
       if (handled && Date.parse(handled) >= slot.getTime()) return null;
@@ -193,15 +205,17 @@ export class ProductionRelease {
     const issue = await github.issue(owner, repo, pending.issue);
     if (issue.state === "closed" || issue.labels.some(l => l.toLowerCase() === labels.stop.toLowerCase())) {
       store.setCursor(pendingKey, "");
-      await github.comment(owner, repo, pending.issue, "🛑 Skipped this week. The changes stay queued for next week's release.").catch(() => undefined);
-      await this.deps.notifier.discord(`🛑 ${name} ${pending.version} App Store release skipped; next week's picks up the changes.`);
+      if (pending.fast) this.clearFast(owner, repo, pending.through);
+      const left = pending.fast ? "Not sent in the fast lane. The changes wait for the weekly release." : "Skipped this week. The changes stay queued for next week's release.";
+      await github.comment(owner, repo, pending.issue, `🛑 ${left}`).catch(() => undefined);
+      await this.deps.notifier.discord(`🛑 ${name} ${pending.version} ${pending.fast ? "fast-lane" : ""} App Store release skipped; ${pending.fast ? "the weekly release" : "next week's"} picks up the changes.`.replace("  ", " "));
       return null;
     }
     if (!store.cursor(trainKey(owner, repo, "production-confirmed"))) {
       const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
         ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
       if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return null;
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < settings.holdHours * 3_600_000) {
+    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMs(train, pending)) {
       return null;
     }
     const status = await this.deps.appStatus(train.appId, platform);
@@ -215,7 +229,89 @@ export class ProductionRelease {
       await github.closeIssue(owner, repo, pending.issue, "not_planned").catch(() => undefined);
       return null;
     }
-    return () => this.submit(owner, repo, train, pending);
+    const everyone = Boolean(pending.fast) && issue.labels.some(l => l.toLowerCase() === labels.hotfix.toLowerCase());
+    return () => this.submit(owner, repo, train, pending, !everyone);
+  }
+
+  private holdMs(train: TrainConfig, pending: Pick<PendingRelease, "fast">): number {
+    return pending.fast
+      ? (train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES) * 60_000
+      : productionSettings(train).holdHours * 3_600_000;
+  }
+
+  /**
+   * The fast lane, while no release is pending: announces the newest TestFlight build carrying urgent fixes as soon as
+   * App Store Connect has processed it. True when it handled this pass (announced, or is waiting on Apple), so the
+   * weekly release doesn't run; false when there's no such build.
+   */
+  private async fastStep(owner: string, repo: string, train: TrainConfig): Promise<boolean> {
+    const { store, github } = this.deps;
+    const labels = this.deps.config.labels;
+    const name = `${owner}/${repo}`;
+    const platform = train.platform ?? "IOS";
+    const all = JSON.parse(store.cursor(trainKey(owner, repo, "betas")) || "[]") as BetaBuild[];
+    if (!all.some(entry => entry.hotfix?.length)) return false;
+    const status = await this.deps.appStatus(train.appId, platform);
+    if (isBusy(status)) {
+      this.busyNote(name, status);
+      return true;
+    }
+    const history = this.history(owner, repo, status.version);
+    const pick = [...history].reverse().find(entry => entry.hotfix?.length);
+    if (!pick) return false;
+    const now = this.now();
+    const state = await this.deps.betaState(train.appId, platform, pick.build);
+    const lost = !state && now.getTime() - Date.parse(pick.at) > FAST_MISSING_HOURS * 3_600_000;
+    if ((state && BETA_DEAD_STATES.has(state)) || lost) {
+      this.clearFast(owner, repo, pick.build);
+      await this.deps.notifier.discord(`⚠️ **${name} ${pick.version}** (build ${pick.build}) can't take the fast lane to the App Store: ` +
+        `${state ? `TestFlight says ${state}` : "App Store Connect doesn't show it"}. Its fixes wait for the weekly release.`);
+      return true;
+    }
+    // Still processing: App Review needs a processed build.
+    if (!state || state === "PROCESSING") return true;
+
+    const covered = history.filter(entry => Date.parse(entry.at) <= Date.parse(pick.at));
+    const jobs = dedupe(covered.flatMap(entry => entry.jobs));
+    const fixes = dedupeNumbers(covered.flatMap(entry => entry.hotfix ?? []));
+    const notes = await this.notesFor(owner, repo, train, pick.version, jobs);
+    const firstRelease = !store.cursor(trainKey(owner, repo, "production-confirmed"));
+    const holdMinutes = train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES;
+    const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}${fixes.includes(job.number) ? " 🚑" : ""}`).join("\n");
+    const when = firstRelease
+      ? `This is ${repo}'s first App Store release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to submit it. Later ones go on their own.`
+      : `Submits ${holdMinutes} min after this issue was opened. Add \`${labels.stop}\` or close the issue to leave it for the weekly release.`;
+    const issue = await github.createIssue(owner, repo, `Release ${pick.version} to the App Store`,
+      `## isobot fast-lane App Store release 🚑\n\n` +
+      `TestFlight build **${pick.version} (${pick.build})** carries urgent fixes (${fixes.map(n => `#${n}`).join(", ")}), so it goes to App Review now: ` +
+      `no ${productionSettings(train).minBetaHours} h beta soak, no weekly slot. App Store now: ${status.version ?? "nothing"}.\n\n` +
+      `Changes since the last App Store release:\n\n${list}\n\n**What's New**\n\n${quote(notes.whatsNew)}\n\n` +
+      `**Phased release:** on by default (7 days). It only slows automatic updates; new downloads and manual updates get the fix at once. ` +
+      `To release it to everyone as soon as it's approved, add \`${labels.hotfix}\` to this issue before it submits.\n\n` +
+      `For a fix that can't wait for normal review, ask Apple for an expedited review once it's submitted: ${EXPEDITE_URL}\n\n${when}`, []);
+    const next: PendingRelease = {
+      issue: issue.number, version: pick.version, build: pick.build, from: status.version, through: pick.build, jobs, notes,
+      announcedAt: now.toISOString(), fast: fixes,
+    };
+    store.setCursor(trainKey(owner, repo, "production-pending"), JSON.stringify(next));
+    store.event(null, "production", `${name} ${pick.version} (build ${pick.build}) announced in #${issue.number} (fast lane)`);
+    await this.deps.notifier.discord(`🚑 **${name} ${pick.version}** (build ${pick.build}) takes the fast lane to the App Store for ${fixes.map(n => `#${n}`).join(", ")}. ` +
+      `${firstRelease ? `First release, so it waits for \`${labels.ready}\` on` : `Goes to App Review in ${holdMinutes} min with a 7-day phased release unless \`${labels.stop}\` lands on`} <${issue.url}>. ` +
+      `Skip the phased release? Add \`${labels.hotfix}\` to that issue.`);
+    return true;
+  }
+
+  /** Drops the fast-lane mark from builds up to `through`: their fixes wait for the weekly release instead. */
+  private clearFast(owner: string, repo: string, through: string): void {
+    const key = trainKey(owner, repo, "betas");
+    const history = JSON.parse(this.deps.store.cursor(key) || "[]") as BetaBuild[];
+    const last = history.find(entry => entry.build === through);
+    const cutoff = last ? Date.parse(last.at) : Infinity;
+    this.deps.store.setCursor(key, JSON.stringify(history.map(entry => {
+      if (Date.parse(entry.at) > cutoff || !entry.hotfix) return entry;
+      const { hotfix: _, ...rest } = entry;
+      return rest;
+    })));
   }
 
   /** TestFlight builds not yet on the App Store, oldest first. Builds at or below the App Store version are dropped. */
@@ -242,7 +338,7 @@ export class ProductionRelease {
   }
 
   /** Stage, phased release, submit. Any failed step stops it; the work waits for next week. */
-  private async submit(owner: string, repo: string, train: TrainConfig, pending: PendingRelease): Promise<void> {
+  private async submit(owner: string, repo: string, train: TrainConfig, pending: PendingRelease, phased = true): Promise<void> {
     const { store, github } = this.deps;
     const name = `${owner}/${repo}`;
     const platform = train.platform ?? "IOS";
@@ -254,7 +350,9 @@ export class ProductionRelease {
       if (!result.ok) throw new StepError(step, result.output.trim().slice(-2500));
       return result.stdout;
     };
-    await github.comment(owner, repo, pending.issue, `🏗 Staging ${pending.version} from TestFlight build ${pending.build}, with a 7-day phased release, and submitting it for App Review.`);
+    // Reads after "submitted for App Review".
+    const rollout = phased ? " with a 7-day phased release" : ", released to everyone once approved (no phased release)";
+    await github.comment(owner, repo, pending.issue, `🏗 Staging ${pending.version} from TestFlight build ${pending.build}${phased ? ", with a 7-day phased release," : " (no phased release)"} and submitting it for App Review.`);
     store.event(null, "production", `${name} ${pending.version} submitting`);
     try {
       const builds = json(await call("find the build", ["builds", "list", "--app", train.appId, "--build-number", pending.build, "--platform", platform, "--output", "json"]));
@@ -272,7 +370,7 @@ export class ProductionRelease {
       }
       await call("release after approval", ["versions", "update", "--version-id", versionId, "--release-type", "AFTER_APPROVAL", "--output", "json"]);
       const phasedId = async () => json(await call("check phased release", ["versions", "phased-release", "view", "--version-id", versionId, "--output", "json"]).catch(() => "{}"))?.data?.id as string | undefined;
-      if (!(await phasedId())) {
+      if (phased && !(await phasedId())) {
         await call("turn on phased release", ["versions", "phased-release", "create", "--version-id", versionId, "--output", "json"]);
         // Never submit without it: once released, a version can't get a phased release.
         if (!(await phasedId())) throw new StepError("check phased release", "the phased release didn't show up after creating it");
@@ -281,12 +379,14 @@ export class ProductionRelease {
     } catch (error) {
       if (this.deps.stopping?.()) return;
       store.setCursor(trainKey(owner, repo, "production-pending"), "");
+      // A failed fast lane isn't retried every few minutes: its fixes wait for the weekly release.
+      if (pending.fast) this.clearFast(owner, repo, pending.through);
       const step = error instanceof StepError ? error.step : "submit";
       const detail = error instanceof StepError ? error.detail : (error as Error).message;
       store.event(null, "production", `${name} ${pending.version} failed at: ${step}`);
       await github.comment(owner, repo, pending.issue,
         `❌ Couldn't ${step}; ${pending.version} isn't in review. A half-staged version may be left in App Store Connect; ` +
-        `fix or delete it, and next week's release tries again.\n\n\`\`\`\n${[...log, detail].join("\n").slice(-3500)}\n\`\`\``);
+        `fix or delete it, and ${pending.fast ? "the weekly release" : "next week's release"} tries again.\n\n\`\`\`\n${[...log, detail].join("\n").slice(-3500)}\n\`\`\``);
       await this.deps.notifier.discord(`❌ **${name} ${pending.version}** App Store release failed (${step}). Details: <https://github.com/${name}/issues/${pending.issue}>`);
       return;
     }
@@ -303,13 +403,14 @@ export class ProductionRelease {
       }));
     }
     for (const job of pending.jobs) {
-      await github.comment(owner, repo, job.number, `🚀 In App Review for the App Store in ${pending.version} (#${pending.issue}), with a 7-day phased release.`).catch(() => undefined);
+      await github.comment(owner, repo, job.number, `🚀 In App Review for the App Store in ${pending.version} (#${pending.issue})${rollout}.`).catch(() => undefined);
     }
     const preview = train.launch && productionSettings(train).announce ? `\n\nThe launch post goes out when it's live:\n\n${quote(launchMessage(train.launch.name ?? train.scheme, pending.version, pending.notes, train.launch.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`))}` : "";
-    await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${pending.build}) is submitted for App Review with a 7-day phased release; it releases once approved.${preview}`);
+    const expedite = pending.fast ? `\n\nTo ask Apple for an expedited review: ${EXPEDITE_URL}` : "";
+    await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${pending.build}) is submitted for App Review${rollout}; it releases once approved.${preview}${expedite}`);
     await github.closeIssue(owner, repo, pending.issue);
     store.event(null, "production", `${name} ${pending.version} submitted for App Review (build ${pending.build})`);
-    await this.deps.notifier.discord(`🚀 **${name} ${pending.version}** (build ${pending.build}) submitted for App Review with a 7-day phased release; ` +
+    await this.deps.notifier.discord(`${pending.fast ? "🚑" : "🚀"} **${name} ${pending.version}** (build ${pending.build}) submitted for App Review${rollout}; ` +
       `${pending.jobs.length} change${pending.jobs.length === 1 ? "" : "s"}. Check crashes on days 1–2.`);
   }
 
@@ -338,6 +439,10 @@ function json(text: string): any {
 function dedupe(jobs: BetaBuild["jobs"]): BetaBuild["jobs"] {
   const seen = new Set<string>();
   return jobs.filter(job => !seen.has(job.id) && Boolean(seen.add(job.id)));
+}
+
+function dedupeNumbers(numbers: number[]): number[] {
+  return [...new Set(numbers)];
 }
 
 function quote(text: string): string {

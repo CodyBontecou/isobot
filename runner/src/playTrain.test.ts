@@ -1,0 +1,395 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { PlayTrainConfig, RunnerConfig } from "./config.js";
+import { Notifier } from "./notify.js";
+import { highestName, PlayTrain, playKey, prFromMessage, touches, type PlayBuild } from "./playTrain.js";
+import { Store } from "./store.js";
+import { FakeGitHub, testConfig } from "./testing.js";
+
+const REPO = "codybontecou/whereday";
+const [OWNER, NAME] = REPO.split("/");
+const PKG = "com.bontecou.whereday";
+const key = (what: string) => playKey(OWNER, NAME, what);
+
+/** Local times. Nov 24 2026 is a Tuesday. */
+const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
+
+function fakePlay() {
+  const tracks: { track: string; releases: Record<string, unknown>[] }[] = [
+    { track: "production", releases: [{ name: "2.0.5", versionCodes: ["40"], status: "completed" }] },
+    { track: "internal", releases: [{ name: "2.0.6", versionCodes: ["41"], status: "completed" }] },
+    { track: "wear:internal", releases: [{ name: "2.0.6", versionCodes: ["1000041"], status: "completed" }] },
+  ];
+  const puts: unknown[] = [];
+  const commits: string[] = [];
+  const state = { failCommit: null as string | null };
+  const google = {
+    json: async (_scope: string, url: string, init?: { method?: string; body?: unknown }) => {
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url.endsWith("/edits")) return { id: "e1" };
+      if (method === "DELETE") return null;
+      if (method === "GET" && url.endsWith("/edits/e1/tracks")) return { tracks };
+      if (method === "GET" && url.endsWith("/edits/e1/tracks/production")) return tracks.find(t => t.track === "production");
+      if (method === "PUT" && url.endsWith("/tracks/production")) {
+        puts.push(init!.body);
+        return init!.body;
+      }
+      if (method === "POST" && url.includes(":commit")) {
+        if (state.failCommit) throw new Error(state.failCommit);
+        commits.push(url);
+        return {};
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    },
+  };
+  return { google, tracks, puts, commits, state };
+}
+
+function setup(policy: Partial<PlayTrainConfig> = {}, now0 = new Date("2026-11-16T12:00:00Z")) {
+  const config: RunnerConfig = testConfig();
+  config.repos = {
+    [REPO]: { ownerAutonomy: "merge", checks: ["make test"], playTrain: {
+      packageName: PKG, name: "Whereday", everyHours: 24, holdMinutes: 60, paths: ["android/"], ...policy,
+    } },
+  };
+  const store = new Store(":memory:");
+  const github = new FakeGitHub();
+  const play = fakePlay();
+  let now = now0;
+  const posted: string[] = [];
+  const notifier = new Notifier({ webhookUrl: "https://discord.test/hook", fetcher: (async (_url: string, init: RequestInit) => {
+    posted.push(JSON.parse(String(init.body)).content);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch });
+  const train = new PlayTrain({ config, store, github, notifier, google: play.google, now: () => now });
+  const run = async () => { await train.tick(); };
+  /** An isobot PR merged on main: its issue, a squash commit touching `files`, and the merged PR GitHub lists. */
+  const merge = (issue: number, title: string, files: string[], labels: string[] = []) => {
+    github.add(OWNER, NAME, issue, title, labels);
+    const pr = issue + 100;
+    github.commit(`${title} (#${pr})`, files);
+    github.mergedList.push({ number: pr, title, headRef: `isobot/${issue}-x`, mergeCommitSha: null, mergedAt: new Date(now.getTime() - 60_000).toISOString() });
+  };
+  const ship = () => [...github.issues.values()].filter(i => i.title.startsWith("Ship Android"));
+  const releaseIssue = () => [...github.issues.values()].find(i => i.title.startsWith("Release Android"));
+  /** The dispatched run appears and ends. */
+  const finish = (conclusion: string | null, status = "completed") => {
+    const d = github.dispatches.at(-1)!;
+    const existing = github.runs.find(r => r.name.includes(d.inputs.isobot_id));
+    if (existing) Object.assign(existing, { status, conclusion });
+    else github.runs.push({ id: github.runs.length + 1, name: `Android Play release ${d.inputs.version_name} (${d.inputs.version_code}) ${d.inputs.isobot_id}`,
+      status, conclusion, headSha: github.history.at(-1)!.sha, url: `https://github.com/${REPO}/actions/runs/${github.runs.length + 1}`, createdAt: now.toISOString() });
+  };
+  return {
+    config, store, github, play, posted, train, run, merge, ship, releaseIssue, finish,
+    advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); },
+    confirm: () => store.setCursor(key("confirmed"), "1"),
+  };
+}
+
+test("helpers: PR numbers, path prefixes, Play names", () => {
+  assert.equal(prFromMessage("Fix export crash (#257)\n\nbody"), 257);
+  assert.equal(prFromMessage("Merge pull request #12 from x/y"), 12);
+  assert.equal(prFromMessage("Direct push"), null);
+  assert.equal(touches(["android/app/x.kt"], ["android/"]), true);
+  assert.equal(touches(["android/app/x.kt"], ["android"]), true);
+  assert.equal(touches(["androidx/x"], ["android"]), false);
+  assert.equal(touches(["ios/x.swift"], undefined), true);
+  assert.equal(highestName(["2.0.5", "41 (2.0.10)", "beta"]), "2.0.10");
+});
+
+test("the first Play train starts from today's main, waits for the owner, dispatches the workflow and follows the run", async () => {
+  const t = setup();
+  await t.run();
+  assert.equal(t.ship().length, 0);
+  assert.equal(JSON.parse(t.store.cursor(key("shipped"))!).sha, "c0", "starts from main as it is");
+
+  t.merge(5, "iOS only tweak", ["IsoMe/View.swift"]);
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  const ship = t.ship()[0];
+  assert.ok(ship, "android work announces a train");
+  assert.match(ship.body, /#5 iOS only tweak \(PR #105\)[\s\S]*#6 Fix Android sync \(PR #106\)/);
+  assert.match(ship.body, /first Play train for this app, so it waits for you/);
+
+  t.advance(120);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 0, "no build without the owner's approval");
+  await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 1);
+  const d = t.github.dispatches[0];
+  assert.equal(d.workflow, "android-play-release.yml");
+  assert.equal(d.ref, "main");
+  assert.deepEqual([d.inputs.version_code, d.inputs.version_name], ["42", "2.0.7"], "Play's highest phone code + 1 (Wear tracks have their own range), its highest name bumped");
+  assert.match(d.inputs.isobot_id, /^isobot-whereday-42$/);
+
+  t.finish(null, "in_progress");
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.get(OWNER, NAME, ship.number).state, "open", "still running");
+  t.finish("success");
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.get(OWNER, NAME, ship.number).state, "closed");
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /2\.0\.7\*\* \(42\) is on the internal track/);
+  assert.match(t.github.commentsFor(OWNER, NAME, 6).at(-1)!, /On Google Play internal testing in Android 2\.0\.7 \(42\)/);
+  const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
+  assert.deepEqual(builds.map(b => [b.versionCode, b.versionName, b.sha]), [[42, "2.0.7", "c2"]]);
+  assert.equal(JSON.parse(t.store.cursor(key("shipped"))!).sha, "c2");
+  assert.ok(t.posted.some(m => /Android 2\.0\.7 \(42\) is on Google Play internal testing/.test(m)));
+});
+
+test("work that doesn't touch the Android app moves the baseline without a train", async () => {
+  const t = setup();
+  await t.run();
+  t.merge(5, "iOS only tweak", ["IsoMe/View.swift"]);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.ship().length, 0);
+  assert.equal(JSON.parse(t.store.cursor(key("shipped"))!).sha, "c1");
+});
+
+test("later trains wait out the hold and everyHours; an urgent fix doesn't", async () => {
+  const t = setup({ fastLane: {} });
+  await t.run();
+  t.confirm();
+  t.store.setCursor(key("last"), new Date("2026-11-16T11:00:00Z").toISOString());
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(10);
+  await t.run();
+  assert.equal(t.ship().length, 0, "a train left an hour ago");
+
+  t.merge(7, "Crash on launch", ["android/app/Main.kt"], ["isobot:hotfix"]);
+  t.advance(6);
+  await t.run();
+  const ship = t.ship()[0];
+  assert.match(ship.body, /🚑 \*\*Fast lane\*\* for #7/);
+  assert.match(ship.body, /Builds 10 minutes after/);
+  t.advance(11);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 1);
+  t.finish("success");
+  t.advance(3);
+  await t.run();
+  assert.deepEqual((JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[])[0].hotfix, [7]);
+});
+
+test("a failed run keeps the changes for the next train; a missing workflow doesn't retry every pass", async () => {
+  const t = setup();
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  await t.run();
+  t.finish("failure");
+  t.advance(3);
+  await t.run();
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /didn't reach Google Play: the run ended failure/);
+  assert.equal(JSON.parse(t.store.cursor(key("shipped"))!).sha, "c0", "nothing shipped");
+  assert.equal(t.store.cursor(key("builds")), null);
+
+  t.advance(24 * 60);
+  await t.run();
+  assert.equal(t.ship().length, 2, "the next train takes the same changes");
+  assert.match(t.ship()[1].body, /#6 Fix Android sync/);
+  t.github.dispatchError = new Error("Not Found: workflow android-play-release.yml");
+  t.advance(61);
+  await t.run();
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 1);
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[1].number).at(-1)!, /Couldn't start `android-play-release\.yml`: Not Found/);
+  assert.equal(t.store.cursor(key("pending")), "", "dropped until the next train");
+});
+
+const build = (code: number, name: string, at: Date, hotfix?: number[]): PlayBuild =>
+  ({ versionCode: code, versionName: name, sha: `s${code}`, at: at.toISOString(), changes: [{ pr: code + 100, issue: code, title: `Change ${code}` }], ...(hotfix ? { hotfix } : {}) });
+
+test("the weekly production release promotes a soaked internal build as a staged rollout beside the completed one", async () => {
+  const t = setup({ production: {} }, local(24, 10, 5));
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(20, 0).toISOString() }));
+  t.store.setCursor(key("builds"), JSON.stringify([build(41, "2.0.6", local(21, 9)), build(42, "2.0.7", local(24, 9))]));
+  await t.run();
+  const issue = t.releaseIssue()!;
+  assert.equal(issue.title, "Release Android 2.0.6 to Google Play");
+  assert.match(issue.body, /staged rollout at 20%/);
+  assert.doesNotMatch(issue.body, /Change 42/, "a build younger than minInternalHours waits");
+  assert.match(issue.body, /first Google Play production release from isobot, so it waits for you/);
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  assert.deepEqual(t.play.puts, [{ track: "production", releases: [
+    { name: "2.0.5", versionCodes: ["40"], status: "completed" },
+    { name: "2.0.6", versionCodes: ["41"], status: "inProgress", userFraction: 0.2, releaseNotes: [{ language: "en-US", text: "Fixes and improvements in this update:\n• Change 41" }] },
+  ] }]);
+  assert.equal(t.play.commits.length, 1);
+  assert.equal(t.github.get(OWNER, NAME, issue.number).state, "closed");
+  assert.deepEqual((JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[]).map(b => b.versionCode), [42]);
+  assert.ok(t.posted.some(m => /promoted to Google Play production as a staged rollout at \*\*20%\*\*/.test(m)));
+
+  t.advance(24 * 60);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Release")).length, 1, "once a week");
+});
+
+test("a fast-lane build goes to production at once; the hotfix label sends it to everyone", async () => {
+  const t = setup({ production: {}, fastLane: { releaseHoldMinutes: 0 } }, local(26, 15));
+  t.store.setCursor(key("production-confirmed"), "1");
+  t.store.setCursor(key("production-slot"), local(24, 10).toISOString());
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(20, 0).toISOString() }));
+  t.store.setCursor(key("builds"), JSON.stringify([build(41, "2.0.6", local(25, 9)), build(42, "2.0.7", local(26, 14), [42])]));
+  await t.run();
+  const issue = t.releaseIssue()!;
+  assert.equal(issue.title, "Release Android 2.0.7 to Google Play");
+  assert.match(issue.body, /fast-lane Google Play release/);
+  assert.match(issue.body, /Change 41[\s\S]*Change 42 \(PR #142\) 🚑/);
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:hotfix"]);
+  t.advance(3);
+  await t.run();
+  assert.deepEqual((t.play.puts[0] as { releases: { status: string; userFraction?: number }[] }).releases.map(r => [r.status, r.userFraction]), [["completed", undefined]]);
+  assert.match(t.github.commentsFor(OWNER, NAME, 42).at(-1)!, /to everyone/);
+});
+
+test("a failed promotion leaves the fast lane for the weekly release", async () => {
+  const t = setup({ production: {}, fastLane: { releaseHoldMinutes: 0 } }, local(26, 15));
+  t.store.setCursor(key("production-confirmed"), "1");
+  t.store.setCursor(key("production-slot"), local(24, 10).toISOString());
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(20, 0).toISOString() }));
+  t.store.setCursor(key("builds"), JSON.stringify([build(42, "2.0.7", local(26, 14), [42])]));
+  t.play.state.failCommit = "403 The caller does not have permission";
+  await t.run();
+  t.advance(3);
+  await t.run();
+  assert.match(t.github.commentsFor(OWNER, NAME, t.releaseIssue()!.number).at(-1)!, /Couldn't promote 2\.0\.7[\s\S]*403/);
+  t.advance(3);
+  await t.run();
+  assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Release")).length, 1, "no retry loop");
+  assert.ok((JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[]).every(b => !b.hotfix));
+});
+
+test("Play train config is validated", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const base = { packageName: PKG, everyHours: 24, holdMinutes: 60 };
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, packageName: "nope" } };
+  assert.throws(() => validateConfig(config), /playTrain.packageName/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, workflow: "../x.yml" } };
+  assert.throws(() => validateConfig(config), /playTrain.workflow/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, production: { userFraction: 0 } } };
+  assert.throws(() => validateConfig(config), /playTrain.production.userFraction/);
+  config.repos[REPO] = { checks: ["x"], playTrain: base };
+  assert.throws(() => validateConfig(config), /Play train only makes sense where isobot merges/);
+});
+
+test("each repo's Play train ships that repo's own Play app", async () => {
+  const { loadConfig } = await import("./config.js");
+  const config = loadConfig();
+  const trains = Object.entries(config.repos).filter(([, policy]) => policy.playTrain);
+  assert.ok(trains.length >= 4);
+  for (const [repo, policy] of trains) {
+    assert.equal(policy.playTrain!.packageName, policy.aso?.play?.packageName, `${repo}'s playTrain is another app's`);
+  }
+});
+
+const GRADLE = "android {\n    defaultConfig {\n        versionCode = 41\n        versionName = \"2.0.6\"\n    }\n}\n";
+const CHANGELOG = "# Changelog\n\n## [2.0.6] - 2026-11-20\n\n### Fixed\n- Old fix.\n";
+
+test("with bump, a version PR merges once CI is green, then the build starts from it", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts", changelog: "android/CHANGELOG.android.md", json: [{ path: "android/scope.json", name: "release.name", code: "release.code" }] } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE).set("android/CHANGELOG.android.md", CHANGELOG)
+    .set("android/scope.json", "{\n  \"release\": {\n    \"name\": \"2.0.6\",\n    \"code\": 41\n  }\n}\n");
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "pending";
+  await t.run();
+  assert.equal(t.github.dispatches.length, 0, "the build waits for the version PR");
+  const commit = t.github.fileCommits[0];
+  assert.equal(commit.branch, "isobot/play-version-42");
+  const files = Object.fromEntries(commit.files.map(f => [f.path, f.content]));
+  assert.match(files["android/app/build.gradle.kts"], /versionCode = 42\n\s+versionName = "2\.0\.7"/);
+  assert.match(files["android/CHANGELOG.android.md"], /^## \[2\.0\.7\] - \d{4}-\d\d-\d\d\n\n### Changed\n- Fix Android sync\n\n## \[2\.0\.6\]/m);
+  assert.deepEqual(JSON.parse(files["android/scope.json"]), { release: { name: "2.0.7", code: 42 } });
+  const pr = [...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!;
+  assert.ok(pr);
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /Version PR #\d+ sets 2\.0\.7 \(42\)/);
+
+  t.github.ci = "success";
+  t.advance(3);
+  await t.run();
+  assert.ok(t.github.merged.includes(pr.number), "merged once green");
+  assert.equal(t.github.dispatches.length, 1);
+  assert.deepEqual([t.github.dispatches[0].inputs.version_code, t.github.dispatches[0].inputs.version_name], ["42", "2.0.7"]);
+  t.finish("success");
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.get(OWNER, NAME, t.ship()[0].number).state, "closed");
+});
+
+test("a version PR that fails CI is closed and the build doesn't start", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts" } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE);
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "failure";
+  await t.run();
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 0);
+  assert.equal([...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!.state, "closed");
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /didn't reach Google Play: version PR #\d+ failed CI/);
+  assert.equal(t.store.cursor(key("running")), "");
+});
+
+test("a run that failed after the phone upload still counts, with a warning", async () => {
+  const t = setup();
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  await t.run();
+  t.finish("failure");
+  t.github.artifacts.set(t.github.runs[0].id, ["play-release"]);
+  t.advance(3);
+  await t.run();
+  const comment = t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!;
+  assert.match(comment, /is on the internal track[\s\S]*⚠️ But the run ended failure after the upload/);
+  assert.equal((JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[]).length, 1);
+});
+
+test("an iOS-only urgent fix doesn't hurry the Android build", async () => {
+  const t = setup({ fastLane: {} });
+  await t.run();
+  t.confirm();
+  t.store.setCursor(key("last"), new Date("2026-11-16T11:00:00Z").toISOString());
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.merge(7, "Fix iOS crash", ["IsoMe/Crash.swift"], ["isobot:hotfix"]);
+  t.github.prFiles.set(107, ["IsoMe/Crash.swift"]);
+  t.advance(10);
+  await t.run();
+  assert.equal(t.ship().length, 0);
+});
+
+test("the train's own version PR isn't listed as a change", async () => {
+  const t = setup();
+  await t.run();
+  t.confirm();
+  t.merge(6, "Android 2.0.7 (42): version for the Google Play release", ["android/app/build.gradle.kts"]);
+  t.advance(30);
+  await t.run();
+  assert.equal(t.ship().length, 0);
+});
