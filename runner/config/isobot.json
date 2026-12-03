@@ -56,6 +56,19 @@
   "playRollout": {},
   "betas": {},
   "pricing": {},
+  "searchConsole": {
+    "sites": [
+      {
+        "repo": "codybontecou/time.md",
+        "site": "https://timemd.app/",
+        "verify": "FILE",
+        "sitemaps": ["https://timemd.app/sitemap.xml"]
+      }
+    ],
+    "removeSitemaps": [
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://timemd.isolated.tech/sitemap.xml" }
+    ]
+  },
   "labels": {
     "proposed": "isobot:proposed",
     "ready": "isobot:ready",

@@ -70,6 +70,7 @@ doesn't propose your whole backlog.
 | `aso <repo> snapshot \| report \| research [--dry-run]` | Read an app's ASO Tracker board, post its weekly rank report now, or draft and measure a listing proposal ([ASO train](aso.md)) |
 | `aso <repo> pending \| approve \| reject \| apply` | Show, approve or dismiss an app's latest listing proposal, or write an approved one to App Store Connect now ([ASO train](aso.md#applying-a-proposal)) |
 | `pricing [<repo \| package>] [status \| snapshot \| decide [--dry-run] \| revert \| pause \| resume]` | Each app's prices, bounds and changes; read the stores now; run a decision now; undo the newest change; or stop and restart decisions ([pricing train](pricing.md)) |
+| `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
 
@@ -1017,6 +1018,13 @@ Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's
 
 With `"playRollout": {}`, the runner moves staged Google Play production rollouts forward on its own (20% for 2 days,
 50% for 5, then everyone) and halts one when the new version brings crashes. See [Play rollouts](play-rollout.md).
+
+## Search Console
+
+With a `"searchConsole"` block, the runner sets up each listed site's Google Search Console on its own: it verifies
+the site with a FILE token once the site serves the file, adds you (`ISOBOT_GSC_OWNER`) as an owner, adds the property,
+submits its sitemaps and deletes stale ones. It runs after merges in a site's repository and once a day.
+See [Search Console](search-console.md).
 
 ## Beta posts
 

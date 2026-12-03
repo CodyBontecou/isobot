@@ -83,6 +83,8 @@ export interface PipelineDeps {
   cloud?: CloudExecutor;
   /** Prompt Tree nodes (tree.ts): progress and results of issues with a tree marker go back to their node. */
   trees?: TreeJobObserver;
+  /** Told of each merge into a default branch, before its release (searchConsole.ts). Must not throw. */
+  onMerged?(owner: string, repo: string): void;
 }
 
 /** Where one job's workspace, builder and checks live. */
@@ -1841,6 +1843,7 @@ export class Pipeline {
     // A Prompt Tree PR merged into its parent turn's branch isn't on the default branch: nothing to release.
     const tree = this.treeRef(job.id);
     if (tree && tree.base !== await github.defaultBranch(job.owner, job.repo)) return;
+    try { this.deps.onMerged?.(job.owner, job.repo); } catch (error) { console.warn(`[pipeline] after-merge hook: ${(error as Error).message}`); }
     if (policy.release.onMerge.length) {
       const key = releaseKey(job.id, "merge", mergeSha);
       const prior = store.effect(key);

@@ -71,6 +71,8 @@ export interface ChatToolDeps {
   playRatings?: { checkIn(): CheckInAnalytics };
   /** The security audit's check-in section (security.ts). */
   security?: { checkIn(): CheckInAnalytics };
+  /** Search Console changes that had no merged PR to go on (searchConsole.ts). */
+  searchConsole?: { checkIn(): CheckInAnalytics };
 }
 
 /** Collected while one model turn runs, posted with the reply. */
@@ -347,7 +349,7 @@ export async function needsMe(deps: Pick<ChatToolDeps, "store" | "live" | "card"
 }
 
 /** The daily check-in: what needs the owner, without a model. Null when there's nothing to say. */
-export function formatCheckIn(n: NeedsMe, recent: Job[], apps?: CheckInAnalytics, crashes?: CheckInAnalytics, ratings?: CheckInAnalytics, security?: CheckInAnalytics): string | null {
+export function formatCheckIn(n: NeedsMe, recent: Job[], apps?: CheckInAnalytics, crashes?: CheckInAnalytics, ratings?: CheckInAnalytics, security?: CheckInAnalytics, searchConsole?: CheckInAnalytics): string | null {
   const lines: string[] = [];
   const pausedUntil = n.runner.usageLimitPauseUntil;
   if (n.runner.paused) lines.push("⏸ The runner is paused: say `resume` when you want builds again.");
@@ -370,13 +372,16 @@ export function formatCheckIn(n: NeedsMe, recent: Job[], apps?: CheckInAnalytics
   const ratingFlags = ratings?.flags ?? [];
   // Security lines ride along; a flag (a leaked key to rotate, a critical finding, an audit that stopped) posts one on its own.
   const securityFlags = security?.flags ?? [];
-  if (!lines.length && !done.length && !appFlags.length && !crashFlags.length && !ratingFlags.length && !securityFlags.length) return null;
+  // Search Console changes (a site verified, a sitemap submitted or removed) with no PR to go on post one on their own.
+  const gscFlags = searchConsole?.flags ?? [];
+  if (!lines.length && !done.length && !appFlags.length && !crashFlags.length && !ratingFlags.length && !securityFlags.length && !gscFlags.length) return null;
   const header = `☀️ **isobot check-in**${done.length ? `: ${done.length} job${done.length === 1 ? "" : "s"} landed in the last day (${done.slice(0, 5).map(j => j.id).join(", ")})` : ""}`;
   const appLines = apps?.lines.length ? ["**App Store**", ...appFlags, ...apps.lines.map(l => `- ${l}`)] : appFlags.length ? ["**App Store**", ...appFlags] : [];
   const crashLines = crashes?.lines.length || crashFlags.length ? ["**Crashes**", ...crashFlags, ...(crashes?.lines ?? []).map(l => `- ${l}`)] : [];
   const ratingLines = ratings?.lines.length || ratingFlags.length ? ["**Google Play ratings**", ...ratingFlags, ...(ratings?.lines ?? []).map(l => `- ${l}`)] : [];
   const securityLines = security?.lines.length || securityFlags.length ? ["**Security**", ...securityFlags, ...(security?.lines ?? []).map(l => `- ${l}`)] : [];
-  return [header, ...(lines.length ? lines : ["Nothing needs you right now."]), ...appLines, ...crashLines, ...ratingLines, ...securityLines, "", "Mention me to talk about any of it."].join("\n");
+  const gscLines = searchConsole?.lines.length || gscFlags.length ? ["**Search Console**", ...gscFlags, ...(searchConsole?.lines ?? []).map(l => `- ${l}`)] : [];
+  return [header, ...(lines.length ? lines : ["Nothing needs you right now."]), ...appLines, ...crashLines, ...ratingLines, ...securityLines, ...gscLines, "", "Mention me to talk about any of it."].join("\n");
 }
 
 /** Validates a proposal and fills in what the confirmation needs (a PR's head commit, an issue's title). */
