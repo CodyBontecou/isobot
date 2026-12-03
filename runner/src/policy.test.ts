@@ -68,19 +68,22 @@ test("adding tests is not treated as weakening them", () => {
   assert.equal(decision.merge, true);
 });
 
-test("the default protected paths cover auth, purchase and credential files, not just folders", () => {
+test("the default protected paths cover sign-in, purchase and credential files, not just folders", () => {
   const globs = loadConfig(path.join(import.meta.dirname, "..", "config", "isobot.json")).defaults.protectedPaths;
   const isProtected = (file: string) => globs.some(glob => matchesGlob(file, glob));
   for (const file of [
-    "Sources/AuthManager.swift", "App/PurchaseManager.swift", "IsoMe/Services/StoreManager.swift",
-    "Sync.md/Services/OAuthService.swift", "Sync.md/Services/KeychainService.swift", "cloudflare/src/account-auth.ts",
-    "ios/Isobot/App/GitHubSignIn.swift", "ios/Isobot/App/CredentialStore.swift", "src/auth.ts",
+    "App/PurchaseManager.swift", "IsoMe/Services/StoreManager.swift",
+    "Sync.md/Services/KeychainService.swift",
+    "ios/Isobot/App/GitHubSignIn.swift", "ios/Isobot/App/CredentialStore.swift",
     "android/app/src/main/kotlin/x/billing/BillingGateway.kt", "InstaReply/PaywallView.swift",
     "Sync.md/Services/AppUnlock.swift", "app/src/main/AndroidManifest.xml", "App/PrivacyInfo.xcprivacy",
-    "App/HealthAuthorizationView.swift", "LoginScreen.kt",
+    "LoginScreen.kt",
   ]) assert.ok(isProtected(file), `${file} should be protected`);
   for (const file of [
     "src/view.swift", "HealthProviderCaptureAuthority.kt", "CaptureDateTokenValues.swift", "docs/authors.md", "src/github.ts",
+    // Auth and OAuth code is the owner's to merge automatically (2026-12-03): the reviewer and security pass still gate it.
+    "Sources/AuthManager.swift", "Sync.md/Services/OAuthService.swift", "cloudflare/src/account-auth.ts", "src/auth.ts",
+    "App/HealthAuthorizationView.swift", "oauth-server/package-lock.json", "apps/apple/worker/oauth-broker/package.json",
   ]) assert.ok(!isProtected(file), `${file} should not be protected`);
 });
 
