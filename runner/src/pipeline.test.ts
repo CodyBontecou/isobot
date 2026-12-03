@@ -16,7 +16,7 @@ const REPO = "codybontecou/time.md";
 const [OWNER, NAME] = REPO.split("/");
 const CHANNEL = "123456789012345678";
 
-function setup(configure: (config: RunnerConfig) => void = () => {}, checks: CheckReport[] = [], discord?: FakeDiscord, devices?: Devices, trees?: TreeJobObserver) {
+function setup(configure: (config: RunnerConfig) => void = () => {}, checks: CheckReport[] = [], discord?: FakeDiscord, devices?: Devices, trees?: TreeJobObserver, onMerged?: (owner: string, repo: string) => void) {
   const config = testConfig();
   configure(config);
   const store = new Store(":memory:");
@@ -41,6 +41,7 @@ function setup(configure: (config: RunnerConfig) => void = () => {}, checks: Che
     now: () => new Date(clock.t),
     devices,
     trees,
+    onMerged,
   });
   clocks.set(pipeline, { clock, store });
   return { config, store, github, builder, repo, pipeline, checkCalls, checkEnvs, checkHolds, clock };
@@ -100,6 +101,17 @@ test("merge autonomy: merges when checks, review and policy pass, then releases 
   assert.equal(store.get("codybontecou/time.md#8")!.state, "shipped");
   assert.ok(!github.get(OWNER, NAME, 8).labels.includes("isobot:ship"));
   assert.match(github.commentsFor(OWNER, NAME, 8).at(-1)!, /Ship step finished/);
+});
+
+test("a merge tells the after-merge hook (Search Console), before the release", async () => {
+  const merges: string[] = [];
+  const { github, pipeline, checkCalls } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], release: { onMerge: ["deploy"], onShip: [] } };
+  }, [], undefined, undefined, undefined, (owner, repo) => { merges.push(`${owner}/${repo}:${checkCalls.some(c => c.includes("deploy"))}`); });
+  github.add(OWNER, NAME, 8, "Fix crash", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual(github.merged, [100]);
+  assert.deepEqual(merges, [`${REPO}:false`]);
 });
 
 test("failing checks are fed back to the builder until they pass", async () => {

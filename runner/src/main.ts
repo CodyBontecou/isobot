@@ -15,6 +15,7 @@ import { SiteAudit } from "./siteAudit.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
+import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
@@ -109,6 +110,8 @@ interface Runtime {
   reviewEval: ReviewEval;
   /** Staged Play production rollouts moved forward on their own (playRollout.ts); null without config.playRollout. */
   playRollout: PlayRollout | null;
+  /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps; off without config.searchConsole. */
+  searchConsole: SearchConsole;
   /** Merged work built for Google Play and promoted to production (playTrain.ts); null without a Google key. */
   playTrain: PlayTrain | null;
   /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
@@ -203,7 +206,9 @@ function runtime(): Runtime {
       })
     : null;
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
-    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor), trees: treeReporter ?? undefined });
+    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor), trees: treeReporter ?? undefined,
+    // searchConsole is set up below; merges only happen once the runner runs.
+    onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
   const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
   if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
@@ -351,6 +356,13 @@ function runtime(): Runtime {
   const playRollout = googleAuth && config.playRollout
     ? new PlayRollout({ config, store, google: googleAuth, notify: text => notifier.discord(text) })
     : null;
+  const searchConsoleKey = (config.searchConsole?.googleKey ?? config.aso?.googleKey ?? "~/.config/isobot/play-isobot-aso.json").replace(/^~(?=\/)/, homedir());
+  const searchConsole = new SearchConsole({
+    config, store, github,
+    google: googleAuth && !config.searchConsole?.googleKey ? googleAuth : new GoogleAuth(searchConsoleKey),
+    fetch: url => fetch(url, { signal: AbortSignal.timeout(30_000) }),
+    owner: env.gscOwner,
+  });
   const playTrain = googleAuth
     ? new PlayTrain({
       config, store, github, notifier, google: googleAuth,
@@ -437,7 +449,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -593,6 +605,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastAutoRetry = 0;
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
+  let lastSearchConsole = 0;
+  let searchConsoleRunning = false;
   let cycleStartedAt: number | null = null;
   let trainTicking = false;
   /** Whether this runner does the leader's duties now: a primary always, an auto runner while it holds the lease. */
@@ -671,6 +685,8 @@ async function loop(rt: Runtime): Promise<void> {
       "watches isobot's merges for reverts, the bad-merge label and security findings; replays the reviewer when its rules change"));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
       `${rt.playRollout.apps().length} Play apps; production checked every 3 h`));
+    if (rt.searchConsole.enabled()) items.push(every("search-console", "Search Console", SEARCH_CONSOLE_POLL_MS, lastSearchConsole, searchConsoleRunning,
+      "verifies sites, submits and removes sitemaps from the config; after merges and a daily sweep"));
     if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
       `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
     if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
@@ -753,7 +769,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -940,6 +956,13 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.playRollout.tick().catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
             .finally(() => { rolloutRunning = false; });
         }
+        if (leads() && !searchConsoleRunning && Date.now() - lastSearchConsole > SEARCH_CONSOLE_POLL_MS && rt.searchConsole.enabled()) {
+          lastSearchConsole = Date.now();
+          searchConsoleRunning = true;
+          // Does nothing until a merge or the daily sweep is due; each entry's error is logged inside, never thrown.
+          void rt.searchConsole.tick().catch(error => console.warn(`[search-console] failed: ${(error as Error).message}`))
+            .finally(() => { searchConsoleRunning = false; });
+        }
         if (leads() && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
           lastBetas = Date.now();
           betasRunning = true;
@@ -1075,6 +1098,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
     crashes: rt.crashes.enabled() ? rt.crashes : undefined,
     security: rt.security.enabled() ? rt.security : undefined,
     playRatings: rt.playAnalytics ?? undefined,
+    searchConsole: rt.searchConsole.enabled() ? rt.searchConsole : undefined,
     ...(discord ? { discord: { api: discord.api, guildId: discord.guildId, webhookDir: path.join(rt.env.home, "webhooks") } } : {}),
     asc: async (args, { readOnly }) => {
       const result = await run("asc", args, {
@@ -1326,6 +1350,9 @@ const HELP = `isobot runner
   play rollout [run | resume <package>]
                       Print what the Play rollout train would do with each staged production rollout (default),
                       do it now (run), or resume a rollout it halted, accepting the crashes it halted for (resume)
+  search-console [run]
+                      Print each Search Console entry and whether it's done (default), or reconcile every entry
+                      now, like the daily sweep (run): verify sites, add the owner, submit and remove sitemaps
   betas [run]
                       Print each app's newest TestFlight and Google Play testing build and whether it would be
                       posted (default), or read the stores and post new betas in each app's Discord channel now (run)
@@ -1673,6 +1700,21 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "search-console": {
+      if (!rt.searchConsole.enabled()) {
+        console.error("The Search Console reconcile is off: add a \"searchConsole\" block with sites or removeSitemaps to the runner config (docs/search-console.md).");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] === "run") {
+        const { changes, waiting, errors } = await rt.searchConsole.tick(true);
+        console.log([...changes, ...waiting.map(s => `${s}: waiting for verification file`), ...errors.map(e => `error: ${e}`)].join("\n") || "Nothing to change.");
+        if (errors.length) process.exitCode = 1;
+        return;
+      }
+      for (const line of rt.searchConsole.status()) console.log(line);
       return;
     }
     case "betas": {

@@ -303,6 +303,26 @@ export interface PrSweepConfig {
   closeSuperseded?: boolean;
 }
 
+/** One site whose Search Console isobot sets up (searchConsole.ts, docs/search-console.md). */
+export interface SearchConsoleSite {
+  /** The repository the site is built from (owner/repo): a merge there triggers a run, and changes are reported on its PRs. */
+  repo: string;
+  /** The Search Console property: a URL-prefix property like https://example.com/ (with the trailing slash), or sc-domain:example.com. */
+  site: string;
+  /** "FILE": verify ownership with an HTML file the site serves. Without it the service account must already have access. */
+  verify?: "FILE";
+  /** Sitemaps to submit (full URLs). */
+  sitemaps?: string[];
+}
+
+export interface SearchConsoleConfig {
+  /** Google service account key (JSON). Default aso.googleKey, then ~/.config/isobot/play-isobot-aso.json. */
+  googleKey?: string;
+  sites?: SearchConsoleSite[];
+  /** Sitemaps to delete from a property; one already gone counts as done. `repo` gets the report comment (else the check-in). */
+  removeSitemaps?: { property: string; sitemap: string; repo?: string }[];
+}
+
 export interface PlayRolloutLimits {
   /** Rollout fractions in order, ending at 1 (everyone). Default [0.2, 0.5, 1]. */
   stages?: number[];
@@ -572,6 +592,8 @@ export interface RunnerConfig {
   review?: ReviewConfig;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
   playRollout?: PlayRolloutLimits;
+  /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps. Off without this block. */
+  searchConsole?: SearchConsoleConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
@@ -742,6 +764,8 @@ export interface Environment {
   sandbox?: { url: string; token: string };
   /** The isobot board Worker (bot.isolated.tech), from ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN. */
   board?: { url: string; token: string };
+  /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
+  gscOwner?: string;
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -782,6 +806,36 @@ export function configChange(current: RunnerConfig, next: RunnerConfig): "unchan
 /** Replaces the live sections in place, so every holder of the running config sees them on its next read. */
 export function applyLiveConfig(current: RunnerConfig, next: RunnerConfig): void {
   for (const key of LIVE_SECTIONS) (current as unknown as Record<string, unknown>)[key] = next[key];
+}
+
+const PROPERTY = /^(https:\/\/[^/\s?#]+\/(?:[^\s?#]*\/)?|sc-domain:[a-z0-9.-]+\.[a-z]{2,})$/i;
+const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
+const SITEMAP = /^https:\/\/[^/\s?#]+\/\S*$/i;
+
+function validateSearchConsole(config: RunnerConfig, fail: (message: string) => never): void {
+  const c = config.searchConsole!;
+  if (c.googleKey !== undefined && (typeof c.googleKey !== "string" || !c.googleKey.trim())) fail("searchConsole.googleKey must be a path");
+  if (c.sites !== undefined && !Array.isArray(c.sites)) fail("searchConsole.sites must be a list");
+  const seen = new Set<string>();
+  for (const s of c.sites ?? []) {
+    if (typeof s?.repo !== "string" || !REPO_NAME.test(s.repo)) fail(`searchConsole.sites: ${String(s?.repo)} must be a repository, owner/repo`);
+    if (typeof s.site !== "string" || !PROPERTY.test(s.site)) fail(`searchConsole.sites: ${String(s.site)} must be a URL-prefix property ending in / (https://example.com/) or sc-domain:example.com`);
+    if (seen.has(s.site.toLowerCase())) fail(`searchConsole.sites: ${s.site} is listed twice`);
+    seen.add(s.site.toLowerCase());
+    if (s.verify !== undefined && s.verify !== "FILE") fail(`searchConsole.sites: ${s.site}: verify must be "FILE" (or left out)`);
+    if (s.verify && s.site.startsWith("sc-domain:")) fail(`searchConsole.sites: ${s.site}: a domain property can't be verified with a FILE`);
+    if (s.sitemaps !== undefined && !Array.isArray(s.sitemaps)) fail(`searchConsole.sites: ${s.site}: sitemaps must be a list of URLs`);
+    for (const m of s.sitemaps ?? []) {
+      if (typeof m !== "string" || !SITEMAP.test(m)) fail(`searchConsole.sites: ${s.site}: ${String(m)} isn't an https sitemap URL`);
+      if (!s.site.startsWith("sc-domain:") && !m.toLowerCase().startsWith(s.site.toLowerCase())) fail(`searchConsole.sites: ${s.site}: the sitemap ${m} must be under the site`);
+    }
+  }
+  if (c.removeSitemaps !== undefined && !Array.isArray(c.removeSitemaps)) fail("searchConsole.removeSitemaps must be a list");
+  for (const r of c.removeSitemaps ?? []) {
+    if (typeof r?.property !== "string" || !PROPERTY.test(r.property)) fail(`searchConsole.removeSitemaps: ${String(r?.property)} must be a property (https://example.com/ or sc-domain:example.com)`);
+    if (typeof r.sitemap !== "string" || !SITEMAP.test(r.sitemap)) fail(`searchConsole.removeSitemaps: ${String(r.sitemap)} isn't an https sitemap URL`);
+    if (r.repo !== undefined && (typeof r.repo !== "string" || !REPO_NAME.test(r.repo))) fail(`searchConsole.removeSitemaps: ${String(r.repo)} must be a repository, owner/repo`);
+  }
 }
 
 export function validateConfig(config: RunnerConfig): void {
@@ -1134,6 +1188,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!(policy.minReviewConfidence > 0 && policy.minReviewConfidence <= 1)) fail(`${name}: minReviewConfidence must be in (0, 1]`);
     void partial;
   }
+  if (config.searchConsole) validateSearchConsole(config, fail);
 }
 
 export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
@@ -1321,6 +1376,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     pauseOnBattery: /^(1|true|yes)$/i.test(env.ISOBOT_PAUSE_ON_BATTERY?.trim() ?? ""),
     sandbox: sandboxEnv(env),
     board: boardEnv(env),
+    gscOwner: env.ISOBOT_GSC_OWNER?.trim() || undefined,
   };
 }
 
