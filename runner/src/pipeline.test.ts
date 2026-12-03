@@ -545,6 +545,91 @@ test("a refused merge (e.g. conflict) leaves the PR for a human instead of faili
   assert.match(github.commentsFor(OWNER, NAME, 19).at(-1)!, /refused the merge \(Pull Request is not mergeable\)/);
 });
 
+test("a merge GitHub refuses for a race (required check not reported yet) waits for CI and merges on retry", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  t.github.ci = "pending";
+  t.github.add(OWNER, NAME, 70, "Bump ws", ["isobot:ready"]);
+  await t.pipeline.discover();
+  await Promise.all(t.pipeline.startQueued());
+  const id = `${REPO}#70`;
+  t.github.ci = "success";
+  const merge = t.github.merge.bind(t.github);
+  let merges = 0;
+  t.github.merge = async (...args) => {
+    if (++merges === 1) throw new Error('Required status check "Build and Test macOS" is in progress.');
+    return merge(...args);
+  };
+  t.clock.t += 31_000;
+  await t.pipeline.followUp();
+  await t.pipeline.settled();
+  assert.equal(merges, 1);
+  assert.equal(t.store.get(id)!.state, "awaiting_ci", "back to waiting, not handed to the owner");
+  assert.equal(t.store.followUps(id).length, 1, "the CI follow-up is kept");
+  assert.ok(!t.github.commentsFor(OWNER, NAME, 70).some(c => /refused the merge/.test(c)));
+
+  t.clock.t += 2 * 60_000 + 1_000;
+  await t.pipeline.followUp();
+  await t.pipeline.settled();
+  assert.equal(merges, 2);
+  assert.equal(t.store.get(id)!.state, "merged");
+  assert.deepEqual(t.store.followUps(id), []);
+});
+
+test("a merge raced by another PR (base branch modified) is retried at most a few times, then left to the owner", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  t.github.ci = "pending";
+  t.github.add(OWNER, NAME, 71, "Bump ws", ["isobot:ready"]);
+  await t.pipeline.discover();
+  await Promise.all(t.pipeline.startQueued());
+  const id = `${REPO}#71`;
+  t.github.ci = "success";
+  let merges = 0;
+  t.github.merge = async () => { merges++; throw new Error("Base branch was modified. Review and try the merge again."); };
+  for (let i = 0; i < 8; i++) {
+    t.clock.t += 2 * 60_000 + 1_000;
+    await t.pipeline.followUp();
+    await t.pipeline.settled();
+  }
+  assert.equal(merges, 6, "the first try and five retries");
+  assert.equal(t.store.get(id)!.state, "pr_open");
+  assert.deepEqual(t.store.followUps(id), []);
+  assert.match(t.github.commentsFor(OWNER, NAME, 71).at(-1)!, /refused the merge \(Base branch was modified/);
+});
+
+test("a raced merge in a repo that doesn't require CI is retried without waiting for CI", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false }; });
+  t.github.ci = "none";
+  const merge = t.github.merge.bind(t.github);
+  let merges = 0;
+  t.github.merge = async (...args) => {
+    if (++merges === 1) throw new Error("Base branch was modified. Review and try the merge again.");
+    return merge(...args);
+  };
+  t.github.add(OWNER, NAME, 73, "Bump ws", ["isobot:ready"]);
+  await cycle(t.pipeline);
+  const id = `${REPO}#73`;
+  t.clock.t += 2 * 60_000 + 1_000;
+  await t.pipeline.followUp();
+  await t.pipeline.settled();
+  assert.equal(merges, 2);
+  assert.equal(t.store.get(id)!.state, "merged");
+  assert.ok(!t.github.commentsFor(OWNER, NAME, 73).some(c => /no GitHub CI reported/.test(c)));
+});
+
+test("a merge refused because the PR is behind main (strict branch protection) brings main in and builds again", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false }; });
+  t.github.merge = async (_o, _r, number) => {
+    Object.assign(t.github.pulls.get(number)!, { mergeableState: "behind" });
+    throw new Error("Head branch is not up to date with the base branch");
+  };
+  t.github.add(OWNER, NAME, 72, "Bump ws", ["isobot:ready"]);
+  await cycle(t.pipeline);
+  const job = t.store.get(`${REPO}#72`)!;
+  assert.equal(job.state, "queued");
+  assert.ok(job.revising);
+  assert.ok(!t.github.commentsFor(OWNER, NAME, 72).some(c => /refused the merge/.test(c)));
+});
+
 test("a human merge of a pr_open job triggers the release step", async () => {
   const { github, pipeline, store, repo } = setup(config => {
     config.repos[REPO] = { release: { onMerge: ["true"], onShip: [] } };

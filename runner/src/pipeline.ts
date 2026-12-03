@@ -112,6 +112,17 @@ const MAX_PATH_ROUNDS = 2;
 const MAX_DEVICE_RERUNS = 2;
 /** How many times a PR left behind by main is sent back to merge it in, before the gate decides as usual. */
 const MAX_MAIN_ROUNDS = 2;
+/**
+ * GitHub merge refusals that clear up on their own: a required check that hasn't reported (or finished) for the
+ * commit yet, though every run isobot saw was green, or another PR merging into the base the same moment.
+ */
+const MERGE_RACE = /required status checks?\b.*\b(is in progress|is expected|have not succeeded)|base branch was modified/i;
+/** Branch protection wants the PR up to date with its base before it merges. */
+const MERGE_BEHIND = /(head branch|branch) (is|was) (not up to date|out of date)/i;
+/** Before retrying a merge GitHub refused for a race. */
+const MERGE_RETRY_MS = 2 * 60_000;
+/** Raced merges retried before the PR goes to the owner. */
+const MAX_MERGE_RETRIES = 5;
 const CI_WAIT_MS = 90 * 60_000;
 /** How long a new PR may go without any CI reporting before "no CI" is final. */
 const CI_GRACE_MS = 5 * 60_000;
@@ -180,6 +191,8 @@ interface MergeContext {
   author: string;
   /** Follow-up errors so far (see runFollowUps). */
   errors?: number;
+  /** Set when the wait is a retry of a merge GitHub refused for a race (retryRefusedMerge), not the first CI wait. */
+  mergeRetry?: boolean;
 }
 
 const leaseKey = (id: string) => `lease:${id}`;
@@ -1252,6 +1265,7 @@ export class Pipeline {
       if (this.shuttingDown) throw error;
       // Usually a conflict with a newer main: merge main in and build again; past that, hand it to the owner.
       if (await this.conflictsWithMain(job, context).catch(() => false)) return;
+      if (await this.retryRefusedMerge(job, context, error as Error).catch(() => false)) return;
       await github.addLabels(job.owner, job.repo, job.number, [this.labels.review]);
       store.update(job.id, { state: "pr_open", lastError: (error as Error).message });
       await github.comment(job.owner, job.repo, job.number, `🔍 Every gate passed but GitHub refused the merge (${(error as Error).message}). ${prUrl} is ready for you.`);
@@ -1327,8 +1341,12 @@ export class Pipeline {
     const context = JSON.parse(followUp.payload) as MergeContext;
     const waited = this.now().getTime() - Date.parse(followUp.createdAt);
     const state = await github.ciState(job.owner, job.repo, context.sha);
+    const policy = this.policyOf(job.owner, job.repo, job.kind);
     let outcome: string | null = null;
-    if (state === "success" || state === "failure") outcome = state;
+    // A raced merge in a repo that doesn't require CI only waits out checks still running (GitHub may require them);
+    // the first merge didn't wait for CI, so the retry doesn't either.
+    if (context.mergeRetry && !policy.requireCi && state !== "pending") outcome = "success";
+    else if (state === "success" || state === "failure") outcome = state;
     // Check suites can take minutes to register; "none" is only final after the grace period.
     else if (state === "none" && waited > CI_GRACE_MS) outcome = "none";
     else if (waited > CI_WAIT_MS) outcome = "still pending after 90 minutes";
@@ -1337,7 +1355,6 @@ export class Pipeline {
     // build again, rather than count it as missing CI.
     if (outcome === "none" && await this.conflictsWithMain(job, context)) return;
     store.event(job.id, "ci", outcome, { type: "ci", v: 1, state: outcome, waitedMinutes: Math.round(waited / 60_000) });
-    const policy = this.policyOf(job.owner, job.repo, job.kind);
     // The merge and release run beside the cycle, like a build, so a long release doesn't hold up claiming.
     const work = (async () => {
       try {
@@ -1345,7 +1362,8 @@ export class Pipeline {
         const gate = outcome === "success" ? await this.gate(job, policy, context)
           : { merge: false, reasons: [outcome === "none" ? "no GitHub CI reported on the PR" : `GitHub CI is ${outcome}`] };
         await this.conclude(job, policy, context, gate);
-        store.clearFollowUp(job.id, "ci");
+        // A raced merge goes back to waiting for CI (retryRefusedMerge); keep that follow-up.
+        if (store.get(job.id)?.state !== "awaiting_ci") store.clearFollowUp(job.id, "ci");
       } catch (error) {
         if (!this.shuttingDown) await this.followUpFailed(job, followUp, error as Error);
       }
@@ -1361,13 +1379,42 @@ export class Pipeline {
     const { store, github } = this.deps;
     const pr = await github.pull(job.owner, job.repo, context.prNumber);
     if (pr.mergeable !== false) return false;
+    return this.bringUpToDate(job, context, "conflicts with main (something else merged first), so GitHub won't run CI on it");
+  }
+
+  /** Queues the job to revise: the next build merges main in, at most MAX_MAIN_ROUNDS times per job. */
+  private async bringUpToDate(job: Job, context: MergeContext, why: string): Promise<boolean> {
+    const { store } = this.deps;
     const rounds = store.events(job.id, 500).filter(e => e.kind === "behind_main").length;
     if (rounds >= MAX_MAIN_ROUNDS) return false;
     store.event(job.id, "behind_main", `round ${rounds + 1}`);
     store.clearFollowUp(job.id, "ci");
     store.update(job.id, { state: "queued", revising: true, attempts: 0 });
     await this.feed(job, { phase: "queued", detail: "Bringing the PR up to date with main" },
-      `🔀 ${context.prUrl} conflicts with main (something else merged first), so GitHub won't run CI on it. isobot will merge main in and build it again.`);
+      `🔀 ${context.prUrl} ${why}. isobot will merge main in and build it again.`);
+    return true;
+  }
+
+  /**
+   * Whether a merge GitHub refused is worth another try instead of the owner's time. A race (a required check not
+   * reported yet, another PR merging at the same moment) waits for CI again and retries, up to MAX_MERGE_RETRIES.
+   * A branch protection that wants the PR up to date with main brings main in and builds again, like a conflict.
+   */
+  private async retryRefusedMerge(job: Job, context: MergeContext, error: Error): Promise<boolean> {
+    const { store, github } = this.deps;
+    const pr = await github.pull(job.owner, job.repo, context.prNumber);
+    // A head that moved isn't a race: GitHub refuses the pinned sha ("Head branch was modified") and the owner decides.
+    if (pr.merged || pr.state !== "open") return false;
+    if (pr.mergeableState === "behind" || MERGE_BEHIND.test(error.message)) return this.bringUpToDate(job, context, "is behind main and the repository only merges PRs that are up to date with it");
+    if (!MERGE_RACE.test(error.message)) return false;
+    const retries = store.events(job.id, 500).filter(e => e.kind === "merge_retry" && (e.detail ?? "").startsWith(`#${context.prNumber} `)).length;
+    if (retries >= MAX_MERGE_RETRIES) return false;
+    store.event(job.id, "merge_retry", `#${context.prNumber} ${retries + 1}: ${error.message}`.slice(0, 500), { type: "merge_retry", v: 1, pr: context.prNumber, attempt: retries + 1, reason: error.message.slice(0, 300) });
+    store.update(job.id, { state: "awaiting_ci" });
+    // Keeps the deadline clock of a CI follow-up that is already running, so a stuck check still times out.
+    store.schedule(job.id, "ci", new Date(this.now().getTime() + MERGE_RETRY_MS), { ...context, errors: 0, mergeRetry: true }, this.now());
+    await this.feed(job, { phase: "ci", detail: "GitHub wasn't ready to merge yet; trying again" },
+      `⏳ GitHub refused the merge for now (${error.message.slice(0, 200)}). isobot will wait for CI and try again.`);
     return true;
   }
 
