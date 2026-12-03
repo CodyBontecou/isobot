@@ -566,6 +566,24 @@
         "npm test"
       ],
       "notes": "This is isobot itself: the runner (runner/), its staff chat and board chat tools (runner/src/chatTools.ts, chat.ts, boardChat.ts), the board Worker and UI (board/), the Pi Worker (cloudflare/), the Discord bridge (bridge/), the watchdog and the build sandbox. The checks mirror .github/workflows/ci.yml. Keep the chat's safety model: chat tools stay read-only and every action goes through propose and the owner's confirmation. Never loosen policy (runner/config/isobot.json autonomy, protectedPaths, grants) unless the issue asks for exactly that. Update docs/ when behaviour changes. After the owner merges, the live runner pulls, rebuilds, deploys the board and restarts itself (runner/src/selfUpdate.ts); other Workers are deployed by hand, so say in the PR when one changes."
+    },
+    "codybontecou/isolated-tech-website": {
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm run typecheck",
+        "npm run test:run",
+        "cd cli && npm ci --no-audit --no-fund && npm run test -- --run"
+      ],
+      "notes": "isolated.tech: the studio website (vinext on Cloudflare Workers, D1) and its cli/. Pushing to main deploys through .github/workflows/deploy.yml, so a merge goes live. The checks mirror the unit job of .github/workflows/test.yml; Playwright e2e and visual tests run only in GitHub CI. Keep structured data truthful: never invent ratings, reviews or prices."
+    },
+    "codybontecou/ugc-community": {
+      "checks": [
+        "npx --yes pnpm@11.17.0 install --frozen-lockfile",
+        "npx --yes pnpm@11.17.0 lint",
+        "npx --yes pnpm@11.17.0 run test:agent-content && npx --yes pnpm@11.17.0 run test:public-api && npx --yes pnpm@11.17.0 run test:performance && npx --yes pnpm@11.17.0 run test:analytics && npx --yes pnpm@11.17.0 run test:job-board && npx --yes pnpm@11.17.0 run test:creator-database",
+        "npx --yes pnpm@11.17.0 build"
+      ],
+      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11; pnpm is not on the runner's PATH, so the checks run it through npx. The repo has no PR CI, and merging does not deploy: production deploys are manual (pnpm run deploy, which also submits the sitemap to IndexNow), so say in the PR when a change needs a deploy. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons."
     }
   }
 }
