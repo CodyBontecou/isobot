@@ -31,7 +31,7 @@ skips a night with no new commits unless GitHub has a secret alert it hasn't loo
   them. Private repositories get the details on the issue.
 - **Approval.** With `autoApprove: true` (isobot's config has it on), issues are opened `isobot:ready` +
   `isobot:auto` + `security`, so isobot builds, reviews, merges and ships the fix under the repository's
-  `ownerAutonomy`. Fixes that touch protected paths (auth, payments, entitlements, CI, `.env`) still wait for
+  `ownerAutonomy`. Only fixes that touch protected paths (agent instructions and tooling config) wait for
   your review, like any build. `isobot:stop` on an issue cancels it. Without `autoApprove` they're
   `isobot:proposed`. At most `issuesPerPass` (default 3) per repository a night, most severe first; the rest
   follow on later nights.

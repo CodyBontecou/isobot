@@ -92,9 +92,9 @@ Per repository in `runner/config/isobot.json`:
   reviewer approves with confidence ≥ `minReviewConfidence` and not high risk;
   the per-change security pass has no open finding at `review.securityMinSeverity`;
   the repository's breaker isn't paused after a bad merge ([review.md](review.md));
-  no protected paths (auth, sign-in,
-  credentials, purchases, paywalls, entitlements, Info.plist, CI, migrations…,
-  matched as folders and as file names); no net deletion of test lines and no
+  no protected paths (only agent instructions and tooling config: `.claude/`,
+  `CLAUDE.md`, `AGENTS.md`, `REVIEW.md`, `.mcp.json`, git hooks…; app code,
+  auth, purchases, entitlements, CI and `.env` are isobot's to merge); no net deletion of test lines and no
   new skip/ignore/focus markers (`it.skip`, `XCTSkip`, `-skip-testing`,
   `@Ignore`…) in any file; no stop label; issue unchanged and written by a trusted author; GitHub CI green
   when `requireCi` (a PR with no CI at all counts as not green, so set

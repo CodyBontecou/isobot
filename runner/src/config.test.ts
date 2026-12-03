@@ -28,7 +28,7 @@ test("per-repo policy extends protected paths and overrides release", () => {
   const config = loadConfig();
   config.repos["codybontecou/time.md"] = { protectedPaths: ["db/**"], release: { onMerge: ["make deploy"], onShip: [] } };
   const policy = policyFor(config, "codybontecou/time.md");
-  assert.ok(policy.protectedPaths.includes(".github/**"));
+  assert.ok(policy.protectedPaths.includes("**/REVIEW.md"));
   assert.ok(policy.protectedPaths.includes("db/**"));
   assert.deepEqual(policy.release.onMerge, ["make deploy"]);
 });
