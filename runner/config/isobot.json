@@ -51,7 +51,7 @@
   "analytics": {},
   "crashes": { "autoApprove": true },
   "security": { "autoApprove": true },
-  "siteAudit": {},
+  "siteAudit": { "autoApprove": true },
   "review": {},
   "playRollout": {},
   "betas": {},
