@@ -542,7 +542,8 @@
         "site": "vox.isolated.tech",
         "paths": ["website/", "website-content/"],
         "sources": ["docs/hard-paywall-pricing.md", "Voxboard/Voxboard.storekit", "fastlane/metadata/", "metadata/"],
-        "storeUrls": ["https://apps.apple.com/us/app/voxboard/id6758967337"]
+        "storeUrls": ["https://apps.apple.com/us/app/voxboard/id6758967337", "https://play.google.com/store/apps/details?id=md.vox.android"],
+        "notes": "Vox.md is on the App Store and on Google Play (md.vox.android). A site that only offers the iPhone app is missing the Android channel."
       },
       "train": {
         "appId": "6758967337",
@@ -576,7 +577,7 @@
         "site": "screentime.md",
         "paths": ["website/public/"],
         "sources": ["app.json", "src/app/paywall.js", "src/ui/plans.js", "src/app/privacy.js", "desktop/", "extension/"],
-        "notes": "Three products: the Expo phone app, the Electron Mac app (desktop/) and the browser extension (extension/). Check the site's claims about each against its own code."
+        "notes": "In development: not released on any store yet, so a missing store listing, download link or live price is not a finding; check that the site doesn't present unreleased features or availability as shipped. Three products: the Expo phone app, the Electron Mac app (desktop/) and the browser extension (extension/). Check the site's claims about each against its own code."
       },
       "checks": [
         "npm ci --no-audit --no-fund && npm run check",
