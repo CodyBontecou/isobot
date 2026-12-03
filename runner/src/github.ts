@@ -15,6 +15,8 @@ export interface Issue {
   state: "open" | "closed";
   url: string;
   author: string;
+  /** For a closed issue: "completed", "not_planned" or "reopened" (GitHub's state_reason). */
+  stateReason?: string | null;
 }
 
 export interface PullRequest {
@@ -681,13 +683,14 @@ export function combineCi(runs: { status: string; conclusion: string | null }[],
 
 function toIssue(owner: string, repo: string, item: {
   number: number; title: string; body?: string | null; html_url: string; state: string;
-  labels: (string | { name?: string })[]; user: { login: string } | null;
+  labels: (string | { name?: string })[]; user: { login: string } | null; state_reason?: string | null;
 }): Issue {
   return {
     owner, repo, number: item.number, title: item.title, body: item.body ?? "", url: item.html_url,
     state: item.state as "open" | "closed",
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
+    ...(item.state_reason !== undefined ? { stateReason: item.state_reason } : {}),
   };
 }
 

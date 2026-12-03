@@ -8,14 +8,34 @@ test("the shipped config is valid and lets every app repo merge behind its check
   assert.ok(repos.length >= 7);
   for (const { owner, repo } of repos) {
     const policy = policyFor(config, `${owner}/${repo}`);
+    assert.ok(policy.checks.length > 0);
+    // B Line is a client's private app (docs/feedback.md): its work only ever opens PRs, it has no CI, and nothing deploys on merge.
+    if (repo === "bline") {
+      assert.equal(policy.autonomy, "pr");
+      assert.equal(policy.ownerAutonomy, undefined);
+      assert.deepEqual(policy.release.onMerge, []);
+      continue;
+    }
     // isobot itself merges only the owner's own work (isobot:auto added by the owner); anything else waits for them.
     assert.equal(policy.autonomy, repo === "isobot" ? "pr" : "merge");
     if (repo === "isobot") assert.equal(policy.ownerAutonomy, "merge");
-    assert.ok(policy.checks.length > 0);
     assert.ok(policy.requireCi);
   }
+  assert.equal(config.feedback?.projects.bline, "CodyBontecou/bline");
   assert.equal(config.discordCategories["gitsync.md"], "codybontecou/GitSync.md");
   assert.equal(config.discordCategories["whereday"], "codybontecou/whereday");
+});
+
+test("feedback projects are checked", () => {
+  const config: RunnerConfig = loadConfig();
+  config.feedback = { projects: { bline: "not-a-repo" } };
+  assert.throws(() => validateConfig(config), /feedback.projects.bline: repo must be owner\/repo/);
+  config.feedback = { projects: { "B Line": "example/demo" } };
+  assert.throws(() => validateConfig(config), /ids are lowercase/);
+  config.feedback = { projects: { demo: { repo: "example/demo", name: "Demo" } }, pollSeconds: 5 };
+  assert.throws(() => validateConfig(config), /feedback.pollSeconds/);
+  config.feedback = { projects: { demo: { repo: "example/demo", name: "Demo" } }, pollSeconds: 60 };
+  assert.doesNotThrow(() => validateConfig(config));
 });
 
 test("repos not listed in the config are off", () => {

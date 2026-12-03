@@ -1,5 +1,6 @@
 import type { ArtifactsConfig } from "./artifacts.js";
 import type { ScrawlConfig } from "./scrawl.js";
+import type { FeedbackConfig } from "./feedback.js";
 import type { TreeConfig } from "./tree.js";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -582,6 +583,8 @@ export interface RunnerConfig {
   artifacts?: ArtifactsConfig;
   /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
   scrawl?: ScrawlConfig;
+  /** Client comments from the isobot feedback widget become proposed issues or answers (feedback.ts, docs/feedback.md). Off without this block. */
+  feedback?: FeedbackConfig;
   /** Prompt Tree turns sent from the owner's app become tree-branch builds (tree.ts, docs/prompt-tree.md). Off unless `enabled`. */
   tree?: TreeConfig;
   /** 💻 on isobot's Discord messages opens the conversation in the owner's local Herdr (handoff.ts). */
@@ -817,6 +820,19 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (sc.pollSeconds !== undefined && !(sc.pollSeconds >= 15 && sc.pollSeconds <= 3600)) fail("scrawl.pollSeconds must be 15-3600");
     if (sc.maxFrames !== undefined && !(Number.isInteger(sc.maxFrames) && sc.maxFrames >= 0 && sc.maxFrames <= 7)) fail("scrawl.maxFrames must be 0-7");
+  }
+  if (config.feedback) {
+    const fb = config.feedback;
+    if (fb.enabled !== undefined && typeof fb.enabled !== "boolean") fail("feedback.enabled must be true or false");
+    if (!fb.projects || typeof fb.projects !== "object" || Array.isArray(fb.projects)) fail("feedback.projects must map project ids to owner/repo");
+    for (const [id, entry] of Object.entries(fb.projects)) {
+      const repo = typeof entry === "string" ? entry : entry?.repo;
+      if (!/^[a-z][a-z0-9-]{0,31}$/.test(id)) fail(`feedback.projects.${id}: ids are lowercase letters, digits and hyphens`);
+      if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) fail(`feedback.projects.${id}: repo must be owner/repo`);
+      if (typeof entry === "object" && entry.name !== undefined && (typeof entry.name !== "string" || !entry.name.trim())) fail(`feedback.projects.${id}.name must be text`);
+    }
+    if (fb.pollSeconds !== undefined && !(fb.pollSeconds >= 15 && fb.pollSeconds <= 3600)) fail("feedback.pollSeconds must be 15-3600");
+    if (fb.syncSeconds !== undefined && !(fb.syncSeconds >= 60 && fb.syncSeconds <= 86400)) fail("feedback.syncSeconds must be 60-86400");
   }
   if (config.tree) {
     const t = config.tree;

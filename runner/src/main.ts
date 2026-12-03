@@ -60,6 +60,7 @@ import { explainGrants } from "./grants.js";
 import { followUpLines, inspect } from "./inspect.js";
 import type { ChatToolDeps, LiveStatus } from "./chatTools.js";
 import { ScrawlIntake } from "./scrawl.js";
+import { ANSWER_RULES, ANSWER_SCHEMA, FeedbackIntake, parseAnswer } from "./feedback.js";
 import { TreeIntake, TreeReporter } from "./tree.js";
 import { AppStoreSource, DiscordSource, EmailSource, GitHubSource, VoxSource, triage, type Source } from "./triage.js";
 
@@ -89,6 +90,8 @@ interface Runtime {
   aso: AsoTrain;
   /** Phone Scrawl captures → issues (scrawl.ts); null without the scrawl block or the Pi URL/token. */
   scrawl: ScrawlIntake | null;
+  /** Client comments from the feedback widget → proposed issues and answers (feedback.ts); null without the feedback block or the Pi URL/token. */
+  feedback: FeedbackIntake | null;
   /** Prompt Tree (tree.ts): the leader's intake of sent turns (null unless tree.enabled), and every runner's reporter (null without the Pi URL/token). */
   tree: TreeIntake | null;
   treeReporter: TreeReporter | null;
@@ -423,6 +426,44 @@ function runtime(): Runtime {
         title: config.scrawl.claudeTitles === false ? undefined : input => builder.scrawlTitle(input),
       })
     : null;
+  // Client feedback (docs/feedback.md): not the owner's, so issues start proposed and wait for the owner's isobot:ready.
+  const feedback = env.piUrl && env.piToken && config.feedback && config.feedback.enabled !== false
+    ? new FeedbackIntake({
+        config: config.feedback, piUrl: env.piUrl, piToken: env.piToken, home: env.home,
+        labels: { proposed: config.labels.proposed, ready: config.labels.ready, building: config.labels.building, review: config.labels.review },
+        createIssue: (owner, repo, title, body, labels) => github.createIssue(owner, repo, title, body, labels),
+        comment: (owner, repo, number, body) => github.comment(owner, repo, number, body),
+        publishMedia: async (owner, repo, prefix, files, message) => {
+          const clone = repoFor(owner, repo);
+          await clone.sync(await github.defaultBranch(owner, repo));
+          return clone.publishMedia(prefix, files, message);
+        },
+        // Read-only: a throwaway checkout of the default branch, and only Read/Grep/Glob (as the ASO and security agents).
+        answer: async ({ owner, repo, prompt }) => {
+          const clone = repoFor(owner, repo);
+          const name = `feedback__answer-${Date.now()}`;
+          const dir = await clone.checkoutAt(await clone.sync(await github.defaultBranch(owner, repo)), name);
+          try {
+            const { output } = await builder.agentJson({
+              cwd: dir, prompt, system: ANSWER_RULES, schema: ANSWER_SCHEMA as unknown as Record<string, unknown>,
+              tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 10 * 60_000,
+            });
+            return parseAnswer(output);
+          } finally {
+            await clone.removeWorkspace(name).catch(() => undefined);
+          }
+        },
+        issue: (owner, repo, number) => github.issue(owner, repo, number),
+        pullForIssue: async (owner, repo, number) => {
+          const local = store.get(Store.jobId(owner, repo, number));
+          if (local?.prNumber) return { number: local.prNumber, url: `https://github.com/${owner}/${repo}/pull/${local.prNumber}` };
+          const pull = (await github.openPulls(owner, repo)).find(p => p.headRef.startsWith(`isobot/${number}-`));
+          return pull ? { number: pull.number, url: `https://github.com/${owner}/${repo}/pull/${pull.number}` } : null;
+        },
+        cursor: key => store.cursor(key), setCursor: (key, value) => store.setCursor(key, value),
+        deleteCursor: key => store.deleteCursor(key), cursorsWithPrefix: prefix => store.cursorsWithPrefix(prefix),
+      })
+    : null;
   // Turns the owner sends from the Prompt Tree app: their own, so their issues start ready like an @isobot ticket.
   const tree = env.piUrl && env.piToken && config.tree?.enabled === true
     ? new TreeIntake({
@@ -437,7 +478,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, feedback, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -587,6 +628,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastPrPoll = 0;
   let lastScrawl = 0;
   let scrawlRunning = false;
+  let lastFeedback = 0;
+  let feedbackRunning = false;
   let treePolling = false;
   let prSweepRunning = false;
   let autoRetryRunning = false;
@@ -753,7 +796,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !feedbackRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -868,6 +911,13 @@ async function loop(rt: Runtime): Promise<void> {
           // Building a bundle transcribes the narration, which takes a moment: beside the cycle, one pass at a time.
           void rt.scrawl.poll().catch(error => console.warn(`[scrawl] poll failed: ${(error as Error).message}`))
             .finally(() => { scrawlRunning = false; });
+        }
+        if (leads() && rt.feedback && !feedbackRunning && Date.now() - lastFeedback > (rt.config.feedback?.pollSeconds ?? 60) * 1000) {
+          lastFeedback = Date.now();
+          feedbackRunning = true;
+          // Answering a question runs Claude for a minute or two: beside the cycle, one pass at a time.
+          void rt.feedback.poll().catch(error => console.warn(`[feedback] poll failed: ${(error as Error).message}`))
+            .finally(() => { feedbackRunning = false; });
         }
         if (leads() && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
           lastAsoPoll = Date.now();
