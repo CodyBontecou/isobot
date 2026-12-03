@@ -24,6 +24,9 @@
     "GITHUB_OAUTH_ALLOWED_IDS": "20440899",
     // The Prompt Tree web app (docs/prompt-tree.md); localhost for `expo start --web`.
     "TREE_ALLOWED_ORIGINS": "https://prompt-tree.pages.dev,https://*.prompt-tree.pages.dev,http://localhost:8081",
+    // isobot feedback widget projects (docs/feedback.md). Each needs the secret FEEDBACK_SECRET_<ID uppercased>;
+    // a project without one fails closed. Screenshots go to the SCRAWL bucket under feedback/<project>/.
+    "FEEDBACK_PROJECTS": "{\"bline\":{\"repo\":\"CodyBontecou/bline\",\"origins\":[\"https://bline-gby.pages.dev\",\"http://localhost:5173\"],\"redact\":true}}",
   },
   "assets": {
     "directory": "./public",
@@ -42,6 +45,7 @@
       { "name": "SupportDirectory", "class_name": "SupportDirectory" },
       { "name": "SupportTurn", "class_name": "SupportTurn" },
       { "name": "PromptTree", "class_name": "PromptTree" },
+      { "name": "FeedbackProject", "class_name": "FeedbackProject" },
     ],
   },
   "migrations": [
@@ -60,6 +64,7 @@
     },
     { "tag": "v7", "new_sqlite_classes": ["DiscordAssistant"] },
     { "tag": "v8", "new_sqlite_classes": ["PromptTree"] },
+    { "tag": "v9", "new_sqlite_classes": ["FeedbackProject"] },
   ],
   "observability": { "enabled": true },
 }

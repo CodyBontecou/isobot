@@ -185,6 +185,12 @@
       "md.vox.android": "codybontecou/vox.md"
     }
   },
+  "feedback": {
+    "pollSeconds": 60,
+    "projects": {
+      "bline": "CodyBontecou/bline"
+    }
+  },
   "tree": {
     "enabled": true,
     "pollSeconds": 15
@@ -621,6 +627,17 @@
         "replaySafe": true
       },
       "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11 (installed globally on the runner Mac). The repo has no PR CI. A merge deploys both Cloudflare Workers through release.onMerge (pnpm run deploy: OpenNext and public Worker deploy, live smoke checks, then an IndexNow sitemap submission), using the runner Mac's wrangler login. Database migrations and the Fly Inngest worker are not deployed on merge: say in the PR when a change needs either. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons."
+    },
+    "CodyBontecou/bline": {
+      "autonomy": "pr",
+      "requireCi": false,
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm run typecheck",
+        "npm test",
+        "npm ci --prefix web --no-audit --no-fund && npm --prefix web run typecheck && npm --prefix web test"
+      ],
+      "notes": "B Line: a client's private operations app (Cloudflare Worker + Pages, React/Vite UI in web/). Its issues come from the client's isobot feedback widget and start proposed; the owner approves each one. Under the client's contract no personal data may go into AI tools: never put real names, emails, phone numbers, addresses or customer records in code, tests, fixtures, screenshots or PRs; use synthetic data (discovery/synthetic). Nothing deploys on merge: the owner deploys B Line himself."
     }
   }
 }

@@ -52,6 +52,10 @@ original Markdown and metadata; Pi can search and read saved memory. See
 Scrawl recordings from the debug builds of the apps (hold three fingers, talk, draw, send) go to
 `/api/scrawl` and become ready issues with their keyframes attached. See [Scrawl captures](docs/scrawl.md).
 
+Clients comment on their own site through the isobot feedback widget (`@isobot/feedback`): pinned comments with a
+redacted wireframe screenshot go to `/api/feedback`, become proposed issues (or read-only answers to questions), and
+the widget shows their progress back. See [isobot feedback](docs/feedback.md).
+
 The Prompt Tree app keeps every prompt sent to a coding agent as a node in a tree under `/api/tree`; sent turns
 become isobot builds on their own `tree/<tree>/<node>` branches, left as PRs for you. See [Prompt Tree](docs/prompt-tree.md).
 
