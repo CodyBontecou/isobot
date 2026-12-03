@@ -11,6 +11,7 @@ import { PlayAnalytics, ratingsText } from "./playAnalytics.js";
 import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
+import { SiteAudit } from "./siteAudit.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
@@ -100,6 +101,8 @@ interface Runtime {
   crashes: CrashAudit;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
+  /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
+  siteAudit: SiteAudit;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
   outcomes: MergeOutcomes;
   /** Replays the reviewer on past PRs (reviewEval.ts). */
@@ -331,6 +334,11 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const siteAudit = new SiteAudit({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+  });
   const reviewEval = new ReviewEval({
     config, store, github, builder, repo: repoFor,
     notify: text => notifier.discord(text),
@@ -429,7 +437,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -506,6 +514,8 @@ const ANALYTICS_EVERY_MS = 5 * 60_000;
 const OUTCOMES_LOOK_MS = 30 * 60_000;
 /** How often the security audit looks; inside its night hours it audits one repository per look. */
 const SECURITY_EVERY_MS = 20 * 60_000;
+/** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
+const SITE_AUDIT_EVERY_MS = 20 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
 const CRASHES_EVERY_MS = 30 * 60_000;
 /** How often the loop asks the artifact sync whether it's due (it lists every artifacts.everyHours itself). */
@@ -564,6 +574,8 @@ async function loop(rt: Runtime): Promise<void> {
   let crashesRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
+  let lastSiteAudit = 0;
+  let siteAuditRunning = false;
   let lastOutcomes = 0;
   let outcomesRunning = false;
   let lastRollout = 0;
@@ -651,6 +663,10 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.crashes.playApps().length} Play, ${rt.crashes.iosApps().length} App Store apps; stores read every 6 h`));
     if (rt.security.enabled()) items.push(every("security", "Security audit", SECURITY_EVERY_MS, lastSecurity, securityRunning,
       `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
+    if (rt.siteAudit.enabled()) items.push({ id: "site-audit", name: "Site audit", cadence: `weekly, ${WEEKDAYS[rt.siteAudit.limits.weekday]}`,
+      lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
+      nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
+      detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
     items.push(every("outcomes", "Merge outcomes", OUTCOMES_LOOK_MS, lastOutcomes, outcomesRunning,
       "watches isobot's merges for reverts, the bad-merge label and security findings; replays the reviewer when its rules change"));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
@@ -737,7 +753,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -886,6 +902,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.security.tick().then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
+        }
+        if (leads() && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
+          lastSiteAudit = Date.now();
+          siteAuditRunning = true;
+          // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
+          void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+            .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
+            .finally(() => { siteAuditRunning = false; });
         }
         if (leads() && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
           lastOutcomes = Date.now();
@@ -1317,7 +1341,10 @@ const HELP = `isobot runner
                       or list the cases: bad merges it must block and clean ones it must let through (cases)
   security [sync [owner/repo] | checkin | show <id>]
                       Audit the next repository not audited today, or the one named, now (sync), print the
-                      check-in's security section (checkin, the default), or print a finding's private details (show)`;
+                      check-in's security section (checkin, the default), or print a finding's private details (show)
+  site-audit [sync [owner/repo] | checkin]
+                      Audit the next site not audited this week, or the one named, now (sync), or print each site's
+                      last audit (checkin, the default)`;
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
@@ -1630,6 +1657,22 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.security.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no audits recorded: run `security sync`)");
+      return;
+    }
+    case "site-audit": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.siteAudit.enabled()) {
+        console.error("The site audit is off: add \"siteAudit\": {} to the runner config and a siteAudit block to each repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, filed } = await rt.siteAudit.tick(true, arg);
+        console.log(!repo ? "Nothing to audit." : filed.length ? `Audited ${repo}. Opened:\n${filed.join("\n")}` : `Audited ${repo}; no new issues.`);
+        if (repo) console.log(JSON.stringify(rt.siteAudit.snapshot(repo), null, 1));
+      }
+      const { lines, flags } = rt.siteAudit.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
       return;
     }
     case "betas": {

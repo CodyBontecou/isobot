@@ -65,6 +65,8 @@ export interface RepoPolicy {
   aso?: AsoAppConfig;
   /** isobot sets this app's prices on the App Store and Google Play (pricing.ts). Needs the runner-wide `pricing`. */
   pricing?: PricingAppConfig;
+  /** The weekly site consistency audit (siteAudit.ts): the marketing site against the app. Needs the runner-wide `siteAudit`. */
+  siteAudit?: SiteAuditConfig;
   /**
    * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
    * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
@@ -233,6 +235,37 @@ export interface CrashLimits {
   /** True: crash issues are approved as they're opened (isobot:ready + isobot:auto), so isobot builds, merges and
    * ships the fix under the repo's ownerAutonomy without waiting. Default false (isobot:proposed). */
   autoApprove?: boolean;
+}
+
+/** One app's marketing site, for the weekly site consistency audit (siteAudit.ts). */
+export interface SiteAuditConfig {
+  /** The site's host, e.g. healthmd.app. The agent may fetch it. */
+  site: string;
+  /** Where the site's source lives in the repository (directories or globs). */
+  paths: string[];
+  /** Where the app's facts start: paywall code, StoreKit files, store metadata, pricing docs. */
+  sources?: string[];
+  /** Live store listing URLs (App Store, Google Play, F-Droid), the strongest source for prices and plans. */
+  storeUrls?: string[];
+  /** What the agent should know about this site (legal pages, channels, wording rules). */
+  notes?: string;
+}
+
+export interface SiteAuditLimits {
+  /** True: mismatches where the site is the side to fix, with no legal page, are approved as they're opened. Default false. */
+  autoApprove?: boolean;
+  /** New issues per repository and week, most consequential first. Default 5. */
+  issuesPerPass?: number;
+  /** False: report on Discord only, never open issues. Default true. */
+  fileIssues?: boolean;
+  /** Findings below this confidence aren't filed. Default 0.75. */
+  minConfidence?: number;
+  /** The day of the week the audit runs, 0 = Sunday. Default 1 (Monday); a missed day catches up the next day. */
+  weekday?: number;
+  /** Local hours [from, to) the audit runs in. Default [2, 8]. */
+  hours?: [number, number];
+  /** Repositories to audit, owner/repo. Default every repository with a `siteAudit` block. */
+  repos?: string[];
 }
 
 export interface SecurityLimits {
@@ -533,6 +566,8 @@ export interface RunnerConfig {
   crashes?: CrashLimits;
   /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
   security?: SecurityLimits;
+  /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
+  siteAudit?: SiteAuditLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
   review?: ReviewConfig;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
@@ -853,6 +888,22 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.fullEveryDays !== undefined && !(Number.isInteger(c.fullEveryDays) && c.fullEveryDays >= 1 && c.fullEveryDays <= 90)) fail("security.fullEveryDays must be 1-90");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("security.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]) fail(`security.repos: ${r} isn't in repos`);
+  }
+  if (config.siteAudit) {
+    const c = config.siteAudit;
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("siteAudit.autoApprove must be true or false");
+    if (c.fileIssues !== undefined && typeof c.fileIssues !== "boolean") fail("siteAudit.fileIssues must be true or false");
+    if (c.issuesPerPass !== undefined && !(Number.isInteger(c.issuesPerPass) && c.issuesPerPass >= 0 && c.issuesPerPass <= 20)) fail("siteAudit.issuesPerPass must be 0-20");
+    if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("siteAudit.minConfidence must be 0-1");
+    if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("siteAudit.weekday must be 0-6 (0 = Sunday)");
+    if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("siteAudit.hours must be [from, to], hours 0-24");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.siteAudit) fail(`siteAudit.repos: ${r} has no siteAudit block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const s = policy.siteAudit;
+    if (!s) continue;
+    if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
+    if (!Array.isArray(s.paths) || !s.paths.length) fail(`${name}: siteAudit.paths must list where the site's source lives`);
   }
   if (config.review) {
     const r = config.review;

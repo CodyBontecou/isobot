@@ -51,6 +51,7 @@
   "analytics": {},
   "crashes": { "autoApprove": true },
   "security": { "autoApprove": true },
+  "siteAudit": {},
   "review": {},
   "playRollout": {},
   "betas": {},
@@ -247,6 +248,13 @@
       "ownerAutonomy": "merge",
       "aso": { "appId": "6757763969", "autonomy": "apply", "play": { "packageName": "com.healthmd.android" } },
       "pricing": { "autonomy": "apply" },
+      "siteAudit": {
+        "site": "healthmd.app",
+        "paths": ["apps/website/"],
+        "sources": ["apps/website/docs-src/src/content/docs/paywall.md", "apps/apple/HealthMd.storekit", "apps/apple/fastlane/metadata/", "apps/android/fastlane/metadata/", "apps/android/GOOGLE_PLAY_BILLING_SETUP.md"],
+        "storeUrls": ["https://apps.apple.com/us/app/health-md/id6757763969", "https://play.google.com/store/apps/details?id=com.healthmd.android", "https://f-droid.org/packages/com.healthmd.android/"],
+        "notes": "Built from apps/website (HTML pages, content/blog, docs-src docs in ten locales, i18n/messages). docs/launch/ holds staged drafts, not live copy. The Mac companion and F-Droid build include access without billing; F-Droid isn't in the catalog until f-droid.org has the package page."
+      },
       "train": {
         "appId": "6757763969",
         "testflight": { "group": "Liquid Glass Beta", "joinUrl": "https://testflight.apple.com/join/upA2Ux2E" },
@@ -321,6 +329,12 @@
       },
       "aso": { "appId": "6758960270", "autonomy": "apply", "play": { "packageName": "com.bontecou.syncmd" } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "siteAudit": {
+        "site": "gitsync.md",
+        "paths": ["site/"],
+        "sources": ["site/pricing.md", "GitSync.storekit", "fastlane/metadata/", "metadata/", "docs/portfolio-pricing-20261025.md"],
+        "storeUrls": ["https://apps.apple.com/us/app/gitsync-md/id6758960270", "https://play.google.com/store/apps/details?id=com.bontecou.syncmd"]
+      },
       "train": {
         "appId": "6758960270",
         "testflight": { "group": "External" },
@@ -412,6 +426,12 @@
       },
       "aso": { "appId": "6761960794", "autonomy": "apply", "play": { "packageName": "com.bontecou.whereday" } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "siteAudit": {
+        "site": "whereday.com",
+        "paths": ["marketing/"],
+        "sources": ["IsoMe.storekit", "metadata/whereday/", ".asc/metadata/", "marketing/brand/whereday-play-2.0/listing/"],
+        "storeUrls": ["https://apps.apple.com/app/id6761960794", "https://play.google.com/store/apps/details?id=com.bontecou.whereday"]
+      },
       "train": {
         "appId": "6761960794",
         "testflight": { "group": "Beta Testers", "joinUrl": "https://testflight.apple.com/join/Tn2hDXRG" },
@@ -518,6 +538,12 @@
       },
       "aso": { "appId": "6758967337", "autonomy": "apply", "play": { "packageName": "md.vox.android" } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "siteAudit": {
+        "site": "vox.isolated.tech",
+        "paths": ["website/", "website-content/"],
+        "sources": ["docs/hard-paywall-pricing.md", "Voxboard/Voxboard.storekit", "fastlane/metadata/", "metadata/"],
+        "storeUrls": ["https://apps.apple.com/us/app/voxboard/id6758967337"]
+      },
       "train": {
         "appId": "6758967337",
         "testflight": { "group": "Public beta", "joinUrl": "https://testflight.apple.com/join/dQXXSTxv" },
@@ -546,6 +572,12 @@
       }
     },
     "codybontecou/screentime.md": {
+      "siteAudit": {
+        "site": "screentime.md",
+        "paths": ["website/public/"],
+        "sources": ["app.json", "src/app/paywall.js", "src/ui/plans.js", "src/app/privacy.js", "desktop/", "extension/"],
+        "notes": "Three products: the Expo phone app, the Electron Mac app (desktop/) and the browser extension (extension/). Check the site's claims about each against its own code."
+      },
       "checks": [
         "npm ci --no-audit --no-fund && npm run check",
         "npm ci --prefix extension --no-audit --no-fund && npm --prefix extension run check",
