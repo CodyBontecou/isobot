@@ -578,12 +578,16 @@
     },
     "codybontecou/ugc-community": {
       "checks": [
-        "npx --yes pnpm@11.17.0 install --frozen-lockfile",
-        "npx --yes pnpm@11.17.0 lint",
-        "npx --yes pnpm@11.17.0 run test:agent-content && npx --yes pnpm@11.17.0 run test:public-api && npx --yes pnpm@11.17.0 run test:performance && npx --yes pnpm@11.17.0 run test:analytics && npx --yes pnpm@11.17.0 run test:job-board && npx --yes pnpm@11.17.0 run test:creator-database",
-        "npx --yes pnpm@11.17.0 build"
+        "pnpm install --frozen-lockfile",
+        "pnpm lint",
+        "pnpm run test:agent-content && pnpm run test:public-api && pnpm run test:performance && pnpm run test:analytics && pnpm run test:job-board && pnpm run test:creator-database",
+        "pnpm build"
       ],
-      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11; pnpm is not on the runner's PATH, so the checks run it through npx. The repo has no PR CI, and merging does not deploy: production deploys are manual (pnpm run deploy, which also submits the sitemap to IndexNow), so say in the PR when a change needs a deploy. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons."
+      "release": {
+        "onMerge": ["pnpm install --frozen-lockfile && pnpm run deploy"],
+        "replaySafe": true
+      },
+      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11 (installed globally on the runner Mac). The repo has no PR CI. A merge deploys both Cloudflare Workers through release.onMerge (pnpm run deploy: OpenNext and public Worker deploy, live smoke checks, then an IndexNow sitemap submission), using the runner Mac's wrangler login. Database migrations and the Fly Inngest worker are not deployed on merge: say in the PR when a change needs either. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons."
     }
   }
 }
