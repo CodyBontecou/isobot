@@ -14,5 +14,8 @@
     "@types/node": "^22.20.5",
     "typescript": "5.9.3",
     "wrangler": "4.155.0"
+  },
+  "overrides": {
+    "ws": "8.23.0"
   }
 }
