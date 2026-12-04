@@ -1,4 +1,6 @@
 import type { Heartbeat } from "./ops.js";
+import type { IssueFacts } from "./origin.js";
+import type { Severity } from "./severity.js";
 import type { FollowUp, HistoryJob, JobState } from "./store.js";
 
 /**
@@ -33,6 +35,13 @@ export interface QueueJob {
   note: string | null;
   /** Where the issue came from (origin.ts issueOrigin: "discord", "crash", "isobot", "seo", "@login"…), or null if unknown. */
   origin: string | null;
+  /** How bad it is (severity.ts), or null while it isn't rated yet. */
+  severity: Severity | null;
+  /** "rule" when isobot wrote it down, "claude" when a model rated it; with the model's reason. */
+  severityBy: "rule" | "claude" | null;
+  severityWhy: string | null;
+  /** When the GitHub issue was opened, or the job's creation when that isn't known yet. */
+  openedAt: string;
 }
 
 export interface QueueSnapshot {
@@ -71,8 +80,8 @@ export interface QueueInputs {
   followUps: FollowUp[];
   /** The auto-retry line for a failed job (autoRetry.ts autoRetryLine), or null. */
   retryLine: (job: HistoryJob) => string | null;
-  /** Where a job's issue came from (origin.ts OriginCache), or null when not known yet. */
-  origin?: (jobId: string) => string | null;
+  /** What's known about a job's issue (origin.ts OriginCache), or null when nothing is yet. */
+  facts?: (jobId: string) => IssueFacts | null;
 }
 
 export function queueSnapshot(input: QueueInputs): QueueSnapshot {
@@ -88,7 +97,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
       prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
       runner: job.runner, createdAt: job.createdAt, updatedAt: job.updatedAt, notBefore: job.notBefore, note,
-      origin: input.origin?.(job.id) ?? null,
+      ...factsOf(input.facts?.(job.id) ?? null, job.createdAt),
     };
   };
   const nowIso = now.toISOString();
@@ -119,6 +128,18 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null)),
   };
+}
+
+function factsOf(facts: IssueFacts | null, jobCreatedAt: string): Pick<QueueJob, "origin" | "severity" | "severityBy" | "severityWhy" | "openedAt"> {
+  return {
+    origin: facts?.origin ?? null, severity: facts?.severity ?? null, severityBy: facts?.severityBy ?? null,
+    severityWhy: facts?.severityWhy ?? null, openedAt: facts?.openedAt ?? jobCreatedAt,
+  };
+}
+
+/** Whole days since `iso`, as the age column shows it ("0d", "12d"). */
+export function ageDays(iso: string, now: Date): string {
+  return `${Math.max(0, Math.floor((now.getTime() - Date.parse(iso)) / 86_400_000))}d`;
 }
 
 function waitingNote(job: HistoryJob, followUp: FollowUp | undefined, now: Date): string | null {
@@ -208,7 +229,18 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const refWidth = Math.max(8, ...all.map(job => shortRef(job).length));
   const originWidth = Math.min(11, Math.max(6, ...all.map(job => (job.origin ?? "?").length)));
   const lead = (mark: string) => `${mark.padStart(4)} `;
-  const name = (job: QueueJob) => `${shortRef(job).padEnd(refWidth)}  ${style.color(33, (job.origin ?? "?").slice(0, originWidth).padEnd(originWidth), color)}`;
+  const now = new Date(snap.at);
+  const ageWidth = Math.max(3, ...all.map(job => ageDays(job.openedAt, now).length));
+  const sev = (job: QueueJob) => {
+    const text = (job.severity ?? "–").padEnd(8);
+    if (!color) return text;
+    if (job.severity === "critical") return `${ESC}1;31m${text}${ESC}22;39m`;
+    if (job.severity === "high") return style.color(31, text, true);
+    if (job.severity === "medium") return style.color(33, text, true);
+    return style.dim(text, true);
+  };
+  // repo#n · origin · severity · age (days since the issue was opened) · title
+  const name = (job: QueueJob) => `${shortRef(job).padEnd(refWidth)}  ${style.color(33, (job.origin ?? "?").slice(0, originWidth).padEnd(originWidth), color)}  ${sev(job)} ${style.dim(ageDays(job.openedAt, now).padStart(ageWidth), color)}`;
   const pr = (job: QueueJob) => job.prNumber ? style.dim(`  PR #${job.prNumber}`, color) : "";
 
   section("Building", 36, snap.building, job => `${lead("●")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");

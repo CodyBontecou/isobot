@@ -122,6 +122,11 @@ test("jobDetails lists facts, links, the error, follow-ups, the issue and recent
     issue: ["It crashes."], events: [{ at: "2026-12-04T11:58:00Z", text: "CI pending", runner: null }], color: false,
   });
   assert.equal(lines[0], "pr open · from crash · on MacBook-Pro · opened 2 h ago · updated 1 h ago · 2 attempts");
+  assert.ok(lines.includes("severity not rated yet"));
+  const rated = jobDetails({ ...j, severity: "high", severityBy: "claude", severityWhy: "core export broken" }, {
+    now: NOW, attempts: 0, lastError: null, followUps: [], issue: [], events: [], color: false,
+  });
+  assert.ok(rated.includes("severity high (rated by Claude: core export broken)"));
   assert.ok(lines.includes("issue  https://github.com/me/app/issues/5"));
   assert.ok(lines.includes("PR     https://github.com/me/app/pull/9"));
   assert.ok(lines.includes("error  checks failed") && lines.includes("       more"));

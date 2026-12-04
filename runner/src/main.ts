@@ -1448,7 +1448,8 @@ const HELP = `isobot runner
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
                       lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
                       a job, Enter or a click shows its details, and it reports the runner's state to the terminal
-                      tab (Rex, see runner/rex/isobot.lua); --json is for scripts
+                      tab (Rex, see runner/rex/isobot.lua); it rates unrated jobs' severity with a small model
+                      in the background (--no-rate: don't); --json is for scripts
   job <approve | stop | retry | dismiss> <repo#n>
                       Approve, stop, build again or dismiss an issue, like the buttons on the board
   setup               Create the isobot labels in every configured repository
@@ -1562,19 +1563,24 @@ async function main(): Promise<void> {
     }
     case "queue": {
       const args = process.argv.slice(3);
-      const origins = OriginCache.in(rt.env.home);
+      const origins = OriginCache.in(rt.env.home, rt.config.labels.hotfix);
+      const lookup = (job: { owner: string; repo: string; number: number }) => rt.github.issue(job.owner, job.repo, job.number);
+      const shown = () => {
+        const failedSince = new Date(Date.now() - FAILED_WINDOW_MS).toISOString();
+        return rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed")
+          .filter(job => job.state !== "failed" || job.updatedAt >= failedSince);
+      };
       const snapshot = async (): Promise<QueueSnapshot> => {
         const now = new Date();
-        const failedSince = new Date(now.getTime() - FAILED_WINDOW_MS).toISOString();
-        const jobs = rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed")
-          .filter(job => job.state !== "failed" || job.updatedAt >= failedSince);
-        // Each issue's origin is read from GitHub once, then kept (origin.ts).
-        await origins.fill(jobs, job => rt.github.issue(job.owner, job.repo, job.number));
+        const jobs = shown();
+        // Each issue's origin, open date and rule-based severity are read from GitHub once, then kept (origin.ts).
+        origins.load();
+        await origins.fill(jobs, lookup);
         origins.save();
         return queueSnapshot({
           now, heartbeat: readHeartbeat(rt.env.home), aliveMs: rt.config.pollSeconds * 3000,
           paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
-          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), origin: id => origins.get(id),
+          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), facts: id => origins.facts(id),
         });
       };
       if (args.includes("--json")) return console.log(JSON.stringify(await snapshot(), null, 2));
@@ -1582,10 +1588,25 @@ async function main(): Promise<void> {
       if (watch === -1) return console.log(formatQueue(await snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
       const seconds = Number(args[watch + 1] ?? 5);
       if (!(seconds >= 1 && seconds <= 600)) throw new Error("Usage: queue --watch [seconds, 1-600]");
+      // The open tab rates what no rule could (severity.ts), two small model calls at a time, in the background; the
+      // palette and --json only read what's kept. One pass at a time; each rating shows on the next refresh.
+      let rating = false;
+      const rateInBackground = () => {
+        if (rating || args.includes("--no-rate")) return;
+        rating = true;
+        void origins.rate(shown(), lookup, (issue, origin, job) => rt.builder.rateSeverity({
+          repo: `${job.owner}/${job.repo}`, origin, title: issue.title, body: issue.body ?? "", labels: issue.labels,
+        })).catch(() => 0).finally(() => { rating = false; });
+      };
       // Each expanded job's issue description, read once per run.
       const issues = new Map<string, string[] | "loading" | { error: string }>();
       return runQueueTui({
-        snapshot, seconds,
+        snapshot: async () => {
+          const snap = await snapshot();
+          rateInBackground();
+          return snap;
+        },
+        seconds,
         onExpand: (job, redraw) => {
           // Read once; a read that failed is tried again the next time the job is opened.
           const known = issues.get(job.id);
