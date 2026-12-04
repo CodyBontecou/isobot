@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { GOVERNOR_DEFAULTS, Governor, cpuMeter, decide, frontGame, type Signals } from "./governor.js";
+import { GOVERNOR_DEFAULTS, Governor, cpuMeter, decide, deviceSlots, frontGame, type Signals } from "./governor.js";
 import { execFileSync } from "node:child_process";
 import { childGroups, childrenPaused, pauseChildren, run } from "./proc.js";
 
@@ -21,7 +21,7 @@ test("decide: away runs up to the ceiling; use, remote sessions and games lower 
 });
 
 test("decide: strain stops new work; overload pauses running builds", () => {
-  for (const s of [at({ battery: true }), at({ pressure: 2 }), at({ freePercent: 20 }), at({ cpuLimit: 90 }), at({ diskFreeGB: 50 })]) {
+  for (const s of [at({ battery: true }), at({ freePercent: 20 }), at({ cpuLimit: 90 }), at({ diskFreeGB: 50 })]) {
     const d = decide(s, 4);
     assert.deepEqual([d.mode, d.target, d.pause], ["strained", 0, false], d.why);
   }
@@ -33,33 +33,36 @@ test("decide: strain stops new work; overload pauses running builds", () => {
   assert.equal(decide(at({ cpuBusy: 90, idleSeconds: 5 }), 4).mode, "busy");
 });
 
-test("Governor ramps up one build per quiet stretch and drops at once", () => {
+test("Governor starts at what the Mac's use says, climbs a build a minute and drops at once", () => {
   let signals = quiet;
   let t = 0;
   const g = new Governor(4, GOVERNOR_DEFAULTS, () => signals, () => t);
-  assert.equal(g.tick().limit, 2, "starts at the in-use limit, not the ceiling");
-  t += 60_000;
-  assert.equal(g.tick().limit, 2);
-  t += 2 * 60_000;
-  assert.equal(g.tick().limit, 3);
-  t += 3 * 60_000;
-  assert.equal(g.tick().limit, 4);
-  t += 3 * 60_000;
-  assert.equal(g.tick().limit, 4, "never above the ceiling");
+  assert.equal(g.tick().limit, 4, "a (re)start on an idle Mac goes straight to the ceiling");
   signals = at({ idleSeconds: 2, game: "Factorio" });
   assert.equal(g.tick().limit, 0, "down at once");
   signals = quiet;
-  t += 60_000;
-  assert.equal(g.tick().limit, 0, "up only after a quiet stretch");
-  t += 2 * 60_000;
+  t += 30_000;
+  assert.equal(g.tick().limit, 0, "up only after a quiet minute");
+  t += 30_000;
   assert.equal(g.tick().limit, 1);
+  t += 60_000;
+  assert.equal(g.tick().limit, 2);
+  t += 60_000;
+  g.tick();
+  t += 60_000;
+  assert.equal(g.tick().limit, 4);
+  t += 60_000;
+  assert.equal(g.tick().limit, 4, "never above the ceiling");
+  const busyStart = new Governor(4, GOVERNOR_DEFAULTS, () => at({ cpuBusy: 99 }), () => 0);
+  assert.equal(busyStart.tick().limit, 2, "a start on a busy Mac holds the in-use limit");
+  const inUse = new Governor(4, GOVERNOR_DEFAULTS, () => at({ idleSeconds: 3 }), () => 0);
+  assert.equal(inUse.tick().limit, 2);
 });
 
 test("a busy CPU holds the limit: nothing new starts, and it's back at once when the CPU calms down", () => {
   let signals = quiet;
   let t = 0;
   const g = new Governor(4, GOVERNOR_DEFAULTS, () => signals, () => t);
-  for (let i = 0; i < 4; i++) { t += 3 * 60_000; g.tick(); }
   assert.equal(g.tick().limit, 4);
   signals = at({ cpuBusy: 97 });
   const busy = g.tick();
@@ -71,7 +74,10 @@ test("a busy CPU holds the limit: nothing new starts, and it's back at once when
   assert.equal(g.tick().limit, 4);
   assert.equal(g.slots(2), 4, "free again right away");
   signals = at({ pressure: 2 });
-  assert.equal(g.tick().limit, 0, "memory strain still drops it");
+  const warned = g.tick();
+  assert.deepEqual([warned.mode, warned.limit, warned.hold], ["busy", 4, true], "a memory-pressure warning holds too");
+  signals = at({ freePercent: 20 });
+  assert.equal(g.tick().limit, 0, "under 25 % free still drops it");
 });
 
 test("Governor runs at the ceiling when the signals can't be read", () => {
@@ -125,4 +131,10 @@ test("paused children are stopped, don't time out, and run again when resumed", 
   const r = await result;
   assert.equal(r.timedOut, false, "the pause doesn't count against the timeout");
   assert.equal(r.stdout.trim(), "done");
+});
+
+test("deviceSlots: the ceiling while away, one otherwise", () => {
+  assert.equal(deviceSlots("away", 2), 2);
+  for (const mode of ["working", "remote", "gaming", "busy", "strained", "overloaded"] as const) assert.equal(deviceSlots(mode, 2), 1, mode);
+  assert.equal(deviceSlots("working", 0), 0);
 });

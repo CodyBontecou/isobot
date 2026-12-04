@@ -58,7 +58,7 @@ import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
-import { GOVERNOR_DEFAULTS, Governor, type GovernorState } from "./governor.js";
+import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
@@ -67,7 +67,7 @@ import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildre
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxed, sandboxProfile } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
-import { hasDevices, localDevices, PLATFORMS, type LocalDevices } from "./devices.js";
+import { hasDevices, localDevices, PLATFORMS, type DeviceBudget, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
 import { Store } from "./store.js";
 import { explainGrants } from "./grants.js";
@@ -94,6 +94,8 @@ interface Runtime {
   priorities: Priorities;
   /** How many builds this Mac runs right now (governor.ts); null when off. */
   governor: Governor | null;
+  /** The job device slots; the governor gives the ceiling only while the Mac is idle (deviceSlots). */
+  deviceBudget: DeviceBudget;
   sources: Source[];
   builder: ClaudeCodeBuilder;
   notifier: Notifier;
@@ -216,7 +218,9 @@ function runtime(): Runtime {
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool);
-  const devices = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget).devices;
+  const local = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget);
+  const devices = local.devices;
+  const deviceBudget = local.budget;
   const handoff = handoffEnabled(config, env) ? new HandoffWatch(store) : undefined;
   const leadership = env.role === "auto" || env.role === "control"
     ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, lanes: leaderLanes(env) })
@@ -559,7 +563,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, priorities, governor, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -995,6 +999,7 @@ async function loop(rt: Runtime): Promise<void> {
     governed = rt.governor.tick();
     const g = governed;
     backgroundChildren(g.background);
+    for (const p of PLATFORMS) rt.deviceBudget.setLimit(p, deviceSlots(g.mode, rt.deviceBudget.ceiling[p]));
     if (pauseChildren(g.pause)) console.log(g.pause ? `[governor] pausing running builds: ${g.why}` : "[governor] resuming builds");
     if (!before || before.mode !== g.mode || before.limit !== g.limit) console.log(`[governor] ${g.mode}: ${g.limit}/${g.ceiling} builds (${g.why})`);
   };
