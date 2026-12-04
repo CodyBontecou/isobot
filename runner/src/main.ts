@@ -307,7 +307,7 @@ function runtime(): Runtime {
   const governor = env.role === "control" || config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
     ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
   const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
-    slots: governor ? (): number => governor.slots(pipeline.activeJobs.length) : undefined,
+    slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
     // searchConsole is set up below; merges only happen once the runner runs.
