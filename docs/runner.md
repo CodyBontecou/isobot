@@ -107,6 +107,11 @@ label (critical); content-train posts are low. Anything else is rated once by a 
 labels and description only, no tools) that the open queue tab makes in the background, two at a time; `–` means not
 rated yet, and `queue --watch --no-rate` skips it. The details panel says which it was, with the model's reason.
 
+Each section is sorted by priority: most severe first (critical, high, medium, low, then not rated yet), with a divider
+per severity and a bar in its colour on each row; within a severity, queued jobs stay in start order and the rest
+oldest issue first. A queued job's number is still its place in the order the runner starts them, which this view
+doesn't change.
+
 Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board
 and Discord make. The queue lists every runner's jobs; pause and resume act on the Mac Rex runs on.
 

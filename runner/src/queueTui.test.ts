@@ -66,7 +66,7 @@ test("render highlights the selection, shows details under an expanded row and m
   assert.equal(screen.lines.length, 30);
   const text = screen.lines.map(strip);
   const row = text.findIndex(l => l.includes("app#2 "));
-  assert.match(text[row], /^▾ +1\. app#2/);
+  assert.match(text[row], /^ ▾ +1\. app#2/);
   assert.match(screen.lines[row], /\x1b\[7m/, "the selected row is in reverse video");
   assert.equal(text[row + 1].trim(), "details of me/app#2");
   assert.equal(screen.jobAt[row], "me/app#2");

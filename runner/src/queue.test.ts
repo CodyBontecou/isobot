@@ -83,8 +83,8 @@ test("text view lists each section and fits the width", () => {
     facts: id => id === "me/app#1" ? { origin: "crash", at: "", severity: "high", severityBy: "rule", openedAt: "2026-11-20T12:00:00Z" } : null,
   })), { width: 60, timeZone: "UTC" });
   assert.match(text, /^isobot {2}alive \(heartbeat 30s ago\) {2}· 12:00/);
-  assert.match(text, /Building \(1\)\n {3}● app#1 +crash +high +14d +Issue 1/);
-  assert.match(text, /Queued \(1\)\n {2}1\. app#2 +\? +– +\d+d +x/);
+  assert.match(text, /Building \(1\)\n▌ {3}● app#1 +crash +high +14d +Issue 1/);
+  assert.match(text, /Queued \(1\)\n {3}1\. app#2 +\? +– +\d+d +x/);
   assert.match(text, /Waiting on CI, review or merge \(0\)\n {2}nothing/);
   for (const line of text.split("\n")) assert.ok([...line].length <= 60, line);
 });
@@ -94,12 +94,12 @@ test("every section's columns line up, whatever its marker or queue number", () 
   const text = formatQueue(queueSnapshot(inputs([job(1, "building"), ...queued, job(2, "failed"), job(3, "pr_open")], {
     facts: id => ({ origin: id.endsWith("#1") ? "crash" : "github", at: "", ...(id.endsWith("#2") ? { severity: "critical" as const } : {}) }),
   })), { width: 200 });
-  const rows = text.split("\n").filter(line => / app#\d+ /.test(line));
+  const rows = text.split("\n").filter(line => / app#\d+ /.test(line) && !line.includes("──"));
   assert.equal(rows.length, 15);
   const refAt = new Set(rows.map(line => line.indexOf("app#")));
   const originAt = new Set(rows.map(line => line.search(/ (crash|github) /)));
   const ageAt = new Set(rows.map(line => line.search(/\d+d /)));
-  assert.deepEqual([...refAt], [5]);
+  assert.deepEqual([...refAt], [6]);
   assert.equal(originAt.size, 1);
   assert.equal(ageAt.size, 1, "the age column lines up, whatever the severity");
 });
@@ -108,4 +108,23 @@ test("cut keeps escape sequences and counts only visible columns", () => {
   assert.equal(cut("abcdef", 4), "abc…");
   assert.equal(cut("abc", 4), "abc");
   assert.equal(cut("\x1b[1mabcdef\x1b[22m", 4), "\x1b[1mabc…\x1b[0m");
+});
+
+test("each section is in priority order, with a divider per severity; queued jobs keep their start position", () => {
+  const sev: Record<number, "critical" | "high" | "low" | undefined> = { 1: "low", 2: "critical", 3: undefined, 4: "high", 5: "high" };
+  const snap = queueSnapshot(inputs([1, 2, 3, 4, 5].map(n => job(n, "queued", { createdAt: `2026-12-0${n}T00:00:00Z` })), {
+    facts: id => ({ origin: "github", at: "", ...(sev[Number(id.split("#")[1])] ? { severity: sev[Number(id.split("#")[1])] } : {}) }),
+  }));
+  assert.deepEqual(snap.queued.map(j => j.number), [2, 4, 5, 1, 3]);
+  assert.deepEqual(snap.queued.map(j => j.position), [2, 4, 5, 1, 3], "positions are the runner's start order");
+  const text = formatQueue(snap, { width: 120 });
+  // Dividers and rows, in display order: each row as its start position.
+  const order = text.split("\n").filter(l => l.includes("──") || / app#\d/.test(l))
+    .map(l => l.includes("──") ? l.trim() : /(\d+)\. app#/.exec(l)![1]);
+  assert.deepEqual(order, ["── critical (1)", "2", "── high (2)", "4", "5", "── low (1)", "1", "── not rated yet (1)", "3"]);
+  assert.ok(text.includes("── critical (1)") && text.includes("── not rated yet (1)"));
+  assert.ok(text.indexOf("── critical") < text.indexOf("── high") && text.indexOf("── high") < text.indexOf("── low"));
+  // One severity in a section: no dividers.
+  const plain = formatQueue(queueSnapshot(inputs([job(1, "queued"), job(2, "queued")])), { width: 120 });
+  assert.ok(!plain.includes("──"));
 });
