@@ -149,6 +149,8 @@ export interface GitHubApi {
   pullFiles?(owner: string, repo: string, number: number): Promise<string[]>;
   /** A file at a ref. */
   fileAt?(owner: string, repo: string, ref: string, file: string): Promise<Buffer>;
+  /** Every file path in the tree at a ref (i18n.ts finds string resources with it). */
+  treePaths?(owner: string, repo: string, ref: string): Promise<string[]>;
   /** Creates `branch` from `base` (a SHA) with one commit that writes `files`; returns the commit's SHA. */
   commitFiles?(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string>;
 }
@@ -410,6 +412,11 @@ export class GitHub implements GitHubApi {
   }
 
   /** A file's bytes at a commit (e.g. a capture on the isobot/media branch), read with the runner's token. */
+  async treePaths(owner: string, repo: string, ref: string): Promise<string[]> {
+    const { data } = await this.octokit.git.getTree({ owner, repo, tree_sha: ref, recursive: "true" });
+    return data.tree.filter(entry => entry.type === "blob" && entry.path).map(entry => entry.path!);
+  }
+
   async fileAt(owner: string, repo: string, ref: string, file: string): Promise<Buffer> {
     const route = `https://api.github.com/repos/${owner}/${repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
     const response = await fetch(route, {

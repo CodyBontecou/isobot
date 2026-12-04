@@ -1,3 +1,4 @@
+import type { I18nLimits } from "./i18n.js";
 import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
 import type { ScrawlConfig } from "./scrawl.js";
@@ -619,6 +620,8 @@ export interface RunnerConfig {
    * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
    */
   governor?: Partial<GovernorConfig> | false;
+  /** The i18n train (i18n.ts): nightly translations of every app and site into `languages`; off without it. */
+  i18n?: I18nLimits;
   /** Runner-wide device slots; see DeviceBudgetConfig. */
   deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
@@ -944,6 +947,15 @@ export function validateConfig(config: RunnerConfig): void {
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
   if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
+  if (config.i18n !== undefined) {
+    const t = config.i18n;
+    if (!Array.isArray(t.languages) || !t.languages.every(l => typeof l === "string" && /^[a-z]{2,3}(-[A-Z][a-z]{3}|-[A-Z]{2})?$/.test(l))) fail("i18n.languages must be a list of codes like de, pt-BR, zh-Hans");
+    if (t.repos !== undefined && !(Array.isArray(t.repos) && t.repos.every(r => /^[^/\s]+\/[^/\s]+$/.test(r)))) fail("i18n.repos must be owner/repo names");
+    for (const key of ["chunkSize", "chunksPerRun", "concurrency"] as const) {
+      if (t[key] !== undefined && !(Number.isInteger(t[key]) && t[key]! >= 1 && t[key]! <= 500)) fail(`i18n.${key} must be 1-500`);
+    }
+    if (t.hours !== undefined && !(Array.isArray(t.hours) && t.hours.length === 2 && t.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("i18n.hours must be [from, to] hours");
+  }
   if (config.governor !== undefined && config.governor !== false) {
     const g = config.governor;
     if (typeof g !== "object" || g === null) fail("governor must be an object or false");

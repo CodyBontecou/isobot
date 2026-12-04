@@ -29,7 +29,7 @@ export function ruleSeverity(issue: { title: string; body: string | null; labels
     const users = Number(/from about ([\d,]+) users?/.exec(body)?.[1]?.replaceAll(",", "") ?? 0);
     return users >= CRASH_CRITICAL_USERS ? "critical" : "high";
   }
-  if (origin === "content") return "low";
+  if (origin === "content" || origin === "i18n") return "low";
   return null;
 }
 
