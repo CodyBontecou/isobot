@@ -161,7 +161,8 @@ test("an effect-ledger write kicks a sync soon", async () => {
   mirror.start();
   try {
     store.startEffect("release:o/r#1", "o/r#1");
-    await new Promise(resolve => setTimeout(resolve, 400));
+    // Well before the 2 s clock; polled, so a busy test machine doesn't make it flaky.
+    for (let waited = 0; waited < 1500 && !watchdog.get("mini", "effects", ["release:o/r#1"]); waited += 50) await new Promise(resolve => setTimeout(resolve, 50));
     assert.equal(watchdog.get("mini", "effects", ["release:o/r#1"])?.status, "started");
   } finally {
     mirror.stop();
