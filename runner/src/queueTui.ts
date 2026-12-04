@@ -48,7 +48,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const width = Math.max(40, options.width);
   const height = Math.max(6, options.height);
   const color = options.color ?? true;
-  const all = queueLines(snap, { width, color });
+  const all = queueLines(snap, { width, color, expanded: state.expanded });
   const header = all[0];
   const jobs = jobsInOrder(snap);
   const byId = new Map(jobs.map(job => [job.id, job]));
@@ -61,15 +61,13 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const body: QueueLine[] = [];
   const rest = all.slice(1);
   rest.forEach((line, i) => {
-    let text = line.text;
-    if (line.kind === "row" && line.jobId && expanded.has(line.jobId)) text = mark(text, "▾");
-    body.push({ ...line, text });
+    body.push(line);
     const next = rest[i + 1];
     const lastOfJob = line.jobId && (!next || next.jobId !== line.jobId);
     if (lastOfJob && expanded.has(line.jobId!)) {
       for (const detail of options.details(byId.get(line.jobId!)!)) {
         // cut keeps a column for its ellipsis, so wrap one short of the edge.
-        for (const piece of wrap(detail, width - 8)) body.push({ kind: "note", jobId: line.jobId, text: cut(`       ${piece}`, width) });
+        for (const piece of wrap(detail, width - 9)) body.push({ kind: "note", jobId: line.jobId, text: cut(`        ${piece}`, width) });
       }
       body.push({ kind: "blank", jobId: line.jobId, text: "" });
     }
@@ -82,7 +80,10 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   if (rowAt !== -1) {
     let lastAt = rowAt;
     while (lastAt + 1 < body.length && body[lastAt + 1].jobId === selected) lastAt++;
-    if (rowAt < scroll) scroll = Math.max(0, body[rowAt - 1]?.kind === "title" ? rowAt - 1 : rowAt);
+    // Scrolling up to a row brings its section title and severity divider with it.
+    let top = rowAt;
+    while (top > 0 && (body[top - 1].kind === "group" || body[top - 1].kind === "title")) top--;
+    if (rowAt < scroll) scroll = Math.max(0, top);
     if (lastAt >= scroll + room) scroll = Math.min(rowAt, lastAt - room + 1);
   }
   scroll = Math.max(0, Math.min(scroll, Math.max(0, body.length - room)));
@@ -124,11 +125,6 @@ export function wrap(text: string, width: number, max = 3): string[] {
   }
   if (rest) out[out.length - 1] = `${out[out.length - 1].slice(0, Math.max(0, width - 1))}…`;
   return out;
-}
-
-/** Puts `symbol` in a row's first column (the lead is right-aligned, so it starts with a space). */
-function mark(text: string, symbol: string): string {
-  return text.startsWith(" ") ? `${symbol}${text.slice(1)}` : text;
 }
 
 /** The whole row in reverse video, out to the edge, so it reads as a selection bar. */

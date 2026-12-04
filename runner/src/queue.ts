@@ -42,6 +42,8 @@ export interface QueueJob {
   severityWhy: string | null;
   /** When the GitHub issue was opened, or the job's creation when that isn't known yet. */
   openedAt: string;
+  /** A queued job's place in the order the runner starts them (1 = next), whatever order the view shows it in. */
+  position: number | null;
 }
 
 export interface QueueSnapshot {
@@ -54,8 +56,9 @@ export interface QueueSnapshot {
     /** A usage-limit pause on builds (ISO), or null. */
     pausedUntil: string | null;
   };
+  /** Every section is in priority order (byPriority): most severe first, then the oldest issue. */
   building: QueueJob[];
-  /** In the order the runner starts them: runnable now first (oldest first), then ones in backoff. */
+  /** Each one's `position` is where the runner starts it: runnable now first (oldest first), then ones in backoff. */
   queued: QueueJob[];
   /** Built and waiting on CI, review, a merge or other issues. */
   waiting: QueueJob[];
@@ -98,6 +101,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
       runner: job.runner, createdAt: job.createdAt, updatedAt: job.updatedAt, notBefore: job.notBefore, note,
       ...factsOf(input.facts?.(job.id) ?? null, job.createdAt),
+      position: null,
     };
   };
   const nowIso = now.toISOString();
@@ -118,15 +122,15 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       paused: input.paused,
       pausedUntil: input.pausedUntil,
     },
-    building: of("building").sort(byCreated).map(job => toJob(job, "building", null)),
-    queued: [
+    building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
+    queued: byPriority([
       ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : null)),
       ...later.map(job => toJob(job, "queued", `retry after ${clock(job.notBefore!)}${job.lastError ? `: ${firstLine(job.lastError)}` : ""}`)),
-    ],
-    waiting: of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", waitingNote(job, follow.get(job.id), now))),
-    failed: of("failed").filter(job => job.updatedAt >= failedSince)
+    ].map((job, i) => ({ ...job, position: i + 1 }))),
+    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", waitingNote(job, follow.get(job.id), now)))),
+    failed: byPriority(of("failed").filter(job => job.updatedAt >= failedSince)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null)),
+      .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null))),
   };
 }
 
@@ -135,6 +139,22 @@ function factsOf(facts: IssueFacts | null, jobCreatedAt: string): Pick<QueueJob,
     origin: facts?.origin ?? null, severity: facts?.severity ?? null, severityBy: facts?.severityBy ?? null,
     severityWhy: facts?.severityWhy ?? null, openedAt: facts?.openedAt ?? jobCreatedAt,
   };
+}
+
+const PRIORITY: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+
+/** The rank a severity sorts by: critical 0 … low 3, not rated yet 4. */
+export function priorityOf(severity: Severity | null): number {
+  return severity ? PRIORITY[severity] ?? 4 : 4;
+}
+
+/** Most severe first; within a severity, queued jobs in start order and the rest oldest issue first (stable). */
+export function byPriority(jobs: QueueJob[]): QueueJob[] {
+  return jobs.map((job, i) => ({ job, i }))
+    .sort((a, b) => priorityOf(a.job.severity) - priorityOf(b.job.severity)
+      || (a.job.position !== null && b.job.position !== null ? a.job.position - b.job.position : a.job.openedAt.localeCompare(b.job.openedAt))
+      || a.i - b.i)
+    .map(({ job }) => job);
 }
 
 /** Whole days since `iso`, as the age column shows it ("0d", "12d"). */
@@ -185,12 +205,14 @@ export interface FormatOptions {
   color?: boolean;
   /** Times are shown in this zone (default the machine's). */
   timeZone?: string;
+  /** Jobs whose details are open (queueTui.ts); their rows get ▾. */
+  expanded?: ReadonlySet<string>;
 }
 
 /** One line of the queue view; a job's row and its note line carry its id. */
 export interface QueueLine {
   text: string;
-  kind: "header" | "title" | "row" | "note" | "blank" | "empty";
+  kind: "header" | "title" | "group" | "row" | "note" | "blank" | "empty";
   jobId?: string;
 }
 
@@ -218,35 +240,45 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
     lines.push({ kind: "blank", text: "" });
     lines.push({ kind: "title", text: fit(style.bold(style.color(code, `${title} (${jobs.length})`, color), color)) });
     if (!jobs.length) lines.push({ kind: "empty", text: style.dim(`  ${empty}`, color) });
+    // Jobs come most severe first; a section with more than one severity gets a divider for each.
+    const groups = new Set(jobs.map(job => job.severity ?? "unrated"));
     jobs.forEach((job, i) => {
+      const group = job.severity ?? "unrated";
+      if (groups.size > 1 && (i === 0 || (jobs[i - 1].severity ?? "unrated") !== group)) {
+        const count = jobs.filter(j => (j.severity ?? "unrated") === group).length;
+        const label = group === "unrated" ? "not rated yet" : group;
+        lines.push({ kind: "group", text: fit(`  ${tint(job.severity, `── ${label} (${count})`)}`) });
+      }
       lines.push({ kind: "row", jobId: job.id, text: fit(line(job, i)) });
-      if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`       ↳ ${job.note}`, color)) });
+      if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`        ↳ ${job.note}`, color)) });
     });
   };
   const who = (job: QueueJob) => job.runner ? style.dim(` @${job.runner}`, color) : "";
-  // Columns: a 5-wide lead (marker or queue number), repo#n sized to the longest one shown, then the origin.
+  // Columns: a 6-wide lead (severity bar, ▾, marker or queue position), repo#n sized to the longest one shown, then the origin.
   const all = [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
   const refWidth = Math.max(8, ...all.map(job => shortRef(job).length));
   const originWidth = Math.min(11, Math.max(6, ...all.map(job => (job.origin ?? "?").length)));
-  const lead = (mark: string) => `${mark.padStart(4)} `;
-  const now = new Date(snap.at);
-  const ageWidth = Math.max(3, ...all.map(job => ageDays(job.openedAt, now).length));
-  const sev = (job: QueueJob) => {
-    const text = (job.severity ?? "–").padEnd(8);
+  // The lead: a bar in the severity's colour, ▾ when the details are open, then the marker or queue position.
+  const tint = (severity: Severity | null, text: string) => {
     if (!color) return text;
-    if (job.severity === "critical") return `${ESC}1;31m${text}${ESC}22;39m`;
-    if (job.severity === "high") return style.color(31, text, true);
-    if (job.severity === "medium") return style.color(33, text, true);
+    if (severity === "critical") return `${ESC}1;31m${text}${ESC}22;39m`;
+    if (severity === "high") return style.color(31, text, true);
+    if (severity === "medium") return style.color(33, text, true);
+    if (severity === "low") return style.color(32, text, true);
     return style.dim(text, true);
   };
+  const lead = (job: QueueJob, mark: string) => `${job.severity ? tint(job.severity, "▌") : " "}${options.expanded?.has(job.id) ? "▾" : " "}${mark.padStart(3)} `;
+  const now = new Date(snap.at);
+  const ageWidth = Math.max(3, ...all.map(job => ageDays(job.openedAt, now).length));
+  const sev = (job: QueueJob) => job.severity === "low" ? style.dim("low".padEnd(8), color) : tint(job.severity, (job.severity ?? "–").padEnd(8));
   // repo#n · origin · severity · age (days since the issue was opened) · title
   const name = (job: QueueJob) => `${shortRef(job).padEnd(refWidth)}  ${style.color(33, (job.origin ?? "?").slice(0, originWidth).padEnd(originWidth), color)}  ${sev(job)} ${style.dim(ageDays(job.openedAt, now).padStart(ageWidth), color)}`;
   const pr = (job: QueueJob) => job.prNumber ? style.dim(`  PR #${job.prNumber}`, color) : "";
 
-  section("Building", 36, snap.building, job => `${lead("●")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
-  section("Queued", 34, snap.queued, (job, i) => `${lead(`${i + 1}.`)}${name(job)}  ${job.title}${who(job)}`, "empty");
-  section("Failed, last 48 h", 31, snap.failed, job => `${lead("✗")}${name(job)}  ${job.title}${who(job)}`, "nothing");
-  section("Waiting on CI, review or merge", 35, snap.waiting, job => `${lead("◌")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Building", 36, snap.building, job => `${lead(job, "●")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Queued", 34, snap.queued, job => `${lead(job, `${job.position ?? "?"}.`)}${name(job)}  ${job.title}${who(job)}`, "empty");
+  section("Failed, last 48 h", 31, snap.failed, job => `${lead(job, "✗")}${name(job)}  ${job.title}${who(job)}`, "nothing");
+  section("Waiting on CI, review or merge", 35, snap.waiting, job => `${lead(job, "◌")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
   return lines;
 }
 
