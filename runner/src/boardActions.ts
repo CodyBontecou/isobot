@@ -19,8 +19,10 @@ export interface BoardAction {
   kind: BoardActionKind;
   repo: string;
   number: number;
-  /** The GitHub login that clicked it on the board. */
+  /** The GitHub login that clicked it on the board; empty when it came from this Mac (`runner job`). */
   by: string;
+  /** Where it came from, for the job's timeline. Default "the board". */
+  via?: string;
 }
 
 export interface BoardActionResult {
@@ -99,8 +101,9 @@ export async function runBoardAction(action: BoardAction, deps: BoardActionDeps)
     if (plan.add.length) await deps.github.addLabels(owner, name, action.number, plan.add);
     for (const label of plan.remove) await deps.github.removeLabel(owner, name, action.number, label);
     const changes = [...plan.add.map(l => `+${l}`), ...plan.remove.map(l => `-${l}`)].join(" ");
-    deps.event(ref.toLowerCase(), `${action.kind} from the board by @${action.by} (${changes})`);
-    console.log(`[board] ${action.kind} ${ref} by @${action.by}: ${changes}`);
+    const who = `${action.via ?? "the board"}${action.by ? ` by @${action.by}` : ""}`;
+    deps.event(ref.toLowerCase(), `${action.kind} from ${who} (${changes})`);
+    console.log(`[board] ${action.kind} ${ref} from ${who}: ${changes}`);
     return done(true, DONE[action.kind]);
   } catch (error) {
     return done(false, (error as Error).message.split("\n")[0]);
