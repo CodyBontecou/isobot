@@ -4,11 +4,15 @@
 // RUNNER_ENV: the text of a runner.env (the same keys as a Mac's).
 // RUNNER_FILES: optional JSON {"<path relative to $HOME>": "<base64>"}, for files such as
 //   .config/isobot/play-isobot-aso.json (the Google service account).
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 const home = process.env.HOME ?? "/home/isobot";
+/** The Worker reads the log here (GET /logs/<token>): the Container's own output isn't readable from outside. */
+export const LOG_PORT = 8080;
+const LOG_LINES = 2000;
 const state = process.env.ISOBOT_HOME ?? path.join(home, "state");
 
 export function filesFrom(json, base) {
@@ -23,7 +27,32 @@ export function filesFrom(json, base) {
   });
 }
 
-function main() {
+/** The last `limit` lines written, kept in memory. */
+export class LogRing {
+  constructor(limit = LOG_LINES) { this.limit = limit; this.lines = []; this.partial = ""; }
+  write(chunk) {
+    const parts = (this.partial + chunk).split("\n");
+    this.partial = parts.pop() ?? "";
+    for (const line of parts) this.lines.push(`${new Date().toISOString()} ${line}`);
+    if (this.lines.length > this.limit) this.lines.splice(0, this.lines.length - this.limit);
+  }
+  text(tail = this.limit) { return `${this.lines.slice(-tail).join("\n")}\n`; }
+}
+
+/** Runs `argv`, copying its output to this process's and into `ring`. Resolves with the exit code. */
+function runInto(ring, argv, env, onChild) {
+  return new Promise(resolve => {
+    const child = spawn(process.execPath, argv, { cwd: "/opt/isobot/runner", env, stdio: ["ignore", "pipe", "pipe"] });
+    onChild?.(child);
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8");
+      stream.on("data", chunk => { ring.write(chunk); (stream === child.stdout ? process.stdout : process.stderr).write(chunk); });
+    }
+    child.on("exit", (code, signal) => resolve({ code, signal }));
+  });
+}
+
+async function main() {
   mkdirSync(state, { recursive: true });
   // Secrets reach the runner through its env file, not this process's environment, so its children
   // (builders, checks) inherit none of them: the runner hands each one only what it needs.
@@ -39,15 +68,19 @@ function main() {
   delete env.RUNNER_FILES;
   // Fixed for this container; runner.env can't make it a Mac.
   Object.assign(env, { ISOBOT_RUNNER_ROLE: "control", ISOBOT_RUNNER_ID: env.ISOBOT_RUNNER_ID || "control", ISOBOT_STORE_MIRROR: "1" });
-  // The doctor's report goes to the Container's log first (there's no terminal to run it from), then the runner.
-  const doctor = spawnSync(process.execPath, ["/opt/isobot/runner/dist/main.js", "doctor"], { cwd: "/opt/isobot/runner", env, stdio: "inherit", timeout: 120_000 });
-  if (doctor.status !== 0) console.log("[control] doctor found problems (above); starting anyway");
-  const child = spawn(process.execPath, ["/opt/isobot/runner/dist/main.js", "run"], { cwd: "/opt/isobot/runner", env, stdio: "inherit" });
-  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => child.kill(signal));
-  child.on("exit", (code, signal) => {
-    console.log(`[control] runner exited (${signal ?? code})`);
-    process.exit(code ?? 1);
-  });
+  const ring = new LogRing();
+  createServer((req, res) => {
+    const tail = Number(new URL(req.url ?? "/", "http://x").searchParams.get("tail")) || LOG_LINES;
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end(ring.text(tail));
+  }).listen(LOG_PORT);
+  // The doctor's report comes first (there's no terminal to run it from), then the runner.
+  const doctor = await runInto(ring, ["/opt/isobot/runner/dist/main.js", "doctor"], env);
+  if (doctor.code !== 0) ring.write("[control] doctor found problems (above); starting anyway\n");
+  let child = null;
+  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => child?.kill(signal));
+  const { code, signal } = await runInto(ring, ["/opt/isobot/runner/dist/main.js", "run"], env, c => { child = c; });
+  console.log(`[control] runner exited (${signal ?? code})`);
+  process.exit(code ?? 1);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (import.meta.url === `file://${process.argv[1]}`) void main();

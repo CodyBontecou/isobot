@@ -10,3 +10,13 @@ test("key files land under $HOME only", () => {
   assert.throws(() => filesFrom("[]", "/home/isobot"), /JSON object/);
   assert.deepEqual(filesFrom(undefined, "/home/isobot"), []);
 });
+
+test("the log ring keeps whole lines, the newest last, up to its limit", async () => {
+  const { LogRing } = await import("./boot.mjs");
+  const ring = new LogRing(3);
+  ring.write("one\ntw");
+  ring.write("o\nthree\nfour\n");
+  const lines = ring.text().trim().split("\n").map(l => l.replace(/^\S+ /, ""));
+  assert.deepEqual(lines, ["two", "three", "four"]);
+  assert.deepEqual(ring.text(1).trim().split("\n").map(l => l.replace(/^\S+ /, "")), ["four"]);
+});

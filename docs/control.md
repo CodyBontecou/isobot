@@ -83,9 +83,11 @@ as on a Mac: the doctor checks bubblewrap at every start and its report is the f
    rm .secrets.json control.env
    ```
 
-   Deploying builds the image, so Docker (or Colima) must be running.
+   Deploying builds the image, so Docker (or Colima) must be running. The first deploy of a new container application can end with "settings were not fully
+   applied": run the same deploy again.
 3. Within a minute the cron starts the container. `curl https://isobot-control.<account>.workers.dev/status/$CONTROL_API_TOKEN`
-   shows it; the Worker's logs show the doctor's report and the runner's. `npm run runner -- shared` on a Mac
+   shows it, and `…/logs/$CONTROL_API_TOKEN?tail=200` the runner's output, with the doctor's report first (the
+   Container keeps its last 2000 lines in memory; they're gone after a restart). `npm run runner -- shared` on a Mac
    shows `control` holding the `cloud` lane (with nothing in it yet: it idles).
 4. Move the first duty: add `"cloudDuties": ["auto-retry"]` to `runner/config/isobot.json` and merge. Watch it
    for a day (Discord: `👑 control took over the cloud lane`), then add the next.

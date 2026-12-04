@@ -9,6 +9,8 @@
  * - `POST /restart/<token>` (after a deploy): asks the runner to stop (SIGTERM: it sends what's left and hands the
  *   lane on), waits up to STOP_GRACE_MS, then starts the new image.
  * - `GET /status/<token>`: whether it runs, since when, and how often it has been started.
+ * - `GET /logs/<token>?tail=200`: the runner's last lines (doctor's report first), which the Container keeps in
+ *   memory, because its own output can't be read from outside.
  */
 import { DurableObject } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
@@ -24,6 +26,8 @@ interface Env {
 
 /** Long, because the cron keeps it up; the timeout only matters if the cron stops. */
 const INACTIVITY_MS = 15 * 60_000;
+/** boot.mjs serves the log here, inside the Container. */
+const LOG_PORT = 8080;
 /** How long a stopping runner gets to send its last changes and hand the lane on. */
 const STOP_GRACE_MS = 30_000;
 
@@ -31,11 +35,15 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    const match = /^\/(status|restart)\/([^/]+)$/.exec(url.pathname);
+    const match = /^\/(status|restart|logs)\/([^/]+)$/.exec(url.pathname);
     if (!match || !env.CONTROL_API_TOKEN || !sameSecret(match[2], env.CONTROL_API_TOKEN)) return new Response("not found", { status: 404 });
     const control = env.CONTROL.getByName("control");
     if (request.method === "GET" && match[1] === "status") return Response.json(await control.status());
     if (request.method === "POST" && match[1] === "restart") return Response.json(await control.restart());
+    if (request.method === "GET" && match[1] === "logs") {
+      const tail = Math.min(Math.max(Number(url.searchParams.get("tail")) || 200, 1), 2000);
+      return new Response(await control.logs(tail), { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
     return new Response("method not allowed", { status: 405 });
   },
 
@@ -70,6 +78,17 @@ export class ControlRunner extends DurableObject<Env> {
 
   async status(): Promise<RunnerState & { running: boolean }> {
     return { ...this.state(), running: this.container.running };
+  }
+
+  /** The runner's last `tail` lines, from boot.mjs inside the Container. */
+  async logs(tail: number): Promise<string> {
+    if (!this.container.running) return "(not running)\n";
+    try {
+      const response = await this.container.getTcpPort(LOG_PORT).fetch(`http://container/logs?tail=${tail}`);
+      return await response.text();
+    } catch (error) {
+      return `(couldn't read the log: ${(error as Error).message})\n`;
+    }
   }
 
   /** Stops the runner gracefully and starts it again on the image deployed now. */
