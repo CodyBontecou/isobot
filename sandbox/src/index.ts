@@ -3,7 +3,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
 import { decide, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
 import { RelayHub } from "./relay.js";
-import { bundleKey, parseInput } from "./relayCore.js";
+import { bundleKey, parseInput, relayRoute } from "./relayCore.js";
 
 export { RelayHub };
 
@@ -377,9 +377,10 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return Response.json({ ok: true });
-    if (url.pathname.startsWith("/relay/agent")) return relayForAgent(request, url, env);
+    const relay = relayRoute(url.pathname);
+    if (relay === "agent") return relayForAgent(request, url, env);
     if (!authorized(request, env)) return new Response("unauthorized\n", { status: 401 });
-    if (url.pathname.startsWith("/relay/")) return relayForRunner(request, url, env);
+    if (relay === "runner") return relayForRunner(request, url, env);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts[0] !== "sandboxes" || !parts[1] || !NAME.test(parts[1])) return new Response("not found\n", { status: 404 });
     const name = parts[1];
