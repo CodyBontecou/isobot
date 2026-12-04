@@ -105,6 +105,21 @@ export function strictSchema(schema: unknown): unknown {
   return node;
 }
 
+/**
+ * How Codex starts in a build Container. When the sandbox Worker holds a ChatGPT login (docs/engines.md), it hands
+ * the Container a placeholder of it in $ISOBOT_CODEX_AUTH: tokens that are valid nowhere, with the real account id.
+ * Codex then talks to chatgpt.com, where the Worker puts the real token in. Its own provider streams over plain
+ * HTTPS (no WebSocket), which the Worker forwards like any request. Without one, Codex uses the CODEX_API_KEY placeholder.
+ */
+export const CHATGPT_PROVIDER = 'model_providers.isobot={name="isobot (ChatGPT plan)",base_url="https://chatgpt.com/backend-api/codex",wire_api="responses",requires_openai_auth=true,supports_websockets=false}';
+const REMOTE_CODEX = `schema="$1"; json="$2"; bin="$3"; shift 3
+if [ -n "$schema" ]; then printf "%s" "$json" > "$schema" || exit 1; fi
+if [ -n "$ISOBOT_CODEX_AUTH" ]; then
+  mkdir -p "$CODEX_HOME" && printf "%s" "$ISOBOT_CODEX_AUTH" > "$CODEX_HOME/auth.json" || exit 1
+  exec "$bin" -c 'model_provider="isobot"' -c '${CHATGPT_PROVIDER}' "$@"
+fi
+exec "$bin" "$@"`;
+
 /** Codex's -c values are TOML; a JSON string or array of strings is valid TOML. */
 const toml = (value: string | string[]) => JSON.stringify(value);
 
@@ -167,9 +182,7 @@ export class CodexBuilder implements Builder {
       // The schema travels as an argument: nothing but the process crosses into the Container.
       const schemaFile = `/tmp/isobot-codex-schema-${randomUUID()}.json`;
       const args = codexArgs(request, this.options, request.schema ? schemaFile : undefined);
-      const argv = request.schema
-        ? ["/bin/sh", "-c", 'printf "%s" "$2" > "$1" && shift 2 && exec "$@"', "codex-run", schemaFile, JSON.stringify(strictSchema(request.schema)), bin, ...args]
-        : [bin, ...args];
+      const argv = ["/bin/sh", "-c", REMOTE_CODEX, "codex-run", request.schema ? schemaFile : "", request.schema ? JSON.stringify(strictSchema(request.schema)) : "", bin, ...args];
       result = await remote(argv[0], argv.slice(1), { cwd: request.cwd, input: request.prompt, timeoutMs: request.timeoutMs });
     } else {
       if (!local) throw new Error("a Codex builder needs either a local CODEX_HOME or a remote exec");

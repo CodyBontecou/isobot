@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { ExecFn } from "./builder.js";
+import { spawnSync } from "node:child_process";
 import { codexArgs, CodexBuilder, parseCodexEvents, strictSchema } from "./codex.js";
 import { UsageLimitError } from "./errors.js";
 import { sandboxProfile } from "./sandbox.js";
@@ -86,8 +87,9 @@ test("a builder session's thread id becomes the job's session; a lost session st
   assert.deepEqual([first.ok, first.sessionId, first.summary], [true, "thread-A", "Implemented it."]);
   const second = await builder.revise({ cwd: "/workspace/job", sessionId: "thread-A", task: "Add a button", feedback: "Tests fail" });
   assert.equal(second.sessionId, "thread-B");
-  assert.deepEqual(calls[1].args.slice(0, 2), ["exec", "resume"]);
-  assert.equal(calls[2].args[1], "--json", "the retry is a fresh session");
+  const codexArgsOf = (call: { args: string[] }) => call.args.slice(call.args.indexOf("codex") + 1);
+  assert.deepEqual(codexArgsOf(calls[1]).slice(0, 2), ["exec", "resume"]);
+  assert.equal(codexArgsOf(calls[2])[1], "--json", "the retry is a fresh session");
   assert.match(calls[2].input!, /Add a button[\s\S]*Tests fail/);
 });
 
@@ -141,4 +143,39 @@ test("schemas are made strict for OpenAI: closed objects, every key required, op
   assert.deepEqual(strict.required, ["a", "b", "items"]);
   assert.deepEqual(strict.properties.b, { type: ["string", "null"], enum: ["x", null] });
   assert.deepEqual(strict.properties.items.items, { type: "object", properties: { c: { type: ["number", "null"] } }, required: ["c"], additionalProperties: false });
+});
+
+test("in a Container with the Worker's ChatGPT login, Codex gets the placeholder login and the plain-HTTPS ChatGPT provider", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "isobot-codex-wrapper-"));
+  const bin = path.join(root, "fake-codex");
+  // Reports its arguments, the auth.json it found and the schema file, then answers like codex exec --json.
+  writeFileSync(bin, `#!/bin/sh
+cat > /dev/null
+schema=""; for a in "$@"; do [ "$prev" = "--output-schema" ] && schema="$a"; prev="$a"; done
+printf '%s\\n' "$@" > "${root}/args"
+cat "$CODEX_HOME/auth.json" > "${root}/auth" 2>/dev/null
+[ -n "$schema" ] && cat "$schema" > "${root}/schema"
+echo '{"type":"thread.started","thread_id":"t"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"verdict\\":\\"approve\\"}"}}'
+`);
+  chmodSync(bin, 0o755);
+  // A real shell stands in for the Container: the Worker's environment, and the runner's argv as is.
+  const exec = (env: Record<string, string>): ExecFn => async (command, args, options) => {
+    const run = spawnSync(command, args, { cwd: options.cwd, input: options.input, env: { PATH: process.env.PATH!, ...env }, encoding: "utf8" });
+    return { code: run.status, stdout: run.stdout, stderr: run.stderr, timedOut: false };
+  };
+  const placeholder = JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "acct-1" } });
+  const withLogin = new CodexBuilder(testConfig().builder, { bin, exec: exec({ ISOBOT_CODEX_AUTH: placeholder, CODEX_HOME: path.join(root, "home") }) });
+  await withLogin.review({ cwd: root, task: "t", diff: "d", checks: "c" });
+  const args = readFileSync(path.join(root, "args"), "utf8").trim().split("\n");
+  assert.deepEqual(args.slice(0, 4), ["-c", 'model_provider="isobot"', "-c", args[3]]);
+  assert.match(args[3], /base_url="https:\/\/chatgpt\.com\/backend-api\/codex".*supports_websockets=false/);
+  assert.equal(args[4], "exec");
+  assert.equal(readFileSync(path.join(root, "auth"), "utf8"), placeholder);
+  assert.equal(JSON.parse(readFileSync(path.join(root, "schema"), "utf8")).additionalProperties, false);
+
+  // Without a login (API-key mode, or none): Codex as it is.
+  const plain = new CodexBuilder(testConfig().builder, { bin, exec: exec({}) });
+  await plain.implement({ cwd: root, task: "t" });
+  assert.equal(readFileSync(path.join(root, "args"), "utf8").split("\n")[0], "exec");
 });

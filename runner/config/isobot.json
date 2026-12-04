@@ -9,6 +9,7 @@
   },
   "maxProposalsPerTriage": 5,
   "builder": {
+    "codex": {},
     "kind": "claude",
     "timeoutMinutes": 60,
     "contentTimeoutMinutes": 120,
