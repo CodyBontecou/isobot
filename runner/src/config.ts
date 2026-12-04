@@ -70,6 +70,8 @@ export interface RepoPolicy {
   pricing?: PricingAppConfig;
   /** The weekly site consistency audit (siteAudit.ts): the marketing site against the app. Needs the runner-wide `siteAudit`. */
   siteAudit?: SiteAuditConfig;
+  /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
+  jobReview?: JobReviewConfig;
   /**
    * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
    * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
@@ -285,6 +287,41 @@ export interface SiteAuditLimits {
   /** Local hours [from, to) the audit runs in. Default [2, 8]. */
   hours?: [number, number];
   /** Repositories to audit, owner/repo. Default every repository with a `siteAudit` block. */
+  repos?: string[];
+}
+
+/** A job board whose listings the runner reviews on a schedule (jobReview.ts). Commands run in a fresh checkout of main. */
+export interface JobReviewConfig {
+  /** The board's host, e.g. ugc.community, for reports. */
+  site: string;
+  /** Run first, in order, e.g. `pnpm install --frozen-lockfile`. */
+  setup?: string[];
+  /** Imports new listings before the queue is read. A failure is reported but doesn't stop the review. */
+  sync?: string;
+  /** Prints the review queue as JSON: `{ jobs, campaigns, limit }`. */
+  queue: string;
+  /** Applies decisions from the file path appended to it, printing a `{ id, saved, error? }` line per decision. */
+  apply: string;
+  /** Where the board's review rules live in the repository, for the agent to read. */
+  rules?: string;
+  /** What the agent should know about this board. */
+  notes?: string;
+}
+
+export interface JobReviewLimits {
+  /** Hours between runs per repository. Default 12. */
+  everyHours?: number;
+  /** Publish, reject and close decisions below this confidence are held and reported instead of applied. Default 0.8. */
+  minConfidence?: number;
+  /** The bar for a paid Featured listing, whose rejection refunds the brand. Default 0.9. */
+  featuredMinConfidence?: number;
+  /** Listings per agent call. Default 20. */
+  batchSize?: number;
+  /** Listings per run; the rest wait for the next run. Default 60. */
+  maxPerRun?: number;
+  /** Published external listings are rechecked once their last review is this old (they drop off after 7). Default 3. */
+  refreshAfterDays?: number;
+  /** Repositories to review, owner/repo. Default every repository with a `jobReview` block. */
   repos?: string[];
 }
 
@@ -626,6 +663,8 @@ export interface RunnerConfig {
   security?: SecurityLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
   siteAudit?: SiteAuditLimits;
+  /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
+  jobReview?: JobReviewLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
   review?: ReviewConfig;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
@@ -1027,6 +1066,25 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("siteAudit.weekday must be 0-6 (0 = Sunday)");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("siteAudit.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]?.siteAudit) fail(`siteAudit.repos: ${r} has no siteAudit block in repos`);
+  }
+  if (config.jobReview) {
+    const c = config.jobReview;
+    const between = (v: unknown, min: number, max: number, whole = false) => v === undefined || (typeof v === "number" && v >= min && v <= max && (!whole || Number.isInteger(v)));
+    if (!between(c.everyHours, 1, 168)) fail("jobReview.everyHours must be 1-168");
+    if (!between(c.minConfidence, 0, 1)) fail("jobReview.minConfidence must be 0-1");
+    if (!between(c.featuredMinConfidence, 0, 1)) fail("jobReview.featuredMinConfidence must be 0-1");
+    if (!between(c.batchSize, 1, 50, true)) fail("jobReview.batchSize must be 1-50");
+    if (!between(c.maxPerRun, 1, 100, true)) fail("jobReview.maxPerRun must be 1-100");
+    if (!between(c.refreshAfterDays, 1, 6)) fail("jobReview.refreshAfterDays must be 1-6 (listings drop off after 7)");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.jobReview) fail(`jobReview.repos: ${r} has no jobReview block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const j = policy.jobReview;
+    if (!j) continue;
+    if (typeof j.site !== "string" || !j.site || /[/:]/.test(j.site)) fail(`${name}: jobReview.site must be a bare host, e.g. example.com`);
+    if (typeof j.queue !== "string" || !j.queue.trim()) fail(`${name}: jobReview.queue must be the command that prints the review queue`);
+    if (typeof j.apply !== "string" || !j.apply.trim()) fail(`${name}: jobReview.apply must be the command that applies a decisions file`);
+    if (j.setup !== undefined && !(Array.isArray(j.setup) && j.setup.every(c => typeof c === "string" && c.trim()))) fail(`${name}: jobReview.setup must be a list of commands`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;

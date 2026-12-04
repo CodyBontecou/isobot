@@ -1163,6 +1163,41 @@ Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's
 | `storeUrls` | Live App Store, Google Play and F-Droid pages |
 | `notes` | What the agent should know about the site |
 
+## Job board review
+
+With `"jobReview": {}` and a repo's `jobReview` block (ugc.community), the runner reviews the board's listing queue
+every `everyHours` (default 12), so brand submissions don't wait on a person and scraped listings are rechecked before
+they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and tried again an hour later.
+
+1. **Queue.** In a fresh checkout of main, the runner runs the repo's `setup`, `sync` (a failed import is reported but
+   doesn't stop the review) and `queue` commands, with the Mac's Wrangler login. It sends pending listings, brand
+   submissions first, and published external listings last reviewed `refreshAfterDays` (default 3) or more ago. A
+   pending listing the review left pending isn't sent again for 20 hours unless it changed. At most `maxPerRun`
+   (default 60) per run, in agent calls of `batchSize` (default 20); the rest wait for the next run.
+2. **Decide.** A Claude run (the runner's Claude Code login) reads the batch from a file and the board's review rules
+   (`rules`), and may browse the web to check sources. It has no shell and can't write anything. It returns one
+   decision per listing (publish, reject, close or defer) with its fields, its evidence and a confidence. Listing text
+   is untrusted data to it.
+3. **Apply.** Decisions at or above `minConfidence` (default 0.8) are applied with the repo's `apply` command;
+   `featuredMinConfidence` (default 0.9) for a paid Featured listing, since rejecting one refunds the brand. Leaving a
+   pending listing pending always applies (it changes nothing anyone sees). The rest are **held**: nothing changes and
+   the report lists them. The board's own checks still refuse a publish without fresh source and application evidence,
+   and a refused decision doesn't stop the others.
+4. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, or
+   listings were left over; a run that only left pending listings pending is quiet.
+
+Run one now with `job-review sync [owner/repo]`; `job-review` prints each board's last run.
+
+| `jobReview` (per repo) | |
+| --- | --- |
+| `site` | The board's host, for reports |
+| `setup` | Commands run first, e.g. `pnpm install --frozen-lockfile` |
+| `sync` | Imports new listings before the queue is read (optional) |
+| `queue` | Prints `{ jobs, campaigns, limit }` as JSON |
+| `apply` | Applies the decisions file appended to it, printing `{ id, saved, error? }` per decision |
+| `rules` | The review rules in the repository, for the agent |
+| `notes` | What the agent should know about the board |
+
 ## Play rollouts
 
 With `"playRollout": {}`, the runner moves staged Google Play production rollouts forward on its own (20% for 2 days,

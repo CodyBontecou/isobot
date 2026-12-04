@@ -12,6 +12,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
@@ -122,6 +123,8 @@ interface Runtime {
   security: SecurityAudit;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** The job board review (jobReview.ts); off without config.jobReview. */
+  jobReview: JobReview;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
   outcomes: MergeOutcomes;
   /** Replays the reviewer on past PRs (reviewEval.ts). */
@@ -444,6 +447,13 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const jobReview = new JobReview({
+    config, store, github, repo: repoFor,
+    // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv).
+    sh: (command, cwd, timeoutMs) => sh(command, { cwd, env: workerEnv(), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+  });
   const reviewEval = new ReviewEval({
     config, store, github, builder, repo: repoFor,
     notify: text => notifier.discord(text),
@@ -549,7 +559,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, priorities, governor, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, priorities, governor, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -629,6 +639,8 @@ const OUTCOMES_LOOK_MS = 30 * 60_000;
 const SECURITY_EVERY_MS = 20 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
+const JOB_REVIEW_LOOK_MS = 10 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
 const CRASHES_EVERY_MS = 30 * 60_000;
 /** How often the loop asks the artifact sync whether it's due (it lists every artifacts.everyHours itself). */
@@ -693,6 +705,8 @@ async function loop(rt: Runtime): Promise<void> {
   let securityRunning = false;
   let lastSiteAudit = 0;
   let siteAuditRunning = false;
+  let lastJobReview = 0;
+  let jobReviewRunning = false;
   let lastOutcomes = 0;
   let outcomesRunning = false;
   let lastRollout = 0;
@@ -807,6 +821,14 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    if (rt.jobReview.enabled()) {
+      const repos = rt.jobReview.repos();
+      const runs = repos.map(r => rt.jobReview.snapshot(r)?.at).filter((v): v is string => !!v).map(Date.parse);
+      items.push({ id: "job-review", name: "Job board review", cadence: `every ${rt.jobReview.limits.everyHours} h`,
+        lastAt: runs.length ? new Date(Math.max(...runs)).toISOString() : null, running: jobReviewRunning,
+        nextAt: jobReviewRunning ? null : repos.map(r => rt.jobReview.nextAt(r)).sort()[0] ?? null,
+        detail: `${repos.map(r => policyFor(rt.config, r).jobReview?.site ?? r).join(", ")}: listings decided by an agent; publish/reject at confidence ${rt.jobReview.limits.minConfidence}+ (Featured ${rt.jobReview.limits.featuredMinConfidence}+)` });
+    }
     items.push(every("outcomes", "Merge outcomes", OUTCOMES_LOOK_MS, lastOutcomes, outcomesRunning,
       "watches isobot's merges for reverts, the bad-merge label and security findings; replays the reviewer when its rules change"));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
@@ -896,7 +918,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1077,6 +1099,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
+        }
+        if (leads("job-review") && !jobReviewRunning && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
+          lastJobReview = Date.now();
+          jobReviewRunning = true;
+          // Beside the cycle, one repository per look when it's due; a failure is reported and retried in an hour.
+          void rt.jobReview.tick().then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[job-review] ${repo}: ${snapshot.applied.length} applied, ${snapshot.held.length} held, ${snapshot.failed.length} refused`); })
+            .catch(error => console.warn(`[job-review] failed: ${(error as Error).message}`))
+            .finally(() => { jobReviewRunning = false; });
         }
         if (leads("outcomes") && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
           lastOutcomes = Date.now();
@@ -1623,7 +1653,10 @@ const HELP = `isobot runner
                       check-in's security section (checkin, the default), or print a finding's private details (show)
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
-                      last audit (checkin, the default)`;
+                      last audit (checkin, the default)
+  job-review [sync [owner/repo] | checkin]
+                      Review the job board queue now (sync; the first board, or the one named), or print each
+                      board's last review (checkin, the default)`;
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
@@ -2057,6 +2090,22 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "job-review": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.jobReview.enabled()) {
+        console.error("The job review is off: add \"jobReview\": {} to the runner config and a jobReview block to the board's repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, snapshot } = await rt.jobReview.tick(true, arg);
+        console.log(!repo ? "Nothing to review." : snapshot ? (rt.jobReview.report(repo, snapshot) ?? `Reviewed ${repo}; nothing changed.`) : `Review of ${repo} failed: ${rt.jobReview.errors()[repo.toLowerCase()] ?? "see the log"}`);
+        if (repo && snapshot) console.log(JSON.stringify(snapshot, null, 1));
+      }
+      const { lines, flags } = rt.jobReview.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no job reviews recorded: run `job-review sync`)");
       return;
     }
     case "search-console": {
