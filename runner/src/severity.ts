@@ -32,3 +32,10 @@ export function ruleSeverity(issue: { title: string; body: string | null; labels
   if (origin === "content") return "low";
   return null;
 }
+
+const PRIORITY: Record<Severity, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+
+/** The rank a severity sorts by: critical 0 … low 3, not rated yet 4. */
+export function priorityOf(severity: Severity | null): number {
+  return severity ? PRIORITY[severity] ?? 4 : 4;
+}

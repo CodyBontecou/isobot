@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { OriginCache, type CachedIssue } from "./origin.js";
+import { Pipeline } from "./pipeline.js";
+import { AGING_MS, Priorities, startOrder, startRank } from "./priority.js";
+import type { Severity } from "./severity.js";
+import { Store, type Job } from "./store.js";
+import { testConfig } from "./testing.js";
+
+const NOW = new Date("2026-12-04T12:00:00Z");
+const job = (id: string, fields: { createdAt?: string; revising?: boolean } = {}) => ({ id, createdAt: fields.createdAt ?? "2026-12-04T11:00:00Z", revising: fields.revising ?? false });
+
+test("startRank: revisions first, then severity, unrated as medium, a level up per day waited", () => {
+  assert.equal(startRank(job("a", { revising: true }), "low", NOW), -1);
+  assert.equal(startRank(job("a"), "critical", NOW), 0);
+  assert.equal(startRank(job("a"), "low", NOW), 3);
+  assert.equal(startRank(job("a"), null, NOW), 2, "not rated yet counts as medium");
+  const twoDays = new Date(NOW.getTime() - 2 * AGING_MS - 60_000).toISOString();
+  assert.equal(startRank(job("a", { createdAt: twoDays }), "low", NOW), 1);
+  assert.equal(startRank(job("a", { createdAt: "2026-11-01T00:00:00Z" }), "low", NOW), 0, "never below critical's rank");
+});
+
+test("startOrder sorts by rank, then the oldest", () => {
+  const sev: Record<string, Severity | null> = { low: "low", high: "high", crit: "critical", none: null, rev: "low", old: "high" };
+  const jobs = [
+    job("low"), job("high", { createdAt: "2026-12-04T10:00:00Z" }), job("none"), job("crit"),
+    job("rev", { revising: true }), job("old", { createdAt: "2026-12-04T09:00:00Z" }),
+  ];
+  assert.deepEqual(startOrder(jobs, j => sev[j.id], NOW).map(j => j.id), ["rev", "crit", "old", "high", "none", "low"]);
+});
+
+test("Priorities rates runnable jobs within its budget, once, and orders by what it knows", async () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), "prio-")), "queue-origins.json");
+  const issues: Record<number, CachedIssue> = {
+    1: { title: "Spacing", body: "", labels: [], author: "me", createdAt: "2026-12-01T00:00:00Z" },
+    2: { title: "Crash", body: "<!-- isobot:crash:x --> from about 5 users", labels: [], author: "me", createdAt: "2026-12-02T00:00:00Z" },
+    3: { title: "Slow one", body: "", labels: [], author: "me", createdAt: "2026-12-03T00:00:00Z" },
+  };
+  const jobs = [1, 2, 3].map(n => ({ id: `me/app#${n}`, owner: "me", repo: "app", number: n, createdAt: "2026-12-04T11:00:00Z", revising: false }));
+  let calls = 0;
+  let release: () => void = () => {};
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const p = new Priorities(new OriginCache(file), async j => issues[j.number], async (issue) => {
+    calls++;
+    if (issue.title === "Slow one") { await slow; return { severity: "critical", why: "late" }; }
+    return { severity: "low", why: "polish" };
+  }, 50);
+  await p.prepare(jobs);
+  assert.equal(calls, 2, "the crash has a rule; the other two are rated");
+  // #2 high by rule, #1 low, #3 still unrated (medium) after the budget.
+  assert.deepEqual(p.order(jobs, NOW).map(j => j.number), [2, 3, 1]);
+  await p.prepare(jobs);
+  assert.equal(calls, 2, "a pass still running isn't started again");
+  release();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await p.prepare(jobs);
+  assert.deepEqual(p.order(jobs, NOW).map(j => j.number), [3, 2, 1], "the late rating counts once it's in");
+  assert.equal(calls, 2);
+});
+
+test("Pipeline.startQueued starts jobs in the given order", async () => {
+  const config = testConfig();
+  config.maxConcurrentJobs = 1;
+  const store = new Store(":memory:");
+  const order = (jobs: Job[]) => [...jobs].sort((a, b) => b.number - a.number);
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, startOrder: order } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  store.enqueue("me", "app", 1, "first");
+  store.enqueue("me", "app", 2, "second");
+  const started: number[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(j.number); };
+  await Promise.all(pipeline.startQueued());
+  assert.deepEqual(started, [2], "the highest priority goes first, one slot");
+});

@@ -1,6 +1,7 @@
 import type { Heartbeat } from "./ops.js";
 import type { IssueFacts } from "./origin.js";
-import type { Severity } from "./severity.js";
+import { priorityOf, type Severity } from "./severity.js";
+import { startOrder } from "./priority.js";
 import type { FollowUp, HistoryJob, JobState } from "./store.js";
 
 /**
@@ -58,7 +59,7 @@ export interface QueueSnapshot {
   };
   /** Every section is in priority order (byPriority): most severe first, then the oldest issue. */
   building: QueueJob[];
-  /** Each one's `position` is where the runner starts it: runnable now first (oldest first), then ones in backoff. */
+  /** Each one's `position` is where the runner starts it (priority.ts startOrder), then ones in backoff. */
   queued: QueueJob[];
   /** Built and waiting on CI, review, a merge or other issues. */
   waiting: QueueJob[];
@@ -109,7 +110,9 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
   const of = (...states: JobState[]) => input.jobs.filter(job => states.includes(job.state));
 
   const queued = of("queued");
-  const ready = queued.filter(job => !job.notBefore || job.notBefore <= nowIso).sort(byCreated);
+  // The order the runner starts them in (priority.ts): revisions, then severity, then the oldest.
+  const ready = startOrder(queued.filter(job => !job.notBefore || job.notBefore <= nowIso).sort(byCreated),
+    job => input.facts?.(job.id)?.severity ?? null, now);
   const later = queued.filter(job => job.notBefore && job.notBefore > nowIso)
     .sort((a, b) => a.notBefore!.localeCompare(b.notBefore!));
   const failedSince = new Date(now.getTime() - FAILED_WINDOW_MS).toISOString();
@@ -139,13 +142,6 @@ function factsOf(facts: IssueFacts | null, jobCreatedAt: string): Pick<QueueJob,
     origin: facts?.origin ?? null, severity: facts?.severity ?? null, severityBy: facts?.severityBy ?? null,
     severityWhy: facts?.severityWhy ?? null, openedAt: facts?.openedAt ?? jobCreatedAt,
   };
-}
-
-const PRIORITY: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
-
-/** The rank a severity sorts by: critical 0 … low 3, not rated yet 4. */
-export function priorityOf(severity: Severity | null): number {
-  return severity ? PRIORITY[severity] ?? 4 : 4;
 }
 
 /** Most severe first; within a severity, queued jobs in start order and the rest oldest issue first (stable). */
