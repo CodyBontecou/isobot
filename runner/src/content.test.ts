@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateConfig, type ContentConfig, type RunnerConfig } from "./config.js";
+import { contentPolicy, policyFor, validateConfig, type ContentConfig, type RunnerConfig } from "./config.js";
 import { ContentTrain, contentEvidenceKey, CONTENT_BUILD_RULES, parseResearch, parseSearchTotals, publishedUrls, researchDue, type ContentDeps } from "./content.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Notifier } from "./notify.js";
@@ -307,6 +307,31 @@ test("publishing waits until a production deploy contains the merge, then report
   assert.match(u.said.at(-1)!, /no successful production deploy was found \(the Production environment\)/);
 });
 
+test("a site that deploys through the repo's release keeps onMerge and publishes once the release passed", async () => {
+  const { config, store, github } = setup({ deploy: { release: true } });
+  config.repos[REPO].release = { onMerge: ["pnpm run deploy"], onShip: [], replaySafe: true };
+  assert.deepEqual(contentPolicy(policyFor(config, REPO)).release, { onMerge: ["pnpm run deploy"], onShip: [], replaySafe: true });
+  assert.deepEqual(contentPolicy({ ...policyFor(config, REPO), content: SITE }).release.onMerge, [],
+    "sites deployed by their own CI still run no release steps");
+  const site = { owner: OWNER, repo: NAME, content: config.repos[REPO].content! };
+  github.add(OWNER, NAME, 9, "CSV guide", ["isobot:content"], "Brief\n\n---\n**Kind:** guide");
+  await github.createPull(OWNER, NAME, { head: "isobot/9-csv", base: "main", title: "x", body: "Published URLs: https://timemd.app/blog/csv/" });
+  await github.merge(OWNER, NAME, 100);
+  store.enqueue(OWNER, NAME, 9, "CSV guide", "content");
+  store.update("codybontecou/time.md#9", { state: "merged", prNumber: 100 });
+  let clock = new Date();
+  const t = train(config, store, github, { now: () => clock });
+  t.outputs.push({ indexNow: "submitted", logged: true, note: "" });
+  await t.content.publish(site);
+  assert.equal(t.agentCalls.length, 0, "merged but not released yet");
+  store.update("codybontecou/time.md#9", { state: "released" });
+  await t.content.publish(site);
+  assert.equal(t.agentCalls.length, 1);
+
+  config.repos[REPO].release = { onMerge: [], onShip: [] };
+  assert.throws(() => validateConfig(config), /needs release\.onMerge commands/);
+});
+
 test("content configuration is validated", () => {
   const config = testConfig();
   config.repos[REPO] = { content: { ...SITE, checks: [] } };
@@ -318,6 +343,8 @@ test("content configuration is validated", () => {
   config.repos[REPO] = { content: { ...SITE, minReviewConfidence: 1.5 } };
   assert.throws(() => validateConfig(config), /content\.minReviewConfidence must be in \(0, 1\]/);
   config.repos[REPO] = { content: { ...SITE, deploy: { workflow: "a.yml", environment: "Production" } as never } };
+  assert.throws(() => validateConfig(config), /content\.deploy must be/);
+  config.repos[REPO] = { content: { ...SITE, deploy: { release: "yes" } as never } };
   assert.throws(() => validateConfig(config), /content\.deploy must be/);
   config.repos[REPO] = { content: SITE };
   config.content = { hours: [22, 6] };
