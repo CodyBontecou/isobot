@@ -187,17 +187,22 @@ export function formatQueue(snap: QueueSnapshot, options: FormatOptions = {}): s
     if (!jobs.length) lines.push(style.dim(`  ${empty}`, color));
     jobs.forEach((job, i) => {
       lines.push(fit(line(job, i)));
-      if (job.note) lines.push(fit(style.dim(`      ↳ ${job.note}`, color)));
+      if (job.note) lines.push(fit(style.dim(`       ↳ ${job.note}`, color)));
     });
   };
   const who = (job: QueueJob) => job.runner ? style.dim(` @${job.runner}`, color) : "";
-  const name = (job: QueueJob) => `${shortRef(job).padEnd(26)} ${style.color(33, (job.origin ?? "?").slice(0, 11).padEnd(11), color)}`;
+  // Columns: a 5-wide lead (marker or queue number), repo#n sized to the longest one shown, then the origin.
+  const all = [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
+  const refWidth = Math.max(8, ...all.map(job => shortRef(job).length));
+  const originWidth = Math.min(11, Math.max(6, ...all.map(job => (job.origin ?? "?").length)));
+  const lead = (mark: string) => `${mark.padStart(4)} `;
+  const name = (job: QueueJob) => `${shortRef(job).padEnd(refWidth)}  ${style.color(33, (job.origin ?? "?").slice(0, originWidth).padEnd(originWidth), color)}`;
   const pr = (job: QueueJob) => job.prNumber ? style.dim(`  PR #${job.prNumber}`, color) : "";
 
-  section("Building", 36, snap.building, job => `  ● ${name(job)} ${job.title}${pr(job)}${who(job)}`, "nothing");
-  section("Queued", 34, snap.queued, (job, i) => `  ${String(i + 1).padStart(2)}. ${name(job)} ${job.title}${who(job)}`, "empty");
-  section("Failed, last 48 h", 31, snap.failed, job => `  ✗ ${name(job)} ${job.title}${who(job)}`, "nothing");
-  section("Waiting on CI, review or merge", 35, snap.waiting, job => `  ◌ ${name(job)} ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Building", 36, snap.building, job => `${lead("●")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Queued", 34, snap.queued, (job, i) => `${lead(`${i + 1}.`)}${name(job)}  ${job.title}${who(job)}`, "empty");
+  section("Failed, last 48 h", 31, snap.failed, job => `${lead("✗")}${name(job)}  ${job.title}${who(job)}`, "nothing");
+  section("Waiting on CI, review or merge", 35, snap.waiting, job => `${lead("◌")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
   return lines.join("\n");
 }
 
