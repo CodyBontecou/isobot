@@ -191,13 +191,12 @@ test("cloud builders of macRelay repositories get the relay MCP server, configur
   const tools = relayTools(api, "https://isobot-sandbox.example.workers.dev", repo => repo === "codybontecou/app" ? { macRelay: true, platforms: ["ios"] } : { platforms: [] });
   assert.equal(await tools("/workspace/site-job"), null);
   const session = await tools("/workspace/app-job");
-  assert.deepEqual(session?.args, ["--mcp-config", "/isobot/mcp/app-job/mcp.json"]);
+  assert.deepEqual(session?.server, { command: "node", args: ["/usr/local/lib/isobot/relay-mcp.mjs", "/isobot/mcp/app-job/relay.json"] });
   assert.match(session!.rules, /mcp__isobot__shell/);
   assert.match(session!.rules, /\(ios\)/);
   assert.deepEqual(JSON.parse(files.get("/isobot/mcp/app-job/relay.json")!), {
     cwd: "/workspace/app-job", relayUrl: "https://isobot-sandbox.example.workers.dev", baseFile: "/isobot/base/app-job", devices: ["ios"],
   });
-  assert.deepEqual(JSON.parse(files.get("/isobot/mcp/app-job/mcp.json")!).mcpServers.isobot.args, ["/usr/local/lib/isobot/relay-mcp.mjs", "/isobot/mcp/app-job/relay.json"]);
 });
 
 test("the relay MCP server lists the device tool only for jobs with devices and reports failures as tool errors", async () => {

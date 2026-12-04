@@ -33,3 +33,9 @@ test("plain HTTP is refused, and other hosts get no credentials", () => {
   assert.deepEqual(at("https://registry.npmjs.org/astro"), { action: "forward", setHeaders: {}, deleteHeaders: ["authorization", "proxy-authorization", "cookie"] });
   assert.deepEqual(at("https://api.github.com/user"), { action: "forward", setHeaders: {}, deleteHeaders: ["authorization", "proxy-authorization", "cookie"] });
 });
+
+test("OpenAI API requests get the Worker's key for Codex, or are refused without one", () => {
+  const withKey = { ...ctx, openaiKey: "real-openai" };
+  assert.deepEqual(at("https://api.openai.com/v1/responses", withKey), { action: "forward", setHeaders: { authorization: "Bearer real-openai" }, deleteHeaders: [] });
+  assert.equal(at("https://api.openai.com/v1/responses").action, "deny");
+});

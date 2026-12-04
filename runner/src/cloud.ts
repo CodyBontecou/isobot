@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { relayToolRules, type ExecFn } from "./builder.js";
+import { relayToolRules, type ExecFn, type McpServer } from "./builder.js";
 import type { Platform } from "./devices.js";
 import { isTransient, TransientError } from "./errors.js";
 import type { DiffStat } from "./git.js";
@@ -167,7 +167,7 @@ const RELAY_MCP = "/usr/local/lib/isobot/relay-mcp.mjs";
  * Worker itself: the Container's requests to it are answered by the Worker's outbound handler, which knows the job.
  */
 export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => { macRelay?: boolean; platforms: Platform[] }) {
-  return async (cwd: string): Promise<{ args: string[]; rules: string } | null> => {
+  return async (cwd: string): Promise<{ server: McpServer; rules: string } | null> => {
     const name = sandboxFor(cwd);
     const { repo } = await api.status(name);
     if (!repo) return null;
@@ -175,8 +175,7 @@ export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: s
     if (!policy.macRelay) return null;
     const dir = `/isobot/mcp/${name}`;
     await api.writeFile(name, `${dir}/relay.json`, JSON.stringify({ cwd, relayUrl, baseFile: baseFile(name), devices: policy.platforms }));
-    await api.writeFile(name, `${dir}/mcp.json`, JSON.stringify({ mcpServers: { isobot: { command: "node", args: [RELAY_MCP, `${dir}/relay.json`] } } }));
-    return { args: ["--mcp-config", `${dir}/mcp.json`], rules: relayToolRules(policy.platforms) };
+    return { server: { command: "node", args: [RELAY_MCP, `${dir}/relay.json`] }, rules: relayToolRules(policy.platforms) };
   };
 }
 

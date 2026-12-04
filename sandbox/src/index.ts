@@ -1,7 +1,7 @@
 import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { decide, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
+import { decide, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
 import { RelayHub } from "./relay.js";
 import { bundleKey, parseInput } from "./relayCore.js";
 
@@ -19,6 +19,8 @@ export interface Env {
   SANDBOX_API_TOKEN: string;
   /** Claude Code's token (`claude setup-token`); the Container only ever sees a placeholder. */
   CLAUDE_CODE_OAUTH_TOKEN?: string;
+  /** Codex builders' OpenAI API key; the Container only ever sees a placeholder. Optional: without it Codex can't run here. */
+  OPENAI_API_KEY?: string;
   /** Read access to the repositories the runner builds; added to git fetches of the job's own repo only. */
   GITHUB_TOKEN?: string;
   /** Container size: lite, standard-1 … standard-4. */
@@ -47,6 +49,8 @@ const BASE_ENV: Record<string, string> = {
   SSL_CERT_FILE: CA_PATH,
   REQUESTS_CA_BUNDLE: CA_PATH,
   CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN,
+  // Codex builders (docs/engines.md): the Worker swaps this for OPENAI_API_KEY on requests to the OpenAI API.
+  CODEX_API_KEY: OPENAI_PLACEHOLDER,
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   // Claude Code runs as root here, where skipping its permission prompts needs this. The Container is the sandbox.
   IS_SANDBOX: "1",
@@ -96,7 +100,7 @@ export class Outbound extends WorkerEntrypoint<Env, OutboundProps> {
     if (this.env.RELAY_HOST && url.hostname === this.env.RELAY_HOST && url.pathname.startsWith("/relay/")) {
       return relayForSandbox(request, url, this.env, this.ctx.props);
     }
-    const ctx: OutboundContext = { repo: this.ctx.props.repo, claudeToken: this.env.CLAUDE_CODE_OAUTH_TOKEN, githubToken: this.env.GITHUB_TOKEN };
+    const ctx: OutboundContext = { repo: this.ctx.props.repo, claudeToken: this.env.CLAUDE_CODE_OAUTH_TOKEN, githubToken: this.env.GITHUB_TOKEN, openaiKey: this.env.OPENAI_API_KEY };
     const decision = decide(url, ctx);
     if (decision.action === "deny") {
       console.log(JSON.stringify({ event: "outbound_denied", host: url.hostname, path: url.pathname, reason: decision.reason }));
