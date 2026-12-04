@@ -954,7 +954,7 @@ needs release rights for production (the same as Play rollouts).
 
 A repo with `content` in its policy gets website content written for search, every day, by the
 content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (gitsync.md), Whereday
-(whereday.com) and Vox.md (vox.isolated.tech) run it at three pieces a day each.
+(whereday.com), Vox.md (vox.isolated.tech) and ugc.community run it at three pieces a day each.
 
 1. **Research.** `perDay` times a day, spread evenly over `content.hours` (06:00–22:00 by default),
    a Claude run reads the site in a fresh checkout of main and the site's OpenSEO project: its
@@ -974,7 +974,9 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
      before review it gets up to two rounds to take back any file outside it or protected;
    - protected paths are CI, deploy and secret configuration, agent instructions and package manifests,
      not the app's list (whose `**/*premium*` and the like match ordinary post slugs);
-   - `requireCi` is `content.requireCi` (default off), and there are no release or ship steps;
+   - `requireCi` is `content.requireCi` (default off), and there are no release or ship steps, except
+     on a site with `"deploy": { "release": true }` (ugc.community), whose only deploy is the repo's own
+     `release.onMerge`: its content jobs run those commands after the merge;
    - the builder and reviewer get the content standard: claims about the app checked against its
      source, primary sources for other products, no duplicate pages, links both ways, the site's
      conventions (`content.notes`), and a `Published URLs:` line at the end of the summary. What
@@ -993,7 +995,8 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
    At most `content.maxConcurrentJobs` (default 1) content builds run at once, so app work isn't held up.
 4. **Publish.** Once the site's newest successful production deploy contains the merge commit
    (`content.deploy`: the push runs of a workflow such as `website-publish.yml`, or a GitHub
-   deployment environment such as Vercel's `Production`), and every published URL answers 200, the site's `indexNow`
+   deployment environment such as Vercel's `Production`, or with `{ "release": true }` the job's own release
+   passing), and every published URL answers 200, the site's `indexNow`
    command runs with the URLs (or OpenSEO's IndexNow when there is none), the OpenSEO research
    log gets one line, and the job's thread hears about it. A merge no deploy has shipped, or pages not
    live, 3 hours after the merge are reported instead. Checking the deploy matters for refreshes: an

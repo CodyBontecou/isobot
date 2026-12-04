@@ -657,7 +657,33 @@
         "onMerge": ["pnpm install --frozen-lockfile && pnpm run deploy"],
         "replaySafe": true
       },
-      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11 (installed globally on the runner Mac). The repo has no PR CI. A merge deploys both Cloudflare Workers through release.onMerge (pnpm run deploy: OpenNext and public Worker deploy, live smoke checks, then an IndexNow sitemap submission), using the runner Mac's wrangler login. Database migrations and the Fly Inngest worker are not deployed on merge: say in the PR when a change needs either. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons."
+      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11 (installed globally on the runner Mac). The repo has no PR CI. A merge deploys both Cloudflare Workers through release.onMerge (pnpm run deploy: OpenNext and public Worker deploy, live smoke checks, then an IndexNow sitemap submission), using the runner Mac's wrangler login. Database migrations and the Fly Inngest worker are not deployed on merge: say in the PR when a change needs either. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons.",
+      "content": {
+        "site": "ugc.community",
+        "executor": "cloudflare",
+        "deploy": { "release": true },
+        "openseoProjectId": "OPENSEO_PROJECT_ID",
+        "perDay": 3,
+        "allowedPaths": [
+          "content/tutorials/*.mdx",
+          "content/tutorials.generated.json",
+          "content/tutorial-paths.generated.json",
+          "public/llms.txt"
+        ],
+        "checks": [
+          "pnpm install --frozen-lockfile",
+          "pnpm run test:seo && pnpm run test:agent-content",
+          "pnpm build"
+        ],
+        "indexNow": "$HOME/.local/bin/indexnow submit --host ugc.community --key-dir public --confirm",
+        "notes": "Site: ugc.community, a public UGC job board for creators (browse free, no account) plus brand job posting. Pieces are tutorials: content/tutorials/<slug>.mdx, served at /tutorials/<slug> with a Markdown twin at /tutorials/<slug>/content.md; the filename is the slug (lowercase, hyphenated). Frontmatter: title, description, icon (one of rocket, monitor, camera, zap, hook, users, search, dollar-sign), order (a number; new job-search guides go between the existing 0.x ones and 1), category (exactly \"Getting Started\", \"Content Creation\" or \"Growth & Strategy\"), estimatedReadTime (\"6 min read\"), contentFormat: \"markdown\", publishedAt and updatedAt (YYYY-MM-DD). Write plain Markdown (GFM tables are fine), no JSX or imports. Follow find-paid-ugc-jobs.mdx: question-style ## headings, an answer in the first sentence under each, and a closing \"## Frequently asked questions\" section. Run pnpm build: it regenerates content/tutorials.generated.json and content/tutorial-paths.generated.json, which are committed with the post; the sitemap and /tutorials index pick posts up from them. Link to live board pages (/jobs, /jobs?pay=cash, /post-job) only as they exist, and never claim particular jobs, counts or pay are on the board: listings change. Say ugc.community publishes the guide when it describes its own board. Don't edit pages under app/, the pink gradient buttons, or anything outside the allowed paths. English only."
+      },
+      "siteAudit": {
+        "site": "ugc.community",
+        "paths": ["app/page.tsx", "app/about/", "app/guide/", "app/tutorials/", "app/post-job/", "app/docs/", "content/tutorials/", "public/llms.txt", "app/site-content.md/"],
+        "sources": ["lib/job-board/", "lib/public-api/", "packages/cli/", "app/api/", "docs/job-board.md", "README.md"],
+        "notes": "The site and the product are the same Next.js app, so the 'app' side is the code behind the job board, job posting, accounts, public API, CLI and MCP endpoints. The creator rewards program was retired: any page still offering it is the site being wrong. Privacy and terms pages are legal pages."
+      }
     }
   }
 }

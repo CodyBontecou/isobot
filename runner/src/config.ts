@@ -135,8 +135,10 @@ export interface ContentConfig {
    * `{ "workflow": "website-publish.yml" }` (its successful push runs on the default branch) or
    * `{ "environment": "Production" }` (GitHub deployments, as Vercel makes). Without it, a page answering
    * 200 counts as live, which a refreshed page always does.
+   * `{ "release": true }`: the site deploys only through the repository's own `release.onMerge` (no GitHub
+   * signal). Content jobs then keep those commands, and publishing waits until the job's release passed.
    */
-  deploy?: DeploySignal;
+  deploy?: DeploySignal | { release: true };
   /** House rules for writing on this site: where posts go, frontmatter, CTAs, translations. */
   notes: string;
   /** off: research nothing; pr: build and leave the merge to you; merge: merge when every gate passes. Default merge. */
@@ -1201,9 +1203,11 @@ export function validateConfig(config: RunnerConfig): void {
       if ((c.autonomy ?? "merge") === "merge" && !(c.checks?.length)) fail(`${name}: content.checks must build the site before content merges automatically`);
       if (!c.notes?.trim()) fail(`${name}: content.notes must tell the builder how this site's content works`);
       if (c.deploy !== undefined) {
-        const d = c.deploy as { workflow?: unknown; environment?: unknown };
+        const d = c.deploy as { workflow?: unknown; environment?: unknown; release?: unknown };
         const named = (v: unknown) => typeof v === "string" && /^[\w./ -]{1,100}$/.test(v);
-        if (named(d.workflow) === named(d.environment) || Object.keys(d).length !== 1) fail(`${name}: content.deploy must be { "workflow": "<file>.yml" } or { "environment": "<name>" }`);
+        const kinds = [named(d.workflow), named(d.environment), d.release === true].filter(Boolean).length;
+        if (kinds !== 1 || Object.keys(d).length !== 1) fail(`${name}: content.deploy must be { "workflow": "<file>.yml" }, { "environment": "<name>" } or { "release": true }`);
+        if (d.release === true && !policy.release.onMerge.length) fail(`${name}: content.deploy { "release": true } needs release.onMerge commands that deploy the site`);
       }
     }
     if (policy.aso) {
@@ -1282,7 +1286,10 @@ export function contentPolicy(policy: RepoPolicy): RepoPolicy {
     allowedPaths: content.allowedPaths,
     minReviewConfidence: content.minReviewConfidence ?? CONTENT_MIN_REVIEW_CONFIDENCE,
     requireCi: content.requireCi ?? false,
-    release: { onMerge: [], onShip: [] },
+    // A site that only deploys through the repo's own release (deploy: { release: true }) keeps its onMerge;
+    // every other site deploys from its own CI, and content never ships.
+    release: content.deploy && "release" in content.deploy
+      ? { onMerge: policy.release.onMerge, onShip: [], replaySafe: policy.release.replaySafe } : { onMerge: [], onShip: [] },
     notes: content.notes,
     executor: content.executor ?? "local",
     // Site checks are Linux builds: they stay in the sandbox even where the app's checks need a Mac.
