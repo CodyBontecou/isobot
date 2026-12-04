@@ -14,6 +14,7 @@ app that measures App Store search. Code: `runner/src/aso.ts`.
    page → download conversion, new downloads, proceeds, the first-run paywall's trial and paid rates, paid
    subscriptions) against the 7 before, and research
    gets the same line, so a listing change is judged by conversion as well as by rank.
+   With [Apple Ads](apple-ads.md) on, the app's ads week follows its report as a second message.
 3. **Propose (every `researchEveryDays`).** After that week's report, a Claude run gets the app's current listing
    (refreshed from App Store Connect), its 150 highest-demand measured phrases, its previous proposal and a
    read-only checkout of the app. It drafts a name, subtitle, keyword field and promotional text, and lists new

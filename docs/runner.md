@@ -70,6 +70,7 @@ doesn't propose your whole backlog.
 | `aso <repo> snapshot \| report \| research [--dry-run]` | Read an app's ASO Tracker board, post its weekly rank report now, or draft and measure a listing proposal ([ASO train](aso.md)) |
 | `aso <repo> pending \| approve \| reject \| apply` | Show, approve or dismiss an app's latest listing proposal, or write an approved one to App Store Connect now ([ASO train](aso.md#applying-a-proposal)) |
 | `pricing [<repo \| package>] [status \| snapshot \| decide [--dry-run] \| revert \| pause \| resume]` | Each app's prices, bounds and changes; read the stores now; run a decision now; undo the newest change; or stop and restart decisions ([pricing train](pricing.md)) |
+| `apple-ads [status \| run [--dry-run] \| report \| pause <id> \| enable <id>]` | [Apple Ads](apple-ads.md): campaigns and the cap; make or preview today's changes; the weekly report; pause or enable a campaign (cap-checked) |
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
@@ -1025,6 +1026,13 @@ With a `"searchConsole"` block, the runner sets up each listed site's Google Sea
 the site with a FILE token once the site serves the file, adds you (`ISOBOT_GSC_OWNER`) as an owner, adds the property,
 submits its sitemaps and deletes stale ones. It runs after merges in a site's repository and once a day.
 See [Search Console](search-console.md).
+
+## Apple Ads
+
+With an `"appleAds"` block and the `ISOBOT_APPLE_ADS_*` credentials, the runner manages Apple Ads campaigns within a
+weekly cap ($100 across all apps): it checks the cap hourly and pauses everything on a breach, and once a day pauses
+what spends without installs, cuts bids, adds negative keywords and shifts budget, after a report-only first week.
+New campaigns, custom product pages and keyword sets are only proposed. See [Apple Ads](apple-ads.md).
 
 ## Beta posts
 

@@ -67,6 +67,8 @@ export interface AsoDeps {
   agent(input: AgentJsonInput): Promise<{ output: unknown }>;
   /** Apple's App Store analytics (analytics.ts): the report's and research's conversion numbers. */
   analytics?: Pick<AnalyticsView, "weekLine"> & Partial<Pick<AnalyticsView, "changeLine">>;
+  /** Apple Ads (appleAds.ts): each App Store app's ads week, posted after its weekly report. */
+  appleAds?: { weekLine(appId: string): string | null };
   /** Google Play listings (Android Publisher), for Play apps. */
   play?: Pick<PlayPublisher, "listings" | "update">;
   /** Play Console's numbers (playAnalytics.ts), for Play apps. */
@@ -508,7 +510,20 @@ export class AsoTrain {
     });
     store.setCursor(key, today);
     await this.deps.notifier.discord(text);
-    return text;
+    // The app's Apple Ads week goes right after, as its own message so neither is clipped.
+    const ads = isPlay(app) ? null : this.adsLine(app);
+    if (ads) await this.deps.notifier.discord(ads);
+    return ads ? `${text}\n\n${ads}` : text;
+  }
+
+  /** The app's Apple Ads week, or null without it. */
+  private adsLine(app: App): string | null {
+    try {
+      return this.deps.appleAds?.weekLine(app.aso.appId) ?? null;
+    } catch (error) {
+      console.warn(`[aso] ${this.name(app)} Apple Ads: ${(error as Error).message}`);
+      return null;
+    }
   }
 
   /** The app's store week from Apple's or Play Console's numbers, or null without them. */
