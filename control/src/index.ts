@@ -1,0 +1,130 @@
+/**
+ * isobot-control (docs/control.md): keeps one runner Container up on Cloudflare.
+ *
+ * The Container runs the runner from this repository as the `control` role. It leads the `cloud` lane (the duties
+ * in `cloudDuties`) and, with ISOBOT_BUILDS=on, builds. Its SQLite store is mirrored to the watchdog, so a fresh
+ * Container (a deploy, an eviction, a crash) carries on where the last one stopped.
+ *
+ * - Every minute a cron starts the Container if it isn't running.
+ * - `POST /restart/<token>` (after a deploy): asks the runner to stop (SIGTERM: it sends what's left and hands the
+ *   lane on), waits up to STOP_GRACE_MS, then starts the new image.
+ * - `GET /status/<token>`: whether it runs, since when, and how often it has been started.
+ */
+import { DurableObject } from "cloudflare:workers";
+import { timingSafeEqual } from "node:crypto";
+import { decideStart, type RunnerState, started } from "./lifecycle.js";
+
+interface Env {
+  CONTROL: DurableObjectNamespace<ControlRunner>;
+  CONTROL_API_TOKEN: string;
+  RUNNER_ENV: string;
+  RUNNER_FILES?: string;
+  INSTANCE_TYPE?: string;
+}
+
+/** Long, because the cron keeps it up; the timeout only matters if the cron stops. */
+const INACTIVITY_MS = 15 * 60_000;
+/** How long a stopping runner gets to send its last changes and hand the lane on. */
+const STOP_GRACE_MS = 30_000;
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") return new Response("ok");
+    const match = /^\/(status|restart)\/([^/]+)$/.exec(url.pathname);
+    if (!match || !env.CONTROL_API_TOKEN || !sameSecret(match[2], env.CONTROL_API_TOKEN)) return new Response("not found", { status: 404 });
+    const control = env.CONTROL.getByName("control");
+    if (request.method === "GET" && match[1] === "status") return Response.json(await control.status());
+    if (request.method === "POST" && match[1] === "restart") return Response.json(await control.restart());
+    return new Response("method not allowed", { status: 405 });
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(env.CONTROL.getByName("control").ensure().then(result => {
+      if (result.started) console.log(JSON.stringify({ event: "control_started", reason: result.reason }));
+    }));
+  },
+} satisfies ExportedHandler<Env>;
+
+export class ControlRunner extends DurableObject<Env> {
+  private container: Container;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const container = ctx.container;
+    if (!container) throw new Error("the Container binding is missing");
+    this.container = container;
+    if (container.running) void ctx.blockConcurrencyWhile(async () => { await container.setInactivityTimeout(INACTIVITY_MS); this.watch(); });
+  }
+
+  /** Starts the runner unless it's running (or was just started and is still coming up). */
+  async ensure(): Promise<{ started: boolean; reason: string }> {
+    const decision = decideStart(this.state(), this.container.running, Date.now());
+    if (!decision.start) {
+      if (this.container.running) await this.container.setInactivityTimeout(INACTIVITY_MS);
+      return { started: false, reason: decision.reason };
+    }
+    await this.start(decision.reason);
+    return { started: true, reason: decision.reason };
+  }
+
+  async status(): Promise<RunnerState & { running: boolean }> {
+    return { ...this.state(), running: this.container.running };
+  }
+
+  /** Stops the runner gracefully and starts it again on the image deployed now. */
+  async restart(): Promise<{ restarted: boolean; graceful: boolean }> {
+    let graceful = true;
+    if (this.container.running) {
+      this.container.signal(15);
+      const stopped = await Promise.race([
+        this.container.monitor().then(() => true, () => true),
+        new Promise<boolean>(resolve => setTimeout(() => resolve(false), STOP_GRACE_MS)),
+      ]);
+      if (!stopped) {
+        graceful = false;
+        await this.container.destroy();
+      }
+    }
+    await this.start("restart");
+    return { restarted: true, graceful };
+  }
+
+  private async start(reason: string): Promise<void> {
+    const state = this.state();
+    this.container.start({
+      image: this.container.images.runner,
+      instance: (this.env.INSTANCE_TYPE ?? "standard-2") as ContainerStartupOptions["instance"],
+      // The runner talks to GitHub, Discord, the Workers, IMAP (not HTTP) and the model APIs itself.
+      enableInternet: true,
+      env: { RUNNER_ENV: this.env.RUNNER_ENV, ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}) },
+      labels: { app: "isobot", role: "control" },
+    });
+    await this.container.setInactivityTimeout(INACTIVITY_MS);
+    this.ctx.storage.kv.put<RunnerState>("state", started(state, Date.now(), reason));
+    this.watch();
+  }
+
+  /** Notes when the runner exits, so `status` and the next start can say why. */
+  private watch(): void {
+    void this.container.monitor().then(
+      () => this.exited("exited"),
+      error => this.exited(`failed: ${(error as Error)?.message ?? String(error)}`.slice(0, 300)),
+    );
+  }
+
+  private exited(how: string): void {
+    this.ctx.storage.kv.put<RunnerState>("state", { ...this.state(), exitedAt: Date.now(), lastExit: how });
+    console.log(JSON.stringify({ event: "control_exited", how }));
+  }
+
+  private state(): RunnerState {
+    return this.ctx.storage.kv.get<RunnerState>("state") ?? { startedAt: null, starts: 0, lastReason: null, exitedAt: null, lastExit: null, recentStarts: [] };
+  }
+}
+
+function sameSecret(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}

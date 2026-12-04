@@ -1,0 +1,99 @@
+name: Deploy cloud
+
+# Phase 4 of the Cloudflare move (docs/control.md): GitHub Actions deploys isobot's Workers on merge, and rolls
+# the control container onto the new runner image. The Macs' self-update still updates the Macs themselves.
+#
+# Needs repository secrets CLOUDFLARE_API_TOKEN (Workers Scripts + Containers edit, Durable Objects) and
+# CONTROL_API_TOKEN (the control Worker's). Without them every job skips, so merging this changes nothing until
+# you add them.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cloud
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      watchdog: ${{ steps.diff.outputs.watchdog }}
+      sandbox: ${{ steps.diff.outputs.sandbox }}
+      control: ${{ steps.diff.outputs.control }}
+      enabled: ${{ steps.diff.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          echo "enabled=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+          if [ "$MANUAL" = true ]; then files="watchdog/ sandbox/ control/ runner/"; else files=$(git diff --name-only HEAD~1 HEAD); fi
+          changed() { printf '%s\n' $files | grep -qE "$1" && echo true || echo false; }
+          echo "watchdog=$(changed '^watchdog/')" >> "$GITHUB_OUTPUT"
+          echo "sandbox=$(changed '^sandbox/')" >> "$GITHUB_OUTPUT"
+          # The control image is the runner, so a runner change (config included) is a control change.
+          echo "control=$(changed '^(control|runner)/')" >> "$GITHUB_OUTPUT"
+
+  # The watchdog first: runners that self-update next may already speak its newer routes (lanes, the store mirror).
+  watchdog:
+    needs: changes
+    if: needs.changes.outputs.enabled == 'true' && needs.changes.outputs.watchdog == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 26, cache: npm, cache-dependency-path: watchdog/package-lock.json }
+      - run: npm ci --prefix watchdog
+      - run: npx wrangler deploy
+        working-directory: watchdog
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
+  sandbox:
+    needs: [changes, watchdog]
+    if: always() && needs.changes.outputs.enabled == 'true' && needs.changes.outputs.sandbox == 'true' && needs.watchdog.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 26, cache: npm, cache-dependency-path: sandbox/package-lock.json }
+      - run: npm ci --prefix sandbox
+      - run: npx wrangler deploy
+        working-directory: sandbox
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
+  control:
+    needs: [changes, watchdog]
+    if: always() && needs.changes.outputs.enabled == 'true' && needs.changes.outputs.control == 'true' && needs.watchdog.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 26, cache: npm, cache-dependency-path: control/package-lock.json }
+      - run: npm ci --prefix control
+      - run: npx wrangler deploy
+        working-directory: control
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      # A running Container keeps its image until it restarts: stop it gracefully (it hands the cloud lane to a Mac
+      # meanwhile) and start the new one.
+      - name: Roll the control container
+        env:
+          CONTROL_URL: https://isobot-control.costream.workers.dev
+          CONTROL_API_TOKEN: ${{ secrets.CONTROL_API_TOKEN }}
+        run: |
+          if [ -z "$CONTROL_API_TOKEN" ]; then echo "CONTROL_API_TOKEN not set: the cron starts the new image only after this one stops"; exit 0; fi
+          curl -fsS -X POST "$CONTROL_URL/restart/$CONTROL_API_TOKEN" --max-time 120

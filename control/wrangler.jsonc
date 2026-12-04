@@ -1,0 +1,36 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // The control container (docs/control.md): the runner itself, always on, on Cloudflare. It leads the `cloud`
+  // lane (the duties in runner/config/isobot.json `cloudDuties`) and, with ISOBOT_BUILDS=on, builds.
+  "name": "isobot-control",
+  "main": "src/index.ts",
+  "account_id": "e4265f322e6380ee832b83ad45e3e8c0",
+  "compatibility_date": "2026-10-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    // Builds clone, run checks and keep bare clones on disk: standard-2 like the build sandbox.
+    "INSTANCE_TYPE": "standard-2"
+  },
+  "secrets": {
+    // CONTROL_API_TOKEN guards /status and /restart. RUNNER_ENV is the container's runner.env (the same keys as a
+    // Mac's, see runner/runner.env.example); RUNNER_FILES (optional) is JSON {"<path under $HOME>": "<base64>"}
+    // for key files such as the Google service account (docs/control.md).
+    "required": ["CONTROL_API_TOKEN", "RUNNER_ENV"]
+  },
+  // Every minute: start the runner if it isn't running (a crash, an eviction, a new deploy).
+  "triggers": { "crons": ["* * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "CONTROL", "class_name": "ControlRunner" }] },
+  "containers": [
+    {
+      "class_name": "ControlRunner",
+      "scheduling_policy": "durable_object",
+      "max_instances": 1,
+      // The image is the runner from this repository, so it builds from the repository root.
+      "images": { "runner": { "dockerfile": "./Dockerfile", "image_build_context": ".." } }
+    }
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ControlRunner"] }],
+  "observability": { "enabled": true },
+  "workers_dev": true,
+  "preview_urls": false
+}

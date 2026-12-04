@@ -31,6 +31,7 @@ jobs:
             watchdog/package-lock.json
             sandbox/package-lock.json
             board/package-lock.json
+            control/package-lock.json
       - run: npm ci
       - run: npm ci --prefix runner
       - run: npm ci --prefix cloudflare
@@ -38,6 +39,7 @@ jobs:
       - run: npm ci --prefix watchdog
       - run: npm ci --prefix sandbox
       - run: npm ci --prefix board
+      - run: npm ci --prefix control
       - name: Typecheck
         run: |
           npm run typecheck
@@ -47,6 +49,7 @@ jobs:
           npm run watchdog:typecheck
           npm run sandbox:typecheck
           npm run board:typecheck
+          npm run control:typecheck
       - name: Test
         run: npm test
 

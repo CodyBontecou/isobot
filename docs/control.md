@@ -1,0 +1,115 @@
+# The control container
+
+isobot's runner, always on, on Cloudflare. It is the same runner the Macs run (`runner/`), started by the
+`isobot-control` Worker (`control/`) in a Linux Container as `ISOBOT_RUNNER_ROLE=control`. The Macs become the
+places isobot *runs things* (Xcode, simulators, devices, App Store uploads, the ASO tracker), not where it
+decides what to do.
+
+```
+ isobot-control Worker            Container (Linux)                         watchdog Worker
+ cron every minute ─ start ─────▶ runner, role control ── lease: cloud ───▶ lanes, shared state,
+ /restart after a deploy          leads cloudDuties                          job history, store mirror
+                                  builds (ISOBOT_BUILDS=on)      ▲
+                                    │ cloud builds                │ lease: main (+ cloud while the container is away)
+                                    ▼                             │
+                                  isobot-sandbox ── relay ──▶ Mac (auto): main-lane duties, Xcode checks, devices
+```
+
+## Phases
+
+The move happens in steps, each one reversible by a config change.
+
+1. **Cloud builds** (done): every repository builds in the build sandbox; Apple checks reach a Mac through the
+   relay ([cloud-builds.md](cloud-builds.md)).
+2. **The store survives a fresh disk**: the runner's SQLite store is mirrored to the watchdog's Durable Object
+   SQLite, and a runner on an empty disk restores from it ([runner.md](runner.md#store-mirror)).
+3. **The control container leads, one duty at a time**: `cloudDuties` moves duties to the `cloud` lane, which the
+   container leads while it's up ([lanes](runner.md#lanes)). Start with duties that need nothing but GitHub
+   and the store, then the ones that need more secrets (below).
+4. **The Macs keep only what needs a Mac**: the container builds (`ISOBOT_BUILDS=on` in its `RUNNER_ENV`), the
+   Macs stop claiming new builds (`ISOBOT_BUILDS=off` in their runner.env) and keep the `main` lane (the duties
+   only a Mac can do) and the relay agent. GitHub Actions is the CI gate and deploys the Workers on merge
+   (`.github/workflows/deploy-cloud.yml`), which also rolls the container onto the new runner.
+
+## What stays on a Mac
+
+| Duty | Why |
+| --- | --- |
+| `trains` (TestFlight / App Store uploads) | `asc publish` archives with xcodebuild and signs with the Mac's keychain |
+| `aso` | ranks come from the ASO Tracker app (macOS, `~/dev/aso-tool`) |
+| `scrawl` | the `scrawl` binary exists only for macOS |
+| `handoff` (💻) | opens conversations in Herdr on the owner's Mac |
+| Apple checks, simulators, emulators | through the relay, from cloud builds (`checksOn: "mac"`) |
+
+The config loader refuses these in `cloudDuties`. `production` (the weekly App Store release) only calls App Store
+Connect's API, so it can move once `asc` has a credentials file in the container (below).
+
+## What a duty needs in the container
+
+| Duty | Needs, in `RUNNER_ENV` / `RUNNER_FILES` |
+| --- | --- |
+| `auto-retry`, `pr-sweep`, `outcomes` | nothing beyond the base (GitHub token, Claude token for the review eval) |
+| `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file |
+| `security` | `osv-scanner` and `gitleaks` in the image (not there yet) |
+| `site-audit`, `content` | Claude; `content` also OpenSEO and `indexnow` for two sites |
+| `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude |
+| `chat`, `board` | Discord bot token, board URL/token; chat's App Store tools need `asc` credentials |
+| `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` with a credentials file (the Mac keeps its key in the keychain) and the Google key |
+| `artifacts` | the Claude OAuth token |
+| `tree` | Prompt Tree keeps markers in `tree/`, which a fresh disk loses: move it after those are in the store |
+
+The base `RUNNER_ENV`: `ISOBOT_GITHUB_TOKEN`, `ISOBOT_HEARTBEAT_URL` (the watchdog, for the lease and the store
+mirror), `CLAUDE_CODE_OAUTH_TOKEN`, `ISOBOT_DISCORD_BOT_TOKEN` and `ISOBOT_DISCORD_CHANNEL_ID` (job cards and
+handover messages), and for builds `ISOBOT_SANDBOX_URL` and `ISOBOT_SANDBOX_TOKEN`. `boot.mjs` fixes the role
+(`control`), the runner id (`control` unless set) and `ISOBOT_STORE_MIRROR=1`.
+
+The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
+runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),
+as on a Mac: the doctor checks bubblewrap at every start and its report is the first thing in the log.
+
+## Set it up
+
+1. Deploy the watchdog first (lanes and the store mirror live there): `npm run watchdog:deploy`.
+2. Pick an API token: `openssl rand -hex 32`. Write the container's runner.env (a Mac's, minus Mac paths) and,
+   if needed, the key files:
+
+   ```sh
+   cd control
+   npm ci
+   files=$(jq -n --arg g "$(base64 < ~/.config/isobot/play-isobot-aso.json)" '{".config/isobot/play-isobot-aso.json": $g}')
+   jq -n --arg t "$CONTROL_API_TOKEN" --rawfile e control.env --arg f "$files" \
+     '{CONTROL_API_TOKEN: $t, RUNNER_ENV: $e, RUNNER_FILES: $f}' > .secrets.json
+   npx wrangler deploy --secrets-file .secrets.json
+   rm .secrets.json control.env
+   ```
+
+   Deploying builds the image, so Docker (or Colima) must be running.
+3. Within a minute the cron starts the container. `curl https://isobot-control.<account>.workers.dev/status/$CONTROL_API_TOKEN`
+   shows it; the Worker's logs show the doctor's report and the runner's. `npm run runner -- shared` on a Mac
+   shows `control` holding the `cloud` lane (with nothing in it yet: it idles).
+4. Move the first duty: add `"cloudDuties": ["auto-retry"]` to `runner/config/isobot.json` and merge. Watch it
+   for a day (Discord: `👑 control took over the cloud lane`), then add the next.
+5. For deploys on merge, add the repository secrets `CLOUDFLARE_API_TOKEN` and `CONTROL_API_TOKEN`. Until then the
+   deploy workflow skips, and you deploy by hand.
+
+## Phase 4: hand building over
+
+Once the duties you want are in the cloud lane and a few days have gone by without trouble:
+
+1. Add `ISOBOT_BUILDS=on` to the container's `RUNNER_ENV` and redeploy. It claims approved issues beside the Macs
+   (claim leases keep them apart). Its cloud builds run Apple checks through the relay like any other.
+2. Set `ISOBOT_BUILDS=off` in each Mac's runner.env and restart them. They finish the jobs they have, then only
+   lead `main` and serve the relay.
+3. To go back, flip the two settings again.
+
+## Restarts and updates
+
+- The cron starts the runner if it isn't running. Five starts in 30 minutes count as a crash loop: then it starts
+  at most every 10 minutes, and `status` says so.
+- A deploy doesn't restart a running Container. `POST /restart/<token>` does it gracefully: SIGTERM, the runner
+  sends its last changes and hands the `cloud` lane to a Mac, then the new image starts and takes the lane back.
+  The deploy workflow calls it after each control deploy.
+- The container doesn't self-update (`selfUpdate` is off for the control role): a merge reaches it through the
+  deploy workflow.
+- Its disk is gone after a restart. The store comes back from the mirror; bare clones and work folders are
+  rebuilt as jobs need them, and cloud builds that were running resume in their own sandboxes.
