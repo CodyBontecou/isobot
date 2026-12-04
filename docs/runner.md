@@ -9,7 +9,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
 ## What happens to an issue
 
 1. You add `isobot:ready` (or create a ticket with `@isobot` in Discord).
-2. Within a minute the runner swaps it to `isobot:building` and comments. The comment carries
+2. Within a minute the runner swaps it to `isobot:building` and comments, and queues it; queued work starts in
+   [priority order](#priority-order). The comment carries
    the runner's claim lease (see [Two runners](#two-runners)). If the issue says it waits on
    others (see [Dependencies](#dependencies)), it stays claimed and builds once they're closed.
 3. A Claude Code builder implements it on `isobot/<number>-<slug>` in a throwaway
@@ -109,8 +110,17 @@ rated yet, and `queue --watch --no-rate` skips it. The details panel says which 
 
 Each section is sorted by priority: most severe first (critical, high, medium, low, then not rated yet), with a divider
 per severity and a bar in its colour on each row; within a severity, queued jobs stay in start order and the rest
-oldest issue first. A queued job's number is still its place in the order the runner starts them, which this view
-doesn't change.
+oldest issue first. A queued job's number is its place in the order the runner starts them.
+
+### Priority order
+
+The runner starts queued work in priority order ([priority.ts](../runner/src/priority.ts)), not first come first
+served: revisions of an open PR with your notes first (you're waiting on them), then by severity (critical, high,
+medium, low), then the oldest. Before it starts work it rates the runnable jobs it hasn't seen: by rule where isobot
+wrote the severity down, else with the small model call above, waiting up to 45 s; a job still unrated after that
+counts as medium for that pass. A queued job moves up one severity for each day it has waited, so low work still gets
+built. Content work keeps its own slots (`content.maxConcurrentJobs`) whatever its severity. Severities are kept in
+`queue-origins.json`, shared with the queue view, so each issue is rated once.
 
 Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board
 and Discord make. The queue lists every runner's jobs; pause and resume act on the Mac Rex runs on.

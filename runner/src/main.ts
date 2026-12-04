@@ -55,6 +55,7 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
+import { Priorities } from "./priority.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
@@ -85,6 +86,8 @@ interface Runtime {
   store: Store;
   github: GitHub;
   pipeline: Pipeline;
+  /** Severities of queued work, so it starts in priority order (priority.ts). */
+  priorities: Priorities;
   sources: Source[];
   builder: ClaudeCodeBuilder;
   notifier: Notifier;
@@ -288,7 +291,12 @@ function runtime(): Runtime {
     },
     onNote: message => store.event(job.id, "engine", message),
   });
+  // Queued work starts in priority order (priority.ts): severities kept with the queue view's (origin.ts).
+  const priorities = new Priorities(OriginCache.in(env.home, config.labels.hotfix),
+    job => github.issue(job.owner, job.repo, job.number),
+    (issue, origin, job) => builder.rateSeverity({ repo: `${job.owner}/${job.repo}`, origin, title: issue.title, body: issue.body ?? "", labels: issue.labels }));
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
+    startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
     // searchConsole is set up below; merges only happen once the runner runs.
     onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
@@ -532,7 +540,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, priorities, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -936,7 +944,11 @@ async function loop(rt: Runtime): Promise<void> {
           await rt.pipeline.adoptLapsed();
         }
         // A built update waiting to restart: let running builds finish, start no new ones.
-        if (!selfUpdate?.pending && !battery) rt.pipeline.startQueued();
+        if (!selfUpdate?.pending && !battery) {
+          // Rate what's runnable first (rules, else a small model call, within a budget), so the most severe starts first.
+          await rt.priorities.prepare(rt.store.runnable()).catch(error => console.warn(`[priority] ${(error as Error).message}`));
+          rt.pipeline.startQueued();
+        }
         await rt.pipeline.followUp();
         await rt.pipeline.cleanUp();
         // Everything below runs once across all runners: on the primary, or the auto runner that leads.
@@ -1534,6 +1546,7 @@ async function main(): Promise<void> {
       await rt.pipeline.recover();
       const claimed = await rt.pipeline.discover();
       console.log(`[once] claimed ${claimed.length} issue(s)`);
+      await rt.priorities.prepare(rt.store.runnable()).catch(error => console.warn(`[priority] ${(error as Error).message}`));
       await Promise.all(rt.pipeline.startQueued());
       await rt.pipeline.followUp();
       await rt.pipeline.settled();
