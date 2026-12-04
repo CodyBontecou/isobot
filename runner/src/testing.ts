@@ -27,6 +27,10 @@ export function testConfig(): RunnerConfig {
     // A release train needs a repo isobot can merge into.
     if (policy.train) policy.ownerAutonomy = "merge";
     else delete policy.ownerAutonomy;
+    // Tests build on this Mac unless they set up a cloud sandbox themselves (the live config builds in the cloud).
+    delete policy.executor;
+    delete policy.macRelay;
+    delete policy.checksOn;
   }
   return config;
 }

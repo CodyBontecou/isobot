@@ -204,6 +204,9 @@
   },
   "repos": {
     "codybontecou/time.md": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
       "checks": [
         "xcodebuild build -scheme time.md -destination 'platform=macOS' -configuration Debug -quiet CODE_SIGNING_ALLOWED=NO",
         "npm ci --prefix mobile --no-audit --no-fund && npm run mobile:check",
@@ -212,6 +215,9 @@
       "notes": "macOS app distributed outside the App Store (Developer ID, Sparkle), plus mobile/ (Expo) and sync-worker/. PR CI builds and tests macOS. CI uses Xcode 16.2; the regression tests don't compile under newer Xcode's stricter concurrency checking, so don't chase those errors unless the issue is about them."
     },
     "codybontecou/health-md": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
       "checks": [
         "make test-contracts",
         "make -C apps/apple prepare-healthmd-core-rust",
@@ -297,6 +303,9 @@
       }
     },
     "codybontecou/GitSync.md": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
       "checks": [
         "! grep -E 'CURRENT_PROJECT_VERSION = [^;]+;' Sync.md.xcodeproj/project.pbxproj | grep -vE '= [0-9]{12};'",
         "TEST_RUNNER_SKIP_STOREKIT_PURCHASE_TESTS=1 xcodebuild test -project Sync.md.xcodeproj -scheme Sync.md -destination \"id=$ISOBOT_IOS_SIMULATOR\" -only-testing:SyncMDTests -parallel-testing-enabled NO -quiet"
@@ -376,6 +385,9 @@
       }
     },
     "codybontecou/Instarep.ly": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
       "checks": [
         "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO"
       ],
@@ -387,6 +399,9 @@
       "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a worker under worker/. There's no test target, so the runner only checks that the app builds; check visible changes on the job's simulator with argent."
     },
     "codybontecou/whereday": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
       "checks": [
         "python3 -m unittest discover -s scripts -p test_test_ios.py",
         "scripts/test-ios.sh --destination \"platform=iOS Simulator,id=$ISOBOT_IOS_SIMULATOR\" -skip-testing:IsoMeTests/StoreManagerTests/testStoreKitCancellationAndOfflineRestoreKeepFreshUserLocked"
@@ -472,6 +487,9 @@
       }
     },
     "codybontecou/vox.md": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
       "checks": [
         "./scripts/test-project-contracts.sh",
         "xcodebuild test -project Voxboard.xcodeproj -scheme VoxboardTests -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -skip-testing:VoxboardTests/HardPaywallStoreKitTests -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=''"
@@ -586,6 +604,8 @@
       }
     },
     "codybontecou/screentime.md": {
+      "executor": "cloudflare",
+      "macRelay": true,
       "siteAudit": {
         "site": "screentime.md",
         "paths": ["website/public/"],
@@ -604,6 +624,7 @@
       "notes": "Expo (React Native) app for iPhone and Android, plus an Electron Mac app under desktop/ and a browser extension under extension/. Plain JavaScript with JSDoc, checked by tsc (checkJs); follow AGENTS.md (keep core/ free of dependencies and I/O, no network uploads of usage records, configure native code through app.json/Expo, never edit the generated ios/ and android/). The runner's checks match GitHub CI (.github/workflows/check.yml). For app changes, build a Debug app on the job's simulator (npx expo run:ios --device $ISOBOT_IOS_SIMULATOR) with Metro started as EXPO_PUBLIC_SAMPLE_DATA=1, and run the Argent e2e tests in .argent/e2e that cover what you touched (argent e2e run <name> --platform ios --device $ISOBOT_IOS_SIMULATOR; run onboarding-first-note first on a fresh install). Simulators have no Screen Time data, so use sample mode. Desktop e2e tests (platform chromium) need an unlocked console session on the Mac."
     },
     "codybontecou/isobot": {
+      "executor": "cloudflare",
       "autonomy": "pr",
       "ownerAutonomy": "merge",
       "checks": [
@@ -614,6 +635,7 @@
       "notes": "This is isobot itself: the runner (runner/), its staff chat and board chat tools (runner/src/chatTools.ts, chat.ts, boardChat.ts), the board Worker and UI (board/), the Pi Worker (cloudflare/), the Discord bridge (bridge/), the watchdog and the build sandbox. The checks mirror .github/workflows/ci.yml. Keep the chat's safety model: chat tools stay read-only and every action goes through propose and the owner's confirmation. Never loosen policy (runner/config/isobot.json autonomy, protectedPaths, grants) unless the issue asks for exactly that. Update docs/ when behaviour changes. After the owner merges, the live runner pulls, rebuilds, deploys the board and restarts itself (runner/src/selfUpdate.ts); other Workers are deployed by hand, so say in the PR when one changes."
     },
     "codybontecou/isolated-tech-website": {
+      "executor": "cloudflare",
       "checks": [
         "npm ci --no-audit --no-fund",
         "npm run typecheck",
@@ -623,6 +645,7 @@
       "notes": "isolated.tech: the studio website (vinext on Cloudflare Workers, D1) and its cli/. Pushing to main deploys through .github/workflows/deploy.yml, so a merge goes live. The checks mirror the unit job of .github/workflows/test.yml; Playwright e2e and visual tests run only in GitHub CI. Keep structured data truthful: never invent ratings, reviews or prices."
     },
     "codybontecou/ugc-community": {
+      "executor": "cloudflare",
       "checks": [
         "pnpm install --frozen-lockfile",
         "pnpm lint",
