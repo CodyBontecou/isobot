@@ -186,86 +186,6 @@ export class Store {
       CREATE INDEX IF NOT EXISTS peer_events_job ON peer_events (job_id, at);
       CREATE INDEX IF NOT EXISTS peer_events_at ON peer_events (at);
     `);
-    // This runner's own state, mirrored to Cloudflare (stateMirror.ts): every write to one of its tables is
-    // noted here by primary key, newest seq last, and sent within a minute, so the store can be rebuilt
-    // elsewhere (`state restore`). Peer copies and the outboxes aren't mirrored: they're fetched or rebuilt.
-    this.db.exec("CREATE TABLE IF NOT EXISTS mirror_outbox (tbl TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (tbl, key))");
-    for (const [table, keys] of Object.entries(MIRRORED)) {
-      for (const [op, row] of [["insert", "NEW"], ["update", "NEW"], ["delete", "OLD"]] as const) {
-        const key = `json_array(${keys.map(k => `${row}.${k}`).join(", ")})`;
-        this.db.exec(`CREATE TRIGGER IF NOT EXISTS mirror_${table}_${op} AFTER ${op.toUpperCase()} ON ${table}
-          BEGIN INSERT INTO mirror_outbox VALUES ('${table}', ${key}, (SELECT coalesce(max(seq), 0) + 1 FROM mirror_outbox)) ON CONFLICT (tbl, key) DO UPDATE SET seq = excluded.seq; END;`);
-      }
-    }
-  }
-
-  /** Mirrored rows changed since they were last sent, oldest first: the row now, or null if it's gone. */
-  mirrorChanges(limit = 500): { rows: MirrorRow[]; seq: number } {
-    const outbox = this.db.prepare("SELECT tbl, key, seq FROM mirror_outbox ORDER BY seq LIMIT ?").all(limit) as { tbl: MirrorTable; key: string; seq: number }[];
-    const rows = outbox.filter(entry => entry.tbl in MIRRORED).map(({ tbl, key }) => {
-      const values = JSON.parse(key) as (string | number)[];
-      const where = MIRRORED[tbl].map(k => `${k} = ?`).join(" AND ");
-      const row = this.db.prepare(`SELECT * FROM ${tbl} WHERE ${where}`).get(...values) as Record<string, unknown> | undefined;
-      return { table: tbl, key, row: row ?? null };
-    });
-    return { rows, seq: outbox.at(-1)?.seq ?? 0 };
-  }
-
-  /** Drops the sent entries; a row written again since was given a newer seq and stays queued. */
-  mirrorSent(seq: number): void {
-    this.db.prepare("DELETE FROM mirror_outbox WHERE seq <= ?").run(seq);
-  }
-
-  mirrorPending(): number {
-    return Number((this.db.prepare("SELECT count(*) AS n FROM mirror_outbox").get() as { n: number }).n);
-  }
-
-  /** Queues every mirrored row: the first sync, so the copy starts complete. */
-  queueMirrorAll(): void {
-    this.transaction(() => {
-      let seq = Number((this.db.prepare("SELECT coalesce(max(seq), 0) AS s FROM mirror_outbox").get() as { s: number }).s);
-      const put = this.db.prepare("INSERT INTO mirror_outbox VALUES (?, ?, ?) ON CONFLICT (tbl, key) DO NOTHING");
-      for (const [table, keys] of Object.entries(MIRRORED)) {
-        for (const { key } of this.db.prepare(`SELECT json_array(${keys.join(", ")}) AS key FROM ${table}`).all() as { key: string }[]) put.run(table, key, ++seq);
-      }
-    });
-  }
-
-  /** No jobs and no events: a store that has never run, safe to restore into. */
-  isEmpty(): boolean {
-    return !this.db.prepare("SELECT 1 FROM jobs UNION ALL SELECT 1 FROM events LIMIT 1").get();
-  }
-
-  /**
-   * Writes rows from the mirror into this store (`state restore`). Peer history is fetched again and every own
-   * job and event is offered to the other runners again, since what was queued for them didn't survive.
-   */
-  restoreMirror(rows: { table: string; row: Record<string, unknown> }[]): number {
-    let count = 0;
-    this.transaction(() => {
-      for (const { table, row } of rows) {
-        if (!(table in MIRRORED)) continue;
-        const columns = Object.keys(row).filter(c => /^\w+$/.test(c));
-        this.db.prepare(`INSERT OR REPLACE INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`)
-          .run(...columns.map(c => row[c] as string | number | null));
-        count++;
-      }
-      // Restored rows are already in the mirror; the history and shared syncs start over.
-      this.db.exec("DELETE FROM mirror_outbox");
-      this.db.prepare("DELETE FROM cursors WHERE key IN ('shared:version', 'shared:history_version', 'shared:history_seeded')").run();
-    });
-    return count;
-  }
-
-  private transaction(run: () => void): void {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      run();
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
   }
 
   /** Shared rows written since they were last sent, oldest first, with the seq to acknowledge them by. */
@@ -671,15 +591,6 @@ export class Store {
     this.db.close();
   }
 }
-
-/** The tables mirrored to Cloudflare (stateMirror.ts), with their primary keys. */
-export const MIRRORED = {
-  jobs: ["id"], cursors: ["key"], events: ["id"], seen: ["source", "item"], followups: ["job_id", "kind"], effects: ["key"],
-} as const satisfies Record<string, readonly string[]>;
-export type MirrorTable = keyof typeof MIRRORED;
-
-/** One mirrored row: `key` is its primary key as a JSON array, `row` null once it's deleted. */
-export interface MirrorRow { table: MirrorTable; key: string; row: Record<string, unknown> | null }
 
 export interface StoredEvent {
   id: number;
