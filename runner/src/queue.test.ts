@@ -83,10 +83,23 @@ test("text view lists each section and fits the width", () => {
     origin: id => id === "me/app#1" ? "crash" : null,
   })), { width: 60, timeZone: "UTC" });
   assert.match(text, /^isobot {2}alive \(heartbeat 30s ago\) {2}· 12:00/);
-  assert.match(text, /Building \(1\)\n {2}● app#1 +crash +Issue 1/);
-  assert.match(text, /Queued \(1\)\n {3}1\. app#2 +\? +x/);
+  assert.match(text, /Building \(1\)\n {3}● app#1 +crash +Issue 1/);
+  assert.match(text, /Queued \(1\)\n {2}1\. app#2 +\? +x/);
   assert.match(text, /Waiting on CI, review or merge \(0\)\n {2}nothing/);
   for (const line of text.split("\n")) assert.ok([...line].length <= 60, line);
+});
+
+test("every section's columns line up, whatever its marker or queue number", () => {
+  const queued = Array.from({ length: 12 }, (_, i) => job(100 + i, "queued"));
+  const text = formatQueue(queueSnapshot(inputs([job(1, "building"), ...queued, job(2, "failed"), job(3, "pr_open")], {
+    origin: id => id.endsWith("#1") ? "crash" : "github",
+  })), { width: 200 });
+  const rows = text.split("\n").filter(line => / app#\d+ /.test(line));
+  assert.equal(rows.length, 15);
+  const refAt = new Set(rows.map(line => line.indexOf("app#")));
+  const originAt = new Set(rows.map(line => line.search(/ (crash|github) /)));
+  assert.deepEqual([...refAt], [5]);
+  assert.equal(originAt.size, 1);
 });
 
 test("cut keeps escape sequences and counts only visible columns", () => {
