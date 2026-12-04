@@ -33,6 +33,7 @@ export const DUTIES = {
   crashes: { what: "the crash audit" },
   security: { what: "the security audit" },
   "site-audit": { what: "the weekly site audit" },
+  "job-review": { what: "the job board review" },
   outcomes: { what: "merge outcomes and the review eval" },
   artifacts: { what: "claude.ai artifacts for the board" },
   "play-rollout": { what: "Play staged rollouts" },

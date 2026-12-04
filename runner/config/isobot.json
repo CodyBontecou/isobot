@@ -54,6 +54,7 @@
   "crashes": { "autoApprove": true },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
+  "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
   "playRollout": {},
   "betas": {},
@@ -659,6 +660,15 @@
         "replaySafe": true
       },
       "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11 (installed globally on the runner Mac). The repo has no PR CI. A merge deploys both Cloudflare Workers through release.onMerge (pnpm run deploy: OpenNext and public Worker deploy, live smoke checks, then an IndexNow sitemap submission), using the runner Mac's wrangler login. Database migrations and the Fly Inngest worker are not deployed on merge: say in the PR when a change needs either. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons.",
+      "jobReview": {
+        "site": "ugc.community",
+        "setup": ["pnpm install --frozen-lockfile"],
+        "sync": "pnpm jobs:sync --remote",
+        "queue": "pnpm jobs:review queue --remote",
+        "apply": "pnpm jobs:review apply --remote --keep-going --file",
+        "rules": "docs/job-board.md",
+        "notes": "Brand-posted listings (source_kind direct) are brands waiting on review; external ones are scraped from public posts and must cite their stored capture or fresh evidence. The exact company label \"Employer not disclosed\" is allowed when the offer is otherwise supported. Never claim independent employer verification."
+      },
       "content": {
         "site": "ugc.community",
         "executor": "cloudflare",
