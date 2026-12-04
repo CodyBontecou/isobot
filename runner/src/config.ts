@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
+import { cloudDutyErrors } from "./duties.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
@@ -565,6 +566,11 @@ export interface DeviceBudgetConfig {
 export interface RunnerConfig {
   pollSeconds: number;
   triageMinutes: number;
+  /**
+   * Leader duties the `cloud` lane leads (duties.ts, docs/runner.md#lanes): the control container while it's up,
+   * otherwise whichever Mac holds that lane. Everything else stays in `main`. Applies without a restart.
+   */
+  cloudDuties?: string[];
   maxConcurrentJobs: number;
   /**
    * Load governor (governor.ts): maxConcurrentJobs becomes the ceiling, reached while nobody uses the Mac; fewer
@@ -747,15 +753,18 @@ export interface Labels {
 /**
  * primary: every duty, on its own. builder: builds only. auto: builds, and leads (every duty) while it holds
  * the watchdog's lease, so several Macs share the work and any of them can be switched off (leader.ts).
+ * control: the always-on control container on Cloudflare (docs/control.md). It leads only the `cloud` lane (the
+ * duties in `cloudDuties`), takes it back whenever it's up, and builds only with ISOBOT_BUILDS=on.
  */
-export type RunnerRole = "primary" | "builder" | "auto";
+export type RunnerRole = "primary" | "builder" | "auto" | "control";
 
 export function runnerRole(value: string | undefined): RunnerRole {
   const role = value?.trim().toLowerCase() || "primary";
   if (role === "primary" || role === "all") return "primary";
   if (role === "builder" || role === "builds") return "builder";
   if (role === "auto" || role === "shared") return "auto";
-  throw new Error(`ISOBOT_RUNNER_ROLE must be "primary", "builder" or "auto", not "${value}"`);
+  if (role === "control" || role === "cloud") return "control";
+  throw new Error(`ISOBOT_RUNNER_ROLE must be "primary", "builder", "auto" or "control", not "${value}"`);
 }
 
 export interface Environment {
@@ -788,6 +797,12 @@ export interface Environment {
   role: RunnerRole;
   /** auto role: this Mac takes the lead back whenever it's up (ISOBOT_LEADER_PREFERRED=1, for the always-on one). */
   leaderPreferred: boolean;
+  /**
+   * ISOBOT_BUILDS: whether this runner claims and starts new builds (on by default; off by default for the control
+   * role). Off, it still sees the jobs it already has through CI, merge and release, then builds nothing more:
+   * how a Mac hands building to the control container (docs/control.md, "Phase 4").
+   */
+  builds: boolean;
   /**
    * This Mac's own limits, over the shared config's (applyRunnerLimits): ISOBOT_MAX_CONCURRENT_JOBS,
    * ISOBOT_DEVICES_IOS and ISOBOT_DEVICES_ANDROID. A laptop you also work on can take fewer jobs and devices.
@@ -823,7 +838,7 @@ export function loadConfig(file = process.env.ISOBOT_RUNNER_CONFIG ?? path.join(
  * restart: which repositories it serves and their policies. Everything else (budgets, sources, trains' limits,
  * the builder) is wired into objects at startup and needs a restart.
  */
-const LIVE_SECTIONS = ["repos", "defaults"] as const satisfies readonly (keyof RunnerConfig)[];
+const LIVE_SECTIONS = ["repos", "defaults", "cloudDuties"] as const satisfies readonly (keyof RunnerConfig)[];
 
 /** What startup decides from the live sections; when this changes, the new config needs a restart after all. */
 function startupFacts(config: RunnerConfig): string {
@@ -882,6 +897,7 @@ export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
+  for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
   if (config.governor !== undefined && config.governor !== false) {
     const g = config.governor;
@@ -1438,9 +1454,13 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   const heartbeatUrl = env.ISOBOT_HEARTBEAT_URL?.trim() || undefined;
   if (heartbeatUrl && !/^https:\/\//.test(heartbeatUrl)) throw new Error("ISOBOT_HEARTBEAT_URL must use HTTPS");
   // The lease lives in the watchdog, at the heartbeat's address.
-  if (runnerRole(env.ISOBOT_RUNNER_ROLE) === "auto" && !/\/ping\/[^/]+\/?$/.test(heartbeatUrl ?? "")) {
-    throw new Error("ISOBOT_RUNNER_ROLE=auto needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog");
+  const role = runnerRole(env.ISOBOT_RUNNER_ROLE);
+  if ((role === "auto" || role === "control") && !/\/ping\/[^/]+\/?$/.test(heartbeatUrl ?? "")) {
+    throw new Error(`ISOBOT_RUNNER_ROLE=${role} needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog`);
   }
+  const buildsSetting = env.ISOBOT_BUILDS?.trim().toLowerCase();
+  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on" or "off", not "${env.ISOBOT_BUILDS}"`);
+  const builds = buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control";
   const imap = imapAccounts(env);
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
@@ -1458,7 +1478,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     codexHome: env.ISOBOT_CODEX_HOME?.trim() || path.join(home, "codex"),
     heartbeatUrl,
     runnerId: (env.ISOBOT_RUNNER_ID?.trim() || hostname().split(".")[0] || "runner").replace(/[^\w.-]+/g, "-"),
-    role: runnerRole(env.ISOBOT_RUNNER_ROLE),
+    role,
+    builds,
     leaderPreferred: /^(1|true|yes)$/i.test(env.ISOBOT_LEADER_PREFERRED?.trim() ?? ""),
     limits: {
       maxConcurrentJobs: envLimit(env, "ISOBOT_MAX_CONCURRENT_JOBS", 1, 8),

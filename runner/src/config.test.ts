@@ -189,3 +189,31 @@ test("the review block is validated and fills in its defaults", async () => {
   }
   assert.ok(policyFor(config, "codybontecou/time.md").protectedPaths.includes("**/REVIEW.md"));
 });
+
+test("cloudDuties: known duties only, never one that needs a Mac, and moving one applies without a restart", () => {
+  const config = loadConfig();
+  const next = structuredClone(config);
+  next.cloudDuties = ["outcomes", "auto-retry"];
+  assert.doesNotThrow(() => validateConfig(next));
+  assert.equal(configChange(config, next), "live");
+  applyLiveConfig(config, next);
+  assert.deepEqual(config.cloudDuties, ["outcomes", "auto-retry"]);
+  next.cloudDuties = ["aso"];
+  assert.throws(() => validateConfig(next), /"aso" needs a Mac/);
+  next.cloudDuties = ["trains"];
+  assert.throws(() => validateConfig(next), /xcodebuild/);
+  next.cloudDuties = ["triage-ish"];
+  assert.throws(() => validateConfig(next), /unknown duty "triage-ish"/);
+});
+
+test("the control role leads with the watchdog's lease and builds only when told to", () => {
+  const base = { ISOBOT_GITHUB_TOKEN: "t", ISOBOT_HEARTBEAT_URL: "https://w.example/ping/abc" };
+  const control = loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control" });
+  assert.equal(control.role, "control");
+  assert.equal(control.builds, false);
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control", ISOBOT_BUILDS: "on" }).builds, true);
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto" }).builds, true);
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "off" }).builds, false);
+  assert.throws(() => loadEnvironment({ ...base, ISOBOT_BUILDS: "sometimes" }), /ISOBOT_BUILDS/);
+  assert.throws(() => loadEnvironment({ ISOBOT_GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "control" }), /needs ISOBOT_HEARTBEAT_URL/);
+});

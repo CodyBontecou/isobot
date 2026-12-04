@@ -29,6 +29,7 @@ released change. This page is the target design; keep new work consistent with i
 | Build sandbox (`sandbox/`) | Cloudflare Containers | Builds for repos and sites with `executor: "cloudflare"` ([cloud builds](cloud-builds.md)) |
 | Mac relay (`sandbox/src/relay.ts`, `runner/src/relayAgent.ts`) | Cloudflare Durable Object ↔ each Mac | Cloud builders' Xcode, simulator and emulator commands, run on a connected Mac ([Mac relay](cloud-builds.md#mac-relay)) |
 | Board (`board/`) | Cloudflare Worker | Read-only dashboard at bot.isolated.tech, fed by the runner ([board](board.md)) |
+| Control container (`control/`) | Cloudflare Container, always on | The runner as the `control` role: leads the `cloud` lane's duties and, with `ISOBOT_BUILDS=on`, builds ([control](control.md)) |
 
 The runner is plain Node with local SQLite (`node:sqlite`), a launchd agent and
 the `claude` CLI. It already runs on any Mac, including the mini, unchanged. With `ISOBOT_STORE_MIRROR=1` its SQLite
