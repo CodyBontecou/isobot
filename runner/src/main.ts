@@ -1395,9 +1395,9 @@ async function doctor(rt: Runtime): Promise<boolean> {
     const codex = await run(rt.env.codexBin, ["login", "status"], { cwd: rt.env.home, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: rt.env.codexHome } })
       .catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
     const said = `${codex.stdout}\n${codex.stderr}`.trim();
-    report(codex.code === 0 && /logged in/i.test(said), "Codex signed in (this Mac)", codex.code === 0
-      ? `${said.split("\n")[0]} (CODEX_HOME ${rt.env.codexHome})`
-      : `sign isobot's Codex in once: CODEX_HOME="${rt.env.codexHome}" ${rt.env.codexBin} login --device-auth`);
+    // Optional: without it, this Mac's Codex steps go to Claude (and Codex never builds public repositories anyway).
+    if (codex.code === 0 && /logged in/i.test(said)) report(true, "Codex signed in (this Mac)", `${said.split("\n")[0]} (CODEX_HOME ${rt.env.codexHome})`);
+    else console.log(`ℹ️  This Mac's isobot Codex isn't signed in, so its Codex steps go to Claude. To use it (private repositories only): CODEX_HOME="${rt.env.codexHome}" ${rt.env.codexBin} login --device-auth`);
   }
   const cloud = cloudRepos(rt.config);
   if (cloud.length && !rt.env.sandbox) report(false, `Cloud builds for ${cloud.join(", ")}`, "set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN");
