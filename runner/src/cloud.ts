@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ExecFn } from "./builder.js";
+import { relayToolRules, type ExecFn } from "./builder.js";
+import type { Platform } from "./devices.js";
 import { isTransient, TransientError } from "./errors.js";
 import type { DiffStat } from "./git.js";
 import type { RepoOps } from "./pipeline.js";
@@ -34,6 +35,8 @@ export interface SandboxApi {
   runningTasks(name: string): Promise<string[]>;
   readFile(name: string, file: string): Promise<Buffer | null>;
   writeFile(name: string, file: string, data: Buffer | string): Promise<void>;
+  /** Tells the Mac relay the job is over, so its Mac drops the checkout and devices. */
+  endRelayJob?(name: string): Promise<void>;
 }
 
 export class HttpSandboxApi implements SandboxApi {
@@ -80,6 +83,9 @@ export class HttpSandboxApi implements SandboxApi {
     return response.status === 404 ? null : Buffer.from(await response.arrayBuffer());
   }
   async writeFile(name: string, file: string, data: Buffer | string) { await this.call("PUT", `${this.sandbox(name)}/files?path=${encodeURIComponent(file)}`, undefined, data); }
+  async endRelayJob(name: string) { await this.call("DELETE", `/relay/jobs/${name}`); }
+  /** The Macs connected to the relay. */
+  async relayAgents() { return ((await (await this.call("GET", "/relay/agents")).json()) as { agents: { id: string; caps: string[]; slots: number; busy: number }[] }).agents; }
 }
 
 export interface RemoteRunOptions {
@@ -150,6 +156,28 @@ export function sandboxName(owner: string, repo: string, branch: string): string
 export function remoteExec(api: SandboxApi, sleep?: (ms: number) => Promise<void>): ExecFn {
   return (command: string, args: string[], options: RunOptions) =>
     runRemote(api, sandboxFor(options.cwd), [command, ...args], { cwd: options.cwd, input: options.input, timeoutMs: options.timeoutMs, maxBytes: options.maxBytes, sleep });
+}
+
+/** Where the sandbox image keeps the relay's MCP server (sandbox/Dockerfile). */
+const RELAY_MCP = "/usr/local/lib/isobot/relay-mcp.mjs";
+
+/**
+ * ClaudeCodeBuilder's sessionTools for cloud builds: repositories with `macRelay` get the relay's `shell` and
+ * `device` tools (sandbox/relay/mcp.mjs), configured per session in the Container. `relayUrl` is the sandbox
+ * Worker itself: the Container's requests to it are answered by the Worker's outbound handler, which knows the job.
+ */
+export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => { macRelay?: boolean; platforms: Platform[] }) {
+  return async (cwd: string): Promise<{ args: string[]; rules: string } | null> => {
+    const name = sandboxFor(cwd);
+    const { repo } = await api.status(name);
+    if (!repo) return null;
+    const policy = policyOf(repo);
+    if (!policy.macRelay) return null;
+    const dir = `/isobot/mcp/${name}`;
+    await api.writeFile(name, `${dir}/relay.json`, JSON.stringify({ cwd, relayUrl, baseFile: baseFile(name), devices: policy.platforms }));
+    await api.writeFile(name, `${dir}/mcp.json`, JSON.stringify({ mcpServers: { isobot: { command: "node", args: [RELAY_MCP, `${dir}/relay.json`] } } }));
+    return { args: ["--mcp-config", `${dir}/mcp.json`], rules: relayToolRules(policy.platforms) };
+  };
 }
 
 /** The repository's checks, run in the job's sandbox. Same report as checks.ts runChecks. */
@@ -289,6 +317,7 @@ export class CloudRepo implements RepoOps {
     // Release checkouts stay local (release commands run on the runner).
     if (name.startsWith("release__")) return this.local.removeWorkspace(name);
     await this.api.destroy(this.name(name));
+    await this.api.endRelayJob?.(this.name(name)).catch(error => console.warn(`[relay] ending ${this.name(name)} failed: ${(error as Error).message}`));
   }
 
   async mergeMain(dir: string, sha: string): Promise<string[]> {

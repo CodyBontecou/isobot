@@ -32,7 +32,8 @@ import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
-import { CloudRepo, HttpSandboxApi, remoteChecks, remoteExec } from "./cloud.js";
+import { CloudRepo, HttpSandboxApi, relayTools, remoteChecks, remoteExec } from "./cloud.js";
+import { RelayAgent, relayCaps } from "./relayAgent.js";
 import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
@@ -53,7 +54,7 @@ import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
 import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
-import { sandboxProfile } from "./sandbox.js";
+import { sandboxed, sandboxProfile } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
 import { hasDevices, localDevices, PLATFORMS, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
@@ -83,6 +84,8 @@ interface Runtime {
   notifier: Notifier;
   checks: (cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }) => Promise<CheckReport>;
   devices: LocalDevices;
+  /** This Mac's end of the relay for cloud builds (relayAgent.ts); null without ISOBOT_RELAY_AGENT_TOKEN. */
+  relayAgent: RelayAgent | null;
   repoFor: (owner: string, repo: string) => Repo;
   train: ReleaseTrain;
   /** Weekly App Store releases of soaked TestFlight builds (production.ts). */
@@ -152,6 +155,11 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   const deny = ((config.builder.settings?.permissions as { deny?: string[] } | undefined)?.deny) ?? [];
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
     exec: remoteExec(api), settings: { permissions: { deny } },
+    // Repositories with `macRelay` reach Xcode and devices on a Mac through the relay (docs/cloud-builds.md).
+    sessionTools: relayTools(api, env.sandbox.url, repo => {
+      const policy = policyFor(config, repo);
+      return { macRelay: policy.macRelay, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
+    }),
   });
   return {
     repo: (owner: string, repo: string) => new CloudRepo(repoFor(owner, repo), api),
@@ -199,6 +207,24 @@ function runtime(): Runtime {
     shimDir,
   });
   const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
+  const relayAgent = env.relay ? new RelayAgent({
+    url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, caps: relayCaps(devices), devices,
+    repoFor: async fullName => {
+      const policy = policyFor(config, fullName);
+      if (!policy.macRelay || !configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === fullName.toLowerCase())) return null;
+      const [owner, name] = fullName.split("/");
+      return { repo: repoFor(owner, name), defaultBranch: await github.defaultBranch(owner, name), devices: policy.devices };
+    },
+    download: async (job, head) => {
+      const response = await fetch(`${env.sandbox!.url}/relay/agent/bundles/${job}/${head}`, { headers: { authorization: `Bearer ${env.relay!.token}` }, signal: AbortSignal.timeout(5 * 60_000) });
+      if (!response.ok) throw new Error(`the relay has no snapshot ${head.slice(0, 12)} for ${job} (HTTP ${response.status})`);
+      return Buffer.from(await response.arrayBuffer());
+    },
+    // Builder-written code, so the same confinement as checks and a local builder's shell tool.
+    run: (cwd, command, extra, timeoutMs) => run(...sandboxed(command, sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite })), {
+      cwd, timeoutMs, env: workerEnv({ PATH: `${shimDir}:${process.env.PATH ?? ""}`, ...extra }),
+    }),
+  }) : null;
   // Prompt Tree (docs/prompt-tree.md): whichever runner builds a tree turn reports it back to its node.
   const treeReporter = env.piUrl && env.piToken
     ? new TreeReporter({
@@ -450,7 +476,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -614,6 +640,7 @@ async function loop(rt: Runtime): Promise<void> {
     stopping = true;
     console.log(`[runner] ${signal}: stopping; interrupted builds pick up where they were on the next start`);
     rt.pipeline.beginShutdown();
+    void rt.relayAgent?.stop();
     shuttingDown = true;
     killAllChildren();
     // Stopped for good (not a self-update restart, which is back within the lease): hand the lead on now.
@@ -854,6 +881,8 @@ async function loop(rt: Runtime): Promise<void> {
   const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
     : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
   await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
+  // Cloud builds' Xcode and device commands, on any runner with a relay token (builders included).
+  rt.relayAgent?.start();
   // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
   // another runner take over a job this one is still working on.
   setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
@@ -1279,6 +1308,13 @@ async function doctor(rt: Runtime): Promise<boolean> {
       ? `${rt.env.sandbox.url}; builds there: ${cloud.join(", ") || "none yet (set executor: \"cloudflare\")"}`
       : health?.ok ? (authed as Error).message : `${rt.env.sandbox.url} unreachable`);
     await health?.body?.cancel();
+    const relayed = Object.keys(rt.config.repos).filter(repo => policyFor(rt.config, repo).macRelay);
+    if (relayed.length || rt.env.relay) {
+      const agents = await new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token).relayAgents().catch((error: Error) => error);
+      report(Array.isArray(agents) && (agents.length > 0 || !relayed.length), "Mac relay", Array.isArray(agents)
+        ? `${agents.length ? agents.map(a => `${a.id} (${a.caps.join(", ")}; ${a.busy}/${a.slots} busy)`).join(", ") : "no Mac connected"}; this Mac ${rt.env.relay ? `serves it (${rt.env.relay.slots} at once)` : "doesn't (set ISOBOT_RELAY_AGENT_TOKEN)"}; repos: ${relayed.join(", ") || "none yet (set macRelay)"}`
+        : agents.message);
+    }
   }
   if (process.env.ANTHROPIC_API_KEY) console.log("ℹ️  ANTHROPIC_API_KEY is set in the runner's environment; builders never receive it, so they use the subscription login.");
   for (const { owner, repo } of configuredRepos(rt.config)) {

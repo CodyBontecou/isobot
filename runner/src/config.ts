@@ -83,6 +83,12 @@ export interface RepoPolicy {
    * checks must run on Linux.
    */
   executor?: Executor;
+  /**
+   * Cloud builds of this repository get the Mac relay's `shell` and `device` tools: commands that need Xcode,
+   * a simulator or an emulator run on a connected Mac (relayAgent.ts, docs/cloud-builds.md). `devices` says
+   * which job devices the builder may ask for there. Default false.
+   */
+  macRelay?: boolean;
 }
 
 export type Executor = "local" | "cloudflare";
@@ -762,6 +768,11 @@ export interface Environment {
   pauseOnBattery: boolean;
   /** The isobot-sandbox Worker for cloud builds (`executor: "cloudflare"`), from ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN. */
   sandbox?: { url: string; token: string };
+  /**
+   * This Mac as a relay agent for cloud builds (relayAgent.ts), from ISOBOT_RELAY_AGENT_TOKEN (and
+   * ISOBOT_RELAY_SLOTS, default 1). Needs `sandbox`: the relay lives in the same Worker.
+   */
+  relay?: { url: string; token: string; slots: number };
   /** The isobot board Worker (bot.isolated.tech), from ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN. */
   board?: { url: string; token: string };
   /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
@@ -1301,6 +1312,16 @@ function discordBot(env: NodeJS.ProcessEnv): Environment["discordBot"] {
   return { token, channelId };
 }
 
+function relayEnv(env: NodeJS.ProcessEnv): Environment["relay"] {
+  const token = env.ISOBOT_RELAY_AGENT_TOKEN?.trim();
+  if (!token) return undefined;
+  const sandbox = sandboxEnv(env);
+  if (!sandbox) throw new Error("ISOBOT_RELAY_AGENT_TOKEN needs ISOBOT_SANDBOX_URL: the relay is part of the sandbox Worker");
+  const slots = Number.parseInt(env.ISOBOT_RELAY_SLOTS ?? "1", 10);
+  if (!(slots >= 1 && slots <= 8)) throw new Error("ISOBOT_RELAY_SLOTS must be 1-8");
+  return { url: `${sandbox.url.replace(/^https:/, "wss:")}/relay/agent`, token, slots };
+}
+
 function sandboxEnv(env: NodeJS.ProcessEnv): Environment["sandbox"] {
   const url = env.ISOBOT_SANDBOX_URL?.trim();
   const token = env.ISOBOT_SANDBOX_TOKEN?.trim();
@@ -1375,6 +1396,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     },
     pauseOnBattery: /^(1|true|yes)$/i.test(env.ISOBOT_PAUSE_ON_BATTERY?.trim() ?? ""),
     sandbox: sandboxEnv(env),
+    relay: relayEnv(env),
     board: boardEnv(env),
     gscOwner: env.ISOBOT_GSC_OWNER?.trim() || undefined,
   };

@@ -85,6 +85,47 @@ must be running.
 
 `INSTANCE_TYPE` in `sandbox/wrangler.jsonc` sets the Container size (default `standard-2`).
 
+## Mac relay
+
+A cloud builder works on Linux, so it can't run `xcodebuild`, a simulator or an emulator. For repositories with
+`"macRelay": true` it gets the same `mcp__isobot__shell` and `mcp__isobot__device` tools a local build has, but
+their commands run on a Mac that is connected to the relay:
+
+```
+ build Container                      isobot-sandbox Worker                         Mac (runner)
+ relay-mcp.mjs  ── snapshot bundle ──▶ Outbound: names the job ── RelayHub DO ◀── WebSocket (outbound)
+  shell / device ── task, poll ───────▶  R2: isobot-relay           queue,       ──▶ checkout of the snapshot,
+                 ◀── exit + output ────                              per-Mac        check sandbox, job devices
+                                                                     slots
+```
+
+- **The workspace goes over as a snapshot.** Each call commits the whole workspace (uncommitted and untracked
+  files included, ignored ones not) onto a scratch ref without touching the builder's index or HEAD, and uploads a git
+  bundle on top of the commit the job started from. An unchanged workspace is the same commit and isn't sent twice.
+- **The Mac keeps a checkout per job** (`work/<owner>/<repo>/relay__<job>`), moved to each new snapshot with its
+  ignored files (dependencies, build output) kept, so builds stay incremental. Commands run under the runner's
+  check sandbox with the job's own devices, exactly like a local build's shell tool. Changes a command makes on the
+  Mac don't come back: the builder edits in the Container and runs the command again.
+- **A job sticks to its Mac** while that Mac is connected, because its checkout and devices are there. Otherwise a
+  task goes to the least busy Mac that has what it needs (`xcode`, `ios`, `android`; a Mac offers a platform its
+  device budget can boot). A task waits up to 30 minutes for one. A Mac that disconnects gets 2 minutes to come back
+  and say what it's still running; after that its tasks are queued again (twice at most).
+- **No credentials cross.** The Container calls the Worker's own host; its outbound handler answers, naming the job
+  from the Container it serves, so a sandbox can only submit and read its own tasks. Macs authenticate with
+  `RELAY_AGENT_TOKEN`; a Mac only runs tasks for repositories its own config marks `macRelay`.
+- **Ending.** When the runner removes a cloud workspace it ends the relay job: the Mac releases the devices and
+  deletes the checkout, and the job's snapshots leave R2. Jobs idle for 3 hours end anyway.
+
+Set it up:
+
+1. Create the bucket once: `cd sandbox && npx wrangler r2 bucket create isobot-relay`.
+2. Pick an agent token (`openssl rand -hex 32`) and add `"RELAY_AGENT_TOKEN"` to the secrets file when you deploy
+   (above). `RELAY_HOST` in `sandbox/wrangler.jsonc` must be the Worker's own host name.
+3. On each Mac that should serve it, set `ISOBOT_RELAY_AGENT_TOKEN` (and `ISOBOT_RELAY_SLOTS`, default 1) in
+   `runner.env` and restart the runner. `npm run runner -- doctor` lists the connected Macs.
+4. Set `"macRelay": true` on a repository with `"executor": "cloudflare"`. Its runner checks still run where its
+   executor says (gate checks through the relay come next).
+
 ## Before relying on it
 
 - Claude Code here uses your Claude subscription's `setup-token`, as the local builder does,
