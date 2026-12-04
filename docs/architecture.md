@@ -28,6 +28,7 @@ released change. This page is the target design; keep new work consistent with i
 | Runner (`runner/`) | This Mac → Mac mini | Triage, build, review, merge, release ([runbook](runner.md)) |
 | Build sandbox (`sandbox/`) | Cloudflare Containers | Builds for repos and sites with `executor: "cloudflare"` ([cloud builds](cloud-builds.md)) |
 | Mac relay (`sandbox/src/relay.ts`, `runner/src/relayAgent.ts`) | Cloudflare Durable Object ↔ each Mac | Cloud builders' Xcode, simulator and emulator commands, run on a connected Mac ([Mac relay](cloud-builds.md#mac-relay)) |
+| State mirror (`sandbox/src/runnerState.ts`, `runner/src/stateMirror.ts`) | Cloudflare Durable Object per runner | Each runner's `runner.sqlite`, copied row by row within a minute, so the runner can be rebuilt elsewhere ([state mirror](runner.md#state-mirror)) |
 | Board (`board/`) | Cloudflare Worker | Read-only dashboard at bot.isolated.tech, fed by the runner ([board](board.md)) |
 
 The runner is plain Node with local SQLite (`node:sqlite`), a launchd agent and

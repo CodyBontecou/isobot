@@ -50,6 +50,7 @@ import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
+import { httpState, restoreState, STATE_SYNC_MS, StateMirror } from "./stateMirror.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
 import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
@@ -636,6 +637,11 @@ const HUNG_CYCLE_MS = 2 * 60 * 60_000;
 
 async function loop(rt: Runtime): Promise<void> {
   acquireLock(rt.env);
+  // A runner starting somewhere new (ISOBOT_STATE_RESTORE=1, the always-on Container) picks up its mirrored state.
+  if (process.env.ISOBOT_STATE_RESTORE === "1" && rt.env.sandbox && rt.store.isEmpty()) {
+    await restoreState({ client: httpState(rt.env.sandbox), store: rt.store, runnerId: rt.env.runnerId, log: line => console.log(`[state] ${line}`) })
+      .catch(error => console.warn(`[state] nothing restored: ${(error as Error).message}`));
+  }
   // Nothing is running yet: workspaces left behind are interrupted builds. Keep their work, then clear them.
   await rt.pipeline.recover();
   rmSync(path.join(rt.env.home, "work"), { recursive: true, force: true });
@@ -650,9 +656,13 @@ async function loop(rt: Runtime): Promise<void> {
   let lastCycleError: string | null = null;
   let lastAlert = 0;
   let stopping = false;
+  // This runner's store, mirrored to Cloudflare (stateMirror.ts) on every runner with a build sandbox.
+  const stateMirror = rt.env.sandbox ? new StateMirror({ client: httpState(rt.env.sandbox), store: rt.store, runnerId: rt.env.runnerId }) : null;
   const shutdown = (signal: string) => {
     if (stopping) return;
     stopping = true;
+    // Send the last minute's changes on the way out (best effort: the exit doesn't wait past its own timer).
+    void stateMirror?.tick();
     console.log(`[runner] ${signal}: stopping; interrupted builds pick up where they were on the next start`);
     rt.pipeline.beginShutdown();
     void rt.relayAgent?.stop();
@@ -912,6 +922,16 @@ async function loop(rt: Runtime): Promise<void> {
     };
     sync();
     setInterval(sync, HISTORY_SYNC_MS).unref();
+  }
+  if (stateMirror) {
+    let mirroring = false;
+    const mirror = () => {
+      if (mirroring || stopping) return;
+      mirroring = true;
+      void stateMirror.tick().finally(() => { mirroring = false; });
+    };
+    mirror();
+    setInterval(mirror, STATE_SYNC_MS).unref();
   }
   // Prompt Tree on its own clock (tree.pollSeconds, default 15 s), so a sent turn doesn't wait for the main loop: every runner
   // resends tree results the Worker missed; the leader (unless paused) claims newly sent turns and opens their issues.
@@ -1379,6 +1399,17 @@ async function doctor(rt: Runtime): Promise<boolean> {
         ? `${agents.length ? agents.map(a => `${a.id} (${a.caps.join(", ")}; ${a.busy}/${a.slots} busy)`).join(", ") : "no Mac connected"}; this Mac ${rt.env.relay ? `serves it (${rt.env.relay.slots} at once)` : "doesn't (set ISOBOT_RELAY_AGENT_TOKEN)"}; repos: ${relayed.join(", ") || "none yet (set macRelay)"}`
         : agents.message);
     }
+    const mirrored = await httpState(rt.env.sandbox).stats(rt.env.runnerId).catch((error: Error) => error);
+    const pending = rt.store.mirrorPending();
+    if (mirrored instanceof Error) report(false, "State mirror", mirrored.message);
+    else {
+      // The runner sends every minute: much more waiting than that means it can't reach the Worker.
+      const ageMs = mirrored.updatedAt ? Date.now() - Date.parse(mirrored.updatedAt) : Infinity;
+      const rows = Object.values(mirrored.tables).reduce((sum, n) => sum + n, 0);
+      report(rows > 0 && (pending < 500 || ageMs < 10 * 60_000), "State mirror", rows
+        ? `${rows} row(s) in Cloudflare, last written ${Math.round(ageMs / 60_000)} min ago; ${pending} change(s) waiting`
+        : "empty: the runner fills it within a minute of starting (npm run runner -- state push)");
+    }
   }
   if (process.env.ANTHROPIC_API_KEY) console.log("ℹ️  ANTHROPIC_API_KEY is set in the runner's environment; builders never receive it, so they use the subscription login.");
   for (const { owner, repo } of configuredRepos(rt.config)) {
@@ -1470,6 +1501,9 @@ const HELP = `isobot runner
                       auto role: who leads and which runners the watchdog has seen (status, the default), or
                       load the watchdog's empty shared copy from this Mac's state (seed; once, on the Mac that
                       has been primary)
+  state [status | push | restore]
+                      This runner's store mirrored to the sandbox Worker: what's waiting and what the copy holds
+                      (status, the default), send now (push), or rebuild an empty runner.sqlite from it (restore)
   pause | resume      Stop or restart new work (running builds finish)
   drain [minutes]     Pause and wait (default 15 min) for running builds to finish; exits 3 if some still run
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
@@ -1660,6 +1694,24 @@ async function main(): Promise<void> {
         });
       console.log(result.text);
       if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    case "state": {
+      if (!rt.env.sandbox) throw new Error("needs ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN: the mirror lives in the sandbox Worker");
+      const client = httpState(rt.env.sandbox);
+      if (process.argv[3] === "restore") {
+        const rows = await restoreState({ client, store: rt.store, runnerId: rt.env.runnerId });
+        return console.log(`restored ${rows} row(s) for ${rt.env.runnerId} into ${path.join(rt.env.home, "runner.sqlite")}`);
+      }
+      if (process.argv[3] === "push") {
+        const result = await new StateMirror({ client, store: rt.store, runnerId: rt.env.runnerId }).tick();
+        if (result.error) throw new Error(result.error);
+        return console.log(`sent ${result.sent} change(s)`);
+      }
+      const stats = await client.stats(rt.env.runnerId);
+      console.log(`runner ${rt.env.runnerId}: ${rt.store.mirrorPending()} change(s) waiting to be sent`);
+      console.log(`mirrored copy: ${stats.updatedAt ? `last written ${stats.updatedAt}` : "empty"}`);
+      for (const [table, rows] of Object.entries(stats.tables).sort()) console.log(`  ${table.padEnd(10)} ${rows}`);
       return;
     }
     case "shared": {
