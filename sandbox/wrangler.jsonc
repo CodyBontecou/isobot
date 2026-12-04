@@ -22,7 +22,9 @@
   "durable_objects": {
     "bindings": [
       { "name": "SANDBOX", "class_name": "BuildSandbox" },
-      { "name": "RELAY", "class_name": "RelayHub" }
+      { "name": "RELAY", "class_name": "RelayHub" },
+      // The ChatGPT login cloud Codex runs on (one holder, renewed here: src/codexLogin.ts).
+      { "name": "CODEX_LOGIN", "class_name": "CodexLogin" }
     ]
   },
   // Workspace snapshots for the Mac relay; the hub deletes a job's when it ends. Create once: npx wrangler r2 bucket create isobot-relay
@@ -38,7 +40,8 @@
   ],
   "exports": {
     "BuildSandbox": { "type": "durable-object", "storage": "sqlite" },
-    "RelayHub": { "type": "durable-object", "storage": "sqlite" }
+    "RelayHub": { "type": "durable-object", "storage": "sqlite" },
+    "CodexLogin": { "type": "durable-object", "storage": "sqlite" }
   },
   "observability": { "enabled": true },
   "workers_dev": true,

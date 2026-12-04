@@ -20,7 +20,7 @@ import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
 import type { CheckReport } from "./policy.js";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -252,15 +252,37 @@ function runtime(): Runtime {
     },
   }) : undefined;
   const cloud = cloudExecutor(config, env, repoFor);
-  // Usage limits differ by where an engine runs (a plan on the Mac, an API key in the cloud), so they're kept apart.
+  // Whether this Mac's isobot Codex is signed in, asked at most every 5 minutes.
+  let localReady: { ok: boolean; at: number } | null = null;
+  const localCodexReady = async (): Promise<boolean> => {
+    if (localReady && Date.now() - localReady.at < 5 * 60_000) return localReady.ok;
+    const status = await run(env.codexBin, ["login", "status"], { cwd: env.home, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: env.codexHome } }).catch(() => null);
+    localReady = { ok: Boolean(status && status.code === 0 && /logged in/i.test(`${status.stdout}\n${status.stderr}`)), at: Date.now() };
+    return localReady.ok;
+  };
+  // Whether the Worker can run Codex (a ChatGPT login or an OpenAI API key), asked at most every 5 minutes.
+  let codexReady: { ok: boolean; at: number } | null = null;
+  const cloudCodexReady = async (): Promise<boolean> => {
+    if (codexReady && Date.now() - codexReady.at < 5 * 60_000) return codexReady.ok;
+    const status = env.sandbox ? await new HttpSandboxApi(env.sandbox.url, env.sandbox.token).codexLogin().catch(() => null) : null;
+    codexReady = { ok: Boolean(status && ((status.signedIn && !status.lastError) || status.apiKey)), at: Date.now() };
+    return codexReady.ok;
+  };
+  // Usage limits differ by where an engine runs (this Mac's login vs the Worker's), so they're kept apart.
   const limits = { local: new EngineLimits(), remote: new EngineLimits() };
   const builderFor = (job: { id: string; owner: string; repo: string }, remote: boolean): Builder => new RoutedBuilder({
     builders: remote ? { claude: cloud?.builder, codex: cloud?.codex } : { claude: builder, codex: localCodex },
     choice: engineChoice(config, `${job.owner}/${job.repo}`),
     limits: remote ? limits.remote : limits.local,
-    // OpenAI's terms keep ChatGPT-plan automation off public repositories; in the cloud Codex uses an API key.
-    gate: async engine => engine === "codex" && !remote && await github.isPublic(job.owner, job.repo).catch(() => true)
-      ? "Codex on the ChatGPT plan builds only private repositories" : null,
+    // Codex runs on the owner's ChatGPT plan on the Macs and, through the Worker's login, in the cloud too: OpenAI
+    // allows that for private automation only. (The Worker refuses public repositories as well.)
+    gate: async engine => {
+      if (engine !== "codex") return null;
+      if (await github.isPublic(job.owner, job.repo).catch(() => true)) return "Codex on the ChatGPT plan builds only private repositories";
+      if (remote && cloud && !(await cloudCodexReady())) return "the cloud has no Codex login (npm run runner -- codex-cloud-login)";
+      if (!remote && !(await localCodexReady())) return `this Mac's isobot Codex isn't signed in (CODEX_HOME="${env.codexHome}" codex login --device-auth)`;
+      return null;
+    },
     onNote: message => store.event(job.id, "engine", message),
   });
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
@@ -1277,7 +1299,7 @@ async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<Boar
 }
 
 /** `cloud-smoke`: every cloud-build step for real, against a throwaway clone and branch. Nothing is pushed. */
-async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean): Promise<boolean> {
+async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean, engine: "claude" | "codex" = "claude"): Promise<boolean> {
   const home = mkdtempSync(path.join(tmpdir(), "isobot-cloud-smoke-"));
   const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubToken))!;
   const repo = cloud.repo(owner, name);
@@ -1288,8 +1310,10 @@ async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: 
     const main = await repo.sync(await rt.github.defaultBranch(owner, name));
     step(`creating the sandbox workspace for ${branch}`);
     const dir = await repo.createWorkspace(branch, main);
-    step("running Claude Code in the sandbox");
-    const run = await cloud.builder.implement({
+    const builder = engine === "codex" ? cloud.codex : cloud.builder;
+    if (!builder) throw new Error("Codex isn't set up: add a builder.codex block to the config");
+    step(`running ${engine === "codex" ? "Codex" : "Claude Code"} in the sandbox`);
+    const run = await builder.implement({
       cwd: dir, sessionId: randomUUID(),
       task: "This is a smoke test of isobot's cloud builds. Create a file named ISOBOT_SMOKE.md at the repository root containing exactly the line `cloud build smoke test`, commit it, and reply with a one-sentence summary. Change nothing else.",
     });
@@ -1313,6 +1337,37 @@ async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: 
     return false;
   } finally {
     await repo.removeWorkspace(branch).catch(error => step(`couldn't remove the sandbox: ${(error as Error).message}`));
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/**
+ * `codex-cloud-login`: a ChatGPT login of its own for cloud Codex. It's made in a folder nothing else uses, handed
+ * to the Worker, renewed once there (which also proves renewal works and leaves the copy here stale), and deleted
+ * here: one login, one holder (OpenAI's rule for ChatGPT-plan automation).
+ */
+async function codexCloudLogin(rt: Runtime): Promise<boolean> {
+  if (!rt.env.sandbox) { console.error("Set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN first"); return false; }
+  const api = new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token);
+  const home = path.join(rt.env.home, "codex-cloud");
+  const file = path.join(home, "auth.json");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (!existsSync(file)) {
+    console.log("Sign in with the ChatGPT account whose plan cloud builds should use. This makes a login just for the Worker; your own Codex stays signed in.\n");
+    const login = spawnSync(rt.env.codexBin, ["login", "--device-auth"], { stdio: "inherit", env: { ...process.env, CODEX_HOME: home } });
+    if (login.status !== 0 || !existsSync(file)) { console.error("The sign-in didn't finish; nothing was sent."); return false; }
+  }
+  try {
+    const stored = await api.storeCodexLogin(JSON.parse(readFileSync(file, "utf8")));
+    console.log(`Stored in the Worker: account ${stored.accountId}${stored.plan ? ` (${stored.plan})` : ""}.`);
+    const renewed = await api.renewCodexLogin();
+    console.log(`Renewed by the Worker: token valid until ${renewed.expiresAt}. It renews it from now on.`);
+    return true;
+  } catch (error) {
+    console.error(`Couldn't hand the login over: ${(error as Error).message}`);
+    return false;
+  } finally {
+    // Whatever happened, this copy is either stale (renewed in the Worker) or not to be used by two holders.
     rmSync(home, { recursive: true, force: true });
   }
 }
@@ -1348,6 +1403,10 @@ async function doctor(rt: Runtime): Promise<boolean> {
       : health?.ok ? (authed as Error).message : `${rt.env.sandbox.url} unreachable`);
     await health?.body?.cancel();
     const relayed = Object.keys(rt.config.repos).filter(repo => policyFor(rt.config, repo).macRelay);
+    const codexLogin = await new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token).codexLogin().catch((error: Error) => error);
+    if (codexLogin instanceof Error) report(false, "Cloud Codex login", codexLogin.message);
+    else if (codexLogin.signedIn) report(!codexLogin.lastError, "Cloud Codex on your ChatGPT plan", `account ${codexLogin.accountId}${codexLogin.plan ? ` (${codexLogin.plan})` : ""}; renewed ${codexLogin.lastRefresh}${codexLogin.lastError ? `; ${codexLogin.lastError}` : ""}`);
+    else if (rt.config.builder.codex) console.log("ℹ️  Cloud Codex has no ChatGPT login (npm run runner -- codex-cloud-login); cloud Codex steps go to Claude.");
     if (relayed.length || rt.env.relay) {
       const agents = await new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token).relayAgents().catch((error: Error) => error);
       report(Array.isArray(agents) && (agents.length > 0 || !relayed.length), "Mac relay", Array.isArray(agents)
@@ -1453,8 +1512,10 @@ const HELP = `isobot runner
                       Timeline of what isobot did, across jobs or for one, and what it will check next
   grants [repo]       Who may approve, stop, merge, chat and hand off, and each repo's merge rules
   release <repo#n>    Run a merged job's release.onMerge again (one a restart interrupted, or that failed)
-  cloud-smoke <repo> [--checks]
-                      One real build in a Cloudflare build sandbox: clone, Claude Code, optionally the
+  codex-cloud-login   Sign cloud Codex in to your ChatGPT plan: a login of its own, handed to the sandbox
+                      Worker, which is from then on its only holder (docs/engines.md)
+  cloud-smoke <repo> [--checks] [--codex]
+                      One real build in a Cloudflare build sandbox: clone, Claude Code (or Codex), optionally the
                       site's content checks, and the commit back into a throwaway clone. Never pushes
   content <repo> research [--dry-run] | report
                       Run a site's content research now (files an issue; --dry-run prints the brief instead)
@@ -1735,15 +1796,19 @@ async function main(): Promise<void> {
       if (!result.ok) process.exitCode = 1;
       return;
     }
+    case "codex-cloud-login": {
+      process.exitCode = await codexCloudLogin(rt) ? 0 : 1;
+      return;
+    }
     case "cloud-smoke": {
-      const [target, flag] = process.argv.slice(3);
+      const [target, ...flags] = process.argv.slice(3);
       const ref = target && resolveIssue(rt.config, `${target}#1`);
       if (!ref || !rt.env.sandbox) {
-        console.error(ref ? "Set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN first" : "Usage: cloud-smoke <owner/repo | repo> [--checks]");
+        console.error(ref ? "Set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN first" : "Usage: cloud-smoke <owner/repo | repo> [--checks] [--codex]");
         process.exitCode = 2;
         return;
       }
-      process.exitCode = await cloudSmoke(rt, ref.owner, ref.repo, flag === "--checks") ? 0 : 1;
+      process.exitCode = await cloudSmoke(rt, ref.owner, ref.repo, flags.includes("--checks"), flags.includes("--codex") ? "codex" : "claude") ? 0 : 1;
       return;
     }
     case "content": {
