@@ -147,3 +147,13 @@ export function parseFromAgent(raw: string): FromAgent | null {
 export function bundleKey(job: string, head: string): string {
   return `bundles/${job}/${head}.bundle`;
 }
+
+/**
+ * Who a /relay path is for: "agent" (a Mac, RELAY_AGENT_TOKEN: the WebSocket and snapshot downloads) or "runner"
+ * (SANDBOX_API_TOKEN: /relay/agents, /relay/jobs/...). Exact segments: /relay/agents is the runner's.
+ */
+export function relayRoute(pathname: string): "agent" | "runner" | null {
+  if (pathname === "/relay/agent" || pathname.startsWith("/relay/agent/")) return "agent";
+  if (pathname.startsWith("/relay/")) return "runner";
+  return null;
+}

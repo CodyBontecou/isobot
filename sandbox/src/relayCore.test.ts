@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, needsOf, parseCaps, parseFromAgent, parseInput, pickAgent, queueReason, type AgentInfo } from "./relayCore.js";
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, needsOf, parseCaps, parseFromAgent, parseInput, pickAgent, queueReason, type AgentInfo, relayRoute } from "./relayCore.js";
 
 const sha = (c: string) => c.repeat(40);
 const mac = (id: string, caps: AgentInfo["caps"], slots = 1, busy = 0): AgentInfo => ({ id, caps, slots, busy });
@@ -48,4 +48,12 @@ test("agent messages are parsed defensively", () => {
     { t: "done", id: "x", result: { exitCode: 0, timedOut: false, output: "ok", notes: ["booted"] } });
   assert.equal(parseFromAgent("not json"), null);
   assert.equal(parseFromAgent(JSON.stringify({ t: "task" })), null);
+});
+
+test("relay paths: the Mac's socket and downloads vs the runner's calls (/relay/agents is the runner's)", () => {
+  assert.equal(relayRoute("/relay/agent"), "agent");
+  assert.equal(relayRoute("/relay/agent/bundles/job/abc"), "agent");
+  assert.equal(relayRoute("/relay/agents"), "runner");
+  assert.equal(relayRoute("/relay/jobs/app-job"), "runner");
+  assert.equal(relayRoute("/tasks"), null);
 });
