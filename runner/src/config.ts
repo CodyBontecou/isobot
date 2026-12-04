@@ -1,3 +1,4 @@
+import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
 import type { ScrawlConfig } from "./scrawl.js";
 import type { TreeConfig } from "./tree.js";
@@ -136,8 +137,10 @@ export interface ContentConfig {
    * `{ "workflow": "website-publish.yml" }` (its successful push runs on the default branch) or
    * `{ "environment": "Production" }` (GitHub deployments, as Vercel makes). Without it, a page answering
    * 200 counts as live, which a refreshed page always does.
+   * `{ "release": true }`: the site deploys only through the repository's own `release.onMerge` (no GitHub
+   * signal). Content jobs then keep those commands, and publishing waits until the job's release passed.
    */
-  deploy?: DeploySignal;
+  deploy?: DeploySignal | { release: true };
   /** House rules for writing on this site: where posts go, frontmatter, CTAs, translations. */
   notes: string;
   /** off: research nothing; pr: build and leave the merge to you; merge: merge when every gate passes. Default merge. */
@@ -569,6 +572,11 @@ export interface RunnerConfig {
    */
   cloudDuties?: string[];
   maxConcurrentJobs: number;
+  /**
+   * Load governor (governor.ts): maxConcurrentJobs becomes the ceiling, reached while nobody uses the Mac; fewer
+   * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
+   */
+  governor?: Partial<GovernorConfig> | false;
   /** Runner-wide device slots; see DeviceBudgetConfig. */
   deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
@@ -891,6 +899,17 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
+  if (config.governor !== undefined && config.governor !== false) {
+    const g = config.governor;
+    if (typeof g !== "object" || g === null) fail("governor must be an object or false");
+    for (const key of ["working", "remote", "gaming"] as const) {
+      if (g[key] !== undefined && !(Number.isInteger(g[key]) && g[key]! >= 0 && g[key]! <= 8)) fail(`governor.${key} must be 0-8`);
+    }
+    for (const key of ["idleMinutes", "minFreePercent", "minDiskGB", "rampMinutes"] as const) {
+      if (g[key] !== undefined && !(typeof g[key] === "number" && g[key]! >= 0)) fail(`governor.${key} must be a number ≥ 0`);
+    }
+    if (g.games !== undefined && !(Array.isArray(g.games) && g.games.every(x => typeof x === "string"))) fail("governor.games must be a list of app names");
+  }
   const engine = (where: string, value: unknown) => {
     if (value !== undefined && !(ENGINE_NAMES as unknown[]).includes(value)) fail(`${where} must be one of ${ENGINE_NAMES.join(", ")}`);
   };
@@ -1217,9 +1236,11 @@ export function validateConfig(config: RunnerConfig): void {
       if ((c.autonomy ?? "merge") === "merge" && !(c.checks?.length)) fail(`${name}: content.checks must build the site before content merges automatically`);
       if (!c.notes?.trim()) fail(`${name}: content.notes must tell the builder how this site's content works`);
       if (c.deploy !== undefined) {
-        const d = c.deploy as { workflow?: unknown; environment?: unknown };
+        const d = c.deploy as { workflow?: unknown; environment?: unknown; release?: unknown };
         const named = (v: unknown) => typeof v === "string" && /^[\w./ -]{1,100}$/.test(v);
-        if (named(d.workflow) === named(d.environment) || Object.keys(d).length !== 1) fail(`${name}: content.deploy must be { "workflow": "<file>.yml" } or { "environment": "<name>" }`);
+        const kinds = [named(d.workflow), named(d.environment), d.release === true].filter(Boolean).length;
+        if (kinds !== 1 || Object.keys(d).length !== 1) fail(`${name}: content.deploy must be { "workflow": "<file>.yml" }, { "environment": "<name>" } or { "release": true }`);
+        if (d.release === true && !policy.release.onMerge.length) fail(`${name}: content.deploy { "release": true } needs release.onMerge commands that deploy the site`);
       }
     }
     if (policy.aso) {
@@ -1298,7 +1319,10 @@ export function contentPolicy(policy: RepoPolicy): RepoPolicy {
     allowedPaths: content.allowedPaths,
     minReviewConfidence: content.minReviewConfidence ?? CONTENT_MIN_REVIEW_CONFIDENCE,
     requireCi: content.requireCi ?? false,
-    release: { onMerge: [], onShip: [] },
+    // A site that only deploys through the repo's own release (deploy: { release: true }) keeps its onMerge;
+    // every other site deploys from its own CI, and content never ships.
+    release: content.deploy && "release" in content.deploy
+      ? { onMerge: policy.release.onMerge, onShip: [], replaySafe: policy.release.replaySafe } : { onMerge: [], onShip: [] },
     notes: content.notes,
     executor: content.executor ?? "local",
     // Site checks are Linux builds: they stay in the sandbox even where the app's checks need a Mac.

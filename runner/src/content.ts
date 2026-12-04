@@ -405,6 +405,9 @@ export class ContentTrain {
   private async deployed(site: Site, job: Job): Promise<true | string> {
     const deploy = site.content.deploy;
     if (!deploy) return true;
+    if ("release" in deploy) {
+      return this.deps.store.get(job.id)?.state === "released" ? true : "its release (release.onMerge) hasn't passed";
+    }
     const { github } = this.deps;
     const merge = (await github.pull(job.owner, job.repo, job.prNumber!)).mergeCommitSha;
     if (!merge) return "GitHub reports no merge commit";

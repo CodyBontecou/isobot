@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cut, formatQueue, programStatus, queueSnapshot, type QueueInputs } from "./queue.js";
+import { cut, formatQueue, programStatus, queueSnapshot, type QueueInputs, type QueueSnapshot } from "./queue.js";
 import type { HistoryJob, JobState } from "./store.js";
 
 const NOW = new Date("2026-12-04T12:00:00Z");
@@ -127,4 +127,14 @@ test("each section is in priority order, with a divider per severity; queued job
   // One severity in a section: no dividers.
   const plain = formatQueue(queueSnapshot(inputs([job(1, "queued"), job(2, "queued")])), { width: 120 });
   assert.ok(!plain.includes("──"));
+});
+
+test("the header shows the load governor's mode, limit and reason", () => {
+  const beat = (governor: NonNullable<QueueSnapshot["runner"]["governor"]>) => inputs([], {
+    heartbeat: { at: "2026-12-04T11:59:30Z", pid: 1, activeJobs: [], queued: 0, buildsPausedUntil: null, manuallyPaused: false, lastTriageAt: null, lastCycleError: null, governor },
+  });
+  const head = (governor: Parameters<typeof beat>[0]) => formatQueue(queueSnapshot(beat(governor)), { width: 140 }).split("\n")[0];
+  assert.match(head({ mode: "away", limit: 3, ceiling: 4, paused: false, why: "idle 25 min" }), /away · 3\/4 builds \(idle 25 min\)/);
+  assert.match(head({ mode: "overloaded", limit: 0, ceiling: 4, paused: true, why: "memory pressure critical" }), /builds paused: memory pressure critical/);
+  assert.doesNotMatch(formatQueue(queueSnapshot(inputs([])), { width: 140 }).split("\n")[0], /builds/);
 });

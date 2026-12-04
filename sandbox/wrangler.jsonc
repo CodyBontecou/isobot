@@ -41,7 +41,9 @@
   "exports": {
     "BuildSandbox": { "type": "durable-object", "storage": "sqlite" },
     "RelayHub": { "type": "durable-object", "storage": "sqlite" },
-    "CodexLogin": { "type": "durable-object", "storage": "sqlite" }
+    "CodexLogin": { "type": "durable-object", "storage": "sqlite" },
+    // Retired: #155's state mirror, reverted for #153's. Cloudflare keeps the tombstone so deploys don't fail on the orphan.
+    "RunnerState": { "type": "durable-object", "state": "deleted" }
   },
   "observability": { "enabled": true },
   "workers_dev": true,

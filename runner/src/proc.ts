@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 export interface RunResult {
   code: number | null;
@@ -19,6 +19,60 @@ export interface RunOptions {
 }
 
 const children = new Set<number>();
+
+/** Builds paused by the load governor (governor.ts): stopped process groups, and the time they've spent stopped. */
+const stopped = { on: false, since: 0, total: 0 };
+let backgrounded = false;
+
+function stoppedMs(): number {
+  return stopped.total + (stopped.on ? Date.now() - stopped.since : 0);
+}
+
+function signalGroup(pid: number, signal: NodeJS.Signals): void {
+  try { process.kill(-pid, signal); } catch { /* already exited */ }
+}
+
+/**
+ * Pauses (SIGSTOP) or resumes (SIGCONT) every running child process group, and any started while paused. Time
+ * paused doesn't count against their timeouts. Returns whether anything changed.
+ */
+export function pauseChildren(pause: boolean): boolean {
+  if (pause === stopped.on) return false;
+  if (pause) {
+    stopped.on = true;
+    stopped.since = Date.now();
+    for (const pid of children) signalGroup(pid, "SIGSTOP");
+  } else {
+    stopped.total += Date.now() - stopped.since;
+    stopped.on = false;
+    for (const pid of children) signalGroup(pid, "SIGCONT");
+  }
+  return true;
+}
+
+export function childrenPaused(): boolean {
+  return stopped.on;
+}
+
+/**
+ * Runs every child process group at background priority (macOS: efficiency cores, low I/O) or normally again,
+ * so builds give way to whoever is using the Mac. Children started later get the current setting.
+ */
+export function backgroundChildren(on: boolean, setPolicy = taskPolicy): void {
+  if (on === backgrounded) return;
+  backgrounded = on;
+  for (const pid of children) setPolicy(pid, on);
+}
+
+function taskPolicy(pgid: number, on: boolean): void {
+  let pids: number[] = [pgid];
+  try {
+    pids = execFileSync("pgrep", ["-g", String(pgid)], { encoding: "utf8", timeout: 5000 }).split("\n").map(Number).filter(n => n > 0);
+  } catch { /* none left, or only the leader */ }
+  for (const pid of pids) {
+    try { execFileSync("taskpolicy", [on ? "-b" : "-B", "-p", String(pid)], { stdio: "ignore", timeout: 5000 }); } catch { /* exited */ }
+  }
+}
 
 /**
  * Adds up time spent in pauses (overlapping ones count once), so a run's timeout can leave it out. At most
@@ -58,7 +112,14 @@ export class PauseClock {
 export function killAllChildren(signal: NodeJS.Signals = "SIGTERM"): void {
   for (const pid of children) {
     try { process.kill(-pid, signal); } catch { /* already exited */ }
+    // A paused group only acts on the signal once it runs again.
+    if (stopped.on) signalGroup(pid, "SIGCONT");
   }
+}
+
+/** The running child process groups (their leaders' pids). */
+export function childGroups(): number[] {
+  return [...children];
 }
 
 export function runningChildren(): number {
@@ -75,7 +136,12 @@ export function run(command: string, args: string[], options: RunOptions): Promi
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
-    if (child.pid) children.add(child.pid);
+    if (child.pid) {
+      children.add(child.pid);
+      if (stopped.on) signalGroup(child.pid, "SIGSTOP");
+      if (backgrounded) taskPolicy(child.pid, true);
+    }
+    const stoppedAtStart = stoppedMs();
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -89,8 +155,10 @@ export function run(command: string, args: string[], options: RunOptions): Promi
     let timer: NodeJS.Timeout | undefined;
     const expire = () => {
       // Paused time moves the deadline out; check again when the moved deadline comes.
-      const left = started + options.timeoutMs! + (options.pauses?.pausedMs() ?? 0) - Date.now();
+      const left = started + options.timeoutMs! + (options.pauses?.pausedMs() ?? 0) + (stoppedMs() - stoppedAtStart) - Date.now();
       if (left > 1_000) { timer = setTimeout(expire, left); return; }
+      // Paused by the governor: the deadline waits until it resumes.
+      if (stopped.on) { timer = setTimeout(expire, 60_000); return; }
       timedOut = true;
       // Kill the whole process group: build tools spawn grandchildren.
       try { process.kill(-child.pid!, "SIGTERM"); } catch { child.kill("SIGTERM"); }

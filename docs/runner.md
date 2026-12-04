@@ -112,6 +112,30 @@ Each section is sorted by priority: most severe first (critical, high, medium, l
 per severity and a bar in its colour on each row; within a severity, queued jobs stay in start order and the rest
 oldest issue first. A queued job's number is its place in the order the runner starts them.
 
+### Load governor
+
+Each runner sizes its own work to how its Mac is being used ([governor.ts](../runner/src/governor.ts)). The Mac's
+`ISOBOT_MAX_CONCURRENT_JOBS` (or `maxConcurrentJobs`) becomes a ceiling, reached only while nobody uses it. Every 15 s
+the runner reads keyboard/mouse idle time, a Screen Sharing connection, the app in front (the App Store's Games
+category, or `governor.games`), memory pressure and free memory, thermal throttling, CPU use, battery and free disk:
+
+| Mode | When | Builds |
+|---|---|---|
+| away | no input for `idleMinutes` (10) | up to the ceiling, normal priority |
+| working | input in the last 10 min | `working` (2), background priority |
+| remote | someone connected over Screen Sharing | `remote` (1), background priority |
+| gaming | a game in front | `gaming` (0 new); running builds carry on at background priority |
+| strained | battery, memory pressure, < `minFreePercent` (25) % free, warm, < `minDiskGB` (100) GB disk, CPU > 85 % | no new work |
+| overloaded | memory pressure critical, < 10 % free, throttled below 70 %, a game with CPU > 80 %, or someone at the Mac with CPU > 95 % | running builds **paused** (SIGSTOP) until it clears |
+
+The limit drops at once and climbs one build per `rampMinutes` (3) of quiet. Running builds are never stopped to
+shed load: they finish, at background priority (efficiency cores) while someone uses the Mac, or wait paused while
+it's overloaded; paused time doesn't count against their timeouts. Background priority covers each build's own
+processes, not simulators. Signals that can't be read count as harmless; if none can, the runner runs at its
+ceiling as before. The queue view's header shows the mode, e.g. `away · 3/4 builds (idle 25 min)`. Turn it off with
+`"governor": false` in the config or `ISOBOT_GOVERNOR=0` in a Mac's runner.env; tune it with a `governor` object
+(`working`, `remote`, `gaming`, `idleMinutes`, `minFreePercent`, `minDiskGB`, `rampMinutes`, `games`).
+
 ### Priority order
 
 The runner starts queued work in priority order ([priority.ts](../runner/src/priority.ts)), not first come first
@@ -954,7 +978,7 @@ needs release rights for production (the same as Play rollouts).
 
 A repo with `content` in its policy gets website content written for search, every day, by the
 content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (gitsync.md), Whereday
-(whereday.com) and Vox.md (vox.isolated.tech) run it at three pieces a day each.
+(whereday.com), Vox.md (vox.isolated.tech) and ugc.community run it at three pieces a day each.
 
 1. **Research.** `perDay` times a day, spread evenly over `content.hours` (06:00–22:00 by default),
    a Claude run reads the site in a fresh checkout of main and the site's OpenSEO project: its
@@ -974,7 +998,9 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
      before review it gets up to two rounds to take back any file outside it or protected;
    - protected paths are CI, deploy and secret configuration, agent instructions and package manifests,
      not the app's list (whose `**/*premium*` and the like match ordinary post slugs);
-   - `requireCi` is `content.requireCi` (default off), and there are no release or ship steps;
+   - `requireCi` is `content.requireCi` (default off), and there are no release or ship steps, except
+     on a site with `"deploy": { "release": true }` (ugc.community), whose only deploy is the repo's own
+     `release.onMerge`: its content jobs run those commands after the merge;
    - the builder and reviewer get the content standard: claims about the app checked against its
      source, primary sources for other products, no duplicate pages, links both ways, the site's
      conventions (`content.notes`), and a `Published URLs:` line at the end of the summary. What
@@ -993,7 +1019,8 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
    At most `content.maxConcurrentJobs` (default 1) content builds run at once, so app work isn't held up.
 4. **Publish.** Once the site's newest successful production deploy contains the merge commit
    (`content.deploy`: the push runs of a workflow such as `website-publish.yml`, or a GitHub
-   deployment environment such as Vercel's `Production`), and every published URL answers 200, the site's `indexNow`
+   deployment environment such as Vercel's `Production`, or with `{ "release": true }` the job's own release
+   passing), and every published URL answers 200, the site's `indexNow`
    command runs with the URLs (or OpenSEO's IndexNow when there is none), the OpenSEO research
    log gets one line, and the job's thread hears about it. A merge no deploy has shipped, or pages not
    live, 3 hours after the merge are reported instead. Checking the deploy matters for refreshes: an

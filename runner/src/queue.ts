@@ -56,6 +56,8 @@ export interface QueueSnapshot {
     paused: boolean;
     /** A usage-limit pause on builds (ISO), or null. */
     pausedUntil: string | null;
+    /** The load governor's last decision on this Mac (governor.ts), when it's on. */
+    governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
   };
   /** Every section is in priority order (byPriority): most severe first, then the oldest issue. */
   building: QueueJob[];
@@ -124,6 +126,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       heartbeatAgeSeconds: age,
       paused: input.paused,
       pausedUntil: input.pausedUntil,
+      ...(heartbeat?.governor ? { governor: heartbeat.governor } : {}),
     },
     building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
     queued: byPriority([
@@ -229,7 +232,11 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const health = r.heartbeatAgeSeconds === null ? style.color(31, "no heartbeat (not running?)", color)
     : r.alive ? style.color(32, `alive`, color) + style.dim(` (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color)
     : style.color(31, `STALE (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color);
-  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : ""].filter(Boolean);
+  const g = r.governor;
+  // The load governor: how many builds this Mac allows now and why ("away · 3/4 builds").
+  const load = g ? (g.paused ? style.color(31, `builds paused: ${g.why}`, color)
+    : style.color(g.mode === "away" ? 32 : g.mode === "strained" ? 33 : 36, `${g.mode} · ${g.limit}/${g.ceiling} builds`, color) + style.dim(` (${g.why})`, color)) : "";
+  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", load].filter(Boolean);
   lines.push({ kind: "header", text: fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`) });
 
   const section = (title: string, code: number, jobs: QueueJob[], line: (job: QueueJob, i: number) => string, empty: string) => {

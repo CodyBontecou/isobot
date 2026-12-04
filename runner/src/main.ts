@@ -56,11 +56,12 @@ import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
+import { GOVERNOR_DEFAULTS, Governor, type GovernorState } from "./governor.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
-import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
+import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxed, sandboxProfile } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
@@ -89,6 +90,8 @@ interface Runtime {
   pipeline: Pipeline;
   /** Severities of queued work, so it starts in priority order (priority.ts). */
   priorities: Priorities;
+  /** How many builds this Mac runs right now (governor.ts); null when off. */
+  governor: Governor | null;
   sources: Source[];
   builder: ClaudeCodeBuilder;
   notifier: Notifier;
@@ -296,7 +299,11 @@ function runtime(): Runtime {
   const priorities = new Priorities(OriginCache.in(env.home, config.labels.hotfix),
     job => github.issue(job.owner, job.repo, job.number),
     (issue, origin, job) => builder.rateSeverity({ repo: `${job.owner}/${job.repo}`, origin, title: issue.title, body: issue.body ?? "", labels: issue.labels }));
+  // The governor measures how a Mac is being used; the control container isn't one.
+  const governor = env.role === "control" || config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
+    ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
+    slots: governor ? () => governor.state?.limit ?? config.maxConcurrentJobs : undefined,
     startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
     // searchConsole is set up below; merges only happen once the runner runs.
@@ -541,7 +548,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, priorities, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, priorities, governor, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -953,6 +960,20 @@ async function loop(rt: Runtime): Promise<void> {
   }
   let lastAdopt = 0;
   let wasOnBattery = false;
+  // The load governor reads the Mac every 15 s: pauses running builds while it's overloaded, lowers their priority
+  // while someone uses it, and sets how many may run (startQueued below).
+  let governed: GovernorState | null = null;
+  const govern = () => {
+    if (!rt.governor) return;
+    const before = governed;
+    governed = rt.governor.tick();
+    const g = governed;
+    backgroundChildren(g.background);
+    if (pauseChildren(g.pause)) console.log(g.pause ? `[governor] pausing running builds: ${g.why}` : "[governor] resuming builds");
+    if (!before || before.mode !== g.mode || before.limit !== g.limit) console.log(`[governor] ${g.mode}: ${g.limit}/${g.ceiling} builds (${g.why})`);
+  };
+  govern();
+  if (rt.governor) setInterval(govern, 15_000).unref();
   while (!stopping) {
     const manuallyPaused = existsSync(pausedFile(rt.env));
     if (!manuallyPaused) {
@@ -1163,6 +1184,7 @@ async function loop(rt: Runtime): Promise<void> {
         at: new Date().toISOString(), pid: process.pid, activeJobs: rt.pipeline.activeJobs,
         queued: rt.store.inState("queued").length, buildsPausedUntil: rt.store.pausedUntil(),
         manuallyPaused, lastTriageAt, lastCycleError,
+        ...governorBeat(governed as GovernorState | null),
       });
     } catch (error) {
       console.warn("[runner] heartbeat failed:", (error as Error).message);
@@ -1186,6 +1208,10 @@ export function leaderLanes(env: Pick<Environment, "role" | "leaderPreferred">):
 export function laneDuties(cloudDuties: readonly string[] | undefined, lane: "main" | "cloud"): string {
   const names = (Object.keys(DUTIES) as Duty[]).filter(duty => laneOf(duty, cloudDuties) === lane);
   return names.length ? names.join(", ") : "nothing yet";
+}
+
+function governorBeat(g: GovernorState | null): { governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string } } {
+  return g ? { governor: { mode: g.mode, limit: g.limit, ceiling: g.ceiling, paused: g.pause, why: g.why } } : {};
 }
 
 /** Herdr handoff: needs the bot (to add and read 💻) and the Herdr CLI; config can switch it off. */
