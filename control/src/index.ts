@@ -28,6 +28,8 @@ interface Env {
 
 /** Long, because the cron keeps it up; the timeout only matters if the cron stops. */
 const INACTIVITY_MS = 15 * 60_000;
+/** What stop() resets its instance with; the caller recognises it in the error it may get back. */
+const RESET_REASON = "reset onto the deployed version";
 /** boot.mjs serves the log here, inside the Container. */
 const LOG_PORT = 8080;
 /** How long a stopping runner gets to send its last changes and hand the lane on. */
@@ -58,7 +60,13 @@ export default {
 
 /** Stop, reset the Durable Object onto the deployed version, start from there; reports which image runs. */
 async function restart(env: Env): Promise<{ restarted: boolean; graceful: boolean; image: string | null; deployedImage: string | null }> {
-  const { graceful } = await env.CONTROL.getByName("control").stop();
+  // stop() resets the instance as it returns, so its answer can be lost to the reset: that error means it worked.
+  let graceful: boolean | null = null;
+  try {
+    graceful = (await env.CONTROL.getByName("control").stop()).graceful;
+  } catch (error) {
+    if (!String((error as Error)?.message ?? error).includes(RESET_REASON)) throw error;
+  }
   // The old instance resets itself after answering; a call made while it does can fail, so try a few times.
   for (let attempt = 0; ; attempt++) {
     try {
@@ -69,7 +77,7 @@ async function restart(env: Env): Promise<{ restarted: boolean; graceful: boolea
         await new Promise(resolve => setTimeout(resolve, 1000));
         status = await env.CONTROL.getByName("control").status();
       }
-      return { restarted: status.running, graceful, image: status.image, deployedImage: status.deployedImage };
+      return { restarted: status.running, graceful: graceful ?? status.lastStopGraceful ?? false, image: status.image, deployedImage: status.deployedImage };
     } catch (error) {
       if (attempt >= 5) throw error;
       await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
@@ -100,9 +108,12 @@ export class ControlRunner extends DurableObject<Env> {
   }
 
   /** Also which image runs and which one a start would use now: they differ until a restart after a deploy. */
-  async status(): Promise<RunnerState & { running: boolean; image: string | null; deployedImage: string | null }> {
+  async status(): Promise<RunnerState & { running: boolean; image: string | null; deployedImage: string | null; lastStopGraceful: boolean | null }> {
     const info = this.container.running ? await this.container.inspect().catch(() => null) : null;
-    return { ...this.state(), running: this.container.running, image: info?.image ?? null, deployedImage: this.container.images.runner ?? null };
+    return {
+      ...this.state(), running: this.container.running, image: info?.image ?? null, deployedImage: this.container.images.runner ?? null,
+      lastStopGraceful: this.ctx.storage.kv.get<boolean>("lastStopGraceful") ?? null,
+    };
   }
 
   /** The runner's last `tail` lines, from boot.mjs inside the Container. */
@@ -140,7 +151,8 @@ export class ControlRunner extends DurableObject<Env> {
     }
     // A stop on purpose isn't a crash: it doesn't count toward the crash-loop brake, and the start is due at once.
     this.ctx.storage.kv.put<RunnerState>("state", { ...this.state(), exitedAt: Date.now(), lastExit: PLANNED_STOP });
-    setTimeout(() => this.ctx.abort("reset onto the deployed version"), 0);
+    this.ctx.storage.kv.put("lastStopGraceful", graceful);
+    setTimeout(() => this.ctx.abort(RESET_REASON), 0);
     return { graceful };
   }
 
