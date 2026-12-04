@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { relayTools, type SandboxApi } from "./cloud.js";
+import { parseRelayCheck, relayChecks, relayTools, type SandboxApi } from "./cloud.js";
 import type { DeviceLease, Devices } from "./devices.js";
 import { Repo } from "./git.js";
 import { sh } from "./proc.js";
@@ -209,4 +209,50 @@ test("the relay MCP server lists the device tool only for jobs with devices and 
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "shell", arguments: { command: "xcodebuild test" } } });
   assert.equal(failed!.result!.isError, true);
   assert.equal(failed!.result!.content![0].text, "(waited for a Mac: every Mac that can run it is busy)\nexit 65\n** TEST FAILED **");
+});
+
+test("checksOn mac: each runner check goes through the relay script in the job's Container, stopping at the first failure", async () => {
+  const started: { name: string; argv: string[] }[] = [];
+  const replies = [
+    { exitCode: 0, timedOut: false, output: "contracts ok" },
+    { exitCode: 65, timedOut: false, output: "** TEST FAILED **", notes: ["(waited for a Mac)"] },
+  ];
+  const api = {
+    status: async () => ({ running: true, repo: "codybontecou/app" }),
+    writeFile: async () => undefined,
+    startTask: async (name: string, task: { argv: string[] }) => { started.push({ name, argv: task.argv }); return { id: `t${started.length}` }; },
+    readTask: async (_name: string, id: string) => ({ state: "exited", exitCode: id === "t1" ? 0 : 1, stdout: `log line\n${JSON.stringify(replies[Number(id.slice(1)) - 1])}\n`, stderr: "" }),
+  } as unknown as SandboxApi;
+  const checks = relayChecks(api, "https://relay.example", () => ({ macRelay: true, platforms: ["ios"] }), async () => undefined);
+  const report = await checks("/workspace/app-job", ["./contracts.sh", "xcodebuild test", "never"], { checksOn: "mac", timeoutMs: 60_000 });
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.results.map(r => [r.command, r.ok]), [["./contracts.sh", true], ["xcodebuild test", false]]);
+  assert.equal(report.results[1].output, "(waited for a Mac)\n** TEST FAILED **");
+  assert.deepEqual(started[0].argv, ["node", "/usr/local/lib/isobot/relay-mcp.mjs", "check", "/isobot/mcp/app-job/relay.json", "./contracts.sh", "60000"]);
+
+  // Without checksOn mac (a content job, or the default), checks run in the sandbox itself.
+  started.length = 0;
+  await checks("/workspace/app-job", ["npm test"], {});
+  assert.deepEqual(started[0].argv, ["/bin/sh", "-c", "npm test"]);
+  assert.equal(parseRelayCheck("no json"), null);
+});
+
+test("relay script check mode: the command runs on a Mac with up to 90 minutes", async () => {
+  const { check } = await mcp() as unknown as { check: (relay: unknown, command: string, timeoutMs: number) => Promise<RelayResult> };
+  const calls: unknown[] = [];
+  const relay = { shell: async (args: unknown, max: number) => { calls.push([args, max]); return { exitCode: 0, timedOut: false, output: "" }; } };
+  await check(relay, "xcodebuild test", 80 * 60_000);
+  assert.deepEqual(calls, [[{ command: "xcodebuild test", timeoutMinutes: 80 }, 90]]);
+});
+
+test("checksOn mac needs the relay; content jobs keep their checks in the sandbox", async () => {
+  const { contentPolicy, validateConfig } = await import("./config.js");
+  const { testConfig } = await import("./testing.js");
+  const config = testConfig();
+  const name = Object.keys(config.repos)[0];
+  config.repos[name] = { ...config.repos[name], checksOn: "mac" };
+  assert.throws(() => validateConfig(config), /checksOn "mac" needs macRelay/);
+  config.repos[name] = { ...config.repos[name], macRelay: true };
+  validateConfig(config);
+  assert.equal(contentPolicy({ ...config.repos[name], content: { checks: [] } } as never).checksOn, "sandbox");
 });

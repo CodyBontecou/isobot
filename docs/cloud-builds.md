@@ -61,7 +61,17 @@ checks need no Apple tooling.
 The Worker is `sandbox/` (`isobot-sandbox`). Deploying builds its image, so Docker (or Colima)
 must be running.
 
-1. Make a long-lived Claude Code token on the Mac: `claude setup-token`.
+1. Model credentials, billed as API usage:
+   - `ANTHROPIC_API_KEY` for Claude Code (console.anthropic.com).
+   - `OPENAI_API_KEY` for Codex, if any cloud repository uses it (docs/engines.md).
+
+   Create the AI Gateway named in `AI_GATEWAY_URL` (`sandbox/wrangler.jsonc`) once, in the dashboard
+   (AI → AI Gateway → Create, name `isobot`). Model requests then show up there with their cost, and its caching,
+   rate limits and logs apply. If you turn on its authentication, add the gateway's token as `AI_GATEWAY_TOKEN`.
+   The Containers only ever hold placeholders: the Worker sends the real keys from its own secrets.
+
+   (Older setups used `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, the subscription. It's still read when
+   `ANTHROPIC_API_KEY` isn't set, and it goes straight to Anthropic, not through the gateway.)
 2. Pick an API token for the runner: `openssl rand -hex 32`.
 3. Use a GitHub token that can read the repositories isobot builds. A fine-grained,
    read-only token is enough, because the Worker never pushes.
@@ -70,8 +80,9 @@ must be running.
    ```sh
    cd sandbox
    npm ci
-   printf '{"SANDBOX_API_TOKEN":"%s","CLAUDE_CODE_OAUTH_TOKEN":"%s","GITHUB_TOKEN":"%s"}' \
-     "$SANDBOX_API_TOKEN" "$CLAUDE_CODE_OAUTH_TOKEN" "$GITHUB_READ_TOKEN" > .secrets.json
+   jq -n --arg s "$SANDBOX_API_TOKEN" --arg a "$ANTHROPIC_API_KEY" --arg o "$OPENAI_API_KEY" \
+     --arg g "$GITHUB_READ_TOKEN" --arg r "$RELAY_AGENT_TOKEN" \
+     '{SANDBOX_API_TOKEN:$s, ANTHROPIC_API_KEY:$a, OPENAI_API_KEY:$o, GITHUB_TOKEN:$g, RELAY_AGENT_TOKEN:$r}' > .secrets.json
    npx wrangler deploy --secrets-file .secrets.json
    rm .secrets.json
    ```
@@ -123,13 +134,25 @@ Set it up:
    (above). `RELAY_HOST` in `sandbox/wrangler.jsonc` must be the Worker's own host name.
 3. On each Mac that should serve it, set `ISOBOT_RELAY_AGENT_TOKEN` (and `ISOBOT_RELAY_SLOTS`, default 1) in
    `runner.env` and restart the runner. `npm run runner -- doctor` lists the connected Macs.
-4. Set `"macRelay": true` on a repository with `"executor": "cloudflare"`. Its runner checks still run where its
-   executor says (gate checks through the relay come next).
+4. Set `"macRelay": true` on a repository with `"executor": "cloudflare"`. That gives its builder the tools.
+5. For repositories whose runner checks need a Mac (Xcode, simulators, emulators), also set `"checksOn": "mac"`.
+
+### Runner checks on a Mac
+
+With `"checksOn": "mac"`, a cloud job's gate checks (the repository's `checks`, after each build and revision) go
+through the relay too. Each check is one relay task: the relay script in the job's Container snapshots the
+workspace as the builder left it and waits for the result. So the Mac checks exactly the tree the reviewer reads
+and the runner pushes. The check gets the job's devices (`$ISOBOT_IOS_SIMULATOR`, `$ANDROID_SERIAL`) and up to 90
+minutes, as on a Mac, plus up to 30 minutes in the queue. A content job on the same repository checks its site in
+the sandbox, because content checks are Linux builds.
+
+If no Mac is connected, the check fails after the queue limit with "no connected Mac", and the job retries like
+any other failed check. So flip a repository to `checksOn: "mac"` only once a Mac shows up in
+`npm run runner -- doctor`.
 
 ## Before relying on it
 
-- Claude Code here uses your Claude subscription's `setup-token`, as the local builder does,
-  but from Cloudflare. Check that Anthropic's terms allow that for automated hosted use; if
-  not, point the Worker at the API or AI Gateway instead.
+- Cloud builds bill model usage to the API keys, not to your Claude or ChatGPT plans. Set a spending limit on
+  each key, and watch the gateway's dashboard for the first week.
 - Container time costs money. Every job holds a Container for the length of its build. Watch
   the first week's usage in the Cloudflare dashboard before moving more repositories over.

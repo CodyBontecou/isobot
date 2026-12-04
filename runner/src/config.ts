@@ -90,6 +90,11 @@ export interface RepoPolicy {
    * which job devices the builder may ask for there. Default false.
    */
   macRelay?: boolean;
+  /**
+   * Where a cloud build's runner checks run: "sandbox" (the job's Linux Container, the default) or "mac" (a Mac
+   * through the relay, in a checkout of the sandbox's commit, with the job's devices). Needs `macRelay`.
+   */
+  checksOn?: "sandbox" | "mac";
   /** The coding engine that builds this repository's jobs, in place of `builder.engine` (docs/engines.md). */
   engine?: EngineName;
   /** The engine that reviews them (review, verify, security pass), in place of `builder.reviewer`. */
@@ -1170,6 +1175,8 @@ export function validateConfig(config: RunnerConfig): void {
     for (const [where, executor] of [[name, policy.executor], [`${name}: content`, policy.content?.executor]] as const) {
       if (executor !== undefined && executor !== "local" && executor !== "cloudflare") fail(`${where}: executor must be "local" or "cloudflare"`);
     }
+    if (policy.checksOn !== undefined && policy.checksOn !== "sandbox" && policy.checksOn !== "mac") fail(`${name}: checksOn must be "sandbox" or "mac"`);
+    if (policy.checksOn === "mac" && !policy.macRelay) fail(`${name}: checksOn "mac" needs macRelay: true`);
     for (const [where, value] of [[`${name}: engine`, policy.engine], [`${name}: reviewer`, policy.reviewer]] as const) {
       engine(where, value);
       if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
@@ -1278,6 +1285,8 @@ export function contentPolicy(policy: RepoPolicy): RepoPolicy {
     release: { onMerge: [], onShip: [] },
     notes: content.notes,
     executor: content.executor ?? "local",
+    // Site checks are Linux builds: they stay in the sandbox even where the app's checks need a Mac.
+    checksOn: "sandbox",
     // Walkthroughs are verified, and screenshotted, on the app's own simulator or emulator.
     train: undefined,
   };

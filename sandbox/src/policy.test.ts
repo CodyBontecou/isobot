@@ -39,3 +39,20 @@ test("OpenAI API requests get the Worker's key for Codex, or are refused without
   assert.deepEqual(at("https://api.openai.com/v1/responses", withKey), { action: "forward", setHeaders: { authorization: "Bearer real-openai" }, deleteHeaders: [] });
   assert.equal(at("https://api.openai.com/v1/responses").action, "deny");
 });
+
+test("with an Anthropic API key and AI Gateway, Claude's requests go through the gateway with the key", () => {
+  const c = { ...ctx, anthropicKey: "real-anthropic", gateway: { url: "https://gateway.ai.cloudflare.com/v1/acct/isobot/", token: "gw" } };
+  assert.deepEqual(at("https://api.anthropic.com/v1/messages?beta=true", c), {
+    action: "forward", url: "https://gateway.ai.cloudflare.com/v1/acct/isobot/anthropic/v1/messages?beta=true",
+    setHeaders: { "x-api-key": "real-anthropic", "cf-aig-authorization": "Bearer gw" }, deleteHeaders: ["authorization"],
+  });
+  // No gateway: straight to Anthropic with the key.
+  assert.deepEqual(at("https://api.anthropic.com/v1/messages", { ...ctx, anthropicKey: "real-anthropic" }), { action: "forward", setHeaders: { "x-api-key": "real-anthropic" }, deleteHeaders: ["authorization"] });
+});
+
+test("Codex's OpenAI requests map onto the gateway's /openai base", () => {
+  const c = { ...ctx, openaiKey: "real-openai", gateway: { url: "https://gateway.ai.cloudflare.com/v1/acct/isobot" } };
+  const decision = at("https://api.openai.com/v1/responses", c);
+  assert.equal(decision.action === "forward" && decision.url, "https://gateway.ai.cloudflare.com/v1/acct/isobot/openai/responses");
+  assert.deepEqual(decision.action === "forward" && decision.setHeaders, { authorization: "Bearer real-openai" });
+});

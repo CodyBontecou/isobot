@@ -1,7 +1,7 @@
 import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { decide, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
+import { ANTHROPIC_PLACEHOLDER, decide, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
 import { RelayHub } from "./relay.js";
 import { bundleKey, parseInput, relayRoute } from "./relayCore.js";
 
@@ -21,6 +21,12 @@ export interface Env {
   CLAUDE_CODE_OAUTH_TOKEN?: string;
   /** Codex builders' OpenAI API key; the Container only ever sees a placeholder. Optional: without it Codex can't run here. */
   OPENAI_API_KEY?: string;
+  /** Claude Code on API billing; takes over from CLAUDE_CODE_OAUTH_TOKEN when set. */
+  ANTHROPIC_API_KEY?: string;
+  /** Cloudflare AI Gateway base URL (https://gateway.ai.cloudflare.com/v1/<account>/<gateway>) for API-key model requests. */
+  AI_GATEWAY_URL?: string;
+  /** The gateway's token, when it requires authentication. */
+  AI_GATEWAY_TOKEN?: string;
   /** Read access to the repositories the runner builds; added to git fetches of the job's own repo only. */
   GITHUB_TOKEN?: string;
   /** Container size: lite, standard-1 … standard-4. */
@@ -48,7 +54,6 @@ const BASE_ENV: Record<string, string> = {
   CURL_CA_BUNDLE: CA_PATH,
   SSL_CERT_FILE: CA_PATH,
   REQUESTS_CA_BUNDLE: CA_PATH,
-  CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN,
   // Codex builders (docs/engines.md): the Worker swaps this for OPENAI_API_KEY on requests to the OpenAI API.
   CODEX_API_KEY: OPENAI_PLACEHOLDER,
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -60,6 +65,14 @@ const BASE_ENV: Record<string, string> = {
   // Device tests through the Mac relay's shell tool can take a while (and may wait for a Mac).
   MCP_TOOL_TIMEOUT: String(80 * 60_000),
 };
+/**
+ * The Container's environment: Claude Code gets a placeholder of whichever credential the Worker holds (an API key
+ * wins over the subscription token), and the Worker swaps it for the real one on the way out (policy.ts).
+ */
+function baseEnv(env: Env): Record<string, string> {
+  return { ...BASE_ENV, ...(env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: ANTHROPIC_PLACEHOLDER } : { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }) };
+}
+
 /** Requests keep a Container awake; a running process doesn't. The alarm checks well inside this. */
 const INACTIVITY_MS = 30 * 60_000;
 const CHECK_MS = 60_000;
@@ -100,7 +113,11 @@ export class Outbound extends WorkerEntrypoint<Env, OutboundProps> {
     if (this.env.RELAY_HOST && url.hostname === this.env.RELAY_HOST && url.pathname.startsWith("/relay/")) {
       return relayForSandbox(request, url, this.env, this.ctx.props);
     }
-    const ctx: OutboundContext = { repo: this.ctx.props.repo, claudeToken: this.env.CLAUDE_CODE_OAUTH_TOKEN, githubToken: this.env.GITHUB_TOKEN, openaiKey: this.env.OPENAI_API_KEY };
+    const ctx: OutboundContext = {
+      repo: this.ctx.props.repo, claudeToken: this.env.CLAUDE_CODE_OAUTH_TOKEN, githubToken: this.env.GITHUB_TOKEN, openaiKey: this.env.OPENAI_API_KEY,
+      anthropicKey: this.env.ANTHROPIC_API_KEY,
+      ...(this.env.AI_GATEWAY_URL ? { gateway: { url: this.env.AI_GATEWAY_URL, token: this.env.AI_GATEWAY_TOKEN } } : {}),
+    };
     const decision = decide(url, ctx);
     if (decision.action === "deny") {
       console.log(JSON.stringify({ event: "outbound_denied", host: url.hostname, path: url.pathname, reason: decision.reason }));
@@ -109,7 +126,7 @@ export class Outbound extends WorkerEntrypoint<Env, OutboundProps> {
     const headers = new Headers(request.headers);
     for (const name of decision.deleteHeaders) headers.delete(name);
     for (const [name, value] of Object.entries(decision.setHeaders)) headers.set(name, value);
-    return fetch(new Request(request, { headers }));
+    return fetch(new Request(decision.url ?? request.url, { method: request.method, headers, body: request.body, redirect: request.redirect }));
   }
 }
 
@@ -162,7 +179,7 @@ export class BuildSandbox extends DurableObject<Env> {
     await this.files.writeFile(`${dir}/stdin`, input.stdin ?? "");
     await this.container.exec(["setsid", "/bin/sh", "-c", TASK_SCRIPT, "task", dir, ...input.argv], {
       cwd: input.cwd ?? "/workspace",
-      env: { ...BASE_ENV, ...(input.env ?? {}) },
+      env: { ...baseEnv(this.env), ...(input.env ?? {}) },
       stdout: "ignore",
       stderr: "ignore",
     });
@@ -270,7 +287,7 @@ export class BuildSandbox extends DurableObject<Env> {
   }
 
   private async run(argv: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-    const process = await this.container.exec(argv, { cwd: "/", env: BASE_ENV });
+    const process = await this.container.exec(argv, { cwd: "/", env: baseEnv(this.env) });
     const output = await process.output();
     const decoder = new TextDecoder();
     return { exitCode: output.exitCode, stdout: decoder.decode(output.stdout), stderr: decoder.decode(output.stderr) };

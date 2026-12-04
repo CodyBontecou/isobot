@@ -166,17 +166,59 @@ const RELAY_MCP = "/usr/local/lib/isobot/relay-mcp.mjs";
  * `device` tools (sandbox/relay/mcp.mjs), configured per session in the Container. `relayUrl` is the sandbox
  * Worker itself: the Container's requests to it are answered by the Worker's outbound handler, which knows the job.
  */
-export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => { macRelay?: boolean; platforms: Platform[] }) {
+export interface RelayPolicy { macRelay?: boolean; platforms: Platform[] }
+
+/** The relay script's config for a workspace, written into its Container; null when the repo doesn't use the relay. */
+async function relayConfig(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => RelayPolicy, cwd: string): Promise<{ file: string; policy: RelayPolicy } | null> {
+  const name = sandboxFor(cwd);
+  const { repo } = await api.status(name);
+  if (!repo) return null;
+  const policy = policyOf(repo);
+  if (!policy.macRelay) return null;
+  const file = `/isobot/mcp/${name}/relay.json`;
+  await api.writeFile(name, file, JSON.stringify({ cwd, relayUrl, baseFile: baseFile(name), devices: policy.platforms }));
+  return { file, policy };
+}
+
+export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => RelayPolicy) {
   return async (cwd: string): Promise<{ server: McpServer; rules: string } | null> => {
-    const name = sandboxFor(cwd);
-    const { repo } = await api.status(name);
-    if (!repo) return null;
-    const policy = policyOf(repo);
-    if (!policy.macRelay) return null;
-    const dir = `/isobot/mcp/${name}`;
-    await api.writeFile(name, `${dir}/relay.json`, JSON.stringify({ cwd, relayUrl, baseFile: baseFile(name), devices: policy.platforms }));
-    return { server: { command: "node", args: [RELAY_MCP, `${dir}/relay.json`] }, rules: relayToolRules(policy.platforms) };
+    const relay = await relayConfig(api, relayUrl, policyOf, cwd);
+    return relay ? { server: { command: "node", args: [RELAY_MCP, relay.file] }, rules: relayToolRules(relay.policy.platforms) } : null;
   };
+}
+
+/**
+ * A cloud build's runner checks: in the job's sandbox, or for `checksOn: "mac"` repositories on a Mac through the
+ * relay. Either way the command runs in the Container's view of the workspace: the relay script there sends a
+ * snapshot to the Mac and reports back, so nothing about the check depends on where the runner is.
+ */
+export function relayChecks(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => RelayPolicy, sleep?: (ms: number) => Promise<void>) {
+  return async (cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac" } = {}): Promise<CheckReport> => {
+    // The job's policy decides (a content job's site checks stay in the sandbox on an app repository).
+    const relay = options.checksOn === "mac" ? await relayConfig(api, relayUrl, policyOf, cwd) : null;
+    if (!relay) return remoteChecks(api, cwd, commands, { timeoutMs: options.timeoutMs, env: options.env, sleep });
+    const timeoutMs = options.timeoutMs ?? 45 * 60_000;
+    const results: CheckReport["results"] = [];
+    for (const command of commands) {
+      // The relay can queue a check for a Mac for up to 30 minutes before it runs.
+      const run = await runRemote(api, sandboxFor(cwd), ["node", RELAY_MCP, "check", relay.file, command, String(timeoutMs)], { cwd, timeoutMs: timeoutMs + 40 * 60_000, sleep });
+      const reply = parseRelayCheck(run.stdout);
+      const ok = Boolean(reply) && reply!.exitCode === 0 && !reply!.timedOut && !reply!.error;
+      const output = reply
+        ? tail([...(reply.notes ?? []), reply.error ? `relay: ${reply.error}` : "", reply.output].filter(Boolean).join("\n").trim(), 6000)
+        : tail(`the relay check didn't report: ${run.stderr || run.stdout}`.trim(), 6000);
+      results.push({ command, ok, output: reply?.timedOut ? `Timed out.\n${output}` : output });
+      if (!ok) break;
+    }
+    return { configured: commands.length > 0, passed: results.every(r => r.ok), results };
+  };
+}
+
+/** The relay script's last stdout line: { exitCode, timedOut, output, notes?, error? }. */
+export function parseRelayCheck(stdout: string): { exitCode: number | null; timedOut: boolean; output: string; notes?: string[]; error?: string } | null {
+  const line = stdout.trim().split("\n").reverse().find(l => l.startsWith("{"));
+  if (!line) return null;
+  try { return JSON.parse(line); } catch { return null; }
 }
 
 /** The repository's checks, run in the job's sandbox. Same report as checks.ts runChecks. */
