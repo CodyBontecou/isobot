@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BOOT_GRACE_MS, CRASH_PAUSE_MS, decideStart, type RunnerState, started } from "./lifecycle.js";
+import { BOOT_GRACE_MS, CRASH_PAUSE_MS, decideStart, PLANNED_STOP, type RunnerState, started } from "./lifecycle.js";
 
 const T = Date.UTC(2026, 11, 4, 12);
 const fresh: RunnerState = { startedAt: null, starts: 0, lastReason: null, exitedAt: null, lastExit: null, recentStarts: [] };
@@ -21,4 +21,5 @@ test("starts when it isn't running, not twice while it comes up, and brakes a cr
   }
   assert.match(decideStart(state, false, now).reason, /crash loop/);
   assert.equal(decideStart(state, false, now - 60_000 + CRASH_PAUSE_MS).start, true);
+  assert.deepEqual(decideStart({ ...state, lastExit: PLANNED_STOP }, false, now), { start: true, reason: "restart" }, "restarts after deploys aren't crashes");
 });

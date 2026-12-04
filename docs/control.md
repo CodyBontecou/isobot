@@ -108,9 +108,12 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
 
 - The cron starts the runner if it isn't running. Five starts in 30 minutes count as a crash loop: then it starts
   at most every 10 minutes, and `status` says so.
-- A deploy doesn't restart a running Container. `POST /restart/<token>` does it gracefully: SIGTERM, the runner
-  sends its last changes and hands the `cloud` lane to a Mac, then the new image starts and takes the lane back.
-  The deploy workflow calls it after each control deploy.
+- A deploy doesn't restart a running Container, and for a while the Durable Object that runs it is still the old
+  version, which would start the old image again. `POST /restart/<token>` stops the runner gracefully (SIGTERM: it
+  sends its last changes and hands the `cloud` lane to a Mac), resets the Durable Object onto the deployed version,
+  and starts the new image from there; it answers with the running and the deployed image, which must match. The
+  deploy workflow calls it after each control deploy and fails if they don't. A restart doesn't count toward the
+  crash-loop brake.
 - The container doesn't self-update (`selfUpdate` is off for the control role): a merge reaches it through the
   deploy workflow.
 - Its disk is gone after a restart. The store comes back from the mirror; bare clones and work folders are

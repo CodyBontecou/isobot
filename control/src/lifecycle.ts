@@ -11,6 +11,9 @@ export interface RunnerState {
   recentStarts: number[];
 }
 
+/** What `lastExit` says after a stop on purpose. */
+export const PLANNED_STOP = "stopped for a restart";
+
 /** A start this recent is still coming up: don't start it twice. */
 export const BOOT_GRACE_MS = 2 * 60_000;
 export const CRASH_WINDOW_MS = 30 * 60_000;
@@ -23,6 +26,8 @@ export function decideStart(state: RunnerState, running: boolean, now: number): 
   const recent = state.recentStarts.filter(at => now - at < CRASH_WINDOW_MS);
   const last = recent.at(-1);
   if (last !== undefined && now - last < BOOT_GRACE_MS && state.exitedAt === null) return { start: false, reason: "starting" };
+  // A stop on purpose (a restart onto a new deploy) starts again at once and isn't a crash.
+  if (state.lastExit === PLANNED_STOP) return { start: true, reason: "restart" };
   if (recent.length >= CRASH_STARTS && last !== undefined && now - last < CRASH_PAUSE_MS) {
     return { start: false, reason: `crash loop: ${recent.length} starts in ${CRASH_WINDOW_MS / 60_000} min, next in ${Math.ceil((CRASH_PAUSE_MS - (now - last)) / 60_000)} min` };
   }

@@ -96,4 +96,7 @@ jobs:
           CONTROL_API_TOKEN: ${{ secrets.CONTROL_API_TOKEN }}
         run: |
           if [ -z "$CONTROL_API_TOKEN" ]; then echo "CONTROL_API_TOKEN not set: the cron starts the new image only after this one stops"; exit 0; fi
-          curl -fsS -X POST "$CONTROL_URL/restart/$CONTROL_API_TOKEN" --max-time 120
+          result=$(curl -fsS -X POST "$CONTROL_URL/restart/$CONTROL_API_TOKEN" --max-time 150)
+          echo "$result"
+          # The new image must be the one running: an old Durable Object would have started the old one.
+          echo "$result" | jq -e '.restarted and .image != null and .image == .deployedImage' > /dev/null

@@ -7,14 +7,16 @@
  *
  * - Every minute a cron starts the Container if it isn't running.
  * - `POST /restart/<token>` (after a deploy): asks the runner to stop (SIGTERM: it sends what's left and hands the
- *   lane on), waits up to STOP_GRACE_MS, then starts the new image.
+ *   lane on), waits up to STOP_GRACE_MS, then starts the deployed image. The Durable Object itself can still be the
+ *   previous version for a while after a deploy, and that version starts the previous image: so it stops, resets
+ *   itself, and the start comes from a fresh instance on the version deployed now.
  * - `GET /status/<token>`: whether it runs, since when, and how often it has been started.
  * - `GET /logs/<token>?tail=200`: the runner's last lines (doctor's report first), which the Container keeps in
  *   memory, because its own output can't be read from outside.
  */
 import { DurableObject } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { decideStart, type RunnerState, started } from "./lifecycle.js";
+import { decideStart, PLANNED_STOP, type RunnerState, started } from "./lifecycle.js";
 
 interface Env {
   CONTROL: DurableObjectNamespace<ControlRunner>;
@@ -39,7 +41,7 @@ export default {
     if (!match || !env.CONTROL_API_TOKEN || !sameSecret(match[2], env.CONTROL_API_TOKEN)) return new Response("not found", { status: 404 });
     const control = env.CONTROL.getByName("control");
     if (request.method === "GET" && match[1] === "status") return Response.json(await control.status());
-    if (request.method === "POST" && match[1] === "restart") return Response.json(await control.restart());
+    if (request.method === "POST" && match[1] === "restart") return Response.json(await restart(env));
     if (request.method === "GET" && match[1] === "logs") {
       const tail = Math.min(Math.max(Number(url.searchParams.get("tail")) || 200, 1), 2000);
       return new Response(await control.logs(tail), { headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -53,6 +55,22 @@ export default {
     }));
   },
 } satisfies ExportedHandler<Env>;
+
+/** Stop, reset the Durable Object onto the deployed version, start from there; reports which image runs. */
+async function restart(env: Env): Promise<{ restarted: boolean; graceful: boolean; image: string | null; deployedImage: string | null }> {
+  const { graceful } = await env.CONTROL.getByName("control").stop();
+  // The old instance resets itself after answering; a call made while it does can fail, so try a few times.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await env.CONTROL.getByName("control").ensure();
+      const status = await env.CONTROL.getByName("control").status();
+      return { restarted: status.running, graceful, image: status.image, deployedImage: status.deployedImage };
+    } catch (error) {
+      if (attempt >= 5) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+    }
+  }
+}
 
 export class ControlRunner extends DurableObject<Env> {
   private container: Container;
@@ -93,8 +111,11 @@ export class ControlRunner extends DurableObject<Env> {
     }
   }
 
-  /** Stops the runner gracefully and starts it again on the image deployed now. */
-  async restart(): Promise<{ restarted: boolean; graceful: boolean }> {
+  /**
+   * Stops the runner gracefully (or kills it after STOP_GRACE_MS), then resets this instance so the next call runs
+   * the version deployed now. The cron, or `restart`, starts it again.
+   */
+  async stop(): Promise<{ graceful: boolean }> {
     let graceful = true;
     if (this.container.running) {
       this.container.signal(15);
@@ -107,8 +128,10 @@ export class ControlRunner extends DurableObject<Env> {
         await this.container.destroy();
       }
     }
-    await this.start("restart");
-    return { restarted: true, graceful };
+    // A stop on purpose isn't a crash: it doesn't count toward the crash-loop brake, and the start is due at once.
+    this.ctx.storage.kv.put<RunnerState>("state", { ...this.state(), exitedAt: Date.now(), lastExit: PLANNED_STOP });
+    setTimeout(() => this.ctx.abort("reset onto the deployed version"), 0);
+    return { graceful };
   }
 
   private async start(reason: string): Promise<void> {
