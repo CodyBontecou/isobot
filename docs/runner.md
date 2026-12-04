@@ -346,6 +346,49 @@ check, when) and checks the ones that are due on every cycle. So:
 `status` and `inspect` list what's pending and when it's next checked. 🧹 or the stop label ends
 a wait like it ends a build.
 
+<a id="store-mirror"></a>
+## Store mirror
+
+`runner.sqlite` holds everything a runner remembers: its jobs and their events, cursors, triage marks,
+follow-ups and the effect ledger. On a Mac that file survives restarts. A runner in a Cloudflare Container
+(the control container of the Cloudflare move) has a disk that doesn't, so with `ISOBOT_STORE_MIRROR=1` in
+`runner.env` the runner keeps a durable copy in the watchdog's Durable Object SQLite, under its
+`ISOBOT_RUNNER_ID`, at `ISOBOT_HEARTBEAT_URL`'s address and token (`/store/<token>`). The local file stays the
+working copy: nothing in the runner waits on the network to write.
+
+- **What is durable.** `jobs`, `cursors`, `events`, `seen`, `followups`, `effects` and the two outboxes
+  (`shared_outbox`, `history_outbox`: what hasn't reached the shared state or the shared history yet). Not
+  `peer_jobs` and `peer_events`, the other runners' history, which the watchdog has anyway and a restored runner
+  fetches again. The list is `MIRROR_TABLES` in `runner/src/store.ts`; a new table is one line there.
+- **How.** Triggers note every insert, update and delete on those tables in `mirror_journal` (table, primary
+  key). Every 2 seconds, and 200 ms after any effect-ledger write, the runner sends each noted row's current
+  values (or its deletion) and forgets the entries the watchdog stored, unless the row was written again
+  meanwhile. A failed push stays journaled and is retried with backoff (up to a minute). On shutdown (SIGTERM,
+  a self-update) the runner waits up to 5 seconds for the journal to empty before it exits.
+- **The loss window.** A disk lost without a clean shutdown loses what was written in the last couple of
+  seconds, or since the watchdog last answered. An effect is recorded as `started` before it runs, and that is
+  sent at once, so a release or upload that ran just before the loss is almost always seen as `started` and
+  handled like any interrupted effect. Event ids after a restore start 10,000 past the last restored one, so a
+  lost event's id is never reused for a different one.
+- **Restore rules.** `npm run runner -- run` with mirroring on looks at the store before anything opens it. If
+  it is new (no jobs, no cursors, no events), it loads every row the watchdog has for this runner id, in one
+  transaction, without journaling them again, then starts. A store with any state is never restored into, so
+  turning the mirror on for a Mac's existing `runner.sqlite` is safe. If the watchdog can't be read, the runner
+  doesn't start (it would triage, post and release again from nothing); launchd or the container restarts it.
+  A runner id the watchdog has nothing for starts fresh. Two runners must never share a runner id: a new disk
+  would restore the other one's jobs.
+- **Turning it on** journals every write from then on and sends a full first copy of the store (on the next
+  start). Turning it off stops journaling and forgets the journal; the watchdog's copy stays as it was, and
+  turning it on again sends everything again.
+- **Phase 3 relies on it.** The control container runs the runner with mirroring on and no persistent disk;
+  every start is a restore.
+
+`npm run runner -- store-mirror` prints the journal's backlog, the last successful push and how many rows of
+each table the watchdog holds; `store-mirror seed` sends every row now; `store-mirror restore` fills a new,
+empty `runner.sqlite` by hand (the runner does it itself at start). `doctor` shows the backlog and last push.
+Deploy the watchdog (`npm run watchdog:deploy`) before turning it on: an older one answers 404, which the runner
+logs once and keeps the rows journaled.
+
 ## Dependencies
 
 Put a line in the issue body to make it wait on other issues:

@@ -50,6 +50,7 @@ import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
+import { mirrorDoctorLine, restoreStoreOnStart, startStoreMirror, storeMirrorCommand, STORE_MIRROR_FLUSH_MS } from "./storeMirror.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
 import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
@@ -628,6 +629,8 @@ const HUNG_CYCLE_MS = 2 * 60 * 60_000;
 
 async function loop(rt: Runtime): Promise<void> {
   acquireLock(rt.env);
+  // Store mirror (storeMirror.ts): keeps a copy of runner.sqlite in the watchdog while ISOBOT_STORE_MIRROR is on.
+  const storeMirror = startStoreMirror(rt.store, rt.env);
   // Nothing is running yet: workspaces left behind are interrupted builds. Keep their work, then clear them.
   await rt.pipeline.recover();
   rmSync(path.join(rt.env.home, "work"), { recursive: true, force: true });
@@ -653,7 +656,8 @@ async function loop(rt: Runtime): Promise<void> {
     // Stopped for good (not a self-update restart, which is back within the lease): hand the lead on now.
     const handing = rt.leadership?.leading && signal !== "self-update";
     if (handing) void rt.leadership!.stepDown().then(() => console.log("[leader] handed the lead on"));
-    setTimeout(() => process.exit(0), handing ? 8000 : 2000).unref();
+    // The store mirror sends the last writes (shutdown's included) before the process goes.
+    setTimeout(() => void (storeMirror?.flush(STORE_MIRROR_FLUSH_MS) ?? Promise.resolve()).finally(() => process.exit(0)), handing ? 8000 : 2000).unref();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -1428,6 +1432,9 @@ async function doctor(rt: Runtime): Promise<boolean> {
   const age = heartbeatAge(beat);
   if (age === null) console.log("➖ Runner heartbeat: none yet (service not started?)");
   else report(age < rt.config.pollSeconds * 3000, "Runner heartbeat", `${Math.round(age / 1000)}s ago${beat?.lastCycleError ? `, last error: ${beat.lastCycleError.slice(0, 120)}` : ""}`);
+  const mirror = mirrorDoctorLine(rt.store);
+  if (mirror.good === null) console.log(`➖ ${mirror.label}`);
+  else report(mirror.good, mirror.label, mirror.detail);
   const pausedUntil = rt.store.pausedUntil();
   if (pausedUntil) console.log(`⏸  Builds paused until ${pausedUntil} (Claude usage limit)`);
   console.log(`➖ State: ${rt.env.home}${existsSync(pausedFile(rt.env)) ? " (PAUSED)" : ""}`);
@@ -1458,6 +1465,10 @@ const HELP = `isobot runner
                       auto role: who leads and which runners the watchdog has seen (status, the default), or
                       load the watchdog's empty shared copy from this Mac's state (seed; once, on the Mac that
                       has been primary)
+  store-mirror [status | seed | restore]
+                      The copy of runner.sqlite in the watchdog (ISOBOT_STORE_MIRROR): what waits to be sent and
+                      what the watchdog has (status), send every row now (seed), or fill a new, empty store from it
+                      (restore; the runner does that itself at start)
   pause | resume      Stop or restart new work (running builds finish)
   drain [minutes]     Pause and wait (default 15 min) for running builds to finish; exits 3 if some still run
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
@@ -1525,6 +1536,11 @@ const HELP = `isobot runner
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
   if (command === "help" || command === "--help") return console.log(HELP);
+  // A new disk (a container's) gets its store back from the watchdog before anything opens it (storeMirror.ts).
+  if (command === "run") {
+    loadEnvFiles();
+    await restoreStoreOnStart(loadEnvironment());
+  }
   const rt = runtime();
   switch (command) {
     case "run":
@@ -1665,6 +1681,9 @@ async function main(): Promise<void> {
       }
       return;
     }
+    case "store-mirror":
+      process.exitCode = await storeMirrorCommand(process.argv[3], rt.store, rt.env);
+      return;
     case "setup":
       for (const { owner, repo } of configuredRepos(rt.config)) {
         await rt.github.ensureLabels(owner, repo, rt.config.labels);

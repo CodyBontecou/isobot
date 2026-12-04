@@ -31,7 +31,9 @@ released change. This page is the target design; keep new work consistent with i
 | Board (`board/`) | Cloudflare Worker | Read-only dashboard at bot.isolated.tech, fed by the runner ([board](board.md)) |
 
 The runner is plain Node with local SQLite (`node:sqlite`), a launchd agent and
-the `claude` CLI. It already runs on any Mac, including the mini, unchanged.
+the `claude` CLI. It already runs on any Mac, including the mini, unchanged. With `ISOBOT_STORE_MIRROR=1` its SQLite
+is also copied to the watchdog's Durable Object SQLite and restored onto a new disk, so it can run where the
+disk doesn't last ([store mirror](runner.md#store-mirror)).
 
 ## The work queue is GitHub labels
 

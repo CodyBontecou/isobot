@@ -115,6 +115,54 @@ export function sharedCursor(key: string): boolean {
   return !/#[0-9]/.test(key) && !key.startsWith("builds:") && !key.startsWith("shared:");
 }
 
+/**
+ * The tables the store mirror keeps in the watchdog (storeMirror.ts), each with its primary key. A new durable
+ * table is one line here. Not mirrored: peer_jobs and peer_events (other runners' history, fetched again from
+ * the watchdog after a restore), the journal itself and its state.
+ */
+export const MIRROR_TABLES: readonly { name: string; key: readonly string[] }[] = [
+  { name: "jobs", key: ["id"] },
+  { name: "cursors", key: ["key"] },
+  { name: "events", key: ["id"] },
+  { name: "seen", key: ["source", "item"] },
+  { name: "followups", key: ["job_id", "kind"] },
+  { name: "effects", key: ["key"] },
+  { name: "shared_outbox", key: ["tbl", "key"] },
+  { name: "history_outbox", key: ["kind", "key"] },
+];
+
+/** A journaled write: the row's table, primary key (a JSON array) and current values, null once deleted. */
+export interface MirrorChange {
+  tbl: string;
+  pk: string;
+  seq: number;
+  data: Record<string, unknown> | null;
+}
+
+/** A row of the watchdog's copy, as restored. */
+export interface MirrorRow {
+  tbl: string;
+  pk: string;
+  data: Record<string, unknown> | null;
+}
+
+/** history.ts's bookmark in the other runners' history; cleared by a restore so it fetches all of it again. */
+const PEER_HISTORY_VERSION_KEY = "shared:history_version";
+/** How far a restore moves the next event id past the last restored one (see restoreMirror). */
+const RESTORED_EVENT_ID_GAP = 10_000;
+
+/** The journal triggers for one mirrored table: insert, update (old and new key) and delete. */
+function mirrorTriggers(table: { name: string; key: readonly string[] }): string {
+  const note = (row: "NEW" | "OLD") => `INSERT INTO mirror_journal (tbl, pk, seq)
+      VALUES ('${table.name}', json_array(${table.key.map(column => `${row}.${column}`).join(", ")}), (SELECT coalesce(max(seq), 0) + 1 FROM mirror_journal))
+      ON CONFLICT (tbl, pk) DO UPDATE SET seq = excluded.seq;`;
+  const when = "WHEN (SELECT journaling FROM mirror_state WHERE id = 1) = 1";
+  return `
+    CREATE TRIGGER IF NOT EXISTS mirror_${table.name}_insert AFTER INSERT ON ${table.name} ${when} BEGIN ${note("NEW")} END;
+    CREATE TRIGGER IF NOT EXISTS mirror_${table.name}_update AFTER UPDATE ON ${table.name} ${when} BEGIN ${note("OLD")} ${note("NEW")} END;
+    CREATE TRIGGER IF NOT EXISTS mirror_${table.name}_delete AFTER DELETE ON ${table.name} ${when} BEGIN ${note("OLD")} END;`;
+}
+
 /** Local durable state. GitHub labels are the visible queue; this records progress and cursors. */
 export class Store {
   private db: DatabaseSync;
@@ -186,6 +234,166 @@ export class Store {
       CREATE INDEX IF NOT EXISTS peer_events_job ON peer_events (job_id, at);
       CREATE INDEX IF NOT EXISTS peer_events_at ON peer_events (at);
     `);
+    // Store mirror (storeMirror.ts, docs/runner.md#store-mirror): while journaling is on, every write to a durable
+    // table notes its primary key here, newest seq last, and the mirror sends the row's current value (or its
+    // deletion) to the watchdog. Journaling is a flag in the database, not in one process, so a CLI command
+    // writing while the runner mirrors is journaled too. A restore turns it off while it loads rows that are
+    // already in the watchdog.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mirror_journal (tbl TEXT NOT NULL, pk TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (tbl, pk));
+      CREATE INDEX IF NOT EXISTS mirror_journal_seq ON mirror_journal (seq);
+      CREATE TABLE IF NOT EXISTS mirror_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1), journaling INTEGER NOT NULL DEFAULT 0, pushed_at TEXT, error TEXT, restored_at TEXT
+      );
+      INSERT OR IGNORE INTO mirror_state (id, journaling) VALUES (1, 0);
+      ${MIRROR_TABLES.map(mirrorTriggers).join("\n")}
+    `);
+  }
+
+  /** Whether writes are being journaled for the store mirror. */
+  mirrorJournaling(): boolean {
+    return Boolean((this.db.prepare("SELECT journaling FROM mirror_state WHERE id = 1").get() as { journaling: number } | undefined)?.journaling);
+  }
+
+  /**
+   * Turns journaling on or off. Turning it on queues every row (a full first copy, see queueAllForMirror) and
+   * returns how many; turning it off forgets the journal, since the watchdog's copy stops being kept up to date.
+   */
+  setMirrorJournaling(on: boolean): number {
+    if (on === this.mirrorJournaling()) return 0;
+    if (!on) {
+      this.db.exec("UPDATE mirror_state SET journaling = 0; DELETE FROM mirror_journal");
+      return 0;
+    }
+    return this.transaction(() => {
+      this.db.exec("UPDATE mirror_state SET journaling = 1");
+      return this.queueAllForMirror();
+    });
+  }
+
+  /** Queues every row of every mirrored table to send (`store-mirror seed`). Returns how many were queued. */
+  queueAllForMirror(): number {
+    return this.transaction(() => {
+      let seq = this.mirrorSeq();
+      const put = this.db.prepare("INSERT INTO mirror_journal (tbl, pk, seq) VALUES (?, ?, ?) ON CONFLICT (tbl, pk) DO UPDATE SET seq = excluded.seq");
+      let queued = 0;
+      for (const table of MIRROR_TABLES) {
+        const keys = this.db.prepare(`SELECT json_array(${table.key.join(", ")}) AS pk FROM ${table.name}`).all() as { pk: string }[];
+        for (const { pk } of keys) put.run(table.name, pk, ++seq);
+        queued += keys.length;
+      }
+      return queued;
+    });
+  }
+
+  /** Journaled writes, oldest first, each with the row's current values (null: it was deleted). */
+  mirrorChanges(limit = 500): MirrorChange[] {
+    const entries = this.db.prepare("SELECT tbl, pk, seq FROM mirror_journal ORDER BY seq LIMIT ?").all(limit) as { tbl: string; pk: string; seq: number }[];
+    return entries.map(entry => ({ ...entry, data: this.mirrorRow(entry.tbl, entry.pk) }));
+  }
+
+  /**
+   * Forgets journal entries the watchdog has stored. Only entries still at the seq that was sent: a row written
+   * again meanwhile has a newer seq and goes in the next batch.
+   */
+  mirrorAcked(changes: { tbl: string; pk: string; seq: number }[]): void {
+    const done = this.db.prepare("DELETE FROM mirror_journal WHERE tbl = ? AND pk = ? AND seq = ?");
+    this.transaction(() => {
+      for (const change of changes) done.run(change.tbl, change.pk, change.seq);
+    });
+  }
+
+  /** How many rows wait to be mirrored, and how the last push went. */
+  mirrorStatus(): { journaling: boolean; backlog: number; pushedAt: string | null; error: string | null; restoredAt: string | null } {
+    const state = this.db.prepare("SELECT journaling, pushed_at, error, restored_at FROM mirror_state WHERE id = 1").get() as
+      { journaling: number; pushed_at: string | null; error: string | null; restored_at: string | null };
+    const backlog = Number((this.db.prepare("SELECT count(*) AS n FROM mirror_journal").get() as { n: number }).n);
+    return { journaling: Boolean(state.journaling), backlog, pushedAt: state.pushed_at, error: state.error, restoredAt: state.restored_at };
+  }
+
+  /** Records how a push went, for `doctor` and `store-mirror status` (other processes). */
+  setMirrorResult(result: { pushedAt: string } | { error: string }): void {
+    if ("pushedAt" in result) this.db.prepare("UPDATE mirror_state SET pushed_at = ?, error = NULL").run(result.pushedAt);
+    else this.db.prepare("UPDATE mirror_state SET error = ?").run(result.error.slice(0, 500));
+  }
+
+  /** Whether this is a new disk: no jobs, cursors or events. Only such a store may be restored. */
+  freshForRestore(): boolean {
+    return !this.db.prepare("SELECT 1 FROM jobs LIMIT 1").get() && !this.db.prepare("SELECT 1 FROM cursors LIMIT 1").get()
+      && !this.db.prepare("SELECT 1 FROM events LIMIT 1").get();
+  }
+
+  /**
+   * Loads rows from the watchdog's copy into a fresh store, in one transaction, without journaling them (they are
+   * the watchdog's already). Events keep their ids. The outboxes are loaded last: loading jobs, events and
+   * cursors fills them through their own triggers, and that would send restored rows to the history and the
+   * shared state as if they were new. After it, journaling is on.
+   */
+  restoreMirror(rows: MirrorRow[]): number {
+    if (!this.freshForRestore()) throw new Error("refusing to restore into a store that already has jobs, cursors or events");
+    const columns = new Map(MIRROR_TABLES.map(table => [table.name, new Set(
+      (this.db.prepare(`PRAGMA table_info(${table.name})`).all() as { name: string }[]).map(column => column.name))]));
+    const outboxes = new Set<string>(["shared_outbox", "history_outbox"]);
+    const ordered = [...rows.filter(row => !outboxes.has(row.tbl)), ...rows.filter(row => outboxes.has(row.tbl))];
+    let restored = 0;
+    this.transaction(() => {
+      this.db.exec("UPDATE mirror_state SET journaling = 0");
+      let outboxesCleared = false;
+      for (const row of ordered) {
+        const known = columns.get(row.tbl);
+        if (!known || !row.data) continue;
+        if (outboxes.has(row.tbl) && !outboxesCleared) {
+          this.db.exec("DELETE FROM shared_outbox; DELETE FROM history_outbox");
+          outboxesCleared = true;
+        }
+        // Only columns this version of the store has: a newer runner's extra columns are dropped, not an error.
+        const names = Object.keys(row.data).filter(name => known.has(name));
+        if (!names.length) continue;
+        this.db.prepare(`INSERT OR REPLACE INTO ${row.tbl} (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`)
+          .run(...names.map(name => row.data![name] as string | number | null));
+        restored++;
+      }
+      if (!outboxesCleared) this.db.exec("DELETE FROM shared_outbox; DELETE FROM history_outbox");
+      // Events written after the last mirrored one were lost with the old disk, but other runners may have their
+      // ids already (shared history): start new events well past them, so no id means two different events.
+      this.db.exec(`UPDATE sqlite_sequence SET seq = seq + ${RESTORED_EVENT_ID_GAP} WHERE name = 'events'`);
+      // Peer history isn't mirrored (the watchdog has it anyway): fetch it all again.
+      this.db.prepare("DELETE FROM cursors WHERE key = ?").run(PEER_HISTORY_VERSION_KEY);
+      this.db.prepare("UPDATE mirror_state SET journaling = 1, restored_at = ?").run(new Date().toISOString());
+    });
+    return restored;
+  }
+
+  private mirrorRow(tbl: string, pk: string): Record<string, unknown> | null {
+    const table = MIRROR_TABLES.find(t => t.name === tbl);
+    if (!table) return null;
+    let values: unknown;
+    try {
+      values = JSON.parse(pk);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(values) || values.length !== table.key.length) return null;
+    const where = table.key.map(column => `${column} = ?`).join(" AND ");
+    const row = this.db.prepare(`SELECT * FROM ${table.name} WHERE ${where}`).get(...values as (string | number | null)[]);
+    return row ? { ...row } : null;
+  }
+
+  private mirrorSeq(): number {
+    return Number((this.db.prepare("SELECT coalesce(max(seq), 0) AS s FROM mirror_journal").get() as { s: number }).s);
+  }
+
+  private transaction<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Shared rows written since they were last sent, oldest first, with the seq to acknowledge them by. */
@@ -569,12 +777,20 @@ export class Store {
 
   setEffectStatus(key: string, status: EffectStatus): void {
     this.db.prepare("UPDATE effects SET status = ?, updated_at = ? WHERE key = ?").run(status, new Date().toISOString(), key);
+    this.onEffectWrite?.();
   }
+
+  /**
+   * Called after every effect-ledger write (the store mirror sets it), so the record of a side effect reaches the
+   * watchdog within moments rather than at the next periodic sync.
+   */
+  onEffectWrite: (() => void) | null = null;
 
   private setEffect(key: string, jobId: string | null, status: EffectStatus, result: string | null): void {
     this.db.prepare(`INSERT INTO effects (key, job_id, status, result, updated_at) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET job_id = excluded.job_id, status = excluded.status, result = excluded.result, updated_at = excluded.updated_at`)
       .run(key, jobId, status, result, new Date().toISOString());
+    this.onEffectWrite?.();
   }
 
   /** Records that a triage item was handled; returns false if it was already seen. */
