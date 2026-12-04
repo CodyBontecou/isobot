@@ -587,6 +587,28 @@ test("a merge GitHub refuses for a race (required check not reported yet) waits 
   assert.deepEqual(t.store.followUps(id), []);
 });
 
+test("GitHub's other wordings of a required check that hasn't finished are races too", async () => {
+  for (const [n, message] of [[72, "3 of 6 required status checks are in progress."], [73, 'Required status check "IsoMe XCTest" is queued.'], [74, 'Required status check "CI" is expected.']] as const) {
+    const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+    t.github.ci = "pending";
+    t.github.add(OWNER, NAME, n, "Bump ws", ["isobot:ready"]);
+    await t.pipeline.discover();
+    await Promise.all(t.pipeline.startQueued());
+    t.github.ci = "success";
+    const merge = t.github.merge.bind(t.github);
+    let merges = 0;
+    t.github.merge = async (...args) => { if (++merges === 1) throw new Error(`${message} - https://docs.github.com/articles/about-protected-branches`); return merge(...args); };
+    t.clock.t += 31_000;
+    await t.pipeline.followUp();
+    await t.pipeline.settled();
+    assert.equal(t.store.get(`${REPO}#${n}`)!.state, "awaiting_ci", message);
+    t.clock.t += 2 * 60_000 + 1_000;
+    await t.pipeline.followUp();
+    await t.pipeline.settled();
+    assert.equal(t.store.get(`${REPO}#${n}`)!.state, "merged", message);
+  }
+});
+
 test("a merge raced by another PR (base branch modified) is retried at most a few times, then left to the owner", async () => {
   const t = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
   t.github.ci = "pending";
@@ -597,12 +619,19 @@ test("a merge raced by another PR (base branch modified) is retried at most a fe
   t.github.ci = "success";
   let merges = 0;
   t.github.merge = async () => { merges++; throw new Error("Base branch was modified. Review and try the merge again."); };
+  const gaps: number[] = [];
   for (let i = 0; i < 8; i++) {
-    t.clock.t += 2 * 60_000 + 1_000;
-    await t.pipeline.followUp();
-    await t.pipeline.settled();
+    const before = merges;
+    // Step a minute at a time until the next retry happens, to see each wait.
+    for (let m = 1; m <= 40 && merges === before; m++) {
+      t.clock.t += 60_000;
+      await t.pipeline.followUp();
+      await t.pipeline.settled();
+      if (merges > before) gaps.push(m);
+    }
   }
   assert.equal(merges, 6, "the first try and five retries");
+  assert.deepEqual(gaps, [1, 2, 4, 8, 16, 32], "the first try once CI is green, then each wait twice the one before");
   assert.equal(t.store.get(id)!.state, "pr_open");
   assert.deepEqual(t.store.followUps(id), []);
   assert.match(t.github.commentsFor(OWNER, NAME, 71).at(-1)!, /refused the merge \(Base branch was modified/);
