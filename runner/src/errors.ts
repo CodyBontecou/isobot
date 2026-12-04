@@ -18,11 +18,16 @@ const OVERLOADED = /overloaded|529|API Error: 5\d\d|internal server error|servic
 const GIT_HTTP = /The requested URL returned error: (429|5\d\d)\b/;
 const AUTH = /not logged in|please run \/login|invalid api key|authentication|OAuth token (has )?expired|credential/i;
 
-/** Classifies a model (Claude Code) failure message. */
-export function classifyModelFailure(message: string): Error {
-  if (USAGE.test(message)) return new UsageLimitError(`Claude usage limit: ${message.slice(0, 300)}`, parseReset(message));
-  if (OVERLOADED.test(message) || NETWORK.test(message)) return new TransientError(`Claude unavailable: ${message.slice(0, 300)}`);
-  if (AUTH.test(message)) return new TransientError(`Claude Code is not signed in (run \`claude\` to sign in, or set CLAUDE_CODE_OAUTH_TOKEN): ${message.slice(0, 200)}`, 30 * 60_000);
+/** Classifies a model failure message from Claude Code or, with `engine` "Codex", the Codex CLI. */
+export function classifyModelFailure(message: string, engine: "Claude" | "Codex" = "Claude"): Error {
+  if (USAGE.test(message)) return new UsageLimitError(`${engine} usage limit: ${message.slice(0, 300)}`, parseReset(message));
+  if (OVERLOADED.test(message) || NETWORK.test(message)) return new TransientError(`${engine} unavailable: ${message.slice(0, 300)}`);
+  if (AUTH.test(message)) {
+    const how = engine === "Codex"
+      ? "sign isobot's Codex in: CODEX_HOME=<isobot home>/codex codex login"
+      : "run `claude` to sign in, or set CLAUDE_CODE_OAUTH_TOKEN";
+    return new TransientError(`${engine} is not signed in (${how}): ${message.slice(0, 200)}`, 30 * 60_000);
+  }
   return new Error(message);
 }
 

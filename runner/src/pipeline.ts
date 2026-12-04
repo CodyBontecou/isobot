@@ -81,6 +81,11 @@ export interface PipelineDeps {
   leading?: () => boolean;
   /** Cloud builds (cloud.ts), for repos and content sites with `executor: "cloudflare"`. */
   cloud?: CloudExecutor;
+  /**
+   * The job's builder when coding engines are configured (engines.ts): routes each step to the repository's build or
+   * review engine on this Mac (`remote` false) or in the job's cloud sandbox. Unset: `builder` / `cloud.builder`.
+   */
+  builderFor?(job: Job, remote: boolean): Builder;
   /** Prompt Tree nodes (tree.ts): progress and results of issues with a tree marker go back to their node. */
   trees?: TreeJobObserver;
   /** Told of each merge into a default branch, before its release (searchConsole.ts). Must not throw. */
@@ -672,10 +677,10 @@ export class Pipeline {
     if (policy.executor === "cloudflare") {
       const cloud = this.deps.cloud;
       if (!cloud) throw new Error("this repository builds on Cloudflare (`executor: \"cloudflare\"`), but the runner has no build sandbox: set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN");
-      return { remote: true, repo: cloud.repo(job.owner, job.repo), builder: cloud.builder, checks: cloud.checks };
+      return { remote: true, repo: cloud.repo(job.owner, job.repo), builder: this.deps.builderFor?.(job, true) ?? cloud.builder, checks: cloud.checks };
     }
     return {
-      remote: false, repo: this.deps.repo(job.owner, job.repo), builder: this.deps.builder,
+      remote: false, repo: this.deps.repo(job.owner, job.repo), builder: this.deps.builderFor?.(job, false) ?? this.deps.builder,
       // Checks run builder-written code, so always sandboxed.
       checks: (cwd, commands, options) => this.deps.checks(cwd, commands, { ...options, sandbox: true }),
     };

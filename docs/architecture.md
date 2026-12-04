@@ -126,7 +126,9 @@ Each step widens what merges without you, so take them in order:
 
 ## Models
 
-Builders, reviewers and triage use Claude Code with your claude.ai subscription
+Builders and reviewers run on a configurable coding engine ([engines](engines.md)): Claude Code by default,
+or the Codex CLI, per role and per repository, with automatic failover when one engine is over its usage limit.
+Triage and the trains use Claude Code with your claude.ai subscription
 (`claude -p`); `ANTHROPIC_API_KEY` is stripped from their environment so usage
 never falls back to API billing. Each call counts toward your plan's usage
 limits, which is why `maxConcurrentJobs` and the fix/review round limits exist.

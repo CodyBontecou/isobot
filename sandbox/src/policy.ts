@@ -12,6 +12,10 @@
  */
 
 export const ANTHROPIC_HOST = "api.anthropic.com";
+export const OPENAI_HOST = "api.openai.com";
+
+/** What Codex is started with (CODEX_API_KEY); never valid anywhere. */
+export const OPENAI_PLACEHOLDER = "sk-isobot-sandbox-placeholder";
 
 /** What Claude Code is started with; never valid anywhere. */
 export const PLACEHOLDER_TOKEN = "sk-ant-oat01-isobot-sandbox-placeholder";
@@ -21,6 +25,8 @@ export interface OutboundContext {
   repo: string;
   claudeToken?: string;
   githubToken?: string;
+  /** For Codex builders (docs/engines.md). */
+  openaiKey?: string;
 }
 
 export type OutboundDecision =
@@ -41,6 +47,10 @@ export function decide(url: URL, ctx: OutboundContext): OutboundDecision {
     if (!ctx.claudeToken) return deny(503, "the sandbox Worker has no Claude Code token");
     // Whatever the Container sent is replaced, so its placeholder is never forwarded.
     return forward({ authorization: `Bearer ${ctx.claudeToken}` }, ["x-api-key"]);
+  }
+  if (host === OPENAI_HOST) {
+    if (!ctx.openaiKey) return deny(503, "the sandbox Worker has no OpenAI API key (OPENAI_API_KEY) for Codex");
+    return forward({ authorization: `Bearer ${ctx.openaiKey}` });
   }
   if (host === "github.com") {
     const git = GIT_PATH.exec(url.pathname);

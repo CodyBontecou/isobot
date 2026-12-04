@@ -34,7 +34,10 @@ import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
 import { CloudRepo, HttpSandboxApi, relayTools, remoteChecks, remoteExec } from "./cloud.js";
 import { RelayAgent, relayCaps } from "./relayAgent.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { CodexBuilder } from "./codex.js";
+import { EngineLimits, RoutedBuilder } from "./engines.js";
+import type { Builder } from "./builder.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -153,15 +156,21 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   if (!env.sandbox) return undefined;
   const api = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
   const deny = ((config.builder.settings?.permissions as { deny?: string[] } | undefined)?.deny) ?? [];
+  const sessionTools = relayTools(api, env.sandbox.url, repo => {
+    const policy = policyFor(config, repo);
+    return { macRelay: policy.macRelay, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
+  });
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
     exec: remoteExec(api), settings: { permissions: { deny } },
     // Repositories with `macRelay` reach Xcode and devices on a Mac through the relay (docs/cloud-builds.md).
-    sessionTools: relayTools(api, env.sandbox.url, repo => {
-      const policy = policyFor(config, repo);
-      return { macRelay: policy.macRelay, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
-    }),
+    sessionTools,
   });
+  // Codex in the Container uses an OpenAI API key the sandbox Worker adds (docs/engines.md).
+  const codex = config.builder.codex
+    ? new CodexBuilder(config.builder, { model: config.builder.codex.model, effort: config.builder.codex.effort, exec: remoteExec(api), sessionTools })
+    : undefined;
   return {
+    codex,
     repo: (owner: string, repo: string) => new CloudRepo(repoFor(owner, repo), api),
     builder,
     checks: (cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string> }) => remoteChecks(api, cwd, commands, options),
@@ -232,8 +241,28 @@ function runtime(): Runtime {
         diff: config.tree?.claudeDiffs === false ? undefined : input => builder.treeDiff(input),
       })
     : null;
+  // Codex on this Mac: the owner's ChatGPT plan from isobot's own CODEX_HOME, the whole agent inside the check sandbox.
+  const localCodex = config.builder.codex ? new CodexBuilder(config.builder, {
+    bin: env.codexBin, model: config.builder.codex.model, effort: config.builder.codex.effort,
+    local: {
+      codexHome: env.codexHome, shellTool: { ...shellTool, configDir: mcpDir }, shimDir,
+      profileFor: (cwd, codexHome) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: [...extraWrite, codexHome] }),
+    },
+  }) : undefined;
+  const cloud = cloudExecutor(config, env, repoFor);
+  // Usage limits differ by where an engine runs (a plan on the Mac, an API key in the cloud), so they're kept apart.
+  const limits = { local: new EngineLimits(), remote: new EngineLimits() };
+  const builderFor = (job: { id: string; owner: string; repo: string }, remote: boolean): Builder => new RoutedBuilder({
+    builders: remote ? { claude: cloud?.builder, codex: cloud?.codex } : { claude: builder, codex: localCodex },
+    choice: engineChoice(config, `${job.owner}/${job.repo}`),
+    limits: remote ? limits.remote : limits.local,
+    // OpenAI's terms keep ChatGPT-plan automation off public repositories; in the cloud Codex uses an API key.
+    gate: async engine => engine === "codex" && !remote && await github.isPublic(job.owner, job.repo).catch(() => true)
+      ? "Codex on the ChatGPT plan builds only private repositories" : null,
+    onNote: message => store.event(job.id, "engine", message),
+  });
   const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
-    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor), trees: treeReporter ?? undefined,
+    leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
     // searchConsole is set up below; merges only happen once the runner runs.
     onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
@@ -1299,6 +1328,14 @@ async function doctor(rt: Runtime): Promise<boolean> {
   const auth = await run(rt.env.claudeBin, ["auth", "status"], { cwd: rt.env.home, timeoutMs: 30_000 }).catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
   const method = /"authMethod":\s*"([^"]+)"/.exec(auth.stdout)?.[1];
   report(auth.code === 0 && /"loggedIn":\s*true/.test(auth.stdout), "Claude Code signed in", method ? `auth method ${method}` : auth.stdout.slice(0, 200));
+  if (rt.config.builder.codex) {
+    const codex = await run(rt.env.codexBin, ["login", "status"], { cwd: rt.env.home, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: rt.env.codexHome } })
+      .catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
+    const said = `${codex.stdout}\n${codex.stderr}`.trim();
+    report(codex.code === 0 && /logged in/i.test(said), "Codex signed in (this Mac)", codex.code === 0
+      ? `${said.split("\n")[0]} (CODEX_HOME ${rt.env.codexHome})`
+      : `sign isobot's Codex in once: CODEX_HOME="${rt.env.codexHome}" ${rt.env.codexBin} login --device-auth`);
+  }
   const cloud = cloudRepos(rt.config);
   if (cloud.length && !rt.env.sandbox) report(false, `Cloud builds for ${cloud.join(", ")}`, "set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN");
   else if (rt.env.sandbox) {

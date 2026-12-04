@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
+import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
 
@@ -89,6 +90,10 @@ export interface RepoPolicy {
    * which job devices the builder may ask for there. Default false.
    */
   macRelay?: boolean;
+  /** The coding engine that builds this repository's jobs, in place of `builder.engine` (docs/engines.md). */
+  engine?: EngineName;
+  /** The engine that reviews them (review, verify, security pass), in place of `builder.reviewer`. */
+  reviewer?: EngineName;
 }
 
 export type Executor = "local" | "cloudflare";
@@ -558,7 +563,15 @@ export interface RunnerConfig {
   /** How many inbound items one triage pass may turn into proposals. */
   maxProposalsPerTriage: number;
   builder: {
-    kind: "claude";
+    /** The default build engine (legacy name; `engine` wins). */
+    kind: EngineName;
+    /** The coding engine for builds: "claude" (Claude Code) or "codex" (Codex CLI). Default `kind`. */
+    engine?: EngineName;
+    /** The engine for reviews, verification and the security pass. Default the build engine. A different one gives a second opinion. */
+    reviewer?: EngineName;
+    /** Codex settings; Codex is only offered as an engine (and fallback) when this block is present. */
+    codex?: { model?: string; effort?: "low" | "medium" | "high" | "xhigh" };
+    /** Claude Code's model. */
     model?: string;
     timeoutMinutes: number;
     /** Limit for content-train jobs, which translate the new page into every site locale; defaults to timeoutMinutes. */
@@ -747,6 +760,9 @@ export interface Environment {
   /** Mailboxes to triage, from ISOBOT_IMAP_* and ISOBOT_IMAP_*_2 … _9. */
   imap: ImapAccount[];
   claudeBin: string;
+  /** The Codex CLI (ISOBOT_CODEX_BIN) and isobot's own CODEX_HOME with its ChatGPT login (ISOBOT_CODEX_HOME, default <home>/codex). */
+  codexBin: string;
+  codexHome: string;
   /** Dead-man's-switch URL pinged after each healthy cycle, so an outside service notices a dead runner. */
   heartbeatUrl?: string;
   /** This runner's name in claim leases (ISOBOT_RUNNER_ID, else the host name), so two runners never build one issue. */
@@ -854,7 +870,15 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
-  if (config.builder?.kind !== "claude") fail("builder.kind must be \"claude\"");
+  const engine = (where: string, value: unknown) => {
+    if (value !== undefined && !(ENGINE_NAMES as unknown[]).includes(value)) fail(`${where} must be one of ${ENGINE_NAMES.join(", ")}`);
+  };
+  engine("builder.kind", config.builder?.kind);
+  engine("builder.engine", config.builder?.engine);
+  engine("builder.reviewer", config.builder?.reviewer);
+  if (config.builder?.codex?.effort !== undefined && !["low", "medium", "high", "xhigh"].includes(config.builder.codex.effort)) fail("builder.codex.effort must be low, medium, high or xhigh");
+  const usesCodex = (e?: EngineName) => e === "codex";
+  if ((usesCodex(config.builder?.kind) || usesCodex(config.builder?.engine) || usesCodex(config.builder?.reviewer)) && !config.builder.codex) fail("builder: add a `codex` block (it may be empty) to use the codex engine");
   if (config.deviceBudget) {
     const b = config.deviceBudget;
     for (const key of ["ios", "android"] as const) {
@@ -1146,6 +1170,10 @@ export function validateConfig(config: RunnerConfig): void {
     for (const [where, executor] of [[name, policy.executor], [`${name}: content`, policy.content?.executor]] as const) {
       if (executor !== undefined && executor !== "local" && executor !== "cloudflare") fail(`${where}: executor must be "local" or "cloudflare"`);
     }
+    for (const [where, value] of [[`${name}: engine`, policy.engine], [`${name}: reviewer`, policy.reviewer]] as const) {
+      engine(where, value);
+      if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
+    }
     if (policy.devices) {
       const d = policy.devices;
       if (d.ios && !d.ios.deviceType?.trim()) fail(`${name}: devices.ios.deviceType is required (e.g. "iPhone 17")`);
@@ -1352,6 +1380,13 @@ export function asoApps(config: RunnerConfig): { owner: string; repo: string; as
   });
 }
 
+/** Which engine builds and which reviews `repo`'s jobs: the repository's own choice, else builder.engine/reviewer. */
+export function engineChoice(config: RunnerConfig, repo: string): EngineChoice {
+  const policy = policyFor(config, repo);
+  const build = policy.engine ?? config.builder.engine ?? config.builder.kind ?? "claude";
+  return { build, review: policy.reviewer ?? config.builder.reviewer ?? build };
+}
+
 /** Repos with app or content builds on Cloudflare (`executor: "cloudflare"`). */
 export function cloudRepos(config: RunnerConfig): string[] {
   return Object.keys(config.repos).filter(repo => {
@@ -1374,8 +1409,9 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     throw new Error("ISOBOT_RUNNER_ROLE=auto needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog");
   }
   const imap = imapAccounts(env);
+  const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
-    home: env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot"),
+    home,
     githubToken,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,
@@ -1385,6 +1421,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     jobUrl: env.ISOBOT_JOB_URL,
     imap,
     claudeBin: env.ISOBOT_CLAUDE_BIN ?? "claude",
+    codexBin: env.ISOBOT_CODEX_BIN ?? "codex",
+    codexHome: env.ISOBOT_CODEX_HOME?.trim() || path.join(home, "codex"),
     heartbeatUrl,
     runnerId: (env.ISOBOT_RUNNER_ID?.trim() || hostname().split(".")[0] || "runner").replace(/[^\w.-]+/g, "-"),
     role: runnerRole(env.ISOBOT_RUNNER_ROLE),
