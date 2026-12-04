@@ -12,7 +12,7 @@ RUN apt-get update \
      chromium fonts-noto-core libxml2-utils \
   && rm -rf /var/lib/apt/lists/*
 # The postinstall script copies the native binary into place, so don't skip scripts.
-RUN npm install --global @anthropic-ai/claude-code@2.1.318 @openai/codex@0.167.0
+RUN npm install --global @anthropic-ai/claude-code@2.1.318 @openai/codex@0.167.0 pnpm@11.29.0
 COPY --from=sandbox-tools /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 # Commits are the builder's; the runner copies them out and pushes them itself.
 RUN git config --system user.name isobot \
