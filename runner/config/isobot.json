@@ -66,6 +66,11 @@
         "site": "https://screentime.md/",
         "verify": "FILE",
         "sitemaps": ["https://screentime.md/sitemap.xml"]
+      },
+      {
+        "repo": "codybontecou/isolated-tech-website",
+        "site": "sc-domain:isolated.tech",
+        "sitemaps": ["https://isolated.tech/sitemap.xml"]
       }
     ],
     "removeSitemaps": [
