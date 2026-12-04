@@ -63,7 +63,12 @@ async function restart(env: Env): Promise<{ restarted: boolean; graceful: boolea
   for (let attempt = 0; ; attempt++) {
     try {
       await env.CONTROL.getByName("control").ensure();
-      const status = await env.CONTROL.getByName("control").status();
+      // The Container reports its image a few seconds after it starts.
+      let status = await env.CONTROL.getByName("control").status();
+      for (let wait = 0; status.running && status.image === null && wait < 20; wait++) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        status = await env.CONTROL.getByName("control").status();
+      }
       return { restarted: status.running, graceful, image: status.image, deployedImage: status.deployedImage };
     } catch (error) {
       if (attempt >= 5) throw error;

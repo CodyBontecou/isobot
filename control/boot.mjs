@@ -13,6 +13,13 @@ const home = process.env.HOME ?? "/home/isobot";
 /** The Worker reads the log here (GET /logs/<token>): the Container's own output isn't readable from outside. */
 export const LOG_PORT = 8080;
 const LOG_LINES = 2000;
+/**
+ * Cloudflare's Containers hand even a non-root user Docker's default capabilities, as ambient ones, and bubblewrap
+ * (Claude Code's sandbox on Linux, which the runner's agents require) refuses to start with capabilities it didn't
+ * get from being setuid. The runner and everything it starts get none: then bubblewrap works, user namespaces
+ * included (checked on Cloudflare, 2026-12-04).
+ */
+export const DROP_CAPS = ["setpriv", "--inh-caps=-all", "--ambient-caps=-all"];
 const state = process.env.ISOBOT_HOME ?? path.join(home, "state");
 
 export function filesFrom(json, base) {
@@ -42,7 +49,7 @@ export class LogRing {
 /** Runs `argv`, copying its output to this process's and into `ring`. Resolves with the exit code. */
 function runInto(ring, argv, env, onChild) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, argv, { cwd: "/opt/isobot/runner", env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(DROP_CAPS[0], [...DROP_CAPS.slice(1), process.execPath, ...argv], { cwd: "/opt/isobot/runner", env, stdio: ["ignore", "pipe", "pipe"] });
     onChild?.(child);
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding("utf8");

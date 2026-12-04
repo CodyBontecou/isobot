@@ -66,6 +66,9 @@ handover messages), and for builds `ISOBOT_SANDBOX_URL` and `ISOBOT_SANDBOX_TOKE
 The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
 runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),
 as on a Mac: the doctor checks bubblewrap at every start and its report is the first thing in the log.
+Cloudflare gives the Container's user Docker's default capabilities as ambient ones, which bubblewrap refuses, so
+`boot.mjs` starts the runner with them dropped (`setpriv --inh-caps=-all --ambient-caps=-all`); user namespaces
+are available, so the sandbox then works in full.
 
 ## Set it up
 
