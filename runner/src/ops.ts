@@ -45,6 +45,8 @@ export interface Heartbeat {
   manuallyPaused: boolean;
   lastTriageAt: string | null;
   lastCycleError: string | null;
+  /** The load governor's last decision (governor.ts), when it's on. */
+  governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
 }
 
 export function writeHeartbeat(home: string, beat: Heartbeat): void {
