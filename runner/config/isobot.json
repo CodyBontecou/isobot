@@ -662,7 +662,7 @@
         "site": "ugc.community",
         "executor": "cloudflare",
         "deploy": { "release": true },
-        "openseoProjectId": "OPENSEO_PROJECT_ID",
+        "openseoProjectId": "628a4296-f7f0-45fb-9652-73c134e3275a",
         "perDay": 3,
         "allowedPaths": [
           "content/tutorials/*.mdx",
@@ -676,7 +676,7 @@
           "pnpm build"
         ],
         "indexNow": "$HOME/.local/bin/indexnow submit --host ugc.community --key-dir public --confirm",
-        "notes": "Site: ugc.community, a public UGC job board for creators (browse free, no account) plus brand job posting. Pieces are tutorials: content/tutorials/<slug>.mdx, served at /tutorials/<slug> with a Markdown twin at /tutorials/<slug>/content.md; the filename is the slug (lowercase, hyphenated). Frontmatter: title, description, icon (one of rocket, monitor, camera, zap, hook, users, search, dollar-sign), order (a number; new job-search guides go between the existing 0.x ones and 1), category (exactly \"Getting Started\", \"Content Creation\" or \"Growth & Strategy\"), estimatedReadTime (\"6 min read\"), contentFormat: \"markdown\", publishedAt and updatedAt (YYYY-MM-DD). Write plain Markdown (GFM tables are fine), no JSX or imports. Follow find-paid-ugc-jobs.mdx: question-style ## headings, an answer in the first sentence under each, and a closing \"## Frequently asked questions\" section. Run pnpm build: it regenerates content/tutorials.generated.json and content/tutorial-paths.generated.json, which are committed with the post; the sitemap and /tutorials index pick posts up from them. Link to live board pages (/jobs, /jobs?pay=cash, /post-job) only as they exist, and never claim particular jobs, counts or pay are on the board: listings change. Say ugc.community publishes the guide when it describes its own board. Don't edit pages under app/, the pink gradient buttons, or anything outside the allowed paths. English only."
+        "notes": "Site: ugc.community, a public UGC job board for creators (browse free, no account) plus brand job posting. Pieces are tutorials: content/tutorials/<slug>.mdx, served at /tutorials/<slug> with a Markdown twin at /tutorials/<slug>/content.md; the filename is the slug (lowercase, hyphenated). Frontmatter: title, description, icon (one of rocket, monitor, camera, zap, hook, users, search, dollar-sign), order (a number; new job-search guides go between the existing 0.x ones and 1), category (exactly \"Getting Started\", \"Content Creation\" or \"Growth & Strategy\"), estimatedReadTime (\"6 min read\"), contentFormat: \"markdown\", publishedAt and updatedAt (YYYY-MM-DD). Write plain Markdown (GFM tables are fine), no JSX or imports. Follow find-paid-ugc-jobs.mdx: question-style ## headings, an answer in the first sentence under each, and a closing \"## Frequently asked questions\" section. Run pnpm build: it regenerates content/tutorials.generated.json and content/tutorial-paths.generated.json, which are committed with the post; the sitemap and /tutorials index pick posts up from them. Add each new guide to the \"Creator and brand guides\" list in public/llms.txt. Link to live board pages (/jobs, /jobs?pay=cash, /post-job) only as they exist, and never claim particular jobs, counts or pay are on the board: listings change. Say ugc.community publishes the guide when it describes its own board. Don't edit pages under app/, the pink gradient buttons, or anything outside the allowed paths. English only."
       },
       "siteAudit": {
         "site": "ugc.community",
