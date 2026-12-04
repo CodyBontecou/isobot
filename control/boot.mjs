@@ -72,7 +72,8 @@ async function main() {
   createServer((req, res) => {
     const tail = Number(new URL(req.url ?? "/", "http://x").searchParams.get("tail")) || LOG_LINES;
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end(ring.text(tail));
-  }).listen(LOG_PORT);
+  // IPv4 explicitly: the Worker reaches the Container at 10.0.0.1, and not every network maps it to `::`.
+  }).listen(LOG_PORT, "0.0.0.0");
   // The doctor's report comes first (there's no terminal to run it from), then the runner.
   const doctor = await runInto(ring, ["/opt/isobot/runner/dist/main.js", "doctor"], env);
   if (doctor.code !== 0) ring.write("[control] doctor found problems (above); starting anyway\n");

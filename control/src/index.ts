@@ -76,8 +76,10 @@ export class ControlRunner extends DurableObject<Env> {
     return { started: true, reason: decision.reason };
   }
 
-  async status(): Promise<RunnerState & { running: boolean }> {
-    return { ...this.state(), running: this.container.running };
+  /** Also which image runs and which one a start would use now: they differ until a restart after a deploy. */
+  async status(): Promise<RunnerState & { running: boolean; image: string | null; deployedImage: string | null }> {
+    const info = this.container.running ? await this.container.inspect().catch(() => null) : null;
+    return { ...this.state(), running: this.container.running, image: info?.image ?? null, deployedImage: this.container.images.runner ?? null };
   }
 
   /** The runner's last `tail` lines, from boot.mjs inside the Container. */
