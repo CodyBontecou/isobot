@@ -74,7 +74,13 @@
       }
     ],
     "removeSitemaps": [
-      { "property": "sc-domain:isolated.tech", "sitemap": "https://timemd.isolated.tech/sitemap.xml" }
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://timemd.isolated.tech/sitemap.xml" },
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://imghost.isolated.tech/sitemap.xml" },
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://gitsyncmd.isolated.tech/sitemap.xml" },
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://healthmd.isolated.tech/sitemap.xml" },
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://voxboard.isolated.tech/sitemap.xml" },
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://instareply.isolated.tech/sitemap.xml" },
+      { "property": "sc-domain:isolated.tech", "sitemap": "https://isome.isolated.tech/sitemap.xml" }
     ]
   },
   "labels": {
