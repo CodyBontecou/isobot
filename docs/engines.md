@@ -65,7 +65,8 @@ open-source repositories, and that one login isn't shared across machines or con
 ## Codex in the cloud (API key)
 
 In a build Container, Codex starts with a placeholder `CODEX_API_KEY`. The sandbox Worker replaces it with its
-`OPENAI_API_KEY` secret on requests to `api.openai.com`, so the Container never holds the key. Add
+`OPENAI_API_KEY` secret on requests to `api.openai.com` and sends them through the AI Gateway
+(`AI_GATEWAY_URL`), so the Container never holds the key. Add
 `"OPENAI_API_KEY"` to the secrets file when you deploy the sandbox Worker (docs/cloud-builds.md). Without it, the Worker
 refuses cloud Codex calls and those steps fail as temporary (the job retries later), so keep cloud repositories on
 `claude` until the key is set. The Mac relay tools work with either engine.

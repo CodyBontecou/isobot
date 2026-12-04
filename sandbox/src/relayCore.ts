@@ -60,7 +60,8 @@ export type FromAgent =
   | { t: "hello"; running: string[] }
   | { t: "done"; id: string; result: TaskResult };
 
-export const MAX_TIMEOUT_MS = 45 * 60_000;
+/** A builder's command gets 45 minutes (relay-mcp.mjs caps it); the runner's gate checks up to 90, as on a Mac. */
+export const MAX_TIMEOUT_MS = 90 * 60_000;
 export const DEFAULT_TIMEOUT_MS = 20 * 60_000;
 /** How long a task may wait for a Mac before it fails (a device slot can take a while, a Mac may be asleep). */
 export const QUEUE_LIMIT_MS = 30 * 60_000;

@@ -96,7 +96,7 @@ export interface PipelineDeps {
 export interface CloudExecutor {
   repo(owner: string, repo: string): RepoOps;
   builder: Builder;
-  checks(cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string> }): Promise<CheckReport>;
+  checks(cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac" }): Promise<CheckReport>;
 }
 
 interface Executor {
@@ -682,7 +682,7 @@ export class Pipeline {
     return {
       remote: false, repo: this.deps.repo(job.owner, job.repo), builder: this.deps.builderFor?.(job, false) ?? this.deps.builder,
       // Checks run builder-written code, so always sandboxed.
-      checks: (cwd, commands, options) => this.deps.checks(cwd, commands, { ...options, sandbox: true }),
+      checks: (cwd, commands, options) => this.deps.checks(cwd, commands, { timeoutMs: options.timeoutMs, env: options.env, sandbox: true }),
     };
   }
 
@@ -930,7 +930,7 @@ export class Pipeline {
         await reviveDevices();
         await this.feed(job, { phase: "checking" }, `🔨 Builder:\n${quote(summary || "(no summary)", 15)}`);
         for (;;) {
-          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env });
+          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env, checksOn: policy.checksOn });
           const report = lease && checkDevices.length ? await lease.use(checkDevices, checkRun, { maxWaitMs: CHECKS_WAIT_MS }) : await checkRun();
           store.event(job.id, "checks", report.passed ? "passed" : "failed",
             { type: "checks", v: 1, passed: report.passed, failed: report.results.filter(r => !r.ok).map(r => r.command) });
