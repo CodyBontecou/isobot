@@ -31,6 +31,8 @@ export interface QueueJob {
   notBefore: string | null;
   /** One line on why it's waiting or what went wrong. */
   note: string | null;
+  /** Where the issue came from (origin.ts issueOrigin: "discord", "crash", "isobot", "seo", "@login"…), or null if unknown. */
+  origin: string | null;
 }
 
 export interface QueueSnapshot {
@@ -69,6 +71,8 @@ export interface QueueInputs {
   followUps: FollowUp[];
   /** The auto-retry line for a failed job (autoRetry.ts autoRetryLine), or null. */
   retryLine: (job: HistoryJob) => string | null;
+  /** Where a job's issue came from (origin.ts OriginCache), or null when not known yet. */
+  origin?: (jobId: string) => string | null;
 }
 
 export function queueSnapshot(input: QueueInputs): QueueSnapshot {
@@ -84,6 +88,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
       prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
       runner: job.runner, createdAt: job.createdAt, updatedAt: job.updatedAt, notBefore: job.notBefore, note,
+      origin: input.origin?.(job.id) ?? null,
     };
   };
   const nowIso = now.toISOString();
@@ -186,13 +191,13 @@ export function formatQueue(snap: QueueSnapshot, options: FormatOptions = {}): s
     });
   };
   const who = (job: QueueJob) => job.runner ? style.dim(` @${job.runner}`, color) : "";
-  const name = (job: QueueJob) => shortRef(job);
+  const name = (job: QueueJob) => `${shortRef(job).padEnd(26)} ${style.color(33, (job.origin ?? "?").slice(0, 11).padEnd(11), color)}`;
   const pr = (job: QueueJob) => job.prNumber ? style.dim(`  PR #${job.prNumber}`, color) : "";
 
-  section("Building", 36, snap.building, job => `  ● ${name(job).padEnd(28)} ${job.title}${pr(job)}${who(job)}`, "nothing");
-  section("Queued", 34, snap.queued, (job, i) => `  ${String(i + 1).padStart(2)}. ${name(job).padEnd(28)} ${job.title}${who(job)}`, "empty");
-  section("Failed, last 48 h", 31, snap.failed, job => `  ✗ ${name(job).padEnd(28)} ${job.title}${who(job)}`, "nothing");
-  section("Waiting on CI, review or merge", 35, snap.waiting, job => `  ◌ ${name(job).padEnd(28)} ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Building", 36, snap.building, job => `  ● ${name(job)} ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Queued", 34, snap.queued, (job, i) => `  ${String(i + 1).padStart(2)}. ${name(job)} ${job.title}${who(job)}`, "empty");
+  section("Failed, last 48 h", 31, snap.failed, job => `  ✗ ${name(job)} ${job.title}${who(job)}`, "nothing");
+  section("Waiting on CI, review or merge", 35, snap.waiting, job => `  ◌ ${name(job)} ${job.title}${pr(job)}${who(job)}`, "nothing");
   return lines.join("\n");
 }
 

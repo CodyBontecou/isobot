@@ -51,7 +51,8 @@ import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
-import { cut, formatQueue, programStatus, queueSnapshot, type QueueSnapshot } from "./queue.js";
+import { cut, FAILED_WINDOW_MS, formatQueue, programStatus, queueSnapshot, type QueueSnapshot } from "./queue.js";
+import { OriginCache } from "./origin.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
@@ -582,13 +583,17 @@ const pausedFile = (env: Environment) => path.join(env.home, "paused");
  * `queue --watch`: redraws the queue on the alternate screen every `seconds` and reports the runner's state with the
  * Program Status Protocol, so a Rex tab shows a spinner while isobot builds. q or Ctrl-C quits; any other key redraws.
  */
-async function watchQueue(snapshot: () => QueueSnapshot, seconds: number): Promise<void> {
+async function watchQueue(snapshot: () => Promise<QueueSnapshot>, seconds: number): Promise<void> {
   const out = process.stdout;
-  const draw = () => {
+  let drawing = false;
+  const draw = async () => {
+    if (drawing) return;
+    drawing = true;
     let snap: QueueSnapshot;
     try {
-      snap = snapshot();
+      snap = await snapshot();
     } catch (error) {
+      drawing = false;
       out.write(`\x1b[H\x1b[2Jcouldn't read the queue: ${(error as Error).message}\n`);
       return;
     }
@@ -600,6 +605,7 @@ async function watchQueue(snapshot: () => QueueSnapshot, seconds: number): Promi
     const lines = body.split("\n");
     const shown = lines.length > room ? [...lines.slice(0, room - 1), "\x1b[2m  … (more: widen or zoom the pane, or `runner queue`)\x1b[22m"] : lines;
     out.write(`\x1b[H\x1b[2J${shown.map(line => cut(line, width)).join("\n")}\n\n${footer}${programStatus(snap)}`);
+    drawing = false;
   };
   out.write("\x1b[?1049h\x1b[?25l");
   let timer: NodeJS.Timeout | undefined;
@@ -617,14 +623,14 @@ async function watchQueue(snapshot: () => QueueSnapshot, seconds: number): Promi
       process.stdin.on("data", key => {
         const k = key.toString();
         if (k === "q" || k === "\x03" || k === "\x1b") quit();
-        else draw();
+        else void draw();
       });
     }
     process.once("SIGINT", quit);
     process.once("SIGTERM", quit);
-    out.on("resize", draw);
-    draw();
-    timer = setInterval(draw, seconds * 1000);
+    out.on("resize", () => void draw());
+    void draw();
+    timer = setInterval(() => void draw(), seconds * 1000);
   });
 }
 
@@ -1607,15 +1613,24 @@ async function main(): Promise<void> {
     }
     case "queue": {
       const args = process.argv.slice(3);
-      const snapshot = (): QueueSnapshot => queueSnapshot({
-        now: new Date(), heartbeat: readHeartbeat(rt.env.home), aliveMs: rt.config.pollSeconds * 3000,
-        paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(),
-        jobs: rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed"),
-        followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job),
-      });
-      if (args.includes("--json")) return console.log(JSON.stringify(snapshot(), null, 2));
+      const origins = OriginCache.in(rt.env.home);
+      const snapshot = async (): Promise<QueueSnapshot> => {
+        const now = new Date();
+        const failedSince = new Date(now.getTime() - FAILED_WINDOW_MS).toISOString();
+        const jobs = rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed")
+          .filter(job => job.state !== "failed" || job.updatedAt >= failedSince);
+        // Each issue's origin is read from GitHub once, then kept (origin.ts).
+        await origins.fill(jobs, job => rt.github.issue(job.owner, job.repo, job.number));
+        origins.save();
+        return queueSnapshot({
+          now, heartbeat: readHeartbeat(rt.env.home), aliveMs: rt.config.pollSeconds * 3000,
+          paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
+          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), origin: id => origins.get(id),
+        });
+      };
+      if (args.includes("--json")) return console.log(JSON.stringify(await snapshot(), null, 2));
       const watch = args.indexOf("--watch");
-      if (watch === -1) return console.log(formatQueue(snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
+      if (watch === -1) return console.log(formatQueue(await snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
       const seconds = Number(args[watch + 1] ?? 5);
       if (!(seconds >= 1 && seconds <= 600)) throw new Error("Usage: queue --watch [seconds, 1-600]");
       return watchQueue(snapshot, seconds);

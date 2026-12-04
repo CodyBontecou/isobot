@@ -79,10 +79,12 @@ test("program status: working while building, blocked when paused, error when do
 });
 
 test("text view lists each section and fits the width", () => {
-  const text = formatQueue(queueSnapshot(inputs([job(1, "building"), job(2, "queued", { title: "x".repeat(200) })])), { width: 60, timeZone: "UTC" });
+  const text = formatQueue(queueSnapshot(inputs([job(1, "building"), job(2, "queued", { title: "x".repeat(200) })], {
+    origin: id => id === "me/app#1" ? "crash" : null,
+  })), { width: 60, timeZone: "UTC" });
   assert.match(text, /^isobot {2}alive \(heartbeat 30s ago\) {2}· 12:00/);
-  assert.match(text, /Building \(1\)\n {2}● app#1/);
-  assert.match(text, /Queued \(1\)\n {3}1\. app#2/);
+  assert.match(text, /Building \(1\)\n {2}● app#1 +crash +Issue 1/);
+  assert.match(text, /Queued \(1\)\n {3}1\. app#2 +\? +x/);
   assert.match(text, /Waiting on CI, review or merge \(0\)\n {2}nothing/);
   for (const line of text.split("\n")) assert.ok([...line].length <= 60, line);
 });
