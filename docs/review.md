@@ -14,7 +14,11 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
 2. **Review.** A read-only reviewer judges the change and sorts what it finds:
    - **Important** (`concerns`): problems this change introduces that the builder can fix. Each names the file and
      line, and the class of bug with every place it occurs, so one round fixes all of them. Only these earn a round.
-   - **Needs you** (`blockers`): what code can't settle (a real device, a product decision). They go to you.
+   - **Device checks** (`deviceChecks`): what running the app would confirm and reading the code can't. Ones a
+     simulator or emulator can show go back to the builder as e2e tests ([Device checks](#device-checks)); ones that
+     need real hardware, your own data or a store account go to you.
+   - **Needs you** (`blockers`): what neither code nor a test device can settle (a product decision, a question for
+     the reporter, risk from the change's size). They go to you.
    - **Nit**: at most five; shown on the PR, never a round, never blocking.
    - **Pre-existing**: real bugs in code the change didn't write. They don't count against it; isobot files them as
      one `isobot:proposed` issue per PR (`review.fileFollowUps`). Security holes never go here (the nightly audit
@@ -40,6 +44,34 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    open the merge is yours.
 6. **Gate.** As before (checks, confidence, risk, protected paths, tests, trusted author, CI), plus open security
    findings and the repository's breaker.
+
+## Device checks
+
+Before device checks, "only a real device can confirm this" was a blocker, so the PR waited for you even when a job
+simulator could have shown it (`runner/src/deviceChecks.ts`, `pipeline.ts`).
+
+1. The reviewer lists each device check as a claim with a platform (`ios`, `android`, `web`) and `physical`: true when
+   it needs real hardware (camera, a real HealthKit history, real iCloud sync, push), your own data or account, or a
+   store purchase.
+2. **Device round.** Checks that aren't physical, on a platform the repository's `devices` give the job, go back to
+   the builder: one argent e2e test per check in `.argent/e2e/<name>.yaml`, with a `requires:` platform and a check
+   step for each claim, run on its own job device until it passes. A device round happens with or without a review
+   round (it rides along with one when there are concerns too) and has its own budget, `review.deviceRounds` (2).
+3. **The runner's run.** Before every review of a new commit, the runner runs the e2e tests the change adds or edits
+   itself: `argent e2e run <test> --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` (or `$ANDROID_SERIAL`) under the
+   check sandbox, with only that platform's device held. The reviewer gets the results as the runner's evidence, not
+   the builder's account, reads each test to judge whether it really checks the claim, and drops checks it settles.
+4. **Refused tests.** Without `argent link`, argent's tool-server runs `script:` steps outside the sandbox, and
+   `run:` fragments and `e2e-execute` reach other files. The runner refuses tests with any of these, or with a device
+   id, and says so; test names must be argent-safe (`[A-Za-z0-9_-]`). At most 6 tests run per review, 10 minutes each.
+5. **What's left.** The PR lists the runner's runs and any device checks still open under **Device checks for you**,
+   with the command that runs the change's iOS tests on your phone (`argent e2e run … --device "$(myphone id)"`).
+   Physical devices are never used by the runner.
+
+Web checks (`platform: web`) stay with you for now: the website repositories have no job devices.
+
+`npm run runner -- verify <repo#n>…` sends a PR that was left for you through this: it notes the issue, which queues
+a revision (merge main, review again), and that review's device checks get device rounds.
 
 ## After the merge
 
@@ -88,6 +120,7 @@ The runner-wide `review` block in `runner/config/isobot.json`; every field has a
 | --- | --- | --- |
 | `verifiers` | 1 | Fresh agents per concern check; 0 turns verification off |
 | `fullReviewRounds` | 2 | Reviews that see the whole change |
+| `deviceRounds` | 2 | Device rounds per build; 0 sends every device check to you |
 | `security` | `auto` | `auto`, `always` or `off` |
 | `securityMinSeverity` | `high` | Security findings at this or above block |
 | `fileFollowUps` | true | File pre-existing problems as a proposal |

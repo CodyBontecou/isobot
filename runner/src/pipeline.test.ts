@@ -11,6 +11,7 @@ import { platformsOf, type DeviceLease, type DeviceSpec, type Devices, type Plat
 import { TransientError } from "./errors.js";
 import { treeMarker, type TreeJobObserver } from "./tree.js";
 import path from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 
 const REPO = "codybontecou/time.md";
 const [OWNER, NAME] = REPO.split("/");
@@ -1969,4 +1970,74 @@ test("the finished-jobs comment window stays put while a repository is quiet, so
   clock.t += 60_000;
   await pipeline.followUp();
   assert.notEqual(store.cursor(key), first, "a comment moves it on");
+});
+
+test("device checks a simulator can settle go back to the builder as e2e tests the runner runs before the next review", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, repo, checkCalls, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  const workspace = "/tmp/wt/isobot/40-fix-the-export";
+  mkdirSync(path.join(workspace, ".argent/e2e"), { recursive: true });
+  writeFileSync(path.join(workspace, ".argent/e2e/export-all-time.yaml"), "version: 2\nrequires:\n  platform: ios\nsteps:\n  - launch: { ios: { app: com.example } }\n");
+  try {
+    builder.reviews = [
+      { verdict: "approve", confidence: 0.8, risk: "low", summary: "Fix looks right; unconfirmed on a device.", concerns: [], blockers: [],
+        deviceChecks: [{ check: "All Time → Preview opens the file preview", platform: "ios", physical: false }] },
+      { verdict: "approve", confidence: 0.92, risk: "low", summary: "The runner's device test shows it.", concerns: [], blockers: [], deviceChecks: [] },
+    ];
+    // The first build has no test; the device round adds one.
+    github.add(OWNER, NAME, 40, "Fix the export", ["isobot:ready"]);
+    const firstDiff = repo.diff_;
+    builder.during = () => {
+      if (builder.reviewInputs.length) repo.diff_ = { ...firstDiff, files: [...firstDiff.files, { path: ".argent/e2e/export-all-time.yaml", added: 5, removed: 0, binary: false }] };
+    };
+    await cycle(pipeline);
+
+    assert.equal(builder.reviseFeedback.length, 1, "one device round");
+    assert.match(builder.reviseFeedback[0], /no code concerns[\s\S]*All Time → Preview opens[\s\S]*argent e2e test/);
+    const runs = checkCalls.flat().filter(c => c.startsWith("argent e2e run"));
+    assert.deepEqual(runs.map(c => c.replace(/--output '[^']*'/, "--output OUT")), [
+      `argent e2e run '.argent/e2e/export-all-time.yaml' --platform ios --device "$ISOBOT_IOS_SIMULATOR" --output OUT`,
+    ]);
+    assert.equal(builder.reviewInputs[0].deviceRuns, undefined, "nothing to run before the device round");
+    assert.equal(builder.reviewInputs[1].deviceRuns?.[0].ok, true, "the second review sees the runner's run");
+    assert.deepEqual(builder.reviewPrevious[1]?.deviceChecks?.map(c => c.check), ["All Time → Preview opens the file preview"]);
+    assert.deepEqual(github.merged, [100]);
+    assert.match(github.pulls.get(100)!.body, /Device tests the runner ran:\*\*\n- ✅ `\.argent\/e2e\/export-all-time\.yaml`/);
+    assert.ok(store.events("codybontecou/time.md#40").some(e => e.kind === "device_tests"));
+  } finally {
+    rmSync("/tmp/wt/isobot/40-fix-the-export", { recursive: true, force: true });
+  }
+});
+
+test("a device check that needs a real phone goes to the owner without a device round", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { checks: ["make test"], devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine.", concerns: [], blockers: [],
+    deviceChecks: [{ check: "A real Health history back to 2018 loads", platform: "ios", physical: true }] }];
+  github.add(OWNER, NAME, 41, "Fix the export", ["isobot:ready"]);
+  await cycle(pipeline);
+
+  assert.equal(builder.reviseFeedback.length, 0);
+  assert.match(github.pulls.get(100)!.body, /Device checks for you\*\* \(need a real device or your own data\):\n- \(ios\) A real Health history back to 2018 loads/);
+});
+
+test("device rounds stop at review.deviceRounds, leaving the rest to the owner", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, devices: { android: { avd: "isobot-api35" } } };
+    config.review = { deviceRounds: 1 };
+  }, [], undefined, devices);
+  const stuck = { verdict: "approve" as const, confidence: 0.8, risk: "low" as const, summary: "Unconfirmed.", concerns: [], blockers: ["Pick A or B"],
+    deviceChecks: [{ check: "Capture survives a force-stop", platform: "android" as const, physical: false }] };
+  builder.reviews = [stuck, stuck, stuck];
+  github.add(OWNER, NAME, 42, "Fix capture", ["isobot:ready"]);
+  await cycle(pipeline);
+
+  assert.equal(builder.reviseFeedback.length, 1);
+  assert.equal(github.merged.length, 0);
+  assert.match(github.pulls.get(100)!.body, /Pick A or B[\s\S]*Capture survives a force-stop/);
 });

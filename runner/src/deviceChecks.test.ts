@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { changedTests, deviceFeedback, deviceSection, formatDeviceRuns, parseDeviceChecks, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
+
+const TEST = `# Export: All Time previews
+version: 2
+requires:
+  platform: ios
+steps:
+  - launch:
+      ios:
+        app: com.example.app
+  - tool: await-ui-element
+    args:
+      condition: visible
+      selector:
+        identifier: export_preview
+`;
+
+test("parseDeviceChecks keeps well-formed checks and reads anything unclear as physical", () => {
+  assert.deepEqual(parseDeviceChecks([
+    { check: "Preview opens after All Time", platform: "ios", physical: false },
+    { check: "Real Health history loads", platform: "ios" },
+    { check: "Saved after force-stop", platform: "android", physical: false },
+    { check: "  " },
+    "nonsense",
+  ]), [
+    { check: "Preview opens after All Time", platform: "ios", physical: false },
+    { check: "Real Health history loads", platform: "ios", physical: true },
+    { check: "Saved after force-stop", platform: "android", physical: false },
+  ]);
+  assert.deepEqual(parseDeviceChecks(undefined), []);
+});
+
+test("runnableChecks keeps simulator checks on platforms the job has", () => {
+  const checks = parseDeviceChecks([
+    { check: "a", platform: "ios", physical: false },
+    { check: "b", platform: "android", physical: false },
+    { check: "c", platform: "ios", physical: true },
+    { check: "d", platform: "web", physical: false },
+  ]);
+  assert.deepEqual(runnableChecks(checks, ["ios"]).map(c => c.check), ["a"]);
+  assert.deepEqual(runnableChecks(checks, ["ios", "android"]).map(c => c.check), ["a", "b"]);
+  assert.deepEqual(runnableChecks(checks, []), []);
+});
+
+test("changedTests takes the change's own e2e tests with argent-safe names", () => {
+  assert.deepEqual(changedTests([
+    { path: ".argent/e2e/export-all-time.yaml" },
+    { path: ".argent/e2e/ios/nested_test.yaml" },
+    { path: ".argent/e2e/suite/suite.config.yaml" },
+    { path: ".argent/e2e/fixtures/data.yaml" },
+    { path: ".argent/e2e/bad name.yaml" },
+    { path: ".argent/e2e/$(touch x).yaml" },
+    { path: ".argent/flows/old.yaml" },
+    { path: "src/app.ts" },
+  ]), [".argent/e2e/export-all-time.yaml", ".argent/e2e/ios/nested_test.yaml"]);
+});
+
+test("testPlatform reads requires: in block and flow style", () => {
+  assert.equal(testPlatform(TEST), "ios");
+  assert.equal(testPlatform("version: 2\nrequires: { platform: android }\nsteps: []\n"), "android");
+  assert.equal(testPlatform("version: 2\nrequires:\n  platform: chromium\n"), null);
+  assert.equal(testPlatform("version: 2\nsteps: []\n"), null);
+});
+
+test("unsafeTest refuses steps that would leave the sandbox or reach another device", () => {
+  assert.equal(unsafeTest(TEST), null);
+  assert.equal(unsafeTest("# a script: comment is fine\n" + TEST), null);
+  assert.match(unsafeTest(`${TEST}  - script: ./x.sh\n`)!, /script/);
+  assert.match(unsafeTest(`${TEST}  - { script: ./x.sh }\n`)!, /script/);
+  assert.match(unsafeTest(`${TEST}  - run: other\n`)!, /run/);
+  assert.match(unsafeTest(`${TEST}  - tool: e2e-execute\n`)!, /another e2e test/);
+  assert.match(unsafeTest(`${TEST}  - tool: screenshot\n    args:\n      udid: OWNER-PHONE\n`)!, /device/);
+});
+
+test("testCommand runs on the job's own device variable", () => {
+  assert.equal(testCommand(".argent/e2e/a.yaml", "android", "/tmp/o"),
+    `argent e2e run '.argent/e2e/a.yaml' --platform android --device "$ANDROID_SERIAL" --output '/tmp/o'`);
+});
+
+test("runDeviceTests runs safe tests and refuses the rest without running them", async () => {
+  const files: Record<string, string> = {
+    "/w/.argent/e2e/ok.yaml": TEST,
+    "/w/.argent/e2e/fails.yaml": TEST,
+    "/w/.argent/e2e/sneaky.yaml": `${TEST}  - script: ./x.sh\n`,
+    "/w/.argent/e2e/droid.yaml": TEST.replace("platform: ios", "platform: android"),
+  };
+  const ran: string[] = [];
+  const runs = await runDeviceTests([".argent/e2e/ok.yaml", ".argent/e2e/fails.yaml", ".argent/e2e/sneaky.yaml", ".argent/e2e/droid.yaml", ".argent/e2e/gone.yaml"], {
+    workspace: "/w", platforms: ["ios"], out: "/tmp/o",
+    read: file => { if (!(file in files)) throw new Error("ENOENT"); return files[file]; },
+    run: async command => {
+      ran.push(command);
+      const ok = !command.includes("fails");
+      return { configured: true, passed: ok, results: [{ command, ok, output: ok ? "2 passed" : "step 1 failed: export_preview not visible" }] };
+    },
+  });
+  assert.equal(ran.length, 2);
+  assert.deepEqual(runs.map(r => [r.test, r.ok, r.refused ?? null]), [
+    [".argent/e2e/ok.yaml", true, null],
+    [".argent/e2e/fails.yaml", false, null],
+    [".argent/e2e/sneaky.yaml", false, "it has a `script:` step"],
+    [".argent/e2e/droid.yaml", false, "this repository has no android job device"],
+  ]);
+  const text = formatDeviceRuns(runs);
+  assert.match(text, /runner's, not the builder's/);
+  assert.match(text, /❌ `\.argent\/e2e\/fails\.yaml`[\s\S]*export_preview not visible/);
+});
+
+test("deviceFeedback asks for self-contained tests and passes on what failed", () => {
+  const text = deviceFeedback(parseDeviceChecks([{ check: "Preview opens", platform: "ios", physical: false }]),
+    [{ test: ".argent/e2e/x.yaml", platform: "ios", ok: false, output: "step 2 failed" }], "/tmp/o");
+  assert.match(text, /\(ios\) Preview opens/);
+  assert.match(text, /no `script:` steps/);
+  assert.match(text, /step 2 failed/);
+});
+
+test("deviceSection lists the runner's runs and the checks left for the owner, with the phone command", () => {
+  const text = deviceSection([{ test: ".argent/e2e/x.yaml", platform: "ios", ok: true, output: "" }],
+    parseDeviceChecks([{ check: "Real history loads", platform: "ios", physical: true }]));
+  assert.match(text, /✅ `\.argent\/e2e\/x\.yaml`/);
+  assert.match(text, /Device checks for you[\s\S]*Real history loads/);
+  assert.match(text, /argent e2e run \.argent\/e2e\/x\.yaml --platform ios --device "\$\(myphone id\)"/);
+  assert.equal(deviceSection([], []), "");
+});

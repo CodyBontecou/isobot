@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
+import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
@@ -1008,6 +1009,13 @@ export class Pipeline {
       let security: SecurityReview | null = null;
       let securitySha: string | null = null;
       const preExisting = new Set<string>();
+      // Device checks (deviceChecks.ts): the runner's own runs of the change's e2e tests, redone when the commit changes.
+      let deviceRuns: DeviceRun[] = [];
+      let deviceRunSha: string | null = null;
+      let deviceRounds = 0;
+      // Content is judged as writing, not on a device.
+      const devicePlatforms = lease && !ex.remote && job.kind !== "content" ? lease.platforms ?? [] : [];
+      const deviceOut = `${mediaDir}-e2e`;
       for (;;) {
         // The owner spoke up (Discord thread, issue comment, `runner say`): their note comes first.
         if (noteRounds < MAX_NOTE_ROUNDS) {
@@ -1048,6 +1056,11 @@ export class Pipeline {
             continue;
           }
         }
+        if (devicePlatforms.length && deviceRunSha !== sha) {
+          deviceRunSha = sha;
+          const tests = changedTests((await repo.diffStat(baseSha, sha)).files);
+          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease!, workspace!, tests, deviceOut) : [];
+        }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
         const fullDiff = await repo.diff(baseSha, sha);
@@ -1057,14 +1070,17 @@ export class Pipeline {
         review = await builder.review({
           cwd: workspace, task, diff: incremental ? await repo.diff(lastReviewedSha!, sha) : fullDiff, checks: formatChecks(checks),
           media: collectMedia(mediaDir).files.map(f => f.file), previous, content: job.kind === "content", guide: guide ?? undefined,
+          ...(deviceRuns.length ? { deviceRuns } : {}),
           ...(incremental ? { sinceLast: { files: (await repo.diffStat(baseSha, sha)).files.map(f => f.path) } } : {}),
         });
         lastReviewedSha = sha;
+        if (deviceRuns.length) review = { ...review, deviceRuns };
         for (const p of review.preExisting ?? []) preExisting.add(p);
         confidences.push(review.confidence);
         store.event(job.id, "review", `${review.verdict} ${review.confidence} ${review.risk}: ${review.summary}`, {
           type: "review", v: 1, round: reviewRounds + 1, verdict: review.verdict, confidence: review.confidence, risk: review.risk,
           concerns: review.concerns, blockers: review.blockers ?? [], nits: review.nits ?? [], preExisting: review.preExisting ?? [],
+          ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks.length } : {}),
           ...(incremental ? { incremental: true } : {}),
         });
         await this.deps.notifier.say(job, reviewLine(review));
@@ -1079,16 +1095,38 @@ export class Pipeline {
         }
         // More rounds can't fix what only the owner can settle, and a stalled score won't move with more code.
         const stop = retry ? reviewStopReason(review, confidences) : null;
+        // Checks a job device can settle go back to the builder as e2e tests, with or without a review round.
+        const deviceWork = runnableChecks(review.deviceChecks, devicePlatforms);
+        const deviceRound = deviceWork.length > 0 && deviceRounds < limits.deviceRounds;
         if (retry && !stop && reviewRounds < this.deps.config.builder.maxReviewRounds) {
           reviewRounds++;
+          if (deviceRound) deviceRounds++;
           await this.feed(job, { phase: "addressing", reviewRounds });
           // The last round, after several: patching the same kinds of problem again rarely converges, a different approach might.
-          const feedback = reviewFeedback(review, shortfalls, reviewRounds >= 3 && reviewRounds === this.deps.config.builder.maxReviewRounds);
-          run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback, devices, media: builderMedia, timeoutMinutes }));
+          const feedback = reviewFeedback(review, shortfalls, reviewRounds >= 3 && reviewRounds === this.deps.config.builder.maxReviewRounds, deviceRound);
+          run = await builderStep(ids => builder.revise({
+            cwd: workspace!, ...ids, task, devices, media: builderMedia, timeoutMinutes,
+            feedback: deviceRound ? `${feedback}\n\n${deviceFeedback(deviceWork, deviceRuns, deviceOut)}` : feedback,
+          }));
           laterRounds.push({ label: `Review round ${reviewRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
-          previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], response: run.summary };
+          previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
           sha = await commit(`Address review for #${issue.number}`);
+          checks = await runChecks(run.summary);
+          continue;
+        }
+        if (deviceRound) {
+          deviceRounds++;
+          await this.feed(job, { phase: "addressing", reviewRounds },
+            `📱 Checking on a test device instead of asking you: ${deviceWork.length} device check${deviceWork.length === 1 ? "" : "s"} go${deviceWork.length === 1 ? "es" : ""} back to the builder as e2e tests.`);
+          run = await builderStep(ids => builder.revise({
+            cwd: workspace!, ...ids, task, devices, media: builderMedia, timeoutMinutes,
+            feedback: deviceFeedback(deviceWork, deviceRuns, deviceOut),
+          }));
+          laterRounds.push({ label: `Device round ${deviceRounds}`, summary: run.summary });
+          this.builderEvent(job, laterRounds.at(-1)!.label, run);
+          previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
+          sha = await commit(`Add device tests for #${issue.number}`);
           checks = await runChecks(run.summary);
           continue;
         }
@@ -1117,7 +1155,7 @@ export class Pipeline {
               run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: securityFeedback(open.map(findingConcern)), devices, media: builderMedia, timeoutMinutes }));
               laterRounds.push({ label: `Security round ${reviewRounds}`, summary: run.summary });
               this.builderEvent(job, laterRounds.at(-1)!.label, run);
-              previous = { confidence: review.confidence, concerns: open.map(findingConcern), blockers: review.blockers ?? [], response: run.summary };
+              previous = { confidence: review.confidence, concerns: open.map(findingConcern), blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
               sha = await commit(`Address the security pass for #${issue.number}`);
               checks = await runChecks(run.summary);
               continue;
@@ -1190,9 +1228,31 @@ export class Pipeline {
         this.setProgress(job.id, null);
         // A kept checkpoint (above) brings its captures to the retry.
         if (!store.cursor(checkpointKey(job.id))) rmSync(mediaDir, { recursive: true, force: true });
+        rmSync(`${mediaDir}-e2e`, { recursive: true, force: true });
         if (workspace) await repo.removeWorkspace(branch).catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * The change's e2e tests, run by the runner itself on the job's devices (deviceChecks.ts), each under the check
+   * sandbox with only that platform's device held. Failures are evidence for the reviewer, not a failed build.
+   */
+  private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease, workspace: string, tests: string[], out: string): Promise<DeviceRun[]> {
+    await this.feed(job, { phase: "checking" }, `📱 Running the change's device tests: ${tests.slice(0, MAX_DEVICE_TESTS).map(t => `\`${path.basename(t, ".yaml")}\``).join(", ")}`);
+    const runs = await runDeviceTests(tests, {
+      workspace, platforms: lease.platforms, out,
+      run: (command, platform) => lease.use([platform],
+        () => ex.checks(workspace, [command], { env: lease.env, timeoutMs: DEVICE_TEST_TIMEOUT_MS }), { maxWaitMs: CHECKS_WAIT_MS }),
+    });
+    const passed = runs.filter(r => r.ok).length;
+    this.deps.store.event(job.id, "device_tests", `${passed} of ${runs.length} passed`, {
+      type: "device_tests", v: 1, passed, failed: runs.filter(r => !r.ok && !r.refused).map(r => r.test), refused: runs.filter(r => r.refused).map(r => r.test),
+    });
+    if (runs.length) {
+      await this.deps.notifier.say(job, `📱 Device tests: ${passed} of ${runs.length} passed\n${runs.map(r => `- ${r.refused ? "⛔" : r.ok ? "✅" : "❌"} ${path.basename(r.test, ".yaml")} (${r.platform})${r.refused ? `: not run, ${r.refused}` : ""}`).join("\n")}`);
+    }
+    return runs;
   }
 
   /** The repository's REVIEW.md on the base commit, or null. Read from the runner's clone, never the builder's workspace. */
@@ -2112,7 +2172,8 @@ export function reviewSection(review: Review, security?: SecurityReview | null):
 /** The doubts only the owner can settle, as a section for a PR body or hand-off comment ("" when there are none). */
 function needsYou(review: Review): string {
   const blockers = review.blockers ?? [];
-  return blockers.length ? `\n\n**Needs you** (code can't settle these):\n${blockers.map(b => `- ${b}`).join("\n")}` : "";
+  const devices = deviceSection(review.deviceRuns ?? [], review.deviceChecks ?? []);
+  return `${blockers.length ? `\n\n**Needs you** (code can't settle these):\n${blockers.map(b => `- ${b}`).join("\n")}` : ""}${devices}`;
 }
 
 function conflictFeedback(conflicts: string[], base: string): string {
@@ -2149,7 +2210,7 @@ function securityFeedback(concerns: string[]): string {
   ].join("\n\n");
 }
 
-function reviewFeedback(review: Review, shortfalls: string[], reconsider = false): string {
+function reviewFeedback(review: Review, shortfalls: string[], reconsider = false, onDevice = false): string {
   const concerns = review.concerns.map(c => `- ${c}`).join("\n");
   const blockers = (review.blockers ?? []).map(b => `- ${b}`).join("\n");
   const head = review.verdict === "request_changes"
@@ -2160,7 +2221,9 @@ function reviewFeedback(review: Review, shortfalls: string[], reconsider = false
     ...(reconsider ? ["This is the last review round, after several that didn't settle it. Before patching again, step back: " +
       "if the same kinds of problem keep coming back, the approach is the problem. Consider a simpler or different way to do the task, " +
       "even if it means rewriting what you have, and say in your summary which you chose and why."] : []),
-    concerns ? `Concerns to resolve (each names a class of problem; fix every place it occurs, not only the line cited):\n\n${concerns}` : "They listed no specific concerns; re-check correctness and edge cases, and add tests that prove the behaviour.",
+    concerns ? `Concerns to resolve (each names a class of problem; fix every place it occurs, not only the line cited):\n\n${concerns}`
+      : onDevice ? "They listed no code concerns: what's left is showing the change works on a device (below)."
+      : "They listed no specific concerns; re-check correctness and edge cases, and add tests that prove the behaviour.",
     ...(blockers ? [`These go to the owner; don't try to resolve them in code:\n\n${blockers}`] : []),
     "Resolve the concerns with real fixes or tests, in the simplest way that works: a smaller change is easier to trust than more machinery. " +
       "If a concern can't be resolved in code, say so in your summary instead of working around it. " +
@@ -2243,6 +2306,9 @@ function checksLine(report: CheckReport): string {
 
 function reviewLine(review: Review): string {
   const concerns = review.concerns.slice(0, 5).map(c => `- ${c}`).join("\n");
-  const blockers = (review.blockers ?? []).slice(0, 3).map(b => `- 🙋 ${b}`).join("\n");
+  const blockers = [
+    ...(review.blockers ?? []).slice(0, 3).map(b => `- 🙋 ${b}`),
+    ...(review.deviceChecks ?? []).slice(0, 3).map(c => `- 📱 ${c.check}${c.physical ? " (real device)" : ""}`),
+  ].join("\n");
   return `🔍 Review: **${review.verdict === "approve" ? "approved" : "changes requested"}** · confidence ${review.confidence.toFixed(2)} · risk ${review.risk}\n${quote(review.summary, 10)}${concerns ? `\n${concerns}` : ""}${blockers ? `\n${blockers}` : ""}`;
 }
