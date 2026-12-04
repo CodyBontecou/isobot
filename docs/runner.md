@@ -1149,6 +1149,40 @@ built straight away with `autoApprove`; on a public repository a code finding's 
 go to the builder privately. Leaked keys to rotate show in the check-in's **Security** section. See
 [Security audit](security.md).
 
+## i18n train
+
+`runner/src/i18n.ts` keeps every app and site translated into one set of languages, `i18n.languages` in
+`runner/config/isobot.json` (28 now: the union of what the apps already shipped). It is off without an `i18n` block.
+
+At night (`i18n.hours`, default 0–6), every 15 minutes the lead runner (duty `i18n`) takes one repository from
+`i18n.repos` that hasn't run today and has no open i18n PR:
+
+1. It reads the default branch's tree and finds the string resources: String Catalogs (`*.xcstrings`), Android
+   `res/values/*.xml` with their `values-*` folders, and website message files (`locales|messages|i18n|lang|translations/en.json`).
+2. It lists what's missing per language: catalog entries not `translated` (so `needs_review` is redone), Android
+   and JSON keys a language lacks, and keys whose English changed since the last run (a ledger of source hashes).
+3. It translates in chunks (`chunkSize` 150) with a plain model call (`builder.translate`, `model` default sonnet,
+   no tools; the strings are data), nearly-done languages first. A night's budget is `chunkSize × chunksPerRun` strings.
+4. Every translation passes deterministic checks before it's written: the same placeholders (`%@`, `%1$s`, `{name}`,
+   ICU arguments, `${…}`, tags), balanced braces, no control characters, a sane length, and for plurals exactly the
+   language's CLDR categories. A failing one is left out and comes back next run.
+5. It writes the files in their own style: a catalog keeps every byte except the entries it translated (Xcode's
+   `" : "` or a tool's `": "`, escaped slashes or not), Android strings go into the file that already holds the key
+   or the one named like its source, JSON keeps English's key order. One commit, one PR (`isobot/i18n-<day>-<hash>`).
+6. It follows the PR: merges it when CI is green, retries a merge race, closes it when CI fails or hasn't finished in
+   6 hours. After 2 failed PRs in a row a repository is paused, with a Discord note, until `runner i18n resume owner/repo`.
+
+What it leaves to builders, as `isobot:ready` + `isobot:auto` issues filed once each:
+
+- A repository with no string resources: set localization up (String Catalog, Android resources, site routing).
+- A website missing target languages: add them and wire them into the site (routing, switcher, `hreflang`, sitemap).
+- Resources a repo's own tool generates (an Android folder whose header says "Generated…", a catalog with a
+  `metadata` + `strings` layout like Vox.md's `website-content/locales`): the train doesn't write them; their
+  missing languages go to a builder issue that uses the repo's tool.
+
+`runner i18n` shows each repository's last run (missing, translated, dropped, PR); `runner i18n run [owner/repo]`
+runs one now, outside the hours.
+
 ## Site audit
 
 With `"siteAudit": {}` and a repo's `siteAudit` block, the runner checks once a week (`weekday`, default Monday,

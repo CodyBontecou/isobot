@@ -12,6 +12,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { I18nTrain, type I18nDeps } from "./i18n.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
@@ -123,6 +124,8 @@ interface Runtime {
   crashes: CrashAudit;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
+  /** The nightly i18n train (i18n.ts); off without config.i18n. */
+  i18n: I18nTrain;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
   /** The job board review (jobReview.ts); off without config.jobReview. */
@@ -446,6 +449,12 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const i18n = new I18nTrain({
+    config, store, notify: async text => { await notifier.discord(text); },
+    github: github as unknown as I18nDeps["github"],
+    repos: () => configuredRepos(config).map(r => `${r.owner}/${r.repo}`),
+    translate: input => builder.translate(input),
+  });
   const siteAudit = new SiteAudit({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
@@ -563,7 +572,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -641,6 +650,8 @@ const ANALYTICS_EVERY_MS = 5 * 60_000;
 const OUTCOMES_LOOK_MS = 30 * 60_000;
 /** How often the security audit looks; inside its night hours it audits one repository per look. */
 const SECURITY_EVERY_MS = 20 * 60_000;
+/** How often the i18n train looks: it follows its open PRs, and in its night hours runs one repository per look. */
+const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
@@ -707,6 +718,8 @@ async function loop(rt: Runtime): Promise<void> {
   let crashesRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
+  let lastI18n = 0;
+  let i18nRunning = false;
   let lastSiteAudit = 0;
   let siteAuditRunning = false;
   let lastJobReview = 0;
@@ -922,7 +935,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1096,6 +1109,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.security.tick().then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
+        }
+        if (leads("i18n") && !i18nRunning && Date.now() - lastI18n > I18N_EVERY_MS && rt.i18n.enabled()) {
+          lastI18n = Date.now();
+          i18nRunning = true;
+          // Beside the cycle: follows open i18n PRs, and at night translates one repository per look.
+          void rt.i18n.tick().then(({ repo, pr }) => { if (repo) console.log(`[i18n] ${repo}: ${pr ? `opened #${pr}` : "nothing to open"}`); })
+            .catch(error => console.warn(`[i18n] failed: ${(error as Error).message}`))
+            .finally(() => { i18nRunning = false; });
         }
         if (leads("site-audit") && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
           lastSiteAudit = Date.now();
@@ -1653,6 +1674,8 @@ const HELP = `isobot runner
   review-eval [run [max] | cases]
                       The reviewer's last eval score (default), replay the reviewer on the stored cases now (run),
                       or list the cases: bad merges it must block and clean ones it must let through (cases)
+  i18n [status | run [owner/repo] | resume owner/repo]
+                     The i18n train: what each repo is missing; "run" translates one repo now and opens its PR
   security [sync [owner/repo] | checkin | show <id>]
                       Audit the next repository not audited today, or the one named, now (sync), print the
                       check-in's security section (checkin, the default), or print a finding's private details (show)
@@ -2057,6 +2080,28 @@ async function main(): Promise<void> {
         return;
       }
       console.log(JSON.stringify({ last: rt.reviewEval.last(), cases: rt.reviewEval.cases().length }, null, 1));
+      return;
+    }
+    case "i18n": {
+      const [what = "status", repo] = process.argv.slice(3);
+      if (!rt.i18n.enabled()) { console.error("The i18n train is off: add \"i18n\": { \"languages\": [...] } to the runner config."); process.exitCode = 2; return; }
+      if (what === "resume") {
+        if (!repo) { console.error("usage: i18n resume owner/repo"); process.exitCode = 2; return; }
+        rt.i18n.resume(repo);
+        console.log(`${repo}: the i18n train opens PRs for it again`);
+        return;
+      }
+      if (what === "run") {
+        const { repo: done, pr } = await rt.i18n.tick(true, repo);
+        console.log(done ? `${done}: ${pr ? `opened PR #${pr}` : "nothing to open"}` : "nothing to run (an i18n PR is still open, or no such repo)");
+        if (done) console.log(JSON.stringify(rt.i18n.report(done)));
+        return;
+      }
+      for (const r of rt.i18n.repos()) {
+        const rep = rt.i18n.report(r);
+        const err = rt.store.cursor(`i18n:error:${r.toLowerCase()}`);
+        console.log(`${r}: ${rep ? `${rep.at.slice(0, 16)} missing ${rep.missing}, translated ${rep.translated}, dropped ${rep.dropped}${rep.pr ? `, PR #${rep.pr}` : ""}` : "not run yet"}${rt.i18n.paused(r) ? "  PAUSED (PRs kept failing CI)" : ""}${err ? `  (error: ${err})` : ""}`);
+      }
       return;
     }
     case "security": {

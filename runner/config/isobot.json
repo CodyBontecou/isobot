@@ -52,6 +52,10 @@
   },
   "analytics": {},
   "crashes": { "autoApprove": true },
+  "i18n": {
+    "languages": ["ar", "bn", "da", "de", "es", "fi", "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt-BR", "ru", "sv", "ta", "th", "tr", "uk", "ur", "vi", "zh-Hans", "zh-Hant"],
+    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/time.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
+  },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
