@@ -1,11 +1,12 @@
 import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { ANTHROPIC_PLACEHOLDER, decide, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
+import { CodexLogin } from "./codexLogin.js";
+import { ANTHROPIC_PLACEHOLDER, decide, needsChatgpt, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
 import { RelayHub } from "./relay.js";
 import { bundleKey, parseInput, relayRoute } from "./relayCore.js";
 
-export { RelayHub };
+export { CodexLogin, RelayHub };
 
 /**
  * isobot's build sandboxes: one Container per runner job, driven over HTTP by the runner on the Mac.
@@ -37,6 +38,37 @@ export interface Env {
   RELAY_AGENT_TOKEN?: string;
   /** This Worker's own host name. Sandbox requests to it never leave Cloudflare: Outbound answers them. */
   RELAY_HOST?: string;
+  /** The ChatGPT login cloud Codex runs on, when the owner stored one (codexLogin.ts). */
+  CODEX_LOGIN: DurableObjectNamespace<CodexLogin>;
+}
+
+const codexLogin = (env: Env) => env.CODEX_LOGIN.getByName("login");
+
+/** Whether a repository is private, asked of GitHub once an hour per isolate. Unknown counts as public. */
+const visibility = new Map<string, { private: boolean; at: number }>();
+async function isPrivate(repo: string, env: Env): Promise<boolean> {
+  const known = visibility.get(repo);
+  if (known && Date.now() - known.at < 60 * 60_000) return known.private;
+  const response = await fetch(`https://api.github.com/repos/${repo}`, {
+    headers: { accept: "application/vnd.github+json", "user-agent": "isobot-sandbox", ...(env.GITHUB_TOKEN ? { authorization: `Bearer ${env.GITHUB_TOKEN}` } : {}) },
+  }).catch(() => null);
+  const body = response?.ok ? await response.json<{ private?: boolean }>().catch(() => null) : null;
+  const result = body?.private === true;
+  if (body) visibility.set(repo, { private: result, at: Date.now() });
+  return result;
+}
+
+/**
+ * For a Codex request to chatgpt.com: the ChatGPT login's token, or why not. OpenAI allows a ChatGPT plan for
+ * private automation only, so public repositories are refused (the runner sends their Codex steps to Claude).
+ */
+async function chatgptFor(repo: string, env: Env): Promise<OutboundContext["chatgpt"]> {
+  if (!(await isPrivate(repo, env))) return { refused: `Codex on the ChatGPT plan is for private repositories only, and ${repo} isn't private` };
+  try {
+    return (await codexLogin(env).token()) ?? undefined;
+  } catch (error) {
+    return { refused: (error as Error).message };
+  }
 }
 
 /** Largest workspace snapshot a sandbox may hand the relay. */
@@ -54,8 +86,6 @@ const BASE_ENV: Record<string, string> = {
   CURL_CA_BUNDLE: CA_PATH,
   SSL_CERT_FILE: CA_PATH,
   REQUESTS_CA_BUNDLE: CA_PATH,
-  // Codex builders (docs/engines.md): the Worker swaps this for OPENAI_API_KEY on requests to the OpenAI API.
-  CODEX_API_KEY: OPENAI_PLACEHOLDER,
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   // Claude Code runs as root here, where skipping its permission prompts needs this. The Container is the sandbox.
   IS_SANDBOX: "1",
@@ -71,6 +101,17 @@ const BASE_ENV: Record<string, string> = {
  */
 function baseEnv(env: Env): Record<string, string> {
   return { ...BASE_ENV, ...(env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: ANTHROPIC_PLACEHOLDER } : { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }) };
+}
+
+/**
+ * How Codex signs in inside the Container (docs/engines.md): with a placeholder of the stored ChatGPT login (the
+ * runner's Codex wrapper writes it to $CODEX_HOME), else with a placeholder API key for OPENAI_API_KEY. The Worker
+ * swaps either for the real thing on the way out.
+ */
+async function codexEnv(env: Env): Promise<Record<string, string>> {
+  const placeholder = await codexLogin(env).placeholder();
+  if (placeholder) return { CODEX_HOME: "/isobot/codex-home", ISOBOT_CODEX_AUTH: placeholder };
+  return env.OPENAI_API_KEY ? { CODEX_API_KEY: OPENAI_PLACEHOLDER } : {};
 }
 
 /** Requests keep a Container awake; a running process doesn't. The alarm checks well inside this. */
@@ -118,6 +159,7 @@ export class Outbound extends WorkerEntrypoint<Env, OutboundProps> {
       anthropicKey: this.env.ANTHROPIC_API_KEY,
       ...(this.env.AI_GATEWAY_URL ? { gateway: { url: this.env.AI_GATEWAY_URL, token: this.env.AI_GATEWAY_TOKEN } } : {}),
     };
+    if (needsChatgpt(url)) ctx.chatgpt = await chatgptFor(this.ctx.props.repo, this.env);
     const decision = decide(url, ctx);
     if (decision.action === "deny") {
       console.log(JSON.stringify({ event: "outbound_denied", host: url.hostname, path: url.pathname, reason: decision.reason }));
@@ -179,7 +221,7 @@ export class BuildSandbox extends DurableObject<Env> {
     await this.files.writeFile(`${dir}/stdin`, input.stdin ?? "");
     await this.container.exec(["setsid", "/bin/sh", "-c", TASK_SCRIPT, "task", dir, ...input.argv], {
       cwd: input.cwd ?? "/workspace",
-      env: { ...baseEnv(this.env), ...(input.env ?? {}) },
+      env: { ...baseEnv(this.env), ...await codexEnv(this.env), ...(input.env ?? {}) },
       stdout: "ignore",
       stderr: "ignore",
     });
@@ -319,6 +361,24 @@ function authorized(request: Request, env: Env, token = env.SANDBOX_API_TOKEN): 
 
 const hub = (env: Env) => env.RELAY.getByName("hub");
 
+async function codexLoginRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const login = codexLogin(env);
+  try {
+    if (url.pathname === "/codex/login/renew" && request.method === "POST") {
+      await login.renew();
+      return Response.json(await login.status());
+    }
+    if (url.pathname !== "/codex/login") return new Response("not found\n", { status: 404 });
+    // apiKey: Codex can also run on OPENAI_API_KEY when there's no login.
+    if (request.method === "GET") return Response.json({ ...await login.status(), apiKey: Boolean(env.OPENAI_API_KEY) });
+    if (request.method === "PUT") return Response.json(await login.store(await request.json()));
+    if (request.method === "DELETE") { await login.forget(); return new Response(null, { status: 204 }); }
+    return new Response("not found\n", { status: 404 });
+  } catch (error) {
+    return new Response(`${(error as Error).message}\n`, { status: 400 });
+  }
+}
+
 /**
  * A build sandbox's relay calls, through Outbound (never the public route), so `props` says which job it is:
  *   PUT  /relay/bundles/:head   (raw git bundle)   → stores the workspace snapshot
@@ -389,6 +449,10 @@ async function relayForRunner(request: Request, url: URL, env: Env): Promise<Res
  *   DELETE /sandboxes/:name/tasks/:id                           → kills it and its children
  *   GET    /sandboxes/:name/files?path=/abs                     → the file (404 if missing)
  *   PUT    /sandboxes/:name/files?path=/abs  (raw body)         → writes it
+ *   GET    /codex/login                                         → LoginStatus (cloud Codex's ChatGPT login)
+ *   PUT    /codex/login                   (a Codex auth.json)   → stores it: the Worker is its only holder from now on
+ *   POST   /codex/login/renew                                   → renews it now (LoginStatus)
+ *   DELETE /codex/login                                         → forgets it
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -398,6 +462,7 @@ export default {
     if (relay === "agent") return relayForAgent(request, url, env);
     if (!authorized(request, env)) return new Response("unauthorized\n", { status: 401 });
     if (relay === "runner") return relayForRunner(request, url, env);
+    if (url.pathname === "/codex/login" || url.pathname === "/codex/login/renew") return codexLoginRoute(request, url, env);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts[0] !== "sandboxes" || !parts[1] || !NAME.test(parts[1])) return new Response("not found\n", { status: 404 });
     const name = parts[1];

@@ -96,6 +96,7 @@ test("engine config: repository choice over builder defaults, reviewer defaults 
   assert.deepEqual(engineChoice(config, "a/b"), { build: "claude", review: "codex" });
   validateConfig(config);
   const bad = testConfig();
+  delete bad.builder.codex;
   bad.builder.reviewer = "codex";
   assert.throws(() => validateConfig(bad), /builder\.codex|codex. block/);
   const unknown = testConfig();

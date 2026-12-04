@@ -84,9 +84,15 @@ export class HttpSandboxApi implements SandboxApi {
   }
   async writeFile(name: string, file: string, data: Buffer | string) { await this.call("PUT", `${this.sandbox(name)}/files?path=${encodeURIComponent(file)}`, undefined, data); }
   async endRelayJob(name: string) { await this.call("DELETE", `/relay/jobs/${name}`); }
+  /** Cloud Codex's ChatGPT login, held by the Worker (docs/engines.md). */
+  async codexLogin() { return (await (await this.call("GET", "/codex/login")).json()) as CodexLoginStatus; }
+  async storeCodexLogin(authJson: unknown) { return (await (await this.call("PUT", "/codex/login", authJson)).json()) as CodexLoginStatus; }
+  async renewCodexLogin() { return (await (await this.call("POST", "/codex/login/renew")).json()) as CodexLoginStatus; }
   /** The Macs connected to the relay. */
   async relayAgents() { return ((await (await this.call("GET", "/relay/agents")).json()) as { agents: { id: string; caps: string[]; slots: number; busy: number }[] }).agents; }
 }
+
+export interface CodexLoginStatus { signedIn: boolean; apiKey?: boolean; accountId?: string; plan?: string; expiresAt?: string; lastRefresh?: string; lastError?: string }
 
 export interface RemoteRunOptions {
   cwd: string;

@@ -5,8 +5,8 @@ prompts, rules, output schemas and parsers. Only how the agent is started differ
 
 | Engine | CLI | On a Mac | In a cloud Container |
 | --- | --- | --- | --- |
-| `claude` (default) | Claude Code (`claude -p`) | the runner's Claude login | the sandbox Worker's Claude token |
-| `codex` | Codex CLI (`codex exec`) | isobot's own Codex login on your ChatGPT plan | the sandbox Worker's `OPENAI_API_KEY` |
+| `claude` (default) | Claude Code (`claude -p`) | the runner's Claude login | the Worker's Claude subscription token (or `ANTHROPIC_API_KEY`) |
+| `codex` | Codex CLI (`codex exec`) | isobot's own Codex login on your ChatGPT plan | the Worker's own login on your ChatGPT plan (or `OPENAI_API_KEY`) |
 
 ## Choosing
 
@@ -36,7 +36,7 @@ repository, or is over its usage limit.
 
 - **Usage limits:** an engine that hits its limit is skipped by every job until the limit resets. Builds pause
   only when every engine is over its limit. So Claude and Codex together give more room than either alone. Limits
-  are tracked separately on the Mac (plans) and in the cloud (API keys).
+  are tracked separately for the Macs and the cloud (each has its own logins).
 - **Sessions don't move between engines.** A revision on another engine starts a fresh session in the same
   workspace, with the whole task and the feedback. The same happens when a Codex session is gone.
 
@@ -62,14 +62,35 @@ open-source repositories, and that one login isn't shared across machines or con
 - **Reviewers.** Codex reads code with its shell, so a Codex reviewer runs in the same confinement and is told to
   change nothing. A Claude reviewer instead gets read-only tools and no network.
 
-## Codex in the cloud (API key)
+## Codex in the cloud (ChatGPT plan)
 
-In a build Container, Codex starts with a placeholder `CODEX_API_KEY`. The sandbox Worker replaces it with its
-`OPENAI_API_KEY` secret on requests to `api.openai.com` and sends them through the AI Gateway
-(`AI_GATEWAY_URL`), so the Container never holds the key. Add
-`"OPENAI_API_KEY"` to the secrets file when you deploy the sandbox Worker (docs/cloud-builds.md). Without it, the Worker
-refuses cloud Codex calls and those steps fail as temporary (the job retries later), so keep cloud repositories on
-`claude` until the key is set. The Mac relay tools work with either engine.
+Cloud Codex runs on your ChatGPT plan too, through one login that only the sandbox Worker holds:
+
+- **Signing in.** Run `npm run runner -- codex-cloud-login` once, on any Mac.
+  - It makes a login just for the Worker (`codex login --device-auth` in a folder nothing else uses), so your own
+    Codex and the Macs' isobot logins stay as they are.
+  - It hands the login to the Worker, which renews it once there. That proves renewal works, and it makes the copy
+    on the Mac stale. Then it deletes the Mac's copy.
+  - From then on the `CodexLogin` Durable Object (`sandbox/src/codexLogin.ts`) is the login's only holder. It renews
+    the access token shortly before it expires, and at least every 5 days.
+- **What a Container gets.** A placeholder `auth.json`: tokens that are valid nowhere, with your real account id
+  (Codex checks it against the account list). Codex uses its own provider for `chatgpt.com/backend-api/codex`,
+  streaming over plain HTTPS rather than a WebSocket.
+- **What the Worker forwards.** On requests to `chatgpt.com/backend-api/codex/…` and `/wham/…` (the model API, and the
+  usage and workspace checks), it puts in the real token and account. It refuses:
+  - the rest of the ChatGPT API, such as conversations, plugins and settings;
+  - any renewal attempt from a Container.
+- **Private repositories only.** OpenAI allows ChatGPT-plan automation for private work. The runner gives a public
+  repository's Codex steps to Claude, and the Worker refuses them as well, checking each repository with GitHub.
+- **Without a login,** the Worker falls back to `OPENAI_API_KEY` if it has one (a placeholder `CODEX_API_KEY` that it
+  swaps for the key, through AI Gateway when `AI_GATEWAY_URL` is set). If it has neither, cloud Codex steps go to
+  Claude.
+
+`npm run runner -- doctor` shows the login's account and when the Worker last renewed it, or the renewal error.
+Test it with `npm run runner -- cloud-smoke <repo> --codex`.
+
+This relies on how the Codex CLI handles its login and its ChatGPT endpoint. The image pins its version
+(`sandbox/Dockerfile`), so recheck with `cloud-smoke --codex` after raising it.
 
 ## Output schemas
 
