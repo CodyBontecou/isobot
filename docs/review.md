@@ -16,9 +16,12 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
      line, and the class of bug with every place it occurs, so one round fixes all of them. Only these earn a round.
    - **Needs you** (`blockers`): what code can't settle (a real device, a product decision). They go to you.
    - **Nit**: at most five; shown on the PR, never a round, never blocking.
-   - **Pre-existing**: real bugs in code the change didn't write. They don't count against it; isobot files them as
-     one `isobot:proposed` issue per PR (`review.fileFollowUps`). Security holes never go here (the nightly audit
-     handles old ones).
+   - **Pre-existing**: real bugs in code the change didn't write. They don't count against it (`review.fileFollowUps`).
+     With `review.autoApproveFollowUps` (default on) a fresh agent reads the code and decides each one: worth fixing →
+     one approved (`isobot:ready`) "Fix pre-existing problems…" issue; a product, pricing, purchase, legal or design
+     call → one `isobot:proposed` issue for the owner; not real or not worth it → dropped and listed on the job. If
+     judging fails, or the change is itself a follow-up fix (no chains), everything goes to the proposal. Security
+     holes never go here (the nightly audit handles old ones).
 
    The reviewer follows the repository's **`REVIEW.md`** (also `.github/REVIEW.md` or `docs/REVIEW.md`), read from
    the base commit, so a builder can't rewrite its own review guidance. It's a protected path.
@@ -90,7 +93,8 @@ The runner-wide `review` block in `runner/config/isobot.json`; every field has a
 | `fullReviewRounds` | 2 | Reviews that see the whole change |
 | `security` | `auto` | `auto`, `always` or `off` |
 | `securityMinSeverity` | `high` | Security findings at this or above block |
-| `fileFollowUps` | true | File pre-existing problems as a proposal |
+| `fileFollowUps` | true | File pre-existing problems as issues |
+| `autoApproveFollowUps` | true | isobot decides each one: fix (approved), owner (proposed) or drop |
 | `watchDays` | 14 | How long a merge is watched |
 | `holdDays` | 7 | Breaker pause; 0 turns the breaker off |
 | `badMergeLabel` | `isobot:bad-merge` | |

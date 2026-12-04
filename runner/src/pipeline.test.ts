@@ -1846,6 +1846,48 @@ test("nits and pre-existing problems never cost a round; pre-existing ones becom
   assert.match(followUp.body ?? "", /parse\(\) ignores BOMs/);
 });
 
+test("isobot judges pre-existing problems: fixes approved, owner calls proposed, the rest dropped", async () => {
+  const discord = new FakeDiscord();
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  }, [], discord);
+  builder.reviews = [{ verdict: "approve", confidence: 0.95, risk: "low", summary: "Good", concerns: [], preExisting: ["Loses edits when offline (a.ts:3)", "Paywall copy promises 5 free exports", "Privacy link uses old URL"] }];
+  const asked: string[][] = [];
+  builder.judgeFollowUps = async input => {
+    asked.push(input.items);
+    return [{ decision: "fix", reason: "a.ts:3 discards the draft" }, { decision: "owner", reason: "pricing copy" }, { decision: "drop", reason: "redirect works" }];
+  };
+  github.add(OWNER, NAME, 84, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(asked.length, 1);
+  const issues = [...github.issues.values()];
+  const fix = issues.find(i => /^Fix pre-existing problems noticed while reviewing #100/.test(i.title));
+  assert.ok(fix, "files the fixes approved");
+  assert.deepEqual(fix.labels, ["isobot:ready"]);
+  assert.match(fix.body ?? "", /Loses edits[\s\S]*a\.ts:3 discards/);
+  assert.doesNotMatch(fix.body ?? "", /Paywall|Privacy/);
+  const owner = issues.find(i => /^Pre-existing problems noticed while reviewing #100/.test(i.title));
+  assert.ok(owner, "leaves the owner's call as a proposal");
+  assert.deepEqual(owner.labels, ["isobot:proposed"]);
+  assert.match(owner.body ?? "", /Paywall copy/);
+  assert.ok(!issues.some(i => /Privacy link/.test(i.body ?? "")), "the dropped one isn't filed");
+  assert.ok(JSON.stringify(discord).includes("Privacy link"), "the dropped one is said on the job");
+});
+
+test("a follow-up's own build doesn't auto-approve the next follow-ups", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  builder.reviews = [{ verdict: "approve", confidence: 0.95, risk: "low", summary: "Good", concerns: [], preExisting: ["Another old bug"] }];
+  let judged = 0;
+  builder.judgeFollowUps = async input => (judged++, input.items.map(() => ({ decision: "fix" as const, reason: "" })));
+  github.add(OWNER, NAME, 85, "Fix pre-existing problems noticed while reviewing #7", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(judged, 0);
+  const filed = [...github.issues.values()].find(i => /noticed while reviewing #100/.test(i.title));
+  assert.deepEqual(filed?.labels, ["isobot:proposed"]);
+});
+
 test("later rounds review only what changed since the previous review, and the last round asks for a new approach", async () => {
   const { github, pipeline, builder, repo } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };

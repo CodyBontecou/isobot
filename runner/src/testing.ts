@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { AgentRun, Builder, ConcernVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
+import type { AgentRun, Builder, ConcernVerdict, FollowUpInput, FollowUpVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
 import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull, Comparison, WorkflowRun } from "./github.js";
@@ -366,6 +366,7 @@ export class FakeBuilder implements Builder {
   reviewInputs: ReviewInput[] = [];
   /** Set to give the fake verifiers and a security pass (Builder.verify / securityReview are optional). */
   verify?: (input: VerifyInput) => Promise<ConcernVerdict[]>;
+  judgeFollowUps?: (input: FollowUpInput) => Promise<FollowUpVerdict[]>;
   securityReview?: (input: SecurityReviewInput) => Promise<SecurityReview>;
   async review(input: ReviewInput): Promise<Review> {
     this.reviewInputs.push(input);
