@@ -43,6 +43,7 @@ import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, 
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
+import { VERIFY_NOTE } from "./deviceChecks.js";
 import { Handoff, HandoffWatch } from "./handoff.js";
 import { Herdr } from "./herdr.js";
 import { HANDOFF, Notifier } from "./notify.js";
@@ -1622,6 +1623,7 @@ const HELP = `isobot runner
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
+  verify <repo#n>...  Re-check open PRs left for you: device checks become e2e tests the runner runs on test devices
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
   inspect [repo#n] [--follow] [--json]
                       Timeline of what isobot did, across jobs or for one, and what it will check next
@@ -1926,6 +1928,28 @@ async function main(): Promise<void> {
       const url = await rt.github.note(ref.owner, ref.repo, ref.number, `${text}\n\n${TERMINAL_MARKER}`);
       const job = rt.store.get(Store.jobId(ref.owner, ref.repo, ref.number));
       console.log(`noted on ${url}${job ? ` (job is ${job.state.replace("_", " ")}; the runner picks it up on its next pass)` : " (no isobot job for this issue yet)"}`);
+      return;
+    }
+    case "verify": {
+      // A PR left for the owner before device rounds existed: a note queues a revision, whose review lists device
+      // checks that then go back to the builder as e2e tests (deviceChecks.ts).
+      const targets = process.argv.slice(3);
+      const refs = targets.map(t => resolveIssue(rt.config, t));
+      if (!refs.length || refs.some(r => !r)) {
+        console.error("Usage: verify <owner/repo#n | repo#n>...");
+        process.exitCode = 2;
+        return;
+      }
+      for (const ref of refs) {
+        const job = rt.store.get(Store.jobId(ref!.owner, ref!.repo, ref!.number));
+        if (!job || !job.prNumber || !["pr_open", "awaiting_ci"].includes(job.state)) {
+          console.error(`${ref!.owner}/${ref!.repo}#${ref!.number}: no open isobot PR to verify (job is ${job?.state ?? "missing"})`);
+          process.exitCode = 1;
+          continue;
+        }
+        const url = await rt.github.note(ref!.owner, ref!.repo, ref!.number, `${VERIFY_NOTE}\n\n${TERMINAL_MARKER}`);
+        console.log(`noted on ${url}; the runner revises PR #${job.prNumber} on its next pass`);
+      }
       return;
     }
     case "retry": {

@@ -66,6 +66,7 @@ doesn't propose your whole backlog.
 | `triage` | One triage pass, printed as JSON |
 | `doctor` | Configuration, connectivity, sandbox and heartbeat checks |
 | `say <repo#n> <text>` | Send isobot a note about a job, as if you'd replied in its Discord thread |
+| `verify <repo#n>…` | Re-check open PRs that were left for you: their device checks become e2e tests the runner runs on job devices ([review.md](review.md#device-checks)) |
 | `retry <repo#n> [note]` | Build an issue again (failed, merged, closed or stopped job, or one never built), optionally with a note for the builder |
 | `inspect [repo#n] [--follow] [--json]` | Timeline of what isobot did, across jobs or for one, and what it will check next. `--follow` keeps printing new events |
 | `grants [repo]` | Who may approve, stop, merge, chat and hand off, and each repo's merge rules, gathered from config and `runner.env` |

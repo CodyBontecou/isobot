@@ -745,6 +745,11 @@ export interface ReviewConfig {
   verifiers?: number;
   /** Reviews that see the whole change; later rounds see only what changed since the previous review. */
   fullReviewRounds?: number;
+  /**
+   * Device rounds per build (deviceChecks.ts): the builder turns the reviewer's device checks into argent e2e tests on
+   * its job devices, and the runner runs them before the next review. 0 turns them off (checks then go to you).
+   */
+  deviceRounds?: number;
   /** The per-change security pass (prSecurity.ts) on changes that could merge without you. */
   security?: "auto" | "always" | "off";
   /** Findings of the security pass at or above this keep the merge to you until fixed. */
@@ -766,7 +771,7 @@ export interface ReviewConfig {
 }
 
 export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
-  verifiers: 1, fullReviewRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true,
+  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true,
   watchDays: 14, holdDays: 7, badMergeLabel: "isobot:bad-merge", evalEveryDays: 7, evalMaxCases: 16, evalCleanCases: 8,
 };
 
@@ -1115,6 +1120,7 @@ export function validateConfig(config: RunnerConfig): void {
     const whole = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
     if (!whole(r.verifiers, 0, 5)) fail("review.verifiers must be 0-5");
     if (!whole(r.fullReviewRounds, 1, 10)) fail("review.fullReviewRounds must be 1-10");
+    if (!whole(r.deviceRounds, 0, 5)) fail("review.deviceRounds must be 0-5");
     if (r.security !== undefined && !["auto", "always", "off"].includes(r.security)) fail("review.security must be auto, always or off");
     if (r.securityMinSeverity !== undefined && !["critical", "high", "medium"].includes(r.securityMinSeverity)) fail("review.securityMinSeverity must be critical, high or medium");
     if (r.fileFollowUps !== undefined && typeof r.fileFollowUps !== "boolean") fail("review.fileFollowUps must be true or false");

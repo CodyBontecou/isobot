@@ -9,7 +9,9 @@ export type EventData =
   | { type: "checks"; v: 1; passed: boolean; failed: string[] }
   // concerns and blockers were added later, so older review events lack them.
   // nits, preExisting and incremental came later still (docs/review.md).
-  | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[]; nits?: string[]; preExisting?: string[]; incremental?: boolean }
+  | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[]; nits?: string[]; preExisting?: string[]; incremental?: boolean; deviceChecks?: number }
+  // The runner ran the change's e2e tests on the job's devices before a review (deviceChecks.ts).
+  | { type: "device_tests"; v: 1; passed: number; failed: string[]; refused: string[] }
   // Verifiers checked a review's concerns before a builder round (Pipeline.verifyConcerns).
   | { type: "verify"; v: 1; checked: number; rejected: number; verifiers: number }
   // The per-change security pass (prSecurity.ts).
@@ -43,6 +45,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "checks": return data.passed ? "checks passed" : `checks failed: ${data.failed.join(", ") || "(unknown)"}`;
     case "review": return `review ${data.round}: ${data.verdict} · confidence ${data.confidence.toFixed(2)} · risk ${data.risk}${data.blockers?.length ? ` · ${data.blockers.length} for you` : ""}`;
     case "finding": return `${data.source} finding (${data.severity}) in ${data.repo}: ${data.files.slice(0, 3).join(", ")}`;
+    case "device_tests": return `device tests: ${data.passed} passed${data.failed.length ? `, failed ${data.failed.join(", ")}` : ""}${data.refused.length ? `, refused ${data.refused.join(", ")}` : ""}`;
     case "verify": return `verifiers dropped ${data.rejected} of ${data.checked} concerns`;
     case "security_review": return `security pass: ${data.findings} findings, ${data.blocking} blocking`;
     case "bad_merge": return `bad merge: ${data.repo}#${data.pr} ${data.kind} (${data.evidence})${data.held ? "; automatic merges paused" : ""}`;

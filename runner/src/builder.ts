@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { RunnerConfig } from "./config.js";
 import { serveDevices, type SocketDevices } from "./deviceSocket.js";
 import { BUILDER_WAIT_MS, type EnsureOptions, type Platform } from "./devices.js";
+import { formatDeviceRuns, parseDeviceChecks, type DeviceCheck, type DeviceRun } from "./deviceChecks.js";
 import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { PauseClock, run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
@@ -61,6 +62,13 @@ export interface Review {
    * decision, or risk that comes with the change's size. They go to the owner instead of another round.
    */
   blockers?: string[];
+  /**
+   * What running the app could confirm (deviceChecks.ts). Ones a simulator or emulator can settle go back to the
+   * builder as e2e tests the runner then runs; physical ones go to the owner. Older reviews lack them.
+   */
+  deviceChecks?: DeviceCheck[];
+  /** The device tests the runner ran before this review, attached by the pipeline for the PR and hand-off. */
+  deviceRuns?: DeviceRun[];
 }
 
 /** The previous review round, so the next reviewer checks what was raised instead of starting over. */
@@ -68,6 +76,8 @@ export interface PreviousReview {
   confidence: number;
   concerns: string[];
   blockers: string[];
+  /** Device checks the previous review listed. Older callers leave them out. */
+  deviceChecks?: DeviceCheck[];
   /** The builder's summary of how it addressed them. */
   response: string;
 }
@@ -152,6 +162,8 @@ export interface ReviewInput {
   guide?: string;
   /** Content-train work: reviewed as website content (CONTENT_REVIEW_RULES), with the web to check sources. */
   content?: boolean;
+  /** The change's e2e tests as the runner ran them on the job's devices (deviceChecks.ts). */
+  deviceRuns?: DeviceRun[];
 }
 
 export interface VerifyInput {
@@ -334,10 +346,12 @@ Inspect the repository with your read-only tools as needed. Judge: does the diff
 Approve only if you would merge it yourself without changes. Confidence is your probability (0-1) that merging causes no problems.
 Sort everything you find into exactly one list:
 - concerns: important problems this change introduces (or makes worse) that the builder can fix in this branch with code, tests or captures. Each concern gets the builder another round, so only list real problems, never style preferences. Cite the file and line, and name the class of bug and every place in the change it occurs ("unescaped user input in three queries: a.ts:12, a.ts:40, b.ts:7"), so one round fixes all of them.
-- blockers: what code can't resolve. Examples: a behaviour only a real device, account or service can confirm; a product decision for the owner; risk that comes from the change's size or the area it touches. These go to the owner, not back to the builder.
+- deviceChecks: behaviour that running the app would confirm, which reading the code can't (a flow end to end, a layout, what a screen shows after an error, what survives a relaunch or a force-stop). State each as what should be true, so a test can check it, with its platform (ios, android, or web). Set physical to false when a simulator or emulator with sample data can show it: the builder then writes an argent e2e test for it, and the runner runs that test itself and shows you the result next round. Set physical to true only when it needs real hardware (camera, a real HealthKit history, real iCloud sync, push), the owner's own data or account, or a store purchase: those go to the owner. Don't also list a device check under blockers.
+- blockers: what neither code nor a test device can resolve: a product decision for the owner, a store or account setting, a question for the person who reported the bug, or risk that comes from the change's size or the area it touches. These go to the owner, not back to the builder.
 - nits: small things worth a look (naming, a clearer comment, a simpler expression). At most ${MAX_NITS}; they never block the merge or cost a round, so leave them out when in doubt.
 - preExisting: real bugs you noticed in code this change didn't write or alter. They don't count against this change; the owner gets them as a follow-up. Never put a security vulnerability here or in nits: a hole in the change's own lines is a concern; a pre-existing one is left to the nightly security audit, so don't describe it at all.
 Something that fails only because of code the change didn't touch is preExisting, not a concern.
+When the runner ran device tests (a section below says so), they are evidence the runner saw: count a passing test that really checks a claim toward your confidence and don't list that check again; a failing one means the claim isn't shown yet (a concern if the test shows the code is wrong, the device check again if the test itself is at fault). Confidence is about the change as it stands with the evidence you have; don't hold it down for checks the builder can still run on a device, list them as deviceChecks instead.
 When a previous round is given, first check each of its concerns against the current diff. Don't raise a resolved concern again, and keep a concern only if it still applies. Raise a new concern only for a real problem: one the latest changes introduced, or one that matters for merging.
 When the repository has review guidance (its REVIEW.md), follow it: it is the owner's account of what failure looks like there.`;
 
@@ -375,10 +389,22 @@ export const REVIEW_SCHEMA = {
     summary: { type: "string" },
     concerns: { type: "array", items: { type: "string" } },
     blockers: { type: "array", items: { type: "string" } },
+    deviceChecks: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          check: { type: "string" },
+          platform: { type: "string", enum: ["ios", "android", "web"] },
+          physical: { type: "boolean" },
+        },
+        required: ["check", "platform", "physical"],
+      },
+    },
     nits: { type: "array", items: { type: "string" } },
     preExisting: { type: "array", items: { type: "string" } },
   },
-  required: ["verdict", "confidence", "risk", "summary", "concerns", "blockers", "nits", "preExisting"],
+  required: ["verdict", "confidence", "risk", "summary", "concerns", "blockers", "deviceChecks", "nits", "preExisting"],
 };
 
 export const VERIFY_RULES = `You check another code reviewer's concerns before the implementing agent spends a round on them. You are not reviewing the change yourself.
@@ -928,7 +954,7 @@ export function reviewPrompt(input: ReviewInput, media = ""): string {
       `\`\`\`diff\n${input.diff}\n\`\`\``,
     ].join("\n\n")
     : `\n\n## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``;
-  return `## Task\n${input.task}\n\n## Runner checks\n${input.checks}${media}${guide}${previousReview(input.previous)}${diff}`;
+  return `## Task\n${input.task}\n\n## Runner checks\n${input.checks}${formatDeviceRuns(input.deviceRuns ?? [])}${media}${guide}${previousReview(input.previous)}${diff}`;
 }
 
 /** The previous round, for the reviewer prompt. The builder's response is its own claim, not evidence. */
@@ -940,6 +966,7 @@ export function previousReview(previous?: PreviousReview): string {
     `An earlier review (confidence ${previous.confidence.toFixed(2)}) raised these. The builder then revised the branch.`,
     `Concerns:\n${list(previous.concerns)}`,
     `Blockers:\n${list(previous.blockers)}`,
+    ...(previous.deviceChecks?.length ? [`Device checks:\n${list(previous.deviceChecks.map(c => `(${c.platform}${c.physical ? ", physical" : ""}) ${c.check}`))}`] : []),
     `The builder's account of what it changed (verify it against the diff; don't take it on trust):\n${previous.response.trim().slice(0, 4000) || "(no summary)"}`,
   ].join("\n\n");
 }
@@ -965,6 +992,7 @@ export function parseReview(value: unknown): Review {
     summary: String(v.summary ?? "").slice(0, 4000),
     concerns: Array.isArray(v.concerns) ? v.concerns.map(String).slice(0, 20) : [],
     blockers: Array.isArray(v.blockers) ? v.blockers.map(String).slice(0, 10) : [],
+    deviceChecks: parseDeviceChecks((v as { deviceChecks?: unknown }).deviceChecks),
     nits: Array.isArray(v.nits) ? v.nits.map(String).slice(0, MAX_NITS) : [],
     preExisting: Array.isArray(v.preExisting) ? v.preExisting.map(String).slice(0, 10) : [],
   };
