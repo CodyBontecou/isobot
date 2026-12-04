@@ -128,10 +128,14 @@ const MAX_MAIN_ROUNDS = 2;
  * GitHub merge refusals that clear up on their own: a required check that hasn't reported (or finished) for the
  * commit yet, though every run isobot saw was green, or another PR merging into the base the same moment.
  */
-const MERGE_RACE = /required status checks?\b.*\b(is in progress|is expected|have not succeeded)|base branch was modified/i;
+// GitHub words it per check ("… check "CI" is queued") or as a count ("3 of 6 required status checks are in progress").
+const MERGE_RACE = /required status checks?\b.*\b((is|are) (in progress|queued|expected|pending|waiting)|have not succeeded)|base branch was modified/i;
 /** Branch protection wants the PR up to date with its base before it merges. */
 const MERGE_BEHIND = /(head branch|branch) (is|was) (not up to date|out of date)/i;
-/** Before retrying a merge GitHub refused for a race. */
+/**
+ * Before the first retry of a merge GitHub refused for a race; each further one waits twice as long (2, 4, 8, 16, 32
+ * min), since a required check on a self-hosted runner can queue behind other builds for most of an hour.
+ */
 const MERGE_RETRY_MS = 2 * 60_000;
 /** Raced merges retried before the PR goes to the owner. */
 const MAX_MERGE_RETRIES = 5;
@@ -1429,7 +1433,7 @@ export class Pipeline {
     store.event(job.id, "merge_retry", `#${context.prNumber} ${retries + 1}: ${error.message}`.slice(0, 500), { type: "merge_retry", v: 1, pr: context.prNumber, attempt: retries + 1, reason: error.message.slice(0, 300) });
     store.update(job.id, { state: "awaiting_ci" });
     // Keeps the deadline clock of a CI follow-up that is already running, so a stuck check still times out.
-    store.schedule(job.id, "ci", new Date(this.now().getTime() + MERGE_RETRY_MS), { ...context, errors: 0, mergeRetry: true }, this.now());
+    store.schedule(job.id, "ci", new Date(this.now().getTime() + MERGE_RETRY_MS * 2 ** retries), { ...context, errors: 0, mergeRetry: true }, this.now());
     await this.feed(job, { phase: "ci", detail: "GitHub wasn't ready to merge yet; trying again" },
       `⏳ GitHub refused the merge for now (${error.message.slice(0, 200)}). isobot will wait for CI and try again.`);
     return true;

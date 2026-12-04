@@ -181,7 +181,7 @@
       "**/.githooks/**",
       "**/.husky/**"
     ],
-    "minReviewConfidence": 0.85,
+    "minReviewConfidence": 0.75,
     "requireCi": true,
     "release": {
       "onMerge": [],

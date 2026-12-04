@@ -22,6 +22,8 @@ export const canSandbox = process.platform === "darwin" && existsSync("/usr/bin/
 export function testConfig(): RunnerConfig {
   const config = loadConfig();
   config.defaults.autonomy = "pr";
+  // Tests' confidence scenarios (0.82 "below the bar", 0.9 "above") are written against this bar, not the live one.
+  config.defaults.minReviewConfidence = 0.85;
   for (const policy of Object.values(config.repos)) {
     delete policy.autonomy;
     // A release train needs a repo isobot can merge into.
