@@ -129,7 +129,7 @@ local function job_items(data)
     for i, job in ipairs(data[section.key] or {}) do
       local where = section.label
       if section.key == "queued" then where = "queued " .. i end
-      where = (job.origin or "?") .. " · " .. where
+      where = (job.origin or "?") .. " · " .. (job.severity or "–") .. " · " .. where
       if job.prNumber then where = where .. " · PR #" .. tostring(job.prNumber) end
       if job.runner then where = where .. " · @" .. job.runner end
       items[#items + 1] = {

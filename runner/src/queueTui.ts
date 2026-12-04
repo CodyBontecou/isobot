@@ -344,12 +344,16 @@ export function jobDetails(job: QueueJob, d: DetailInputs): string[] {
     job.state.replace("_", " "),
     `from ${job.origin ?? "?"}`,
     job.runner ? `on ${job.runner}` : "on this Mac",
-    `opened ${ago(job.createdAt, d.now)}`,
+    `opened ${ago(job.openedAt, d.now)}`,
     `updated ${ago(job.updatedAt, d.now)}`,
     ...(d.attempts ? [`${d.attempts} attempt${d.attempts === 1 ? "" : "s"}`] : []),
     ...(job.kind !== "issue" ? [job.kind] : []),
   ];
   lines.push(facts.join(" · "));
+  if (job.severity) {
+    const why = job.severityBy === "claude" ? `rated by Claude${job.severityWhy ? `: ${job.severityWhy}` : ""}` : "from the issue";
+    lines.push(`${label("severity")} ${job.severity} ${label(`(${why})`)}`);
+  } else lines.push(label("severity not rated yet"));
   lines.push(`${label("issue ")} ${link(job.issueUrl)}`);
   if (job.prUrl) lines.push(`${label("PR    ")} ${link(job.prUrl)}`);
   if (d.lastError) {

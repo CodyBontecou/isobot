@@ -100,6 +100,13 @@ Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox
 owner (or a Claude session on their account), and `@login` for anyone else's. It's read from the issue once
 ([origin.ts](../runner/src/origin.ts)) and kept in `queue-origins.json` beside the runner's state.
 
+Each job also shows a **severity** and its **age** (whole days since the GitHub issue was opened). Severity is
+critical, high, medium or low. Where isobot already wrote it down, that's the answer ([severity.ts](../runner/src/severity.ts)):
+the security audit's rating, a dependency issue's worst advisory, a crash (high; critical from 100 users), the hotfix
+label (critical); content-train posts are low. Anything else is rated once by a small Claude call (Haiku, title,
+labels and description only, no tools) that the open queue tab makes in the background, two at a time; `–` means not
+rated yet, and `queue --watch --no-rate` skips it. The details panel says which it was, with the model's reason.
+
 Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board
 and Discord make. The queue lists every runner's jobs; pause and resume act on the Mac Rex runs on.
 

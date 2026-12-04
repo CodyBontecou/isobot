@@ -80,11 +80,11 @@ test("program status: working while building, blocked when paused, error when do
 
 test("text view lists each section and fits the width", () => {
   const text = formatQueue(queueSnapshot(inputs([job(1, "building"), job(2, "queued", { title: "x".repeat(200) })], {
-    origin: id => id === "me/app#1" ? "crash" : null,
+    facts: id => id === "me/app#1" ? { origin: "crash", at: "", severity: "high", severityBy: "rule", openedAt: "2026-11-20T12:00:00Z" } : null,
   })), { width: 60, timeZone: "UTC" });
   assert.match(text, /^isobot {2}alive \(heartbeat 30s ago\) {2}· 12:00/);
-  assert.match(text, /Building \(1\)\n {3}● app#1 +crash +Issue 1/);
-  assert.match(text, /Queued \(1\)\n {2}1\. app#2 +\? +x/);
+  assert.match(text, /Building \(1\)\n {3}● app#1 +crash +high +14d +Issue 1/);
+  assert.match(text, /Queued \(1\)\n {2}1\. app#2 +\? +– +\d+d +x/);
   assert.match(text, /Waiting on CI, review or merge \(0\)\n {2}nothing/);
   for (const line of text.split("\n")) assert.ok([...line].length <= 60, line);
 });
@@ -92,14 +92,16 @@ test("text view lists each section and fits the width", () => {
 test("every section's columns line up, whatever its marker or queue number", () => {
   const queued = Array.from({ length: 12 }, (_, i) => job(100 + i, "queued"));
   const text = formatQueue(queueSnapshot(inputs([job(1, "building"), ...queued, job(2, "failed"), job(3, "pr_open")], {
-    origin: id => id.endsWith("#1") ? "crash" : "github",
+    facts: id => ({ origin: id.endsWith("#1") ? "crash" : "github", at: "", ...(id.endsWith("#2") ? { severity: "critical" as const } : {}) }),
   })), { width: 200 });
   const rows = text.split("\n").filter(line => / app#\d+ /.test(line));
   assert.equal(rows.length, 15);
   const refAt = new Set(rows.map(line => line.indexOf("app#")));
   const originAt = new Set(rows.map(line => line.search(/ (crash|github) /)));
+  const ageAt = new Set(rows.map(line => line.search(/\d+d /)));
   assert.deepEqual([...refAt], [5]);
   assert.equal(originAt.size, 1);
+  assert.equal(ageAt.size, 1, "the age column lines up, whatever the severity");
 });
 
 test("cut keeps escape sequences and counts only visible columns", () => {
