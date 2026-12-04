@@ -217,8 +217,29 @@ export class DeviceBudget {
   private used: Record<Platform, number> = { ios: 0, android: 0 };
   private queue: Record<Platform, (() => void)[]> = { ios: [], android: [] };
 
+  /** The configured slots, the most `setLimit` may give (the load governor lowers it while the Mac is in use). */
+  readonly ceiling: Record<Platform, number>;
+
   constructor(readonly limits: Record<Platform, number>, private gate?: PoolGate, private pollMs = 30_000,
-    private sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms)), private now = () => Date.now()) {}
+    private sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms)), private now = () => Date.now()) {
+    this.ceiling = { ...limits };
+  }
+
+  /**
+   * Changes a platform's slots, up to the configured ceiling (and at least 1 where the ceiling has one, so jobs
+   * waiting for a device never fail for it). Raising it grants waiting jobs at once; lowering it lets the slots in
+   * use run out (nothing is shut down).
+   */
+  setLimit(platform: Platform, slots: number): void {
+    const ceiling = this.ceiling[platform];
+    const next = Math.min(ceiling, Math.max(ceiling > 0 ? 1 : 0, slots));
+    if (next === this.limits[platform]) return;
+    this.limits[platform] = next;
+    while (this.used[platform] < this.limits[platform] && this.queue[platform].length) {
+      this.used[platform]++;
+      this.queue[platform].shift()!();
+    }
+  }
 
   /** Slots in use right now. */
   inUse(platform: Platform): number {
@@ -251,6 +272,8 @@ export class DeviceBudget {
       if (given) return;
       given = true;
       this.used[platform]--;
+      // A lowered limit (setLimit) lets the slots in use run out before the next job gets one.
+      if (this.used[platform] >= this.limits[platform]) return;
       const next = this.queue[platform].shift();
       if (next) { this.used[platform]++; next(); }
     };

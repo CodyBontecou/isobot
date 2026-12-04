@@ -50,7 +50,7 @@ export interface GovernorConfig {
 }
 
 export const GOVERNOR_DEFAULTS: GovernorConfig = {
-  working: 2, remote: 1, gaming: 0, idleMinutes: 10, minFreePercent: 25, minDiskGB: 100, rampMinutes: 3,
+  working: 2, remote: 1, gaming: 0, idleMinutes: 10, minFreePercent: 25, minDiskGB: 100, rampMinutes: 1,
   games: ["steam_osx", "Steam", "CrossOver", "wine64-preloader", "GeForceNOW", "Battle.net", "com.valvesoftware.steam"],
 };
 
@@ -71,6 +71,14 @@ export interface Decision {
   why: string;
 }
 
+/**
+ * The job device slots (simulators/emulators) the runner may use: its configured ceiling while nobody uses the Mac,
+ * one otherwise (devicepool keeps the rest of the Mac's slots for the people at it).
+ */
+export function deviceSlots(mode: Mode, ceiling: number): number {
+  return mode === "away" ? ceiling : Math.min(ceiling, 1);
+}
+
 /** What the signals mean for the number of builds, worst first. */
 export function decide(s: Signals, ceiling: number, c: GovernorConfig = GOVERNOR_DEFAULTS): Decision {
   const present = s.idleSeconds < c.idleMinutes * 60;
@@ -86,13 +94,14 @@ export function decide(s: Signals, ceiling: number, c: GovernorConfig = GOVERNOR
     : null;
   if (overload) return { mode: "overloaded", target: 0, pause: true, background: true, why: overload };
   const strain = s.battery ? "on battery"
-    : s.pressure >= 2 ? "memory pressure"
     : s.freePercent < c.minFreePercent ? `${s.freePercent}% memory free`
     : s.cpuLimit < 100 ? `warm (CPU at ${s.cpuLimit}%)`
     : s.diskFreeGB < c.minDiskGB ? `${Math.round(s.diskFreeGB)} GB disk free`
     : null;
   if (strain) return { mode: "strained", target: 0, pause: false, background, why: strain };
+  // A busy CPU or macOS's memory-pressure warning (simulators set it off with plenty free): hold, don't drop.
   if (s.cpuBusy > 85) return { mode: "busy", target: 0, hold: true, pause: false, background, why: busy };
+  if (s.pressure >= 2) return { mode: "busy", target: 0, hold: true, pause: false, background, why: `memory pressure warning (${s.freePercent}% free)` };
   if (s.game) return { mode: "gaming", target: Math.min(ceiling, c.gaming), pause: false, background, why: `${s.game} in front` };
   if (s.remote) return { mode: "remote", target: Math.min(ceiling, c.remote), pause: false, background, why: "Screen Sharing session" };
   if (present) return { mode: "working", target: Math.min(ceiling, c.working), pause: false, background, why: `in use (input ${Math.round(s.idleSeconds)}s ago)` };
@@ -118,7 +127,8 @@ export class Governor {
     private read: () => Signals = signalReader(config.games),
     private now: () => number = Date.now,
   ) {
-    // Start where the Mac's use says, but no higher than the use-free limit: a restart doesn't jump to the ceiling.
+    // Until the first reading (tick), the in-use limit; the first reading sets it to what the Mac's use says, so a
+    // restart (the runner restarts after every update) doesn't climb back from the bottom.
     this.limit = Math.min(ceiling, config.working);
     this.raisedAt = now();
   }
@@ -132,7 +142,10 @@ export class Governor {
       decision = { mode: "away", target: this.ceiling, pause: false, background: false, why: `signals unreadable: ${(error as Error).message}` };
     }
     const t = this.now();
-    if (decision.hold) {
+    if (!this.state && !decision.hold) {
+      this.limit = decision.target;
+      this.raisedAt = t;
+    } else if (decision.hold) {
       // Busy: no change; the slots in use are the limit for now (Governor.slots).
     } else if (decision.target < this.limit) {
       this.limit = decision.target;
