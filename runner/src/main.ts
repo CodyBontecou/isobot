@@ -46,7 +46,8 @@ import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
-import { runBoardAction } from "./boardActions.js";
+import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
+import { cut, formatQueue, programStatus, queueSnapshot, type QueueSnapshot } from "./queue.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
@@ -497,6 +498,56 @@ function lowerKeys(map: Record<string, string>): Record<string, string> {
 }
 
 const pausedFile = (env: Environment) => path.join(env.home, "paused");
+
+/**
+ * `queue --watch`: redraws the queue on the alternate screen every `seconds` and reports the runner's state with the
+ * Program Status Protocol, so a Rex tab shows a spinner while isobot builds. q or Ctrl-C quits; any other key redraws.
+ */
+async function watchQueue(snapshot: () => QueueSnapshot, seconds: number): Promise<void> {
+  const out = process.stdout;
+  const draw = () => {
+    let snap: QueueSnapshot;
+    try {
+      snap = snapshot();
+    } catch (error) {
+      out.write(`\x1b[H\x1b[2Jcouldn't read the queue: ${(error as Error).message}\n`);
+      return;
+    }
+    const body = formatQueue(snap, { width: out.columns, color: true });
+    const width = out.columns ?? 120;
+    const footer = cut(`\x1b[2mq quits · every ${seconds}s · Rex palette: "isobot: Manage a Job…"\x1b[22m`, width);
+    // The header and footer always show; sections are cut to the rows left so nothing scrolls away.
+    const room = Math.max(3, (out.rows ?? 50) - 2);
+    const lines = body.split("\n");
+    const shown = lines.length > room ? [...lines.slice(0, room - 1), "\x1b[2m  … (more: widen or zoom the pane, or `runner queue`)\x1b[22m"] : lines;
+    out.write(`\x1b[H\x1b[2J${shown.map(line => cut(line, width)).join("\n")}\n\n${footer}${programStatus(snap)}`);
+  };
+  out.write("\x1b[?1049h\x1b[?25l");
+  let timer: NodeJS.Timeout | undefined;
+  await new Promise<void>(resolve => {
+    const quit = () => {
+      clearInterval(timer);
+      out.write("\x1b]7501;state=clear\x1b\\\x1b[?25h\x1b[?1049l");
+      if (process.stdin.isTTY) process.stdin.setRawMode(false);
+      process.stdin.pause();
+      resolve();
+    };
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      process.stdin.on("data", key => {
+        const k = key.toString();
+        if (k === "q" || k === "\x03" || k === "\x1b") quit();
+        else draw();
+      });
+    }
+    process.once("SIGINT", quit);
+    process.once("SIGTERM", quit);
+    out.on("resize", draw);
+    draw();
+    timer = setInterval(draw, seconds * 1000);
+  });
+}
 
 function acquireLock(env: Environment): void {
   const file = path.join(env.home, "runner.lock");
@@ -1305,6 +1356,12 @@ const HELP = `isobot runner
   once                Claim and build whatever is approved right now, then exit
   triage              Run one triage pass over Discord, GitHub and email, then exit
   status              Show recent jobs
+  queue [--json | --watch [seconds]]
+                      What's building, queued (in the order it starts them), waiting on CI or review, and failed
+                      lately, on every runner. --watch redraws it (default every 5 s) and reports the runner's
+                      state to the terminal tab (Rex, see runner/rex/isobot.lua); --json is for scripts
+  job <approve | stop | retry | dismiss> <repo#n>
+                      Approve, stop, build again or dismiss an issue, like the buttons on the board
   setup               Create the isobot labels in every configured repository
   doctor              Check Claude Code, GitHub, Pi and optional sources
   shared [status | seed]
@@ -1410,6 +1467,39 @@ async function main(): Promise<void> {
       }
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
+      return;
+    }
+    case "queue": {
+      const args = process.argv.slice(3);
+      const snapshot = (): QueueSnapshot => queueSnapshot({
+        now: new Date(), heartbeat: readHeartbeat(rt.env.home), aliveMs: rt.config.pollSeconds * 3000,
+        paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(),
+        jobs: rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed"),
+        followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job),
+      });
+      if (args.includes("--json")) return console.log(JSON.stringify(snapshot(), null, 2));
+      const watch = args.indexOf("--watch");
+      if (watch === -1) return console.log(formatQueue(snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
+      const seconds = Number(args[watch + 1] ?? 5);
+      if (!(seconds >= 1 && seconds <= 600)) throw new Error("Usage: queue --watch [seconds, 1-600]");
+      return watchQueue(snapshot, seconds);
+    }
+    case "job": {
+      const [kind, target] = process.argv.slice(3);
+      const ref = target && resolveIssue(rt.config, target);
+      if (!(BOARD_ACTIONS as readonly string[]).includes(kind) || !ref) {
+        console.error(`Usage: job <${BOARD_ACTIONS.join(" | ")}> <owner/repo#n | repo#n>`);
+        process.exitCode = 2;
+        return;
+      }
+      const result = await runBoardAction(
+        { id: randomUUID(), kind: kind as BoardActionKind, repo: `${ref.owner}/${ref.repo}`, number: ref.number, by: "", via: "the terminal" },
+        {
+          labels: rt.config.labels, repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`), github: rt.github,
+          event: (jobId, text) => rt.store.event(jobId, "board_action", text),
+        });
+      console.log(result.text);
+      if (!result.ok) process.exitCode = 1;
       return;
     }
     case "shared": {

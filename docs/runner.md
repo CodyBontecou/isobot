@@ -56,6 +56,8 @@ doesn't propose your whole backlog.
 | Command (`node runner/dist/main.js …` or `npm run runner -- …`) | Does |
 | --- | --- |
 | `status` | Whether the runner is alive (heartbeat), what it's building, pauses, recent jobs |
+| `queue [--json \| --watch [seconds]]` | What's building, queued (in start order), waiting on CI or review, and failed in the last 48 h, on every runner. `--watch` redraws it and reports to the terminal tab ([in Rex](#the-queue-in-rex)) |
+| `job <approve \| stop \| retry \| dismiss> <repo#n>` | The board's task buttons from the terminal: the same label change, on the job's timeline |
 | `pause` / `resume` | Stop or restart claiming new work |
 | `drain [minutes]` | Pause, then wait for running builds to finish (default 15 min); exits 3 if some still run |
 | `handback` | With the runner stopped: give up this Mac's claims now, so another runner takes them over on its next pass |
@@ -73,6 +75,27 @@ doesn't propose your whole backlog.
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
+
+### The queue in Rex
+
+`runner/rex/isobot.lua` puts the queue in [Rex](https://www.superlogical.com/rex/docs). Load it from
+`~/.config/rex/init.lua` and run `rex config reload`:
+
+```lua
+dofile(os.getenv("HOME") .. "/dev/isobot/runner/rex/isobot.lua")
+```
+
+It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds three
+command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
+
+| Action | Does |
+| --- | --- |
+| `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops |
+| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
+| `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
+
+Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board
+and Discord make. The queue lists every runner's jobs; pause and resume act on the Mac Rex runs on.
 
 Logs: `~/Library/Application Support/isobot/logs/runner.log` (rotated at
 10 MB, three kept). State: `runner.sqlite` and `heartbeat.json` beside it.
