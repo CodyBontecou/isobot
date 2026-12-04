@@ -37,8 +37,9 @@ export interface RenderOptions {
   footer?: string;
 }
 
-const INVERSE = "\x1b[7m";
-const NO_INVERSE = "\x1b[27m";
+/** A dark grey background (256-colour 236) for the selected row: a quiet bar, not the glare of reverse video. */
+const SELECT_BG = "\x1b[48;5;236m";
+const NO_BG = "\x1b[49m";
 
 export function jobsInOrder(snap: QueueSnapshot): QueueJob[] {
   return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
@@ -127,11 +128,11 @@ export function wrap(text: string, width: number, max = 3): string[] {
   return out;
 }
 
-/** The whole row in reverse video, out to the edge, so it reads as a selection bar. */
+/** The whole row on a dark grey background, out to the edge, so it reads as a selection bar. */
 function highlight(text: string, width: number): string {
   const pad = Math.max(0, width - visibleWidth(text));
-  // Styles inside the row end with their own resets, never a full reset, so the reverse video carries through.
-  return `${INVERSE}${text.replaceAll("\x1b[0m", `\x1b[0m${INVERSE}`)}${" ".repeat(pad)}${NO_INVERSE}`;
+  // Styles inside the row end with their own resets, never a full reset, so the background carries through.
+  return `${SELECT_BG}${text.replaceAll("\x1b[0m", `\x1b[0m${SELECT_BG}`)}${" ".repeat(pad)}${NO_BG}`;
 }
 
 function dim(text: string, on: boolean): string {
