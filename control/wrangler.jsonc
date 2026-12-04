@@ -24,9 +24,8 @@
     {
       "class_name": "ControlRunner",
       "scheduling_policy": "durable_object",
-      "max_instances": 1,
       // The image is the runner from this repository, so it builds from the repository root.
-      "images": { "runner": { "dockerfile": "./Dockerfile", "image_build_context": ".." } }
+      "images": { "runner": { "dockerfile": "./Dockerfile", "build_context": ".." } }
     }
   ],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ControlRunner"] }],
