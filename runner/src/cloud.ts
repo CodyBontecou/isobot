@@ -292,6 +292,15 @@ export class CloudRepo implements RepoOps {
   }
 
   /**
+   * A git probe of a workspace that may not exist (a clone that failed, a Container that restarted): run from `/`
+   * with `-C`, so a missing folder is a failed command. As the task's cwd, the Container couldn't even start it
+   * (a 500, which reads as temporary) and every retry of the job would stop there.
+   */
+  private gitAt(name: string, dir: string, args: string[]): Promise<RunResult> {
+    return this.git(name, ["-C", dir, ...args], "/", true);
+  }
+
+  /**
    * git that reads from GitHub (clone, and a partial clone's checkout fetching blobs). GitHub throttles
    * the shared Cloudflare egress now and then; a short wait usually clears it, so retry here before the
    * job is requeued (isTransient classifies what's left).
@@ -327,11 +336,17 @@ export class CloudRepo implements RepoOps {
     const dir = this.workspacePath(branch);
     const { running } = await this.api.start(name, `${this.local.owner}/${this.local.repo}`);
     if (running) {
-      const head = await this.git(name, ["rev-parse", "HEAD"], dir, true);
+      const head = await this.gitAt(name, dir, ["rev-parse", "HEAD"]);
       if (head.code === 0 && head.stdout.trim() === baseSha) return dir;
     }
     const clean = () => runRemote(this.api, name, ["rm", "-rf", dir], { cwd: "/", sleep: this.sleep });
-    await this.gitFromGitHub(name, ["clone", "--quiet", "--filter=blob:none", "--no-checkout", this.local.remote, dir], "/", clean);
+    try {
+      await this.gitFromGitHub(name, ["clone", "--quiet", "--filter=blob:none", "--no-checkout", this.local.remote, dir], "/", clean);
+    } catch (error) {
+      // Nothing worth keeping: the next attempt starts a fresh Container rather than one with a half-made workspace.
+      await this.api.destroy(name).catch(() => undefined);
+      throw error;
+    }
     if ((await this.git(name, ["cat-file", "-e", `${baseSha}^{commit}`], dir, true)).code !== 0) {
       // Not on GitHub (a commit the runner kept after a restart): send it over.
       await this.git(name, ["fetch", "--quiet", "origin", baseSha], dir, true);
@@ -350,7 +365,7 @@ export class CloudRepo implements RepoOps {
   async hasWorkspace(branch: string): Promise<boolean> {
     const name = this.name(branch);
     if (!(await this.api.status(name)).running) return false;
-    return (await this.git(name, ["rev-parse", "--git-dir"], this.workspacePath(branch), true)).code === 0;
+    return (await this.gitAt(name, this.workspacePath(branch), ["rev-parse", "--git-dir"])).code === 0;
   }
 
   /** A runner restart leaves the sandbox's commands running; stop them before taking the work over. */

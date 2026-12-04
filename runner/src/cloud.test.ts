@@ -27,6 +27,7 @@ class LocalSandbox implements SandboxApi {
   cloneFailures: string[] = [];
   private n = 0;
 
+  constructor() { for (const dir of ["workspace", "isobot"]) mkdirSync(path.join(this.root, dir)); }
   map(p: string): string { return p.startsWith("/workspace/") || p.startsWith("/isobot/") ? path.join(this.root, p) : p; }
   async start(name: string, repo: string) {
     const was = this.running.get(name) === repo;
@@ -45,7 +46,8 @@ class LocalSandbox implements SandboxApi {
       return { id };
     }
     const cwd = this.map(task.cwd ?? "/workspace");
-    mkdirSync(cwd, { recursive: true });
+    // Like the Container, which can't start a command in a folder that isn't there (the Worker answers 500).
+    if (!existsSync(cwd)) throw new TransientError(`build sandbox POST /sandboxes/${name}/tasks failed (500): Command \`setsid\` could not be started because its working directory could not be entered.`);
     const [cmd, ...args] = task.argv.map(a => this.map(a));
     const result = spawnSync(cmd, args, { cwd, input: task.stdin, env: { ...process.env, ...GIT_ENV, ...(task.env ?? {}) }, encoding: "utf8" });
     this.tasks.set(id, { state: "exited", exitCode: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" });
@@ -164,6 +166,31 @@ test("a clone still throttled after the retries fails as transient, so the job i
   await assert.rejects(cloud.createWorkspace("isobot/13-x", main), (error: Error) => isTransient(error) && /429/.test(error.message));
 });
 
+test("after a clone that kept failing, the job's next attempt clones again instead of stopping at the missing workspace", async () => {
+  const { sandbox, cloud } = fixture();
+  const main = await cloud.sync("main");
+  const branch = "isobot/15-x";
+  const name = sandboxName("codybontecou", "site", branch);
+  sandbox.cloneFailures.push(THROTTLED, THROTTLED, THROTTLED);
+  await assert.rejects(cloud.createWorkspace(branch, main), (error: Error) => isTransient(error) && /429/.test(error.message));
+  assert.equal((await sandbox.status(name)).running, false, "the failed attempt's Container is gone");
+  assert.equal(await cloud.hasWorkspace(branch), false);
+  const dir = await cloud.createWorkspace(branch, main);
+  assert.equal(readFileSync(path.join(sandbox.map(dir), "README.md"), "utf8"), "hello\n");
+});
+
+test("a sandbox that's still up without its workspace (clone never finished) reads as no workspace, and the clone is redone", async () => {
+  const { sandbox, cloud } = fixture();
+  const main = await cloud.sync("main");
+  const branch = "isobot/16-x";
+  const name = sandboxName("codybontecou", "site", branch);
+  await sandbox.start(name, "codybontecou/site");
+  assert.equal(await cloud.hasWorkspace(branch), false);
+  const dir = await cloud.createWorkspace(branch, main);
+  assert.equal(git(sandbox.map(dir), "rev-parse", "HEAD"), main);
+  assert.equal(await cloud.hasWorkspace(branch), true);
+});
+
 test("a clone that fails for good (not found) isn't retried", async () => {
   const { local, sandbox } = fixture();
   const waits: number[] = [];
@@ -197,6 +224,7 @@ test("checks run in the job's sandbox, stop at the first failure and report like
 test("Claude Code runs in the sandbox with the prompt on stdin and never the runner's environment", async () => {
   const sandbox = new LocalSandbox();
   sandbox.running.set("job-1", "codybontecou/site");
+  mkdirSync(sandbox.map("/workspace/job-1"));
   const calls: TaskRequest[] = [];
   const api: SandboxApi = Object.assign(Object.create(sandbox), {
     startTask: async (name: string, task: TaskRequest) => { calls.push(task); return sandbox.startTask(name, { ...task, argv: ["/bin/sh", "-c", 'cat >/dev/null; echo \'{"type":"result","subtype":"success","result":"done","session_id":"s-1"}\''] }); },

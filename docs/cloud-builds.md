@@ -44,6 +44,9 @@ local.
   a partial clone's files) with `429`, even with the Worker's token, because Cloudflare's egress is
   shared. The runner retries in place after 30 s and 2 min, then requeues the job with the usual
   backoff instead of failing it. git's `returned error: 429` and `5xx` count as temporary anywhere.
+  A clone that still fails takes its Container with it, so the requeued attempt starts clean; and a
+  workspace that was never made (a Container that outlived a failed clone) reads as no workspace, so
+  the job clones again instead of stopping at a command the Container can't start there.
 
 ## Turn it on for a site
 
