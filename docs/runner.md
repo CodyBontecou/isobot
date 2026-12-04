@@ -90,8 +90,8 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 | Action | Does |
 | --- | --- |
-| `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops |
-| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
+| `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. ↑/↓ (or j/k, the wheel) select a job; Enter, Space or a click/tap opens its details under it (state, origin, runner, age, attempts, issue and PR links, the error, what it waits for, the issue's first lines, its recent timeline); again closes them, Esc closes all. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops |
+| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
 
 Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox`, `app store`, `scrawl`, `tree` and

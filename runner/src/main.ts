@@ -51,7 +51,9 @@ import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
-import { cut, FAILED_WINDOW_MS, formatQueue, programStatus, queueSnapshot, type QueueSnapshot } from "./queue.js";
+import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
+import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
+import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
@@ -579,60 +581,6 @@ function lowerKeys(map: Record<string, string>): Record<string, string> {
 
 const pausedFile = (env: Environment) => path.join(env.home, "paused");
 
-/**
- * `queue --watch`: redraws the queue on the alternate screen every `seconds` and reports the runner's state with the
- * Program Status Protocol, so a Rex tab shows a spinner while isobot builds. q or Ctrl-C quits; any other key redraws.
- */
-async function watchQueue(snapshot: () => Promise<QueueSnapshot>, seconds: number): Promise<void> {
-  const out = process.stdout;
-  let drawing = false;
-  const draw = async () => {
-    if (drawing) return;
-    drawing = true;
-    let snap: QueueSnapshot;
-    try {
-      snap = await snapshot();
-    } catch (error) {
-      drawing = false;
-      out.write(`\x1b[H\x1b[2Jcouldn't read the queue: ${(error as Error).message}\n`);
-      return;
-    }
-    const body = formatQueue(snap, { width: out.columns, color: true });
-    const width = out.columns ?? 120;
-    const footer = cut(`\x1b[2mq quits · every ${seconds}s · Rex palette: "isobot: Manage a Job…"\x1b[22m`, width);
-    // The header and footer always show; sections are cut to the rows left so nothing scrolls away.
-    const room = Math.max(3, (out.rows ?? 50) - 2);
-    const lines = body.split("\n");
-    const shown = lines.length > room ? [...lines.slice(0, room - 1), "\x1b[2m  … (more: widen or zoom the pane, or `runner queue`)\x1b[22m"] : lines;
-    out.write(`\x1b[H\x1b[2J${shown.map(line => cut(line, width)).join("\n")}\n\n${footer}${programStatus(snap)}`);
-    drawing = false;
-  };
-  out.write("\x1b[?1049h\x1b[?25l");
-  let timer: NodeJS.Timeout | undefined;
-  await new Promise<void>(resolve => {
-    const quit = () => {
-      clearInterval(timer);
-      out.write("\x1b]7501;state=clear\x1b\\\x1b[?25h\x1b[?1049l");
-      if (process.stdin.isTTY) process.stdin.setRawMode(false);
-      process.stdin.pause();
-      resolve();
-    };
-    if (process.stdin.isTTY) {
-      process.stdin.setRawMode(true);
-      process.stdin.resume();
-      process.stdin.on("data", key => {
-        const k = key.toString();
-        if (k === "q" || k === "\x03" || k === "\x1b") quit();
-        else void draw();
-      });
-    }
-    process.once("SIGINT", quit);
-    process.once("SIGTERM", quit);
-    out.on("resize", () => void draw());
-    void draw();
-    timer = setInterval(() => void draw(), seconds * 1000);
-  });
-}
 
 function acquireLock(env: Environment): void {
   const file = path.join(env.home, "runner.lock");
@@ -1498,8 +1446,9 @@ const HELP = `isobot runner
   status              Show recent jobs
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
-                      lately, on every runner. --watch redraws it (default every 5 s) and reports the runner's
-                      state to the terminal tab (Rex, see runner/rex/isobot.lua); --json is for scripts
+                      lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
+                      a job, Enter or a click shows its details, and it reports the runner's state to the terminal
+                      tab (Rex, see runner/rex/isobot.lua); --json is for scripts
   job <approve | stop | retry | dismiss> <repo#n>
                       Approve, stop, build again or dismiss an issue, like the buttons on the board
   setup               Create the isobot labels in every configured repository
@@ -1633,7 +1582,33 @@ async function main(): Promise<void> {
       if (watch === -1) return console.log(formatQueue(await snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
       const seconds = Number(args[watch + 1] ?? 5);
       if (!(seconds >= 1 && seconds <= 600)) throw new Error("Usage: queue --watch [seconds, 1-600]");
-      return watchQueue(snapshot, seconds);
+      // Each expanded job's issue description, read once per run.
+      const issues = new Map<string, string[] | "loading" | { error: string }>();
+      return runQueueTui({
+        snapshot, seconds,
+        onExpand: (job, redraw) => {
+          // Read once; a read that failed is tried again the next time the job is opened.
+          const known = issues.get(job.id);
+          if (known === "loading" || Array.isArray(known)) return;
+          issues.set(job.id, "loading");
+          const [owner, name] = job.repo.split("/");
+          rt.github.issue(owner, name, job.number)
+            .then(issue => issues.set(job.id, issueSummary(issue.body)))
+            .catch(error => issues.set(job.id, { error: (error as Error).message.split("\n")[0] }))
+            .finally(redraw);
+        },
+        details: job => {
+          const local = rt.store.historyJob(job.id);
+          return jobDetails(job, {
+            now: new Date(),
+            events: rt.store.historyEvents(job.id, 6).map(e => ({ at: e.at, text: describeEvent(e.kind, e.detail, null), runner: e.runner })),
+            followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
+            issue: issues.get(job.id) ?? "loading",
+            lastError: local?.lastError ?? null,
+            attempts: local?.attempts ?? 0,
+          });
+        },
+      });
     }
     case "job": {
       const [kind, target] = process.argv.slice(3);
