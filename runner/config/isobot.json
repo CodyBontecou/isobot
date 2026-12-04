@@ -62,10 +62,10 @@
   "searchConsole": {
     "sites": [
       {
-        "repo": "codybontecou/time.md",
-        "site": "https://timemd.app/",
+        "repo": "codybontecou/screentime.md",
+        "site": "https://screentime.md/",
         "verify": "FILE",
-        "sitemaps": ["https://timemd.app/sitemap.xml"]
+        "sitemaps": ["https://screentime.md/sitemap.xml"]
       }
     ],
     "removeSitemaps": [
