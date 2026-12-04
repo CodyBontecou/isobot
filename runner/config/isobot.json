@@ -69,6 +69,13 @@
       { "property": "sc-domain:isolated.tech", "sitemap": "https://timemd.isolated.tech/sitemap.xml" }
     ]
   },
+  "appleAds": {
+    "weeklyCap": 100,
+    "currency": "USD",
+    "autonomy": "auto",
+    "reportOnlyDays": 7,
+    "apps": ["6758967337", "6757763969", "6761960794", "6758960270"]
+  },
   "labels": {
     "proposed": "isobot:proposed",
     "ready": "isobot:ready",

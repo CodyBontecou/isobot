@@ -107,7 +107,8 @@ test("vox config is validated", () => {
 test("App Store config is validated", () => {
   const config = loadConfig();
   assert.equal(config.appStore?.apps["6758960270"], "codybontecou/GitSync.md");
-  const ok = { ...config, appStore: { apps: { "123456": "codybontecou/vox.md" }, countries: ["us"] } } as RunnerConfig;
+  // appleAds names apps of the shipped list, which this replaces.
+  const ok = { ...config, appleAds: undefined, appStore: { apps: { "123456": "codybontecou/vox.md" }, countries: ["us"] } } as RunnerConfig;
   assert.doesNotThrow(() => validateConfig(ok));
   assert.throws(() => validateConfig({ ...ok, appStore: { apps: {}, countries: ["us"] } }), /at least one app/);
   assert.throws(() => validateConfig({ ...ok, appStore: { apps: { "vox": "codybontecou/vox.md" }, countries: ["us"] } }), /numeric App Store id/);
