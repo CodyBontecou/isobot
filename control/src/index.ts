@@ -119,6 +119,10 @@ export class ControlRunner extends DurableObject<Env> {
   /**
    * Stops the runner gracefully (or kills it after STOP_GRACE_MS), then resets this instance so the next call runs
    * the version deployed now. The cron, or `restart`, starts it again.
+   *
+   * Keep this method's name and shape in every version: while its Container runs, this Durable Object stays on the
+   * version it started with, however many deploys come after (seen on staging, 2026-12-04), so the next version's
+   * `/restart` calls `stop` on an old one. Without it, the only way onto new code is 15 idle minutes.
    */
   async stop(): Promise<{ graceful: boolean }> {
     let graceful = true;
