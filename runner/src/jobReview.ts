@@ -13,8 +13,9 @@ import type { Store } from "./store.js";
  * The runner, not the agent, touches the database: it runs the repository's own `queue` and `apply` commands in a
  * fresh checkout of main, with the Mac's Wrangler login. The agent gets the queue as files, the repository's review
  * rules, and the web to check sources; it has no shell. It returns one decision per listing with a confidence, and
- * only decisions at or above `minConfidence` (`featuredMinConfidence` for paid Featured listings, whose rejection
- * refunds the brand) are applied. The rest are held and reported. The repository's apply step keeps its own evidence
+ * only decisions at or above `minConfidence` (`featuredMinConfidence` for paid Featured listings) are applied. The rest
+ * are held and reported. Rejecting or closing a paid Featured listing is never applied, whatever the confidence: it
+ * decides a refund, so it is held for the owner's review. The repository's apply step keeps its own evidence
  * gates (fresh source and application evidence before anything is published), so a bad decision is refused there.
  */
 
@@ -122,17 +123,24 @@ export function parseDecisions(output: unknown, ids: ReadonlySet<string>): { sum
   return { summary: typeof o.summary === "string" ? o.summary : "", decisions };
 }
 
-/** The bar a decision on this listing must reach: higher for a paid Featured listing, whose rejection refunds it. */
+/** The bar a decision on this listing must reach: higher for a paid Featured listing, which a brand paid for. */
 export function confidenceBar(row: QueueRow, limits: Required<Pick<JobReviewLimits, "minConfidence" | "featuredMinConfidence">>): number {
   return row.featured_paid ? limits.featuredMinConfidence : limits.minConfidence;
 }
 
+/** Rejecting or closing a paid Featured listing decides a refund: the owner reviews it, never the agent alone. */
+export function needsOwner(d: AgentDecision, row: QueueRow): boolean {
+  return Boolean(row.featured_paid) && (d.action === "reject" || d.action === "close");
+}
+
 /**
  * Whether to apply a decision. Leaving a pending listing pending (defer) changes nothing anyone sees, so it's always
- * applied, which records why. Everything else needs the confidence bar.
+ * applied, which records why. Rejecting or closing a paid Featured listing never is (needsOwner). Everything else needs
+ * the confidence bar.
  */
 export function shouldApply(d: AgentDecision, row: QueueRow, limits: Required<Pick<JobReviewLimits, "minConfidence" | "featuredMinConfidence">>): boolean {
   if (d.action === "defer" && row.status === "pending_review") return true;
+  if (needsOwner(d, row)) return false;
   return d.confidence >= confidenceBar(row, limits);
 }
 
@@ -194,7 +202,7 @@ export function jobReviewRules(repo: string, review: JobReviewConfig): string {
     "- Reject what isn't a genuine UGC hiring brief (spam, self-promotion, roundups, platform signups, unpaid work dressed as paid). Close a listing that has expired or whose source says it's filled or withdrawn.",
     "- Copy every field from the queue unless the source shows it's wrong; then correct it and say so in notes. Never add claims the source doesn't make.",
     "- confidence is your probability that the action is right. Only decisions above the owner's bar are applied; the rest are held for the owner, so be calibrated rather than generous: 0.9+ only when the evidence settles it, lower when you're inferring.",
-    "- A listing marked featured_paid has been paid for. Rejecting it refunds the brand; be sure.",
+    "- A listing marked featured_paid has been paid for. If you'd reject or close it, say so with your reasons: it isn't applied but goes to the owner, who decides the refund.",
     "- notes explain the decision in a sentence or two the owner can check.",
     review.notes ? `\nAbout this board: ${review.notes}` : "",
   ].filter(s => s !== "").join("\n");
@@ -212,7 +220,7 @@ export interface JobReviewDeps {
   now?(): Date;
 }
 
-export interface JobReviewOutcome { id: string; title: string; action: JobReviewAction; confidence: number; error?: string }
+export interface JobReviewOutcome { id: string; title: string; action: JobReviewAction; confidence: number; error?: string; owner?: boolean }
 
 /** One run's result, kept for the board, the CLI and the check-in. */
 export interface JobReviewSnapshot {
@@ -366,7 +374,7 @@ export class JobReview {
         undecided += batch.length - decisions.length;
         const outcome = (d: AgentDecision): JobReviewOutcome => ({ id: d.id, title: `${byId.get(d.id)!.company ?? ""}: ${byId.get(d.id)!.title ?? ""}`.slice(0, 120), action: d.action, confidence: d.confidence });
         const go = decisions.filter(d => shouldApply(d, byId.get(d.id)!, limits));
-        for (const d of decisions) if (!go.includes(d)) held.push(outcome(d));
+        for (const d of decisions) if (!go.includes(d)) held.push(needsOwner(d, byId.get(d.id)!) ? { ...outcome(d), owner: true } : outcome(d));
         if (go.length) {
           const applyFile = `${WORK_DIR}/decisions-${n}.json`;
           writeFileSync(join(dir, applyFile), JSON.stringify(go.map(d => toRepoDecision(d, byId.get(d.id)!, checkedAt)), null, 1));
@@ -408,7 +416,9 @@ export class JobReview {
     const lines = [`🧾 **Job review** (${site}): ${parts.join(", ") || "no changes"}.`];
     const list = (os: JobReviewOutcome[], f: (o: JobReviewOutcome) => string) => os.slice(0, 8).map(o => `• ${f(o)}`).concat(os.length > 8 ? [`• …and ${os.length - 8} more`] : []);
     if (visible.length) lines.push(...list(visible, o => `${o.action}: ${o.title} (${o.confidence.toFixed(2)})`));
-    if (s.held.length) lines.push(`Held below the confidence bar (${this.limits.minConfidence}, Featured ${this.limits.featuredMinConfidence}), still as they were:`, ...list(s.held, o => `would ${o.action}: ${o.title} (${o.confidence.toFixed(2)}) \`${o.id}\``));
+    const owner = s.held.filter(o => o.owner), below = s.held.filter(o => !o.owner);
+    if (owner.length) lines.push("💳 Paid Featured listings the agent would reject or close. Your review: rejecting one in the admin queue refunds the brand.", ...list(owner, o => `would ${o.action}: ${o.title} (${o.confidence.toFixed(2)}) \`${o.id}\``));
+    if (below.length) lines.push(`Held below the confidence bar (${this.limits.minConfidence}, Featured ${this.limits.featuredMinConfidence}), still as they were:`, ...list(below, o => `would ${o.action}: ${o.title} (${o.confidence.toFixed(2)}) \`${o.id}\``));
     if (s.failed.length) lines.push("Refused by the board's checks:", ...list(s.failed, o => `${o.action} ${o.title}: ${o.error}`));
     if (s.left || s.queueFull) lines.push(`${s.left ? `${plural(s.left, "listing")} left for the next run.` : ""}${s.queueFull ? " The queue was at its limit, so more may be waiting." : ""}`.trim());
     if (s.warnings.length) lines.push(...s.warnings.map(w => `⚠️ ${w}`));

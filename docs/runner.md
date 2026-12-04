@@ -1191,9 +1191,10 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    decision per listing (publish, reject, close or defer) with its fields, its evidence and a confidence. Listing text
    is untrusted data to it.
 3. **Apply.** Decisions at or above `minConfidence` (default 0.8) are applied with the repo's `apply` command;
-   `featuredMinConfidence` (default 0.9) for a paid Featured listing, since rejecting one refunds the brand. Leaving a
-   pending listing pending always applies (it changes nothing anyone sees). The rest are **held**: nothing changes and
-   the report lists them. The board's own checks still refuse a publish without fresh source and application evidence,
+   `featuredMinConfidence` (default 0.9) for a paid Featured listing. Rejecting or closing a paid Featured listing is
+   never applied, whatever the confidence: rejecting one refunds the brand, so the report flags it (💳) for the owner,
+   who decides in the board's admin queue. Leaving a pending listing pending always applies (it changes nothing anyone
+   sees). The rest are **held**: nothing changes and the report lists them. The board's own checks still refuse a publish without fresh source and application evidence,
    and a refused decision doesn't stop the others.
 4. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, or
    listings were left over; a run that only left pending listings pending is quiet.
