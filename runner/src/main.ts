@@ -57,7 +57,8 @@ import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
-import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
+import { type Duty, DUTIES, laneOf } from "./duties.js";
+import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
 import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
@@ -210,8 +211,8 @@ function runtime(): Runtime {
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool);
   const devices = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget).devices;
   const handoff = handoffEnabled(config, env) ? new HandoffWatch(store) : undefined;
-  const leadership = env.role === "auto"
-    ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, preferred: env.leaderPreferred })
+  const leadership = env.role === "auto" || env.role === "control"
+    ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, lanes: leaderLanes(env) })
     : undefined;
   const notifier = new Notifier({
     webhookUrl: env.discordWebhookUrl, bot: env.discordBot, store, jobUrl: env.jobUrl, handoff,
@@ -659,7 +660,7 @@ async function loop(rt: Runtime): Promise<void> {
     shuttingDown = true;
     killAllChildren();
     // Stopped for good (not a self-update restart, which is back within the lease): hand the lead on now.
-    const handing = rt.leadership?.leading && signal !== "self-update";
+    const handing = rt.leadership?.leadingAny && signal !== "self-update";
     if (handing) void rt.leadership!.stepDown().then(() => console.log("[leader] handed the lead on"));
     setTimeout(() => process.exit(0), handing ? 8000 : 2000).unref();
   };
@@ -702,8 +703,12 @@ async function loop(rt: Runtime): Promise<void> {
   let searchConsoleRunning = false;
   let cycleStartedAt: number | null = null;
   let trainTicking = false;
-  /** Whether this runner does the leader's duties now: a primary always, an auto runner while it holds the lease. */
-  const leads = () => rt.env.role === "primary" || Boolean(rt.leadership?.leading);
+  /**
+   * Whether this runner does `duty` now: a primary always; an auto or control runner while it holds the lease of
+   * the duty's lane (duties.ts). With no duty: whether it leads anything (heartbeat).
+   */
+  const leads = (duty?: Duty) => rt.env.role === "primary"
+    || Boolean(duty ? rt.leadership?.leads(laneOf(duty, rt.config.cloudDuties)) : rt.leadership?.leadingAny);
   if (rt.env.heartbeatUrl) {
     const url = rt.env.heartbeatUrl;
     // Its own timer, so a long release step inside a cycle doesn't silence it; a hung cycle still does.
@@ -720,11 +725,28 @@ async function loop(rt: Runtime): Promise<void> {
   let boardChat: BoardChat | null = null;
   let handoff: Handoff | null = null;
   let stopBoardActions: (() => void) | null = null;
-  const startLeaderServices = async () => {
-    chat ??= await startChat(rt, live).catch(error => { console.warn(`[chat] not started: ${(error as Error).message}`); return null; });
-    boardChat ??= await startBoardChat(rt, live).catch(error => { console.warn(`[boardchat] not started: ${(error as Error).message}`); return null; });
-    handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
-    stopBoardActions ??= board?.start() ?? null;
+  // Each service runs while this runner leads its duty's lane; `fresh` restarts the ones it keeps, so after a
+  // takeover the chat reads the state the last leader left rather than what it held before.
+  const startLeaderServices = async (fresh = false) => {
+    if (fresh) stopLeaderServices();
+    if (leads("chat")) {
+      chat ??= await startChat(rt, live).catch(error => { console.warn(`[chat] not started: ${(error as Error).message}`); return null; });
+      boardChat ??= await startBoardChat(rt, live).catch(error => { console.warn(`[boardchat] not started: ${(error as Error).message}`); return null; });
+    } else {
+      chat?.stop();
+      boardChat?.stop();
+      chat = boardChat = null;
+    }
+    if (leads("handoff")) handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
+    else {
+      handoff?.stop();
+      handoff = null;
+    }
+    if (leads("board")) stopBoardActions ??= board?.start() ?? null;
+    else {
+      stopBoardActions?.();
+      stopBoardActions = null;
+    }
   };
   const stopLeaderServices = () => {
     chat?.stop();
@@ -792,7 +814,7 @@ async function loop(rt: Runtime): Promise<void> {
     }
     items.push(every("auto-retry", "Auto-retry", AUTO_RETRY_EVERY_MS, lastAutoRetry, autoRetryRunning,
       `failed jobs with an open issue, while nothing is queued: ${AUTO_RETRY_DELAYS_MS.length} retries, ${AUTO_RETRY_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} after each failure`));
-    if (rt.artifacts.enabled() && leads()) {
+    if (rt.artifacts.enabled() && leads("artifacts")) {
       const last = rt.artifacts.lastAt();
       items.push({ id: "artifacts", name: "Artifacts", cadence: `every ${rt.artifacts.everyMs() / 3_600_000} h`, lastAt: last,
         nextAt: artifactsRunning ? null : last ? new Date(Date.parse(last) + rt.artifacts.everyMs()).toISOString() : now.toISOString(), running: artifactsRunning,
@@ -839,7 +861,8 @@ async function loop(rt: Runtime): Promise<void> {
   }) : null;
   // Merged isobot changes reach this runner: pulled, built, deployed, then a restart once idle. A config change
   // that only touches repos and defaults applies in place instead (configChange).
-  const selfUpdate = rt.config.selfUpdate ? new SelfUpdate({
+  // The control container doesn't update itself: a merge deploys a new image (docs/control.md).
+  const selfUpdate = rt.config.selfUpdate && rt.env.role !== "control" ? new SelfUpdate({
     root: LIVE_ROOT, config: rt.config.selfUpdate, notify: text => rt.notifier.discord(text, [], { handoff: false }),
     reloadConfig: () => {
       let next: RunnerConfig;
@@ -861,7 +884,7 @@ async function loop(rt: Runtime): Promise<void> {
   const leadership = rt.leadership;
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
-    leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
+    leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
       && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
@@ -870,18 +893,19 @@ async function loop(rt: Runtime): Promise<void> {
       if (renewing || stopping) return;
       renewing = true;
       try {
-        const change = await leadership.tick();
-        if (change?.kind === "gained") {
-          // Fresh services, so the chat reads the state the last leader left rather than what it held before.
-          stopLeaderServices();
-          await startLeaderServices();
-          if (rt.env.heartbeatUrl) void pingHeartbeat(rt.env.heartbeatUrl);
-          if (change.from) await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over from \`${change.from}\`: triage, chat, the board and the trains run here now`, [], { handoff: false }).catch(() => null);
-        } else if (change) {
-          stopLeaderServices();
-          if (change.kind === "yielded") {
-            await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed the lead to \`${change.to}\``
-              : `⏸️ \`${rt.env.runnerId}\` is paused and handed the lead on`, [], { handoff: false }).catch(() => null);
+        const changes = await leadership.tick();
+        const gained = changes.some(change => change.kind === "gained");
+        // Services follow their lanes: started where a lane was gained (fresh), stopped where one was lost.
+        if (changes.length) await startLeaderServices(gained);
+        else await startLeaderServices();
+        if (gained && rt.env.heartbeatUrl) void pingHeartbeat(rt.env.heartbeatUrl);
+        for (const change of changes) {
+          const lane = change.lane === "main" ? "" : ` the ${change.lane} lane`;
+          if (change.kind === "gained" && change.from) {
+            await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over${lane} from \`${change.from}\`: ${laneDuties(rt.config.cloudDuties, change.lane)} run here now`, [], { handoff: false }).catch(() => null);
+          } else if (change.kind === "yielded") {
+            await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed${lane || " the lead"} to \`${change.to}\``
+              : `⏸️ \`${rt.env.runnerId}\` is paused and handed${lane || " the lead"} on`, [], { handoff: false }).catch(() => null);
           }
         }
       } catch (error) {
@@ -894,6 +918,7 @@ async function loop(rt: Runtime): Promise<void> {
     setInterval(() => void renew(), RENEW_MS).unref();
   }
   const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
+    : rt.env.role === "control" ? ` (control: ${leadership?.leads("cloud") ? "leads" : "waiting for"} the cloud lane${rt.env.builds ? ", builds" : ""})`
     : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
   await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
   // Cloud builds' Xcode and device commands, on any runner with a relay token (builders included).
@@ -921,7 +946,7 @@ async function loop(rt: Runtime): Promise<void> {
       treePolling = true;
       void (async () => {
         await rt.treeReporter?.flush();
-        if (rt.tree && leads() && !existsSync(pausedFile(rt.env))) await rt.tree.poll();
+        if (rt.tree && leads("tree") && !existsSync(pausedFile(rt.env))) await rt.tree.poll();
       })().catch(error => console.warn(`[tree] poll failed: ${(error as Error).message}`))
         .finally(() => { treePolling = false; });
     }, (rt.config.tree?.pollSeconds ?? 15) * 1000).unref();
@@ -937,14 +962,16 @@ async function loop(rt: Runtime): Promise<void> {
         const battery = rt.env.pauseOnBattery && onBattery();
         if (battery !== wasOnBattery) console.log(battery ? "[runner] on battery: taking no new work" : "[runner] on power again");
         wasOnBattery = battery;
-        if (!battery) await rt.pipeline.discover();
+        // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
+        const building = !battery && rt.env.builds;
+        if (building) await rt.pipeline.discover();
         // Another Mac's lapsed claims (it slept or was switched off mid-job): every runner with room takes them over.
-        if (!battery && !selfUpdate?.pending && Date.now() - lastAdopt > ADOPT_EVERY_MS) {
+        if (building && !selfUpdate?.pending && Date.now() - lastAdopt > ADOPT_EVERY_MS) {
           lastAdopt = Date.now();
           await rt.pipeline.adoptLapsed();
         }
         // A built update waiting to restart: let running builds finish, start no new ones.
-        if (!selfUpdate?.pending && !battery) {
+        if (!selfUpdate?.pending && building) {
           // Rate what's runnable first (rules, else a small model call, within a budget), so the most severe starts first.
           await rt.priorities.prepare(rt.store.runnable()).catch(error => console.warn(`[priority] ${(error as Error).message}`));
           rt.pipeline.startQueued();
@@ -952,46 +979,46 @@ async function loop(rt: Runtime): Promise<void> {
         await rt.pipeline.followUp();
         await rt.pipeline.cleanUp();
         // Everything below runs once across all runners: on the primary, or the auto runner that leads.
-        if (leads()) {
+        if (leads("trains") || leads("production") || leads("play-train")) {
           trainTicking = true;
           try {
-            await rt.train.tick();
-            await rt.production.tick();
-            await rt.playTrain?.tick();
+            if (leads("trains")) await rt.train.tick();
+            if (leads("production")) await rt.production.tick();
+            if (leads("play-train")) await rt.playTrain?.tick();
           } finally {
             trainTicking = false;
           }
         }
         lastCycleError = null;
-        if (leads() && !contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
+        if (leads("content") && !contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
           lastContent = Date.now();
           contentRunning = true;
           // Research takes minutes: like triage it runs beside the cycle, one pass at a time.
           void rt.content.tick().catch(error => console.warn(`[content] failed: ${(error as Error).message}`))
             .finally(() => { contentRunning = false; });
         }
-        if (leads() && !asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
+        if (leads("aso") && !asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
           lastAso = Date.now();
           asoRunning = true;
           // Reading boards and research take minutes: beside the cycle, one pass at a time.
           void rt.aso.tick().catch(error => console.warn(`[aso] failed: ${(error as Error).message}`))
             .finally(() => { asoRunning = false; });
         }
-        if (leads() && rt.scrawl && !scrawlRunning && Date.now() - lastScrawl > (rt.config.scrawl?.pollSeconds ?? 60) * 1000) {
+        if (leads("scrawl") && rt.scrawl && !scrawlRunning && Date.now() - lastScrawl > (rt.config.scrawl?.pollSeconds ?? 60) * 1000) {
           lastScrawl = Date.now();
           scrawlRunning = true;
           // Building a bundle transcribes the narration, which takes a moment: beside the cycle, one pass at a time.
           void rt.scrawl.poll().catch(error => console.warn(`[scrawl] poll failed: ${(error as Error).message}`))
             .finally(() => { scrawlRunning = false; });
         }
-        if (leads() && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
+        if (leads("aso") && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
           lastAsoPoll = Date.now();
           asoPolling = true;
           // Owners' ✅ on proposals, and approved listings waiting for an editable version.
           void rt.aso.poll().catch(error => console.warn(`[aso] poll failed: ${(error as Error).message}`))
             .finally(() => { asoPolling = false; });
         }
-        if (leads() && !analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
+        if (leads("analytics") && !analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
           lastAnalytics = Date.now();
           analyticsRunning = true;
           // Downloads take a while on a first backfill: beside the cycle, one pass at a time.
@@ -1002,7 +1029,7 @@ async function loop(rt: Runtime): Promise<void> {
             if (rt.playAnalytics) await rt.playAnalytics.tick().catch(error => console.warn(`[play-analytics] failed: ${(error as Error).message}`));
           })().finally(() => { analyticsRunning = false; });
         }
-        if (leads() && !crashesRunning && Date.now() - lastCrashes > CRASHES_EVERY_MS && rt.crashes.enabled()) {
+        if (leads("crashes") && !crashesRunning && Date.now() - lastCrashes > CRASHES_EVERY_MS && rt.crashes.enabled()) {
           lastCrashes = Date.now();
           crashesRunning = true;
           // Beside the cycle, one pass at a time; a source's failure is kept for the check-in, not thrown.
@@ -1010,7 +1037,7 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[crashes] failed: ${(error as Error).message}`))
             .finally(() => { crashesRunning = false; });
         }
-        if (leads() && !securityRunning && Date.now() - lastSecurity > SECURITY_EVERY_MS && rt.security.enabled()) {
+        if (leads("security") && !securityRunning && Date.now() - lastSecurity > SECURITY_EVERY_MS && rt.security.enabled()) {
           lastSecurity = Date.now();
           securityRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
@@ -1018,7 +1045,7 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
         }
-        if (leads() && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
+        if (leads("site-audit") && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
           lastSiteAudit = Date.now();
           siteAuditRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
@@ -1026,7 +1053,7 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
         }
-        if (leads() && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
+        if (leads("outcomes") && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
           lastOutcomes = Date.now();
           outcomesRunning = true;
           // Beside the cycle: the watcher reads GitHub every 6 h itself; an eval (one review per case) only runs when due.
@@ -1040,7 +1067,7 @@ async function loop(rt: Runtime): Promise<void> {
           })().catch(error => console.warn(`[outcomes] failed: ${(error as Error).message}`))
             .finally(() => { outcomesRunning = false; });
         }
-        if (leads() && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
+        if (leads("artifacts") && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
           lastArtifactsTry = Date.now();
           artifactsRunning = true;
           // Lists at most every artifacts.everyHours itself; a failure is logged and tried again half an hour later.
@@ -1048,21 +1075,21 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[artifacts] failed: ${(error as Error).message}`))
             .finally(() => { artifactsRunning = false; });
         }
-        if (leads() && !rolloutRunning && Date.now() - lastRollout > CRASHES_EVERY_MS && rt.playRollout?.enabled()) {
+        if (leads("play-rollout") && !rolloutRunning && Date.now() - lastRollout > CRASHES_EVERY_MS && rt.playRollout?.enabled()) {
           lastRollout = Date.now();
           rolloutRunning = true;
           // Reads Play at most every 3 hours itself; a failure is posted once and retried, never thrown.
           void rt.playRollout.tick().catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
             .finally(() => { rolloutRunning = false; });
         }
-        if (leads() && !searchConsoleRunning && Date.now() - lastSearchConsole > SEARCH_CONSOLE_POLL_MS && rt.searchConsole.enabled()) {
+        if (leads("search-console") && !searchConsoleRunning && Date.now() - lastSearchConsole > SEARCH_CONSOLE_POLL_MS && rt.searchConsole.enabled()) {
           lastSearchConsole = Date.now();
           searchConsoleRunning = true;
           // Does nothing until a merge or the daily sweep is due; each entry's error is logged inside, never thrown.
           void rt.searchConsole.tick().catch(error => console.warn(`[search-console] failed: ${(error as Error).message}`))
             .finally(() => { searchConsoleRunning = false; });
         }
-        if (leads() && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
+        if (leads("betas") && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
           lastBetas = Date.now();
           betasRunning = true;
           // Each store's read failure is posted once and retried next pass; a failed post is retried, never thrown.
@@ -1070,14 +1097,14 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
             .finally(() => { betasRunning = false; });
         }
-        if (leads() && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
+        if (leads("pricing") && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
           lastPricing = Date.now();
           pricingRunning = true;
           // Each app's failures are posted once and retried next pass; at most one decision run per pass.
           void rt.pricing.tick().catch(error => console.warn(`[pricing] failed: ${(error as Error).message}`))
             .finally(() => { pricingRunning = false; });
         }
-        if (leads() && !prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
+        if (leads("pr-sweep") && !prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
           lastPrPoll = Date.now();
           prSweepRunning = true;
           // A few GraphQL reads per repo; beside the cycle, one pass at a time. It never merges or pushes.
@@ -1091,13 +1118,13 @@ async function loop(rt: Runtime): Promise<void> {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, github: rt.github, leading: leads(), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
+          void autoRetry({ store: rt.store, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
             for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
           }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
             .finally(() => { autoRetryRunning = false; });
         }
-        if (leads() && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
+        if (leads("triage") && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
           lastTriage = Date.now();
           triageRunning = true;
           // Triage runs in the background so a slow pass never delays builds; one pass at a time.
@@ -1140,15 +1167,31 @@ async function loop(rt: Runtime): Promise<void> {
     } catch (error) {
       console.warn("[runner] heartbeat failed:", (error as Error).message);
     }
-    if (leads()) board?.tick();
+    if (leads("board")) board?.tick();
     await sleep(rt.config.pollSeconds * 1000);
   }
+}
+
+/**
+ * The lanes a runner asks for (docs/runner.md#lanes). A Mac (auto) asks for both: `main`, preferred on the always-on
+ * Mac, and `cloud` as a fallback for when the control container is down. The control container asks only for
+ * `cloud`, preferred, so it takes that lane back whenever it's up and never leads what only a Mac can do.
+ */
+export function leaderLanes(env: Pick<Environment, "role" | "leaderPreferred">): LaneOptions[] {
+  if (env.role === "control") return [{ lane: "cloud", preferred: true }];
+  return [{ lane: "main", preferred: env.leaderPreferred }, { lane: "cloud", preferred: false }];
+}
+
+/** "triage, chat, …": the duties a lane leads under this config, for Discord. */
+export function laneDuties(cloudDuties: readonly string[] | undefined, lane: "main" | "cloud"): string {
+  const names = (Object.keys(DUTIES) as Duty[]).filter(duty => laneOf(duty, cloudDuties) === lane);
+  return names.length ? names.join(", ") : "nothing yet";
 }
 
 /** Herdr handoff: needs the bot (to add and read 💻) and the Herdr CLI; config can switch it off. */
 function handoffEnabled(config: RunnerConfig, env: Environment): boolean {
   // A builder's 💻 would open a tab in the Herdr on its own machine, not the one you're at.
-  if (env.role === "builder" || !env.discordBot || config.handoff?.enabled === false) return false;
+  if (env.role === "builder" || env.role === "control" || !env.discordBot || config.handoff?.enabled === false) return false;
   return Boolean(onPath(config.handoff?.herdrBin ?? "herdr"));
 }
 
@@ -1346,8 +1389,18 @@ async function doctor(rt: Runtime): Promise<boolean> {
   };
   report(true, `Runner \`${rt.env.runnerId}\``, rt.env.role === "builder"
     ? "builder: builds approved issues only (no triage, chat, board, handoff, trains or store reads)"
-    : rt.env.role === "auto" ? `auto: builds, and every duty while it holds the watchdog's lease${rt.env.leaderPreferred ? " (preferred: takes the lead back when it's up)" : ""}`
+    : rt.env.role === "auto" ? `auto: ${rt.env.builds ? "builds, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
+    : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds ? " and builds" : ", no builds"}`
     : "primary: every duty");
+  if (rt.env.role === "control") {
+    // Claude Code's sandbox (failIfUnavailable) needs bubblewrap with user namespaces on Linux; without it every
+    // agent call (triage, chat, reviews) fails, so say so up front.
+    const bwrap = await run("bwrap", ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-all", "true"], { cwd: rt.env.home, timeoutMs: 15_000 })
+      .catch(error => ({ code: 1, stdout: "", stderr: String(error), timedOut: false }));
+    report(bwrap.code === 0, "Claude Code's Linux sandbox (bubblewrap)", bwrap.code === 0 ? "" : bwrap.stderr.slice(0, 200));
+    report(/^(1|true|yes)$/i.test(process.env.ISOBOT_STORE_MIRROR ?? ""), "Store mirror on", "a fresh Container starts from the mirrored store");
+    report(true, "Cloud lane", `cloudDuties: ${rt.config.cloudDuties?.length ? rt.config.cloudDuties.join(", ") : "none yet: this runner idles until a duty moves"}`);
+  }
   const auth = await run(rt.env.claudeBin, ["auth", "status"], { cwd: rt.env.home, timeoutMs: 30_000 }).catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
   const method = /"authMethod":\s*"([^"]+)"/.exec(auth.stdout)?.[1];
   report(auth.code === 0 && /"loggedIn":\s*true/.test(auth.stdout), "Claude Code signed in", method ? `auth method ${method}` : auth.stdout.slice(0, 200));
@@ -1431,7 +1484,8 @@ async function doctor(rt: Runtime): Promise<boolean> {
     report(Array.isArray(herdr), `Herdr handoff (${HANDOFF} on isobot's messages)`,
       Array.isArray(herdr) ? `${herdr.length} workspace(s); give the bot Manage Messages so a tap resets itself` : `${herdr.message} (is Herdr running?)`);
   } else console.log(`➖ Herdr handoff off (needs the Discord bot and the herdr CLI; handoff.enabled false switches it off)`);
-  report(existsSync("/usr/bin/sandbox-exec"), "Check sandbox (sandbox-exec) available");
+  // Local checks run under sandbox-exec; the control container has none and runs every check in a build sandbox.
+  if (process.platform === "darwin") report(existsSync("/usr/bin/sandbox-exec"), "Check sandbox (sandbox-exec) available");
   if (rt.env.heartbeatUrl) {
     const pinged = await pingHeartbeat(rt.env.heartbeatUrl);
     report(pinged, "External heartbeat (ISOBOT_HEARTBEAT_URL)", pinged ? "pinged" : "the ping failed; check the URL");
@@ -1670,11 +1724,15 @@ async function main(): Promise<void> {
         return console.log(`seeded the shared copy with ${rows} row(s) from ${rt.env.runnerId}`);
       }
       const status = await coordinator.status();
-      const lease = status.lease && status.lease.until > Date.now() ? status.lease : null;
-      console.log(lease ? `leader: ${lease.holder} (epoch ${lease.epoch}${lease.yieldTo ? `, handing over to ${lease.yieldTo}` : ""})` : "leader: none");
+      const leases = status.leases ?? { main: status.lease };
+      for (const lane of ["main", "cloud"] as const) {
+        const held = leases[lane] && leases[lane]!.until > Date.now() ? leases[lane]! : null;
+        console.log(`${lane} lane: ${held ? `${held.holder} (epoch ${held.epoch}${held.yieldTo ? `, handing over to ${held.yieldTo}` : ""})` : "no leader"}`
+          + ` — ${laneDuties(rt.config.cloudDuties, lane)}`);
+      }
       console.log(`shared state: version ${status.version}${status.version === 0 ? " (empty: run `shared seed` on the Mac that has been primary)" : ""}`);
       for (const [id, seen] of Object.entries(status.runners)) {
-        console.log(`  ${id.padEnd(12)} last seen ${Math.round((Date.now() - seen.at) / 1000)}s ago${seen.preferred ? ", preferred" : ""}${seen.leading ? ", leading" : ""}`);
+        console.log(`  ${id.padEnd(12)} last seen ${Math.round((Date.now() - seen.at) / 1000)}s ago${seen.preferred ? ", preferred" : ""}${seen.lanes?.length ? `, leads ${seen.lanes.join(" + ")}` : seen.leading ? ", leading" : ""}`);
       }
       return;
     }

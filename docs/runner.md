@@ -476,7 +476,7 @@ over. Switch either Mac off and isobot carries on.
   drain it doesn't stop triage or the trains.
 - **Shutdown hands over at once.** Stopping a leading runner (`launchd/install.sh uninstall`, SIGTERM) sends
   what's left and gives the lease up. A self-update restart keeps it, because it's back within the lease.
-- **Only the leader sends the heartbeat**, so the watchdog's alert means nobody leads.
+- **Only a leader sends the heartbeat** (of either lane, below), so the watchdog's alert means nobody leads.
 - **💻 only on the leader's posts.** The leader watches for 💻, and a job's 💻 opens the session on the Mac
   that built it, so job cards and posts get one only from the runner that leads while it posts them.
 - **Release trains take every runner's merges.** Only the leader runs trains, and a job lives in the
@@ -512,6 +512,32 @@ over. Switch either Mac off and isobot carries on.
 4. Only then, on the other Macs: `ISOBOT_RUNNER_ROLE=auto`, `ISOBOT_HEARTBEAT_URL` set (the same URL),
    `ISOBOT_LEADER_PREFERRED=1` on the always-on one, and restart. The preferred one takes the lead as soon as
    the leader is idle.
+
+### Lanes
+
+The leader's duties are split into two **lanes**, each its own lease in the watchdog: `main` and `cloud`.
+`cloudDuties` in `runner/config/isobot.json` names the duties the `cloud` lane leads; every other duty stays in
+`main`. The duty names are in `runner/src/duties.ts` (`triage`, `chat`, `board`, `content`, `analytics`,
+`crashes`, `outcomes`, `auto-retry`, …).
+
+- **Who asks for which.** An `auto` Mac asks for both lanes: `main` (preferred on the always-on Mac) and `cloud`
+  as a fallback. The control container (`ISOBOT_RUNNER_ROLE=control`, [control.md](control.md)) asks only for
+  `cloud`, preferred, so it takes that lane whenever it's up and never leads what only a Mac can do. With no
+  control container, or with it down, the Macs lead both lanes and nothing changes from before lanes.
+- **Moving a duty** is a config change that applies without a restart: add its name to `cloudDuties`, merge, and
+  the lane that leads it changes on the next pass. Remove it to move it back. The loader refuses the duties that
+  need a Mac: `trains` (xcodebuild archives and signing), `aso` (the ASO Tracker app), `scrawl` and `handoff`.
+- **Shared state.** Both lanes write the same shared copy in the watchdog; a push is taken while the runner still
+  holds any lane it names. The duties of different lanes write different cursors, so while two runners lead, each
+  reads the other's writes every 20 seconds (`/shared?exclude=<itself>`) and has them when it takes that lane over.
+  A write a runner makes to a lane it has just handed on loses to the new holder's.
+- **Handovers are per lane.** `↪️ mini handed the cloud lane to control`, `👑 control took over the cloud lane
+  from mini: outcomes, auto-retry run here now`. The chat, the board and the 💻 watch each run where their duty's
+  lane is led.
+- `npm run runner -- shared` shows each lane's holder and duties.
+
+Deploy the watchdog before runners that know lanes: a runner only reads the other lane's writes once the
+watchdog's claim replies name the lane, and until then it behaves as before.
 
 ### Moving the primary
 
