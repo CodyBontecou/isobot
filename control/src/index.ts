@@ -122,7 +122,8 @@ export class ControlRunner extends DurableObject<Env> {
    *
    * Keep this method's name and shape in every version: while its Container runs, this Durable Object stays on the
    * version it started with, however many deploys come after (seen on staging, 2026-12-04), so the next version's
-   * `/restart` calls `stop` on an old one. Without it, the only way onto new code is 15 idle minutes.
+   * `/restart` calls `stop` on an old one. Without it, an old one keeps running old code for as long as its runner does (the
+   * Container's inactivity timeout doesn't stop a busy one): only deleting the Worker would reset it.
    */
   async stop(): Promise<{ graceful: boolean }> {
     let graceful = true;
