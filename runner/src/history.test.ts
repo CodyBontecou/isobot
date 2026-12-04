@@ -127,3 +127,21 @@ test("a follower closes its own resolved jobs; the leader doesn't touch another 
   await sync.mini.tick();
   assert.equal(mini.historyJob("o/r#7")?.state, "closed");
 });
+
+test("a peer's copy of a job it dropped after another runner took it over is stale", async () => {
+  const { mini, laptop, sync } = pair();
+  mini.enqueue("o", "r", 548, "Export bug");
+  mini.update("o/r#548", { state: "pr_open" });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  // The laptop was interrupted: its copy goes back to queued (newer than the mini's), is shared, then the laptop
+  // finds the mini took it over and drops it (pipeline.ts stillOurs), which deletes its row.
+  laptop.enqueue("o", "r", 548, "Export bug");
+  await sync.laptop.tick();
+  laptop.event("o/r#548", "claim", "taken over by mini", { type: "claim", v: 1, runner: "MacBook-Pro", outcome: "superseded", holder: "mini" });
+  laptop.forget("o/r#548");
+  await sync.laptop.tick();
+  await sync.mini.tick();
+  assert.equal(mini.historyJob("o/r#548")?.state, "pr_open", "the mini's own copy, not the laptop's stale one");
+  assert.deepEqual(mini.historyInState("queued"), []);
+  assert.deepEqual(mini.history(10).map(job => [job.id, job.runner]), [["o/r#548", null]]);
+});

@@ -21,7 +21,7 @@ test("decide: away runs up to the ceiling; use, remote sessions and games lower 
 });
 
 test("decide: strain stops new work; overload pauses running builds", () => {
-  for (const s of [at({ battery: true }), at({ pressure: 2 }), at({ freePercent: 20 }), at({ cpuLimit: 90 }), at({ diskFreeGB: 50 }), at({ cpuBusy: 90 })]) {
+  for (const s of [at({ battery: true }), at({ pressure: 2 }), at({ freePercent: 20 }), at({ cpuLimit: 90 }), at({ diskFreeGB: 50 })]) {
     const d = decide(s, 4);
     assert.deepEqual([d.mode, d.target, d.pause], ["strained", 0, false], d.why);
   }
@@ -29,7 +29,8 @@ test("decide: strain stops new work; overload pauses running builds", () => {
     const d = decide(s, 4);
     assert.deepEqual([d.mode, d.target, d.pause], ["overloaded", 0, true], d.why);
   }
-  assert.equal(decide(at({ cpuBusy: 99 }), 4).mode, "strained", "away, builds may fill the CPU without pausing themselves");
+  assert.deepEqual([decide(at({ cpuBusy: 99 }), 4).mode, decide(at({ cpuBusy: 99 }), 4).hold], ["busy", true], "away, builds may fill the CPU without pausing themselves");
+  assert.equal(decide(at({ cpuBusy: 90, idleSeconds: 5 }), 4).mode, "busy");
 });
 
 test("Governor ramps up one build per quiet stretch and drops at once", () => {
@@ -54,6 +55,25 @@ test("Governor ramps up one build per quiet stretch and drops at once", () => {
   assert.equal(g.tick().limit, 1);
 });
 
+test("a busy CPU holds the limit: nothing new starts, and it's back at once when the CPU calms down", () => {
+  let signals = quiet;
+  let t = 0;
+  const g = new Governor(4, GOVERNOR_DEFAULTS, () => signals, () => t);
+  for (let i = 0; i < 4; i++) { t += 3 * 60_000; g.tick(); }
+  assert.equal(g.tick().limit, 4);
+  signals = at({ cpuBusy: 97 });
+  const busy = g.tick();
+  assert.deepEqual([busy.mode, busy.limit], ["busy", 4], "the limit isn't reset");
+  assert.equal(g.slots(2), 2, "no more than are running");
+  assert.equal(g.slots(5), 4);
+  signals = quiet;
+  t += 15_000;
+  assert.equal(g.tick().limit, 4);
+  assert.equal(g.slots(2), 4, "free again right away");
+  signals = at({ pressure: 2 });
+  assert.equal(g.tick().limit, 0, "memory strain still drops it");
+});
+
 test("Governor runs at the ceiling when the signals can't be read", () => {
   const g = new Governor(3, GOVERNOR_DEFAULTS, () => { throw new Error("no ioreg"); }, () => 0);
   const s = g.tick();
@@ -75,11 +95,18 @@ test("frontGame: the Games category or a listed app", () => {
   assert.equal(frontGame(["Steam"], front("Rex", "com.superlogical.rex", rex)), null);
 });
 
-test("cpuMeter: busy share of the time since the last reading", () => {
-  let n = 0;
-  const reads = [[{ user: 0, nice: 0, sys: 0, idle: 0, irq: 0 }], [{ user: 60, nice: 0, sys: 15, idle: 25, irq: 0 }]];
-  const meter = cpuMeter(() => reads[Math.min(n++, 1)].map(times => ({ times, model: "", speed: 0 })));
-  assert.equal(meter(), 75);
+test("cpuMeter averages over its window, so a short spike doesn't count as busy", () => {
+  // Counters per 15 s reading: quiet (20 % busy) for 2 min, then one fully busy reading.
+  let t = 0;
+  let busy = 0;
+  let idle = 0;
+  const meter = cpuMeter(() => [{ model: "", speed: 0, times: { user: busy, nice: 0, sys: 0, idle, irq: 0 } }], 120_000, () => t);
+  const step = (share: number) => { t += 15_000; busy += 15 * share; idle += 15 * (1 - share); return meter(); };
+  for (let i = 0; i < 8; i++) assert.ok(Math.abs(step(0.2) - 20) < 0.01);
+  const spike = step(1);
+  assert.ok(spike > 25 && spike < 35, `a 15 s spike barely moves the 2 min average (${spike})`);
+  for (let i = 0; i < 8; i++) step(1);
+  assert.ok(step(1) > 99, "two busy minutes do");
 });
 
 test("paused children are stopped, don't time out, and run again when resumed", async () => {

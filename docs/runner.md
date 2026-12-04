@@ -125,10 +125,12 @@ category, or `governor.games`), memory pressure and free memory, thermal throttl
 | working | input in the last 10 min | `working` (2), background priority |
 | remote | someone connected over Screen Sharing | `remote` (1), background priority |
 | gaming | a game in front | `gaming` (0 new); running builds carry on at background priority |
-| strained | battery, memory pressure, < `minFreePercent` (25) % free, warm, < `minDiskGB` (100) GB disk, CPU > 85 % | no new work |
+| busy | CPU > 85 % busy, averaged over 2 min | nothing new, but the limit holds: more start as soon as it calms down |
+| strained | battery, memory pressure, < `minFreePercent` (25) % free, warm, < `minDiskGB` (100) GB disk | no new work; the limit drops |
 | overloaded | memory pressure critical, < 10 % free, throttled below 70 %, a game with CPU > 80 %, or someone at the Mac with CPU > 95 % | running builds **paused** (SIGSTOP) until it clears |
 
-The limit drops at once and climbs one build per `rampMinutes` (3) of quiet. Running builds are never stopped to
+The limit drops at once and climbs one build per `rampMinutes` (3) of quiet. A busy CPU doesn't lower it (an
+idle Mac's own builds fill the CPU; one compile shouldn't cost minutes of ramping back), it only stops new starts. Running builds are never stopped to
 shed load: they finish, at background priority (efficiency cores) while someone uses the Mac, or wait paused while
 it's overloaded; paused time doesn't count against their timeouts. Background priority covers each build's own
 processes, not simulators. Signals that can't be read count as harmless; if none can, the runner runs at its
