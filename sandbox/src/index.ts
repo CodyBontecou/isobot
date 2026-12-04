@@ -2,6 +2,10 @@ import { Files, SandboxFileError } from "@cloudflare/sandbox";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
 import { decide, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
+import { RelayHub } from "./relay.js";
+import { bundleKey, parseInput } from "./relayCore.js";
+
+export { RelayHub };
 
 /**
  * isobot's build sandboxes: one Container per runner job, driven over HTTP by the runner on the Mac.
@@ -19,7 +23,17 @@ export interface Env {
   GITHUB_TOKEN?: string;
   /** Container size: lite, standard-1 … standard-4. */
   INSTANCE_TYPE?: string;
+  /** The Mac relay (relay.ts): Macs connect with RELAY_AGENT_TOKEN; workspace snapshots wait in RELAY_BUNDLES. */
+  RELAY: DurableObjectNamespace<RelayHub>;
+  RELAY_BUNDLES: R2Bucket;
+  RELAY_AGENT_TOKEN?: string;
+  /** This Worker's own host name. Sandbox requests to it never leave Cloudflare: Outbound answers them. */
+  RELAY_HOST?: string;
 }
+
+/** Largest workspace snapshot a sandbox may hand the relay. */
+const MAX_BUNDLE_BYTES = 200 * 1024 * 1024;
+const COMMIT = /^[0-9a-f]{40}$/;
 
 const TASKS = "/isobot/tasks";
 const CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
@@ -39,6 +53,8 @@ const BASE_ENV: Record<string, string> = {
   CI: "1",
   // Checks run Python; its bytecode caches would otherwise end up in the builder's next commit.
   PYTHONDONTWRITEBYTECODE: "1",
+  // Device tests through the Mac relay's shell tool can take a while (and may wait for a Mac).
+  MCP_TOOL_TIMEOUT: String(80 * 60_000),
 };
 /** Requests keep a Container awake; a running process doesn't. The alarm checks well inside this. */
 const INACTIVITY_MS = 30 * 60_000;
@@ -72,11 +88,14 @@ interface SandboxState extends DurableObjectState {
   readonly exports: { Outbound(options: { props: OutboundProps }): Fetcher };
 }
 
-interface OutboundProps { repo: string }
+interface OutboundProps { repo: string; name: string }
 
 export class Outbound extends WorkerEntrypoint<Env, OutboundProps> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (this.env.RELAY_HOST && url.hostname === this.env.RELAY_HOST && url.pathname.startsWith("/relay/")) {
+      return relayForSandbox(request, url, this.env, this.ctx.props);
+    }
     const ctx: OutboundContext = { repo: this.ctx.props.repo, claudeToken: this.env.CLAUDE_CODE_OAUTH_TOKEN, githubToken: this.env.GITHUB_TOKEN };
     const decision = decide(url, ctx);
     if (decision.action === "deny") {
@@ -119,7 +138,7 @@ export class BuildSandbox extends DurableObject<Env> {
       labels: { app: "isobot", sandbox: name },
     });
     // Intercepts last for one Container run, so they're installed on every start.
-    const outbound = (this.ctx as SandboxState).exports.Outbound({ props: { repo } });
+    const outbound = (this.ctx as SandboxState).exports.Outbound({ props: { repo, name } });
     await this.container.interceptAllOutboundHttp(outbound);
     await this.container.interceptOutboundHttps("*", outbound);
     await this.container.setInactivityTimeout(INACTIVITY_MS);
@@ -270,11 +289,72 @@ function checkPath(path: string | null): string {
   return path;
 }
 
-function authorized(request: Request, env: Env): boolean {
+function authorized(request: Request, env: Env, token = env.SANDBOX_API_TOKEN): boolean {
   const header = request.headers.get("authorization") ?? "";
-  const expected = `Bearer ${env.SANDBOX_API_TOKEN ?? ""}`;
-  if (!env.SANDBOX_API_TOKEN || header.length !== expected.length) return false;
+  const expected = `Bearer ${token ?? ""}`;
+  if (!token || header.length !== expected.length) return false;
   return timingSafeEqual(new TextEncoder().encode(header), new TextEncoder().encode(expected));
+}
+
+const hub = (env: Env) => env.RELAY.getByName("hub");
+
+/**
+ * A build sandbox's relay calls, through Outbound (never the public route), so `props` says which job it is:
+ *   PUT  /relay/bundles/:head   (raw git bundle)   → stores the workspace snapshot
+ *   POST /relay/tasks           {kind, ...}        → {id}
+ *   GET  /relay/tasks/:id                          → TaskState
+ */
+async function relayForSandbox(request: Request, url: URL, env: Env, props: OutboundProps): Promise<Response> {
+  const parts = url.pathname.split("/").filter(Boolean);
+  try {
+    if (request.method === "PUT" && parts[1] === "bundles" && COMMIT.test(parts[2] ?? "")) {
+      const length = Number(request.headers.get("content-length") ?? NaN);
+      if (!(length > 0) || length > MAX_BUNDLE_BYTES) return new Response("a bundle needs a content-length under 200 MB\n", { status: 413 });
+      await env.RELAY_BUNDLES.put(bundleKey(props.name, parts[2]), request.body);
+      return new Response(null, { status: 204 });
+    }
+    if (request.method === "POST" && parts[1] === "tasks" && parts.length === 2) {
+      return Response.json(await hub(env).submit(props.name, props.repo, parseInput(await request.json())));
+    }
+    if (request.method === "GET" && parts[1] === "tasks" && parts.length === 3) {
+      const state = await hub(env).read(props.name, parts[2]);
+      return state ? Response.json(state) : new Response("no such task\n", { status: 404 });
+    }
+    return new Response("not found\n", { status: 404 });
+  } catch (error) {
+    return new Response(`${(error as Error).message}\n`, { status: 400 });
+  }
+}
+
+/**
+ * A Mac's relay calls (`Authorization: Bearer $RELAY_AGENT_TOKEN`):
+ *   GET /relay/agent?id=mini&caps=xcode,ios&slots=2   (WebSocket)  → tasks in, results out (relayCore.ts)
+ *   GET /relay/agent/bundles/:job/:head                             → a workspace snapshot
+ */
+async function relayForAgent(request: Request, url: URL, env: Env): Promise<Response> {
+  if (!authorized(request, env, env.RELAY_AGENT_TOKEN)) return new Response("unauthorized\n", { status: 401 });
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (parts.length === 2) return hub(env).fetch(request);
+  if (parts[2] === "bundles" && NAME.test(parts[3] ?? "") && COMMIT.test(parts[4] ?? "")) {
+    const object = await env.RELAY_BUNDLES.get(bundleKey(parts[3], parts[4]));
+    return object ? new Response(object.body) : new Response("not found\n", { status: 404 });
+  }
+  return new Response("not found\n", { status: 404 });
+}
+
+/**
+ * The runner's relay calls (SANDBOX_API_TOKEN):
+ *   GET    /relay/agents      → the connected Macs
+ *   DELETE /relay/jobs/:name  → the job is over: its Mac drops the checkout and devices
+ */
+async function relayForRunner(request: Request, url: URL, env: Env): Promise<Response> {
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (request.method === "GET" && parts[1] === "agents") return Response.json({ agents: await hub(env).agents() });
+  if (request.method === "DELETE" && parts[1] === "jobs" && NAME.test(parts[2] ?? "")) {
+    await hub(env).endJob(parts[2]);
+    return new Response(null, { status: 204 });
+  }
+  return new Response("not found\n", { status: 404 });
 }
 
 /**
@@ -293,7 +373,9 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return Response.json({ ok: true });
+    if (url.pathname.startsWith("/relay/agent")) return relayForAgent(request, url, env);
     if (!authorized(request, env)) return new Response("unauthorized\n", { status: 401 });
+    if (url.pathname.startsWith("/relay/")) return relayForRunner(request, url, env);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts[0] !== "sandboxes" || !parts[1] || !NAME.test(parts[1])) return new Response("not found\n", { status: 404 });
     const name = parts[1];

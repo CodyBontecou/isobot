@@ -119,6 +119,28 @@ export class Repo {
     });
   }
 
+  /** Fetches one commit from GitHub into the bare clone (e.g. the base a relay snapshot assumes). */
+  fetchCommit(sha: string): Promise<void> {
+    return this.exclusive(async () => {
+      await this.git(["fetch", "--quiet", "--no-tags", "origin", sha], this.barePath, true);
+    });
+  }
+
+  /**
+   * Moves an existing workspace to the commit at `refs/isobot/<branch>` in the bare clone (fetchBundle put it
+   * there), keeping ignored files such as dependencies and build output, so a Mac relay checkout builds
+   * incrementally between calls.
+   */
+  updateWorkspace(name: string, branch: string): Promise<string> {
+    return this.exclusive(async () => {
+      const dir = this.workspacePath(name);
+      await this.git(["fetch", "--quiet", "--no-tags", "--force", "origin", `+refs/isobot/${branch}:refs/isobot/relay-head`], dir);
+      await this.git(["checkout", "--quiet", "--force", "--detach", "refs/isobot/relay-head"], dir);
+      await this.git(["clean", "--quiet", "-fd"], dir);
+      return dir;
+    });
+  }
+
   hasWorkspace(name: string): boolean {
     return existsSync(path.join(this.workspacePath(name), ".git"));
   }

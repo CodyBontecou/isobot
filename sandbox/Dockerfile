@@ -21,5 +21,7 @@ RUN git config --system user.name isobot \
   && printf '__pycache__/\n*.pyc\n.DS_Store\n' > /etc/gitignore \
   && git config --system core.excludesFile /etc/gitignore \
   && mkdir -p /workspace /isobot
+# The builder's `shell` and `device` tools, which run commands on a Mac through the relay (relay/mcp.mjs).
+COPY relay/mcp.mjs /usr/local/lib/isobot/relay-mcp.mjs
 WORKDIR /workspace
 CMD ["sleep", "infinity"]

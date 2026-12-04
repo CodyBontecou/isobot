@@ -21,6 +21,11 @@ export interface BuilderOptions {
   exec?: ExecFn;
   /** Claude Code settings in place of builderSettings(), e.g. for a Container, which is the sandbox itself. */
   settings?: Record<string, unknown>;
+  /**
+   * Tools for a builder session when there's no local shell tool: a cloud build's Mac relay (cloud.ts
+   * relayTools). Returns extra Claude Code flags and the rules that explain them, or null for none.
+   */
+  sessionTools?: (cwd: string) => Promise<{ args: string[]; rules: string } | null>;
 }
 
 export interface AgentRun {
@@ -212,6 +217,24 @@ Rules:
 - If the task is ambiguous, unsafe or impossible, make no changes and explain why in your final message.
 - If the task is already done on this branch (e.g. the bug is already fixed and only waits for a release), make no changes and start your final message with "Already done:" followed by the commit, file and line that do it, and how you confirmed it (a test that passes, the code path you traced).
 - Finish with a short summary: what changed, how you verified it, and anything a reviewer should check.`;
+
+/** A cloud builder's Mac relay tools (sandbox/relay/mcp.mjs): Xcode, simulators and emulators on a Mac. */
+export function relayToolRules(platforms: Platform[]): string {
+  const lines = [
+    "",
+    "Tools beyond this Linux sandbox:",
+    "- You work in a Linux Container: it has no Xcode, simulators or emulators. `mcp__isobot__shell` runs a command on a Mac, in a checkout of this workspace exactly as it is now (uncommitted changes included). Use it for `xcodebuild build`/`test`, `swift test` on Apple platforms, `xcrun simctl` and `adb`. Use Bash for everything else.",
+    "- Edits made by a command on the Mac don't come back: change files here, then run the command again. Calls can wait a while for a free Mac.",
+    "- Run the project's Apple (and device) tests through `mcp__isobot__shell` before you finish, and say in your summary what ran and what passed.",
+  ];
+  if (platforms.length) {
+    lines.push(
+      `- This job has its own test devices on the Mac (${platforms.join(", ")}), booted on demand and deleted when the job ends. Commands that name $ISOBOT_IOS_SIMULATOR, $ANDROID_SERIAL, adb or Gradle connected tests boot what they need first; for a script that uses a device without saying so, pass \`devices: ["ios"]\` (or "android"). \`mcp__isobot__device\` boots one and gives its id. Boot only what the task needs.`,
+      "- There is no argent and no $ISOBOT_MEDIA here: describe visible changes in your summary instead of capturing them.",
+    );
+  }
+  return lines.join("\n");
+}
 
 /** How the builder reaches what its Bash sandbox blocks: the isobot shell tool, its own devices, argent. */
 export function toolRules(devices?: JobDevices, media?: string): string {
@@ -559,7 +582,11 @@ export class ClaudeCodeBuilder implements Builder {
    * device socket it boots the job's devices through. `close` stops the socket once the session is over.
    */
   private async builderArgs(cwd: string, devices?: JobDevices, media?: string, timeoutMs = this.config.timeoutMinutes * 60_000): Promise<{ args: string[]; close: () => Promise<void>; pauses?: PauseClock }> {
-    if (!this.shellTool) return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", BUILDER_RULES], close: async () => undefined };
+    if (!this.shellTool) {
+      const tools = await this.options.sessionTools?.(cwd);
+      const rules = tools ? `${BUILDER_RULES}\n${tools.rules}` : BUILDER_RULES;
+      return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", rules, ...(tools?.args ?? [])], close: async () => undefined };
+    }
     mkdirSync(this.shellTool.configDir, { recursive: true });
     const dir = mkdtempSync(path.join(this.shellTool.configDir, "session-"));
     const shellConfig = path.join(dir, "shell.json");
