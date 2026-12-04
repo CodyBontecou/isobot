@@ -9,7 +9,7 @@
 --
 -- Actions (command palette, `rex do <name>`, or a key):
 --   isobot_queue    isobot: Queue            Opens the "isobot queue" tab (`runner queue --watch`), or shows it if it's open
---   isobot_manage   isobot: Manage a Job…    Pick a job, then: open the issue or PR, follow its timeline, build it again,
+--   isobot_manage   isobot: Manage a Job…    Pick a job (each shows where it came from), then: open the issue or PR, follow its timeline, build it again,
 --                                            stop it, dismiss it, or send isobot a note about it
 --   isobot_pause    isobot: Pause or Resume  Stops or restarts new work (running builds finish), like `runner pause`
 --
@@ -129,6 +129,7 @@ local function job_items(data)
     for i, job in ipairs(data[section.key] or {}) do
       local where = section.label
       if section.key == "queued" then where = "queued " .. i end
+      where = (job.origin or "?") .. " · " .. where
       if job.prNumber then where = where .. " · PR #" .. tostring(job.prNumber) end
       if job.runner then where = where .. " · @" .. job.runner end
       items[#items + 1] = {

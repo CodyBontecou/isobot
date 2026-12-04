@@ -94,6 +94,12 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 | `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
 
+Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox`, `app store`, `scrawl`, `tree` and
+`chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `site audit`, `seo`, `content`,
+`pricing` and `release` for what isobot's own audits and trains filed; `github` for an issue opened on GitHub by the
+owner (or a Claude session on their account), and `@login` for anyone else's. It's read from the issue once
+([origin.ts](../runner/src/origin.ts)) and kept in `queue-origins.json` beside the runner's state.
+
 Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board
 and Discord make. The queue lists every runner's jobs; pause and resume act on the Mac Rex runs on.
 
