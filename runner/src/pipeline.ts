@@ -90,6 +90,8 @@ export interface PipelineDeps {
   trees?: TreeJobObserver;
   /** Told of each merge into a default branch, before its release (searchConsole.ts). Must not throw. */
   onMerged?(owner: string, repo: string): void;
+  /** How many builds may run right now (governor.ts); unset: config.maxConcurrentJobs. */
+  slots?(): number;
   /** The order to start runnable jobs in (priority.ts); unset: oldest first. */
   startOrder?(jobs: Job[]): Job[];
 }
@@ -637,9 +639,10 @@ export class Pipeline {
     const contentLimit = this.deps.config.content?.maxConcurrentJobs ?? 1;
     const kinds = new Map(this.deps.store.inState("building").map(job => [job.id, job.kind]));
     let content = [...this.running].filter(id => kinds.get(id) === "content").length;
+    const slots = this.deps.slots ? this.deps.slots() : this.deps.config.maxConcurrentJobs;
     const runnable = this.deps.store.runnable();
     for (const job of this.deps.startOrder ? this.deps.startOrder(runnable) : runnable) {
-      if (this.running.size >= this.deps.config.maxConcurrentJobs) break;
+      if (this.running.size >= slots) break;
       if (this.running.has(job.id)) continue;
       // Content work takes its own few slots, so a day of posts never holds up app builds.
       if (job.kind === "content" && content >= contentLimit) continue;

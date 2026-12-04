@@ -74,3 +74,19 @@ test("Pipeline.startQueued starts jobs in the given order", async () => {
   await Promise.all(pipeline.startQueued());
   assert.deepEqual(started, [2], "the highest priority goes first, one slot");
 });
+
+test("Pipeline.startQueued takes its limit from slots()", async () => {
+  const config = testConfig();
+  config.maxConcurrentJobs = 4;
+  const store = new Store(":memory:");
+  let slots = 0;
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, slots: () => slots } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  for (const n of [1, 2, 3]) store.enqueue("me", "app", n, `job ${n}`);
+  const started: number[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(j.number); await new Promise(() => {}); };
+  pipeline.startQueued();
+  assert.deepEqual(started, [], "no slots: nothing starts");
+  slots = 2;
+  pipeline.startQueued();
+  assert.equal(started.length, 2);
+});

@@ -1,3 +1,4 @@
+import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
 import type { ScrawlConfig } from "./scrawl.js";
 import type { TreeConfig } from "./tree.js";
@@ -565,6 +566,11 @@ export interface RunnerConfig {
   pollSeconds: number;
   triageMinutes: number;
   maxConcurrentJobs: number;
+  /**
+   * Load governor (governor.ts): maxConcurrentJobs becomes the ceiling, reached while nobody uses the Mac; fewer
+   * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
+   */
+  governor?: Partial<GovernorConfig> | false;
   /** Runner-wide device slots; see DeviceBudgetConfig. */
   deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
@@ -877,6 +883,17 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
+  if (config.governor !== undefined && config.governor !== false) {
+    const g = config.governor;
+    if (typeof g !== "object" || g === null) fail("governor must be an object or false");
+    for (const key of ["working", "remote", "gaming"] as const) {
+      if (g[key] !== undefined && !(Number.isInteger(g[key]) && g[key]! >= 0 && g[key]! <= 8)) fail(`governor.${key} must be 0-8`);
+    }
+    for (const key of ["idleMinutes", "minFreePercent", "minDiskGB", "rampMinutes"] as const) {
+      if (g[key] !== undefined && !(typeof g[key] === "number" && g[key]! >= 0)) fail(`governor.${key} must be a number ≥ 0`);
+    }
+    if (g.games !== undefined && !(Array.isArray(g.games) && g.games.every(x => typeof x === "string"))) fail("governor.games must be a list of app names");
+  }
   const engine = (where: string, value: unknown) => {
     if (value !== undefined && !(ENGINE_NAMES as unknown[]).includes(value)) fail(`${where} must be one of ${ENGINE_NAMES.join(", ")}`);
   };
