@@ -90,8 +90,8 @@ export interface PipelineDeps {
   trees?: TreeJobObserver;
   /** Told of each merge into a default branch, before its release (searchConsole.ts). Must not throw. */
   onMerged?(owner: string, repo: string): void;
-  /** How many builds may run right now (governor.ts); unset: config.maxConcurrentJobs. */
-  slots?(): number;
+  /** How many local builds may run right now with `local` running (governor.ts); unset: config.maxConcurrentJobs. Cloud builds don't count. */
+  slots?(local: number): number;
   /** The order to start runnable jobs in (priority.ts); unset: oldest first. */
   startOrder?(jobs: Job[]): Job[];
 }
@@ -116,6 +116,11 @@ interface Executor {
 const RETRY_DELAYS_MS = [5 * 60_000, 15 * 60_000, 45 * 60_000, 2 * 60 * 60_000];
 
 const MAX_ATTEMPTS = 5;
+/** Cloud builds at once when config.maxCloudJobs is unset. */
+export const DEFAULT_MAX_CLOUD_JOBS = 8;
+
+/** Where a running build runs, for startQueued's limits. */
+interface Lane { cloud: boolean; content: boolean; repo: string }
 /** Owner notes applied within one build before the rest wait for the PR revision. */
 const MAX_NOTE_ROUNDS = 5;
 /** Rounds a content builder gets to take back files outside the site's allowed paths before review. */
@@ -231,6 +236,8 @@ const REBUILDABLE = ["merged", "released", "shipped", "closed", "failed", "stopp
 
 export class Pipeline {
   private running = new Set<string>();
+  /** Where each running build runs (startQueued). */
+  private lanes = new Map<string, Lane>();
   private renewing = false;
   /** Repos whose work this runner skips for want of devices, logged once each. */
   private toldMissing = new Set<string>();
@@ -636,25 +643,55 @@ export class Pipeline {
     return kind === "content" && policy.content ? contentPolicy(policy) : policy;
   }
 
-  /** Starts queued jobs up to the concurrency limit. Returns the promises for the jobs it started. */
+  /**
+   * Starts queued jobs up to the concurrency limits. Local builds share this Mac's slots (the governor's, or
+   * config.maxConcurrentJobs), with content work capped at content.maxConcurrentJobs. Cloud builds (`executor:
+   * "cloudflare"`) run in their own Container and use next to nothing here, so they don't take the Mac's slots: they
+   * start whenever they're queued, one at a time per repository (two posts to one site would edit the same shared
+   * files), up to config.maxCloudJobs in all as a cost backstop. Returns the promises for the jobs it started.
+   */
   startQueued(): Promise<void>[] {
     const started: Promise<void>[] = [];
     if (this.deps.store.pausedUntil()) return started;
     const contentLimit = this.deps.config.content?.maxConcurrentJobs ?? 1;
-    const kinds = new Map(this.deps.store.inState("building").map(job => [job.id, job.kind]));
-    let content = [...this.running].filter(id => kinds.get(id) === "content").length;
-    const slots = this.deps.slots ? this.deps.slots() : this.deps.config.maxConcurrentJobs;
+    const cloudLimit = this.deps.config.maxCloudJobs ?? DEFAULT_MAX_CLOUD_JOBS;
+    const lanes = [...this.lanes.values()];
+    let local = lanes.filter(lane => !lane.cloud).length;
+    let localContent = lanes.filter(lane => !lane.cloud && lane.content).length;
+    let cloud = lanes.filter(lane => lane.cloud).length;
+    const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(lane => lane.repo));
+    const slots = this.deps.slots ? this.deps.slots(local) : this.deps.config.maxConcurrentJobs;
     const runnable = this.deps.store.runnable();
     for (const job of this.deps.startOrder ? this.deps.startOrder(runnable) : runnable) {
-      if (this.running.size >= slots) break;
       if (this.running.has(job.id)) continue;
-      // Content work takes its own few slots, so a day of posts never holds up app builds.
-      if (job.kind === "content" && content >= contentLimit) continue;
-      if (job.kind === "content") content++;
+      const lane = this.laneOf(job);
+      if (lane.cloud) {
+        if (cloud >= cloudLimit || cloudRepos.has(lane.repo)) continue;
+        cloud++;
+        cloudRepos.add(lane.repo);
+      } else {
+        if (local >= slots) continue;
+        // Content work takes its own few slots, so a day of posts never holds up app builds.
+        if (lane.content && localContent >= contentLimit) continue;
+        local++;
+        if (lane.content) localContent++;
+      }
       this.running.add(job.id);
-      started.push(this.build(job).finally(() => this.running.delete(job.id)));
+      this.lanes.set(job.id, lane);
+      started.push(this.build(job).finally(() => { this.running.delete(job.id); this.lanes.delete(job.id); }));
     }
     return started;
+  }
+
+  /** Where a job builds: a cloud sandbox (when the runner has one and the policy asks for it) or this Mac. */
+  private laneOf(job: Job): Lane {
+    const policy = this.policyOf(job.owner, job.repo, job.kind);
+    return { cloud: policy.executor === "cloudflare" && !!this.deps.cloud, content: job.kind === "content", repo: `${job.owner}/${job.repo}`.toLowerCase() };
+  }
+
+  /** Builds running on this Mac, for the governor: cloud builds don't count. */
+  get localJobs(): number {
+    return [...this.lanes.values()].filter(lane => !lane.cloud).length;
   }
 
   get activeJobs(): string[] {

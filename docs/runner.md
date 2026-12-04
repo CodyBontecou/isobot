@@ -138,6 +138,12 @@ ceiling as before. The queue view's header shows the mode, e.g. `away · 3/4 bui
 `"governor": false` in the config or `ISOBOT_GOVERNOR=0` in a Mac's runner.env; tune it with a `governor` object
 (`working`, `remote`, `gaming`, `idleMinutes`, `minFreePercent`, `minDiskGB`, `rampMinutes`, `games`).
 
+Cloud builds (`executor: "cloudflare"`, [cloud-builds.md](cloud-builds.md)) sit outside all of this. They run in
+their own Container and use next to nothing on the Mac, so they don't take its slots, the governor's limit or
+`content.maxConcurrentJobs`: a queued cloud job starts right away, even while you're gaming or the Mac is strained.
+Two limits remain: one build per repository at a time (two posts to one site would edit the same shared files), and
+`maxCloudJobs` (default 8) across all repositories, as a cost backstop.
+
 ### Priority order
 
 The runner starts queued work in priority order ([priority.ts](../runner/src/priority.ts)), not first come first
@@ -145,7 +151,7 @@ served: revisions of an open PR with your notes first (you're waiting on them), 
 medium, low), then the oldest. Before it starts work it rates the runnable jobs it hasn't seen: by rule where isobot
 wrote the severity down, else with the small model call above, waiting up to 45 s; a job still unrated after that
 counts as medium for that pass. A queued job moves up one severity for each day it has waited, so low work still gets
-built. Content work keeps its own slots (`content.maxConcurrentJobs`) whatever its severity. Severities are kept in
+built. Content work on this Mac keeps its own slots (`content.maxConcurrentJobs`) whatever its severity. Severities are kept in
 `queue-origins.json`, shared with the queue view, so each issue is rated once.
 
 Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board

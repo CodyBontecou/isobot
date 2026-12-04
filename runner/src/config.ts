@@ -415,7 +415,7 @@ export interface AsoLimits {
 
 /** Runner-wide limits for the content train. */
 export interface ContentLimits {
-  /** Content builds at once, so app work isn't starved. Default 1. */
+  /** Content builds at once on this Mac, so app work isn't starved. Default 1. Cloud content builds (`executor: "cloudflare"`) don't count: they run one per site, under maxCloudJobs. */
   maxConcurrentJobs?: number;
   /** OpenSEO credits one research run may spend. Default 100. */
   maxCreditsPerRun?: number;
@@ -609,6 +609,11 @@ export interface RunnerConfig {
    */
   cloudDuties?: string[];
   maxConcurrentJobs: number;
+  /**
+   * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one per repository at a time. They run
+   * in their own Containers, so they don't take maxConcurrentJobs or the governor's slots. A cost backstop. Default 8.
+   */
+  maxCloudJobs?: number;
   /**
    * Load governor (governor.ts): maxConcurrentJobs becomes the ceiling, reached while nobody uses the Mac; fewer
    * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
@@ -938,6 +943,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
+  if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
   if (config.governor !== undefined && config.governor !== false) {
     const g = config.governor;
     if (typeof g !== "object" || g === null) fail("governor must be an object or false");

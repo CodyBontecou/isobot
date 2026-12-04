@@ -90,3 +90,46 @@ test("Pipeline.startQueued takes its limit from slots()", async () => {
   pipeline.startQueued();
   assert.equal(started.length, 2);
 });
+
+test("Pipeline.startQueued: cloud builds don't take the Mac's slots, run one per repository, and stop at maxCloudJobs", async () => {
+  const config = testConfig();
+  config.maxConcurrentJobs = 4;
+  config.maxCloudJobs = 3;
+  const site = (n: string) => ({ ...config.defaults, executor: "cloudflare" as const, content: { site: `${n}.example`, executor: "cloudflare" as const } }) as unknown as typeof config.repos[string];
+  for (const n of ["a", "b", "c", "d"]) config.repos[`me/${n}`] = site(n);
+  const store = new Store(":memory:");
+  let slots = 0;
+  const cloud = {} as unknown as NonNullable<ConstructorParameters<typeof Pipeline>[0]["cloud"]>;
+  const seen: number[] = [];
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, cloud, slots: (local: number) => { seen.push(local); return slots; } } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  store.enqueue("me", "a", 1, "post a1", "content");
+  store.enqueue("me", "a", 2, "post a2", "content");
+  store.enqueue("me", "b", 3, "post b", "content");
+  store.enqueue("me", "c", 4, "fix c");
+  store.enqueue("me", "d", 5, "post d", "content");
+  store.enqueue("me", "app", 6, "local fix");
+  const started: string[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(`${j.repo}#${j.number}`); await new Promise(() => {}); };
+  pipeline.startQueued();
+  assert.deepEqual(started, ["a#1", "b#3", "c#4"], "the Mac has no slots, yet cloud work starts: one per repository, three in all");
+  assert.equal(pipeline.localJobs, 0);
+  slots = 1;
+  pipeline.startQueued();
+  assert.deepEqual(started.slice(3), ["app#6"], "the local job takes the Mac's slot; the cloud cap still holds");
+  assert.equal(seen.at(-1), 0, "the governor is told only about local builds");
+  assert.equal(pipeline.localJobs, 1);
+});
+
+test("Pipeline.startQueued: a cloud repository without a sandbox builds as local work", async () => {
+  const config = testConfig();
+  config.maxConcurrentJobs = 1;
+  config.repos["me/a"] = { ...config.defaults, executor: "cloudflare" } as unknown as typeof config.repos[string];
+  const store = new Store(":memory:");
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  store.enqueue("me", "a", 1, "one");
+  store.enqueue("me", "app", 2, "two");
+  const started: number[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(j.number); await new Promise(() => {}); };
+  pipeline.startQueued();
+  assert.deepEqual(started, [1], "it takes the one local slot");
+});

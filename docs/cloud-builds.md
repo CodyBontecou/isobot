@@ -21,6 +21,9 @@ local.
 
 ## What changes for a cloud job
 
+- **No Mac slots.** A cloud job doesn't count against the Mac's build slots or the load governor, so the
+  content sites build side by side: one job per repository at a time, `maxCloudJobs` (default 8) in all
+  ([runner.md](runner.md#load-governor)).
 - **No devices.** The Container is Linux, so `devices` are skipped. Content builds fall back
   to tracing a walkthrough through the source instead of running it on a simulator (the
   content rules already say so). This is also where most of a content job's RAM went on the Mac.
