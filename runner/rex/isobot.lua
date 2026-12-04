@@ -145,7 +145,13 @@ local function job_items(data)
   return items, jobs
 end
 
-local function open_url(url)
+-- Opens a link in the Rex app that ran the action, so it opens on the device you're using (the MacBook, the phone),
+-- not on the Mac the Rex server runs on. From the CLI (no app), it falls back to `open` on this Mac.
+local function open_url(ctx, url)
+  if ctx.client_id then
+    rex.client.queue("client.url.open", { url = url })
+    return
+  end
   local r = rex.exec({ "/usr/bin/open", url }, { timeout = 10 })
   if not r or not r.ok then error("isobot: couldn't open " .. url, 0) end
 end
@@ -188,8 +194,8 @@ end
 
 -- Runs one action on a job; returns the line to show next, or nil when nothing changed.
 local function act(ctx, job, action)
-  if action == "issue" then open_url(job.issueUrl) return nil end
-  if action == "pr" then open_url(job.prUrl) return nil end
+  if action == "issue" then open_url(ctx, job.issueUrl) return "opened " .. short(job) end
+  if action == "pr" then open_url(ctx, job.prUrl) return "opened PR #" .. tostring(job.prNumber) end
   if action == "timeline" then follow_timeline(ctx, job) return nil end
   if action == "say" then
     local text = rex.ui.input{ title = "Note to isobot about " .. short(job), placeholder = "What should it do?", confirm = "Send" }
@@ -235,6 +241,8 @@ rex.action{
       if not job then error("isobot: " .. picked .. " isn't in the queue", 0) end
       local action = args.action or rex.ui.pick{ title = short(job) .. "  " .. job.title, items = job_actions(job) }
       if action ~= nil then result = act(ctx, job, action) or result end
+      -- The app opens a link only once the action has returned, so opening one ends the loop.
+      if action == "issue" or action == "pr" then return { result = result } end
       -- Run with arguments (rex do isobot_manage job=… action=…): one action, no menus.
       if args.job ~= nil then return result and { result = result } or nil end
     end

@@ -166,11 +166,23 @@ export interface FormatOptions {
   timeZone?: string;
 }
 
+/** One line of the queue view; a job's row and its note line carry its id. */
+export interface QueueLine {
+  text: string;
+  kind: "header" | "title" | "row" | "note" | "blank" | "empty";
+  jobId?: string;
+}
+
 /** The queue as text: a header line, then a section per kind of job. */
 export function formatQueue(snap: QueueSnapshot, options: FormatOptions = {}): string {
+  return queueLines(snap, options).map(line => line.text).join("\n");
+}
+
+/** The queue view's lines, each tagged with what it is (queueTui.ts selects and expands rows by their job). */
+export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): QueueLine[] {
   const width = Math.max(40, options.width ?? 120);
   const color = options.color ?? false;
-  const lines: string[] = [];
+  const lines: QueueLine[] = [];
   const time = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: options.timeZone });
   const fit = (line: string) => cut(line, width);
 
@@ -179,15 +191,15 @@ export function formatQueue(snap: QueueSnapshot, options: FormatOptions = {}): s
     : r.alive ? style.color(32, `alive`, color) + style.dim(` (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color)
     : style.color(31, `STALE (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color);
   const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : ""].filter(Boolean);
-  lines.push(fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`));
+  lines.push({ kind: "header", text: fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`) });
 
   const section = (title: string, code: number, jobs: QueueJob[], line: (job: QueueJob, i: number) => string, empty: string) => {
-    lines.push("");
-    lines.push(fit(style.bold(style.color(code, `${title} (${jobs.length})`, color), color)));
-    if (!jobs.length) lines.push(style.dim(`  ${empty}`, color));
+    lines.push({ kind: "blank", text: "" });
+    lines.push({ kind: "title", text: fit(style.bold(style.color(code, `${title} (${jobs.length})`, color), color)) });
+    if (!jobs.length) lines.push({ kind: "empty", text: style.dim(`  ${empty}`, color) });
     jobs.forEach((job, i) => {
-      lines.push(fit(line(job, i)));
-      if (job.note) lines.push(fit(style.dim(`       ↳ ${job.note}`, color)));
+      lines.push({ kind: "row", jobId: job.id, text: fit(line(job, i)) });
+      if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`       ↳ ${job.note}`, color)) });
     });
   };
   const who = (job: QueueJob) => job.runner ? style.dim(` @${job.runner}`, color) : "";
@@ -203,7 +215,7 @@ export function formatQueue(snap: QueueSnapshot, options: FormatOptions = {}): s
   section("Queued", 34, snap.queued, (job, i) => `${lead(`${i + 1}.`)}${name(job)}  ${job.title}${who(job)}`, "empty");
   section("Failed, last 48 h", 31, snap.failed, job => `${lead("✗")}${name(job)}  ${job.title}${who(job)}`, "nothing");
   section("Waiting on CI, review or merge", 35, snap.waiting, job => `${lead("◌")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
-  return lines.join("\n");
+  return lines;
 }
 
 /** `repo#n` without the owner, the way people say it. */
@@ -211,20 +223,55 @@ export function shortRef(job: Pick<QueueJob, "repo" | "number">): string {
   return `${job.repo.split("/")[1]}#${job.number}`;
 }
 
-/** Cuts a line to `width` visible columns, keeping its escape sequences. */
+/** Cuts a line to `width` visible columns, keeping its escape sequences (SGR styles, OSC 8 links). */
 export function cut(line: string, width: number): string {
   let visible = 0;
   let out = "";
   for (let i = 0; i < line.length; i++) {
-    if (line[i] === "\x1b") {
-      const end = line.indexOf("m", i);
-      if (end !== -1) { out += line.slice(i, end + 1); i = end; continue; }
-    }
-    if (visible >= width - 1 && i < line.length - 1) return `${out}…${line.includes("\x1b") ? `${ESC}0m` : ""}`;
+    const end = escapeEnd(line, i);
+    if (end !== -1) { out += line.slice(i, end); i = end - 1; continue; }
+    if (visible >= width - 1 && hasVisibleAfter(line, i + 1)) return `${out}…${line.includes("\x1b") ? `${ESC}0m` : ""}${line.includes("\x1b]8;") ? "\x1b]8;;\x1b\\" : ""}`;
     out += line[i];
     visible++;
   }
   return out;
+}
+
+/** How many columns a line takes on screen (escape sequences take none). */
+export function visibleWidth(line: string): number {
+  let visible = 0;
+  for (let i = 0; i < line.length; i++) {
+    const end = escapeEnd(line, i);
+    if (end !== -1) { i = end - 1; continue; }
+    visible++;
+  }
+  return visible;
+}
+
+function hasVisibleAfter(line: string, from: number): boolean {
+  for (let i = from; i < line.length; i++) {
+    const end = escapeEnd(line, i);
+    if (end === -1) return true;
+    i = end - 1;
+  }
+  return false;
+}
+
+/** If an escape sequence starts at `i`, the index just past it; else -1. CSI ends at a final byte, OSC at ST or BEL. */
+function escapeEnd(line: string, i: number): number {
+  if (line[i] !== "\x1b") return -1;
+  if (line[i + 1] === "[") {
+    for (let j = i + 2; j < line.length; j++) if (line.charCodeAt(j) >= 0x40 && line.charCodeAt(j) <= 0x7e) return j + 1;
+    return line.length;
+  }
+  if (line[i + 1] === "]") {
+    for (let j = i + 2; j < line.length; j++) {
+      if (line[j] === "\x07") return j + 1;
+      if (line[j] === "\x1b" && line[j + 1] === "\\") return j + 2;
+    }
+    return line.length;
+  }
+  return -1;
 }
 
 // ── Program Status Protocol (OSC 7501) ───────────────────────────────────────
