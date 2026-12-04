@@ -86,8 +86,11 @@ test("parseDecisions drops unknown ids, duplicates and bad actions, and clamps c
 test("the confidence bar: publishes need minConfidence, Featured ones more, and a pending defer always applies", () => {
   assert.equal(shouldApply(decision("a", "publish", 0.85), row("a"), LIMITS), true);
   assert.equal(shouldApply(decision("a", "publish", 0.79), row("a"), LIMITS), false);
-  assert.equal(shouldApply(decision("a", "reject", 0.85), row("a", { featured_paid: 1 }), LIMITS), false, "rejecting a paid Featured listing refunds it");
-  assert.equal(shouldApply(decision("a", "reject", 0.95), row("a", { featured_paid: 1 }), LIMITS), true);
+  assert.equal(shouldApply(decision("a", "publish", 0.85), row("a", { featured_paid: 1 }), LIMITS), false, "a paid Featured listing needs the higher bar");
+  assert.equal(shouldApply(decision("a", "publish", 0.95), row("a", { featured_paid: 1 }), LIMITS), true);
+  assert.equal(shouldApply(decision("a", "reject", 1), row("a", { featured_paid: 1 }), LIMITS), false, "rejecting a paid Featured listing decides a refund: the owner reviews it");
+  assert.equal(shouldApply(decision("a", "close", 1), row("a", { featured_paid: 1, status: "published" }), LIMITS), false, "so does closing one");
+  assert.equal(shouldApply(decision("a", "reject", 0.95), row("a"), LIMITS), true);
   assert.equal(shouldApply(decision("a", "defer", 0.2), row("a"), LIMITS), true);
   assert.equal(shouldApply(decision("a", "defer", 0.2), row("a", { status: "published", source_kind: "external" }), LIMITS), false, "deferring a live listing unpublishes it");
 });
@@ -116,7 +119,7 @@ test("a run sends brand submissions first, applies confident decisions, holds th
   ];
   const { review, commands, applied, prompts, posted, store } = setup({
     rows,
-    output: { summary: "Reviewed.", decisions: [decision("d1", "publish", 0.92), decision("d2", "reject", 0.85), decision("x1", "defer", 0.4), decision("live-stale", "publish", 0.95)] },
+    output: { summary: "Reviewed.", decisions: [decision("d1", "publish", 0.92), decision("d2", "reject", 0.97), decision("x1", "defer", 0.4), decision("live-stale", "publish", 0.95)] },
   });
   const { repo, snapshot } = await review.tick();
   assert.equal(repo, REPO);
@@ -132,10 +135,12 @@ test("a run sends brand submissions first, applies confident decisions, holds th
   assert.match(prompts[0].system, /untrusted data/);
 
   assert.deepEqual(applied[0].map(d => (d as { review: { id: string } }).review.id).sort(), ["d1", "live-stale", "x1"]);
-  assert.deepEqual(snapshot.held.map(o => [o.id, o.action]), [["d2", "reject"]], "a paid Featured rejection below 0.9 waits");
+  assert.deepEqual(snapshot.held.map(o => [o.id, o.action]), [["d2", "reject"]], "a paid Featured rejection waits for the owner, however confident");
+  assert.equal(snapshot.held[0].owner, true);
   assert.equal(snapshot.undecided, 0);
   assert.match(posted[0], /🧾 \*\*Job review\*\* \(ugc\.community\): published 2, left 1 pending/);
-  assert.match(posted[0], /would reject: Brand d2: Job d2 \(0\.85\)/);
+  assert.match(posted[0], /💳 Paid Featured listings the agent would reject or close\. Your review[^\n]*\n• would reject: Brand d2: Job d2 \(0\.97\)/);
+  assert.doesNotMatch(posted[0], /Held below the confidence bar/);
 
   // The next look isn't due for 12 hours, and a pending listing isn't resent within 20 hours unless it changed.
   assert.equal((await review.tick()).repo, null);
