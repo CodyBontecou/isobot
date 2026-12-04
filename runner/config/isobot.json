@@ -663,7 +663,6 @@
       "jobReview": {
         "site": "ugc.community",
         "setup": ["pnpm install --frozen-lockfile"],
-        "sync": "pnpm jobs:sync --remote",
         "queue": "pnpm jobs:review queue --remote",
         "apply": "pnpm jobs:review apply --remote --keep-going --file",
         "rules": "docs/job-board.md",
