@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
+import type { AgentRun, Builder, FollowUpVerdict, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
 import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
@@ -85,6 +85,11 @@ export interface PipelineDeps {
   trees?: TreeJobObserver;
   /** Told of each merge into a default branch, before its release (searchConsole.ts). Must not throw. */
   onMerged?(owner: string, repo: string): void;
+}
+
+/** An issue isobot filed from a review's pre-existing problems (the marker, or the title older ones carry). */
+export function isFollowUpIssue(issue: { title: string; body?: string | null }): boolean {
+  return /<!-- isobot:followups -->/.test(issue.body ?? "") || /^(Fix )?pre-existing problems noticed while reviewing #\d+/i.test(issue.title);
 }
 
 /** Where one job's workspace, builder and checks live. */
@@ -1108,7 +1113,11 @@ export class Pipeline {
       if (media.notes.length) await this.deps.notifier.say(job, `📸 Some captures weren't published:\n${media.notes.map(n => `- ${n}`).join("\n")}`);
 
       store.event(job.id, "pr", pr.url, { type: "pr", v: 1, number: pr.number, files: diff.files.length, lines: diff.changedLines });
-      if (limits.fileFollowUps && preExisting.size && job.kind === "issue") await this.fileFollowUps(job, pr, [...preExisting]);
+      if (limits.fileFollowUps && preExisting.size && job.kind === "issue") {
+        // A follow-up's own build never auto-approves the next round of follow-ups: no chain of fixes nobody asked for.
+        const judge = limits.autoApproveFollowUps && !isFollowUpIssue(issue) ? { builder, cwd: workspace!, task, guide: guide ?? undefined } : null;
+        await this.fileFollowUps(job, pr, [...preExisting], judge);
+      }
       const context: MergeContext = {
         sha, prNumber: pr.number, prUrl: pr.url, title: issue.title, diff, checks, review, security: reviewed,
         fingerprint: source.fingerprint, trusted: source.trusted, author: source.author,
@@ -1182,24 +1191,55 @@ export class Pipeline {
   }
 
   /**
-   * Pre-existing problems the reviewer noticed: one proposed issue per PR, for the owner to approve or dismiss. They
-   * never held the change back. Filed once (a restart doesn't file again).
+   * Pre-existing problems the reviewer noticed. They never held the change back. With `judge`
+   * (review.autoApproveFollowUps) isobot decides each one: worth fixing → one approved issue, the owner's call → one
+   * proposed issue, not worth it → dropped and said on the job. Without it, or if judging fails, one proposed issue.
+   * Filed once (a restart doesn't file again).
    */
-  private async fileFollowUps(job: Job, pr: PullRequest, items: string[]): Promise<void> {
+  private async fileFollowUps(job: Job, pr: PullRequest, items: string[], judge: { builder: Builder; cwd: string; task: string; guide?: string } | null): Promise<void> {
     const key = `followups:${job.id}:${pr.number}`;
     if (this.deps.store.cursor(key)) return;
+    const list = items.slice(0, 10);
+    let verdicts: FollowUpVerdict[] | null = null;
+    if (judge?.builder.judgeFollowUps) {
+      verdicts = await judge.builder.judgeFollowUps({ cwd: judge.cwd, task: judge.task, items: list, guide: judge.guide }).catch(error => {
+        console.warn(`[review] ${job.id}: judging follow-ups failed: ${(error as Error).message}`);
+        return null;
+      });
+    }
+    const pick = (d: FollowUpVerdict["decision"]) => list.flatMap((item, i) => (verdicts ? verdicts[i].decision : "owner") === d ? [{ item, reason: verdicts?.[i].reason ?? "" }] : []);
+    const fix = pick("fix"), owner = pick("owner"), drop = pick("drop");
+    const line = (x: { item: string; reason: string }) => x.reason ? `- ${x.item}\n  - _isobot:_ ${x.reason}` : `- ${x.item}`;
+    const intro = `While reviewing ${pr.url}, isobot's reviewer noticed these problems in code that change didn't write. They didn't hold it back; they're here so they aren't lost.`;
+    const urls: string[] = [];
     try {
-      const body = [
-        `While reviewing ${pr.url}, isobot's reviewer noticed these problems in code that change didn't write. They didn't hold it back; they're here so they aren't lost.`,
-        "",
-        ...items.slice(0, 10).map(i => `- ${i}`),
-        "",
-        `Add \`${this.labels.ready}\` to have isobot fix them, or close this issue.`,
-      ].join("\n");
-      const issue = await this.deps.github.createIssue(job.owner, job.repo, `Pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.proposed]);
-      this.deps.store.setCursor(key, issue.url);
-      await this.deps.notifier.say(job, `📝 Filed what the reviewer found in older code as a proposal: ${issue.url}`);
+      if (fix.length) {
+        const body = [
+          intro, "", ...fix.map(line), "",
+          `<sub>Approved by isobot's own judgement (review.autoApproveFollowUps); add \`${this.labels.stop}\` to cancel.</sub>`,
+          "<!-- isobot:followups -->",
+        ].join("\n");
+        const issue = await this.deps.github.createIssue(job.owner, job.repo, `Fix pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.ready]);
+        urls.push(issue.url);
+        await this.deps.notifier.say(job, `📝 The reviewer found problems in older code; isobot approved fixing ${fix.length}: ${issue.url}`);
+      }
+      if (owner.length) {
+        const body = [
+          intro, "", ...owner.map(line), "",
+          verdicts ? "isobot left these to you: they need a product, pricing, legal or design decision." : "",
+          `Add \`${this.labels.ready}\` to have isobot fix them, or close this issue.`,
+          "<!-- isobot:followups -->",
+        ].filter(Boolean).join("\n");
+        const issue = await this.deps.github.createIssue(job.owner, job.repo, `Pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.proposed]);
+        urls.push(issue.url);
+        await this.deps.notifier.say(job, `📝 Filed what the reviewer found in older code as a proposal: ${issue.url}`);
+      }
+      if (drop.length) {
+        await this.deps.notifier.say(job, `🗑️ isobot dropped ${drop.length} older-code note${drop.length === 1 ? "" : "s"} from the review:\n${drop.slice(0, 5).map(d => `- ~~${d.item.slice(0, 160)}~~: ${d.reason.slice(0, 200)}`).join("\n")}`);
+      }
+      this.deps.store.setCursor(key, urls.join(" ") || "dropped");
     } catch (error) {
+      if (urls.length) this.deps.store.setCursor(key, urls.join(" "));
       console.warn(`[review] ${job.id}: follow-up issue failed: ${(error as Error).message}`);
     }
   }

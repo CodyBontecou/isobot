@@ -124,6 +124,11 @@ export interface Builder {
   verify?(input: VerifyInput): Promise<ConcernVerdict[]>;
   /** The per-change security pass (security.ts prReviewRules): findings that block a merge until fixed. Optional like verify. */
   securityReview?(input: SecurityReviewInput): Promise<SecurityReview>;
+  /**
+   * Isobot's call on the pre-existing problems a reviewer noticed (review.autoApproveFollowUps): fix, ask the owner, or
+   * drop, one verdict per item in order. Optional like verify: without it every item waits for the owner.
+   */
+  judgeFollowUps?(input: FollowUpInput): Promise<FollowUpVerdict[]>;
   triage(input: { items: TriageItem[]; repos: string[]; publicRepos?: string[]; maxProposals: number; hints?: string }): Promise<TriageResult>;
   /** User-facing release notes for a version (launch.ts); optional so test fakes can skip it. */
   releaseNotes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
@@ -154,6 +159,19 @@ export interface VerifyInput {
   diff: string;
   concerns: string[];
   guide?: string;
+}
+
+export interface FollowUpInput {
+  cwd: string;
+  task: string;
+  items: string[];
+  guide?: string;
+}
+
+/** fix: real, worth it and safe for isobot to do unasked; owner: a product, pricing, legal or design call; drop: not worth doing. */
+export interface FollowUpVerdict {
+  decision: "fix" | "owner" | "drop";
+  reason: string;
 }
 
 /** A verifier's call on one concern: `real` keeps it, otherwise it is dropped with `reason`. */
@@ -329,6 +347,28 @@ const VERIFY_SCHEMA = {
     verdicts: {
       type: "array",
       items: { type: "object", properties: { real: { type: "boolean" }, reason: { type: "string" } }, required: ["real", "reason"] },
+    },
+  },
+  required: ["verdicts"],
+};
+
+export const FOLLOW_UP_RULES = `While reviewing a change, a code reviewer noticed problems in older code that the change didn't write. You decide what happens to each one, for the owner, who has asked isobot to use its own judgement here.
+Read the code each item points at (the repository is the current directory, read-only) and give one decision per item, in the order given:
+- "fix": the problem is real in the code as it stands, users or maintainers would be better off with it fixed (a bug, lost data, a crash, broken or missing translation, accessibility, a failing test, a security weakness, dead code worth removing), and the fix is a contained code change isobot can make without anyone choosing between product options.
+- "owner": the problem is real but fixing it means a product, design, pricing, purchase or entitlement, legal or privacy decision, or a change to what the app promises its users. The owner decides.
+- "drop": it isn't real, is already handled, duplicates another item, is purely cosmetic in code with no visible effect, or the cost of the change (for example an app release just to change a link that still works through a redirect) outweighs the benefit.
+When unsure whether an item is real, prefer "fix" for a likely bug and "drop" for speculation. Give a one-sentence reason that cites the file and line you checked.`;
+
+const FOLLOW_UP_SCHEMA = {
+  type: "object",
+  properties: {
+    verdicts: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { decision: { type: "string", enum: ["fix", "owner", "drop"] }, reason: { type: "string" } },
+        required: ["decision", "reason"],
+      },
     },
   },
   required: ["verdicts"],
@@ -654,6 +694,19 @@ export class ClaudeCodeBuilder implements Builder {
     return parseVerdicts(result.structured_output, input.concerns.length);
   }
 
+  async judgeFollowUps(input: FollowUpInput): Promise<FollowUpVerdict[]> {
+    const prompt = [
+      `## The change being reviewed\n${input.task}`,
+      ...(input.guide ? [`## The repository's review guidance (REVIEW.md)\n${input.guide}`] : []),
+      `## Pre-existing problems to decide on\n${input.items.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
+    ].join("\n\n");
+    const result = await this.call(input.cwd, prompt, [
+      "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--no-session-persistence", "--setting-sources", "user",
+      "--append-system-prompt", FOLLOW_UP_RULES, "--json-schema", JSON.stringify(FOLLOW_UP_SCHEMA),
+    ], 20 * 60_000);
+    return parseFollowUpVerdicts(result.structured_output, input.items.length);
+  }
+
   async securityReview(input: SecurityReviewInput): Promise<SecurityReview> {
     const prompt = [`## Task\n${input.task}`, `## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``].join("\n\n");
     const result = await this.call(input.cwd, prompt, [
@@ -790,6 +843,16 @@ export function parseVerdicts(value: unknown, count: number): ConcernVerdict[] {
   return Array.from({ length: count }, (_, i) => {
     const v = (list[i] ?? {}) as Partial<ConcernVerdict>;
     return v.real === false ? { real: false, reason: String(v.reason ?? "").slice(0, 600) } : { real: true, reason: String(v.reason ?? "").slice(0, 600) };
+  });
+}
+
+/** One verdict per item; a missing or malformed one goes to the owner, never silently to a build. */
+export function parseFollowUpVerdicts(value: unknown, count: number): FollowUpVerdict[] {
+  const list = Array.isArray((value as { verdicts?: unknown } | null)?.verdicts) ? (value as { verdicts: unknown[] }).verdicts : [];
+  return Array.from({ length: count }, (_, i) => {
+    const v = (list[i] ?? {}) as Partial<FollowUpVerdict>;
+    const decision = v.decision === "fix" || v.decision === "drop" ? v.decision : "owner";
+    return { decision, reason: String(v.reason ?? "").slice(0, 600) };
   });
 }
 
