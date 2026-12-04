@@ -682,7 +682,7 @@
         "queue": "pnpm jobs:review queue --remote",
         "apply": "pnpm jobs:review apply --remote --keep-going --file",
         "rules": "docs/job-board.md",
-        "notes": "Brand-posted listings (source_kind direct) are brands waiting on review; external ones are scraped from public posts and must cite their stored capture or fresh evidence. The exact company label \"Employer not disclosed\" is allowed when the offer is otherwise supported. Never claim independent employer verification."
+        "notes": "Brand-posted listings (source_kind direct) are brands waiting on review; external ones are scraped from public posts and must cite their stored capture or fresh evidence. The exact company label \"Employer not disclosed\" is allowed when the offer is otherwise supported. Never claim independent employer verification. Brand-posted listings follow the early-board policy in the rules: correct labels and publish, flag what couldn't be verified in notes, defer only when pay can't be labelled truthfully or the destination is broken."
       },
       "content": {
         "site": "ugc.community",
