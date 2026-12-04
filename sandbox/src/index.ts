@@ -5,8 +5,10 @@ import { CodexLogin } from "./codexLogin.js";
 import { ANTHROPIC_PLACEHOLDER, decide, needsChatgpt, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
 import { RelayHub } from "./relay.js";
 import { bundleKey, parseInput, relayRoute } from "./relayCore.js";
+import { RunnerState } from "./runnerState.js";
+import { MAX_PAGE, parseChanges } from "./runnerStateCore.js";
 
-export { CodexLogin, RelayHub };
+export { CodexLogin, RelayHub, RunnerState };
 
 /**
  * isobot's build sandboxes: one Container per runner job, driven over HTTP by the runner on the Mac.
@@ -36,6 +38,8 @@ export interface Env {
   RELAY: DurableObjectNamespace<RelayHub>;
   RELAY_BUNDLES: R2Bucket;
   RELAY_AGENT_TOKEN?: string;
+  /** Each runner's state, mirrored from its runner.sqlite (runnerState.ts), one object per runner id. */
+  RUNNER_STATE: DurableObjectNamespace<RunnerState>;
   /** This Worker's own host name. Sandbox requests to it never leave Cloudflare: Outbound answers them. */
   RELAY_HOST?: string;
   /** The ChatGPT login cloud Codex runs on, when the owner stored one (codexLogin.ts). */
@@ -438,6 +442,31 @@ async function relayForRunner(request: Request, url: URL, env: Env): Promise<Res
   return new Response("not found\n", { status: 404 });
 }
 
+const RUNNER = /^[\w.-]{1,64}$/;
+
+/**
+ * A runner's mirrored state (SANDBOX_API_TOKEN):
+ *   POST   /state/:runner         {changes: [{table, key, row|null}]}  → {applied}
+ *   GET    /state/:runner?after=&limit=                                → {rows, next}  (every row, a page at a time)
+ *   GET    /state/:runner/stats                                        → {tables: {name: rows}, updatedAt}
+ *   DELETE /state/:runner                                              → forgets the copy
+ */
+async function stateRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (!RUNNER.test(parts[1] ?? "") || parts.length > 3) return new Response("not found\n", { status: 404 });
+  const state = env.RUNNER_STATE.getByName(parts[1]);
+  try {
+    if (parts[2] === "stats") return request.method === "GET" ? Response.json(await state.stats()) : new Response("not found\n", { status: 404 });
+    if (parts.length !== 2) return new Response("not found\n", { status: 404 });
+    if (request.method === "POST") return Response.json(await state.apply(parseChanges(await request.json())));
+    if (request.method === "GET") return Response.json(await state.page(url.searchParams.get("after"), Number(url.searchParams.get("limit") ?? MAX_PAGE)));
+    if (request.method === "DELETE") { await state.forget(); return new Response(null, { status: 204 }); }
+    return new Response("not found\n", { status: 404 });
+  } catch (error) {
+    return new Response(`${(error as Error).message}\n`, { status: 400 });
+  }
+}
+
 /**
  * The runner's API (all routes need `Authorization: Bearer $SANDBOX_API_TOKEN`):
  *   POST   /sandboxes/:name/start         {repo}                → {running}  (true: it was up, disk kept)
@@ -453,6 +482,7 @@ async function relayForRunner(request: Request, url: URL, env: Env): Promise<Res
  *   PUT    /codex/login                   (a Codex auth.json)   → stores it: the Worker is its only holder from now on
  *   POST   /codex/login/renew                                   → renews it now (LoginStatus)
  *   DELETE /codex/login                                         → forgets it
+ *   /state/:runner…                                              → the runner's mirrored state (stateRoute)
  */
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -463,6 +493,7 @@ export default {
     if (!authorized(request, env)) return new Response("unauthorized\n", { status: 401 });
     if (relay === "runner") return relayForRunner(request, url, env);
     if (url.pathname === "/codex/login" || url.pathname === "/codex/login/renew") return codexLoginRoute(request, url, env);
+    if (url.pathname.startsWith("/state/")) return stateRoute(request, url, env);
     const parts = url.pathname.split("/").filter(Boolean);
     if (parts[0] !== "sandboxes" || !parts[1] || !NAME.test(parts[1])) return new Response("not found\n", { status: 404 });
     const name = parts[1];

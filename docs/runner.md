@@ -513,12 +513,38 @@ over. Switch either Mac off and isobot carries on.
    `ISOBOT_LEADER_PREFERRED=1` on the always-on one, and restart. The preferred one takes the lead as soon as
    the leader is idle.
 
+<a id="state-mirror"></a>
+### State mirror
+
+Every runner with a build sandbox (`ISOBOT_SANDBOX_URL`, `ISOBOT_SANDBOX_TOKEN`) copies its own `runner.sqlite` to
+Cloudflare: its jobs, their timelines, cursors and triage marks, follow-ups and the effect ledger. Each write to
+those tables is noted by primary key (`mirror_outbox`) and sent every minute, and once more on shutdown, to the
+sandbox Worker's `RunnerState` Durable Object, one per runner id (`/state/<runner>`). The first sync sends every
+row. The local file stays the one the runner reads and writes; the copy is at most a minute behind.
+
+Not copied: other runners' history (`peer_jobs`, `peer_events`, fetched again from the watchdog) and the outboxes.
+A restore resets the history and shared-state bookmarks, so the restored runner sends its own jobs to the watchdog
+again and the leader pulls the whole shared copy.
+
+- `npm run runner -- state` shows what's waiting here and what the copy holds; `state push` sends now.
+- `npm run runner -- state restore` rebuilds an **empty** `runner.sqlite` (no jobs, no events) from the copy of
+  the runner with this `ISOBOT_RUNNER_ID`. It refuses a store with history, so it can't mix two.
+- `ISOBOT_STATE_RESTORE=1` does the same when the runner starts with an empty store: for a runner whose disk
+  doesn't last, like the always-on Container planned next.
+- `doctor` reports the copy's size and age and how many changes are waiting.
+
+Restoring is how a runner moves without copying files: stop it, start one with the same `ISOBOT_RUNNER_ID` and
+a fresh home, and run `state restore` before it starts (or set `ISOBOT_STATE_RESTORE=1`). Changes from the last
+minute before a crash can be missing; GitHub stays the source of truth for issues, PRs and leases, so the runner
+finds its place again from there.
+
 ### Moving the primary
 
 1. On the old primary: `npm run runner -- pause`, wait until `status` shows nothing building
    and no job `awaiting_ci`, then `runner/launchd/install.sh uninstall`.
 2. Copy `runner.sqlite` (after the runner has stopped, so the `-wal` is folded in) and `runner.env`
-   to the new machine's runner home. Remove `ISOBOT_RUNNER_ROLE` there, or set it to `primary`.
+   to the new machine's runner home. Or copy only `runner.env` and run `state restore` there
+   ([state mirror](#state-mirror)), after `state push` on the old one. Remove `ISOBOT_RUNNER_ROLE` there, or set it to `primary`.
 3. Start the new primary (`runner/launchd/install.sh`), check `status` and `doctor`, and `resume`.
 4. Bring the old machine back as a builder with a fresh `runner.sqlite` (move the old one aside),
    or leave it stopped.
