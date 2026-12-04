@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { claim, type HistoryRow, isLane, type Lane, LANES, LEASE_MS, type Lease, leaseKey, mayWriteAny, pushEpochs, release, type SharedRow, validHistory, validRows } from "./coord.js";
 import { onAlarm, onPing, RETRY_MS, type Step, type WatchState } from "./watch.js";
+import { ensureStoreRows, parseStorePush, pullStoreRows, pushStoreRows, type Sql, STORE_BODY_LIMIT, type StoreRow, storeSummary, validRunner } from "./storeRows.js";
 
 interface Env {
   WATCHDOG: DurableObjectNamespace<Watchdog>;
@@ -13,7 +14,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    const match = /^\/(ping|status|lease|release|shared|history)\/([^/]+)$/.exec(url.pathname);
+    const match = /^\/(ping|status|lease|release|shared|history|store)\/([^/]+)$/.exec(url.pathname);
     if (!match || !env.PING_TOKEN || !sameSecret(match[2], env.PING_TOKEN)) return new Response("not found", { status: 404 });
     const watchdog = env.WATCHDOG.getByName("runner");
     const route = `${request.method} ${match[1]}`;
@@ -22,6 +23,20 @@ export default {
       return new Response("ok");
     }
     if (route === "GET status") return Response.json(await watchdog.status());
+    // The runners' store copies (storeRows.ts).
+    if (route === "GET store") {
+      const runner = url.searchParams.get("runner");
+      if (!validRunner(runner)) return new Response("bad runner", { status: 400 });
+      if (url.searchParams.get("summary")) return Response.json(await watchdog.storeSummary(runner));
+      const after = Number(url.searchParams.get("after") ?? 0);
+      return Response.json(await watchdog.pullStore(runner, Number.isFinite(after) ? after : 0, Number(url.searchParams.get("limit") ?? 0)));
+    }
+    if (route === "POST store") {
+      if (Number(request.headers.get("content-length") ?? 0) > STORE_BODY_LIMIT) return new Response("body too large", { status: 413 });
+      const push = parseStorePush(await request.text());
+      if (typeof push === "string") return new Response(push, { status: push === "body too large" ? 413 : 400 });
+      return Response.json(await watchdog.pushStore(push.runner, push.rows));
+    }
     if (route === "GET shared") {
       const since = Number(url.searchParams.get("since") ?? 0);
       // `exclude`: a runner that leads one lane while another runner leads the other reads only the other's writes.
@@ -93,6 +108,29 @@ export class Watchdog extends DurableObject<Env> {
     )`);
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS history_version ON history (version)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS history_at ON history (kind, at)");
+    ensureStoreRows(this.sql);
+  }
+
+  /** The store copies' SQL (storeRows.ts), over this object's SQLite. */
+  private get sql(): Sql {
+    const { storage } = this.ctx;
+    return {
+      all: <T>(query: string, ...params: (string | number | null)[]) => storage.sql.exec(query, ...params).toArray() as T[],
+      run: (query, ...params) => void storage.sql.exec(query, ...params),
+      transaction: fn => storage.transactionSync(fn),
+    };
+  }
+
+  async pushStore(runner: string, rows: StoreRow[]): Promise<{ ok: true; stored: number }> {
+    return pushStoreRows(this.sql, runner, rows);
+  }
+
+  async pullStore(runner: string, after: number, limit: number): Promise<{ rows: StoreRow[]; next: number; more: boolean }> {
+    return pullStoreRows(this.sql, runner, after, limit);
+  }
+
+  async storeSummary(runner: string): Promise<{ rows: number; seq: number; tables: Record<string, number> }> {
+    return storeSummary(this.sql, runner);
   }
 
   private get graceMs(): number {

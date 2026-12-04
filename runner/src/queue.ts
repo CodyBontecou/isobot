@@ -235,7 +235,7 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const g = r.governor;
   // The load governor: how many builds this Mac allows now and why ("away · 3/4 builds").
   const load = g ? (g.paused ? style.color(31, `builds paused: ${g.why}`, color)
-    : style.color(g.mode === "away" ? 32 : g.mode === "strained" ? 33 : 36, `${g.mode} · ${g.limit}/${g.ceiling} builds`, color) + style.dim(` (${g.why})`, color)) : "";
+    : style.color(g.mode === "away" ? 32 : g.mode === "strained" || g.mode === "busy" ? 33 : 36, `${g.mode} · ${g.limit}/${g.ceiling} builds`, color) + style.dim(` (${g.why})`, color)) : "";
   const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", load].filter(Boolean);
   lines.push({ kind: "header", text: fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`) });
 
