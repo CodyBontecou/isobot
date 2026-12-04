@@ -324,7 +324,7 @@ export class Store {
   history(limit = 50): HistoryJob[] {
     const local = this.all(limit).map(job => ({ ...job, runner: null }));
     const peers = (this.db.prepare("SELECT runner, data FROM peer_jobs ORDER BY updated_at DESC LIMIT ?").all(limit) as { runner: string; data: string }[])
-      .map(row => ({ ...(JSON.parse(row.data) as Job), runner: row.runner }));
+      .map(row => ({ ...(JSON.parse(row.data) as Job), runner: row.runner })).filter(job => !this.supersededOnPeer(job));
     return latestPerJob([...local, ...peers]).slice(0, limit);
   }
 
@@ -332,8 +332,17 @@ export class Store {
   historyJob(id: string): HistoryJob | null {
     const local = this.get(id);
     const peers = (this.db.prepare("SELECT runner, data FROM peer_jobs WHERE id = ?").all(id) as { runner: string; data: string }[])
-      .map(row => ({ ...(JSON.parse(row.data) as Job), runner: row.runner }));
+      .map(row => ({ ...(JSON.parse(row.data) as Job), runner: row.runner })).filter(job => !this.supersededOnPeer(job));
     return latestPerJob([...(local ? [{ ...local, runner: null }] : []), ...peers])[0] ?? null;
+  }
+
+  /**
+   * A peer's copy of a job it dropped because another runner took the issue over (pipeline.ts stillOurs): the peer
+   * deletes its row, but the last copy it shared stays here, so its later "taken over" event marks it stale.
+   */
+  private supersededOnPeer(job: Job & { runner: string }): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM peer_events WHERE runner = ? AND job_id = ? AND kind = 'claim' AND detail LIKE 'taken over by %' AND at >= ? LIMIT 1")
+      .get(job.runner, job.id, job.updatedAt));
   }
 
   /** Jobs whose latest copy across runners is in one of `states` (see history), oldest first like inState. */

@@ -300,8 +300,8 @@ function runtime(): Runtime {
     (issue, origin, job) => builder.rateSeverity({ repo: `${job.owner}/${job.repo}`, origin, title: issue.title, body: issue.body ?? "", labels: issue.labels }));
   const governor = config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
     ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
-  const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
-    slots: governor ? () => governor.state?.limit ?? config.maxConcurrentJobs : undefined,
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
+    slots: governor ? (): number => governor.slots(pipeline.activeJobs.length) : undefined,
     startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
     // searchConsole is set up below; merges only happen once the runner runs.

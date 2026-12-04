@@ -9,7 +9,7 @@ import path from "node:path";
  * in front or a remote session lower it, strain stops new work, and overload pauses the builds that are running.
  * Up one build at a time once the Mac has stayed quiet; down at once.
  */
-export type Mode = "away" | "working" | "remote" | "gaming" | "strained" | "overloaded";
+export type Mode = "away" | "working" | "remote" | "gaming" | "busy" | "strained" | "overloaded";
 
 export interface Signals {
   /** Seconds since the last keyboard/mouse input on this Mac. */
@@ -24,7 +24,7 @@ export interface Signals {
   freePercent: number;
   /** CPU speed limit under thermal throttling, percent (100: not throttled). */
   cpuLimit: number;
-  /** CPU busy since the last reading, percent (macOS's load average counts waiting threads and runs high). */
+  /** CPU busy over the last couple of minutes, percent (macOS's load average counts waiting threads and runs high). */
   cpuBusy: number;
   battery: boolean;
   diskFreeGB: number;
@@ -60,6 +60,11 @@ export interface Decision {
   target: number;
   /** Pause running builds (SIGSTOP) until the overload clears. */
   pause: boolean;
+  /**
+   * Busy CPU: start nothing new, but keep the limit where it is (no ramp back from zero once it calms down).
+   * Memory, heat, battery and disk strain drop the limit instead.
+   */
+  hold?: boolean;
   /** Run builds at background priority (efficiency cores), so whoever uses the Mac doesn't feel them. */
   background: boolean;
   /** Why, for the heartbeat and the queue view. */
@@ -85,9 +90,9 @@ export function decide(s: Signals, ceiling: number, c: GovernorConfig = GOVERNOR
     : s.freePercent < c.minFreePercent ? `${s.freePercent}% memory free`
     : s.cpuLimit < 100 ? `warm (CPU at ${s.cpuLimit}%)`
     : s.diskFreeGB < c.minDiskGB ? `${Math.round(s.diskFreeGB)} GB disk free`
-    : s.cpuBusy > 85 ? busy
     : null;
   if (strain) return { mode: "strained", target: 0, pause: false, background, why: strain };
+  if (s.cpuBusy > 85) return { mode: "busy", target: 0, hold: true, pause: false, background, why: busy };
   if (s.game) return { mode: "gaming", target: Math.min(ceiling, c.gaming), pause: false, background, why: `${s.game} in front` };
   if (s.remote) return { mode: "remote", target: Math.min(ceiling, c.remote), pause: false, background, why: "Screen Sharing session" };
   if (present) return { mode: "working", target: Math.min(ceiling, c.working), pause: false, background, why: `in use (input ${Math.round(s.idleSeconds)}s ago)` };
@@ -127,7 +132,9 @@ export class Governor {
       decision = { mode: "away", target: this.ceiling, pause: false, background: false, why: `signals unreadable: ${(error as Error).message}` };
     }
     const t = this.now();
-    if (decision.target < this.limit) {
+    if (decision.hold) {
+      // Busy: no change; the slots in use are the limit for now (Governor.slots).
+    } else if (decision.target < this.limit) {
       this.limit = decision.target;
       this.raisedAt = t;
     } else if (decision.target > this.limit && t - this.raisedAt >= this.config.rampMinutes * 60_000) {
@@ -139,22 +146,38 @@ export class Governor {
     this.state = { ...decision, limit: this.limit, ceiling: this.ceiling, at: new Date(t).toISOString() };
     return this.state;
   }
+
+  /** How many builds may run with `running` going: the limit, or no more than are running while the CPU is busy. */
+  slots(running: number): number {
+    const s = this.state;
+    if (!s) return this.limit;
+    return s.hold ? Math.min(s.limit, running) : s.limit;
+  }
 }
 
 const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
 
-/** CPU busy percent between calls, from the kernel's per-core counters (no sampling delay). */
-export function cpuMeter(read = cpus): () => number {
+/** How far back CPU busy is averaged, so one compile's spike doesn't stop new work. */
+export const CPU_WINDOW_MS = 2 * 60_000;
+
+/**
+ * CPU busy percent over about the last `windowMs`, from the kernel's per-core counters (no sampling delay): against
+ * the oldest reading still inside the window, or the first reading while there's no older one.
+ */
+export function cpuMeter(read = cpus, windowMs = CPU_WINDOW_MS, now: () => number = Date.now): () => number {
   const totals = () => read().reduce((t, cpu) => {
     const { user, nice, sys, idle, irq } = cpu.times;
     return { idle: t.idle + idle, all: t.all + user + nice + sys + idle + irq };
   }, { idle: 0, all: 0 });
-  let last = totals();
+  const readings = [{ at: now(), ...totals() }];
   return () => {
-    const now = totals();
-    const all = now.all - last.all;
-    const busy = all > 0 ? 100 * (1 - (now.idle - last.idle) / all) : 0;
-    last = now;
+    const current = { at: now(), ...totals() };
+    // Keep one reading at or before the window's start, to measure the whole window against.
+    while (readings.length > 1 && readings[1].at <= current.at - windowMs) readings.shift();
+    const base = readings[0];
+    readings.push(current);
+    const all = current.all - base.all;
+    const busy = all > 0 ? 100 * (1 - (current.idle - base.idle) / all) : 0;
     return Math.max(0, Math.min(100, busy));
   };
 }
