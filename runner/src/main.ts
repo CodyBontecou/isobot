@@ -562,7 +562,11 @@ function runtime(): Runtime {
   // Turns the owner sends from the Prompt Tree app: their own, so their issues start ready like an @isobot ticket.
   const tree = env.piUrl && env.piToken && config.tree?.enabled === true
     ? new TreeIntake({
-        config: config.tree, piUrl: env.piUrl, piToken: env.piToken, home: env.home, runnerId: env.runnerId,
+        config: config.tree, piUrl: env.piUrl, piToken: env.piToken, runnerId: env.runnerId,
+        markers: {
+          get: key => store.cursor(key), set: (key, value) => store.setCursor(key, value),
+          delete: key => store.deleteCursor(key), list: prefix => store.cursorsWithPrefix(prefix),
+        },
         labels: [config.labels.ready, config.labels.auto],
         knowsRepo: repo => configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === repo.toLowerCase()),
         createIssue: (owner, repo, title, body, labels) => github.createIssue(owner, repo, title, body, labels),
