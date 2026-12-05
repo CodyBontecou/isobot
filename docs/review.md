@@ -71,12 +71,17 @@ simulator could have shown it (`runner/src/deviceChecks.ts`, `pipeline.ts`).
    store purchase.
 2. **Device round.** Checks that aren't physical, on a platform the repository's `devices` give the job, go back to
    the builder: one argent e2e test per check in `.argent/e2e/<name>.yaml`, with a `requires:` platform and a check
-   step for each claim, run on its own job device until it passes. A device round happens with or without a review
+   step for each claim, run on its own job device until it passes. Each test gets the app into its state by itself
+   on a fresh install (no onboarding or system folder picker left to a person); where the app can't, the builder
+   adds a debug-only launch argument for it. A device round happens with or without a review
    round (it rides along with one when there are concerns too) and has its own budget, `review.deviceRounds` (2).
 3. **The runner's run.** Before every review of a new commit, the runner runs the e2e tests the change adds or edits
    itself: `argent e2e run <test> --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` (or `$ANDROID_SERIAL`) under the
    check sandbox, with only that platform's device held. The reviewer gets the results as the runner's evidence, not
    the builder's account, reads each test to judge whether it really checks the claim, and drops checks it settles.
+   A cloud build (`executor: "cloudflare"` with `macRelay`) runs them on a Mac through the relay instead: the test
+   comes from the commit, and it runs in the Mac's check sandbox on the job's relay devices, the ones the builder
+   installed the app on. Failure evidence stays in that Mac's checkout of the job (`.isobot-e2e`).
 4. **Refused tests.** Without `argent link`, argent's tool-server runs `script:` steps outside the sandbox, and
    `run:` fragments and `e2e-execute` reach other files. The runner refuses tests with any of these, or with a device
    id, and says so; test names must be argent-safe (`[A-Za-z0-9_-]`). At most 6 tests run per review, 10 minutes each.

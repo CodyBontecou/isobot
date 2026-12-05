@@ -5,7 +5,7 @@
 // No credentials here: requests to the relay host are answered by the sandbox Worker, which knows which job this is.
 //
 // Usage: node mcp.mjs <config.json>   with {"cwd", "relayUrl", "baseFile", "devices": ["ios", ...], "mac": true, "grants": true}
-//        node mcp.mjs check <config.json> <command> [timeoutMs]
+//        node mcp.mjs check <config.json> <command> [timeoutMs] [platforms, e.g. ios,android]
 //          One of the runner's gate checks on a Mac: prints the result as a JSON line, exits with the command's code.
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -287,16 +287,25 @@ export async function handle(relay, request) {
 }
 
 /** The runner's gate check mode: one command, its result as JSON on stdout. */
-export async function check(relay, command, timeoutMs) {
+export async function check(relay, command, timeoutMs, platforms = []) {
   const minutes = Math.max(1, Math.round(timeoutMs / 60_000));
-  // Checks may use any of the job's devices; the Mac boots what the command evidently needs.
-  return relay.shell({ command, timeoutMinutes: minutes }, 90);
+  // Checks may use any of the job's devices; the Mac boots what the command evidently needs, plus the ones the
+  // runner names (DeviceSpec `checks`: a script that uses $ANDROID_SERIAL inside doesn't say so on its command line).
+  const named = platforms.filter(p => p === "ios" || p === "android");
+  if (!named.length) return relay.shell({ command, timeoutMinutes: minutes }, 90);
+  const devices = [...new Set([...named, ...impliedPlatforms(command)])];
+  return relay.shell({ command, timeoutMinutes: minutes, devices }, 90);
+}
+
+/** The runner's platform list argument ("ios,android"), or none. */
+export function parsePlatforms(arg) {
+  return String(arg ?? "").split(",").map(p => p.trim()).filter(p => p === "ios" || p === "android");
 }
 
 const isMain = process.argv[1] && import.meta.url === new URL(`file://${path.resolve(process.argv[1])}`).href;
 if (isMain && process.argv[2] === "check") {
   const relay = new Relay({ devices: [], ...JSON.parse(readFileSync(process.argv[3], "utf8")) });
-  check(relay, process.argv[4], Number(process.argv[5]) || 45 * 60_000)
+  check(relay, process.argv[4], Number(process.argv[5]) || 45 * 60_000, parsePlatforms(process.argv[6]))
     .catch(error => ({ exitCode: null, timedOut: false, output: "", error: error.message }))
     .then(result => {
       process.stdout.write(`${JSON.stringify(result)}\n`);

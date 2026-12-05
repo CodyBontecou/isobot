@@ -29,8 +29,11 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    CI, re-checks the gates, and squash-merges exactly the reviewed commit.
    Otherwise it labels `isobot:review` and explains why. The CI wait is a follow-up
    (below), so the build slot goes to the next job while CI runs.
-8. After a merge (by isobot or by you): `release.onMerge` commands run. If the
-   repo has `release.onShip`, the issue waits for you to add `isobot:ship`.
+8. After a merge (by isobot or by you): `release.onMerge` commands run, beside the loop, so a slow deploy
+   never holds up the heartbeat, the board or new claims. One repo's releases run one at a time, in the order
+   its merges were seen (an older deploy never lands after a newer one); different repos release in parallel.
+   A self-update restart waits for running releases. If the repo has `release.onShip`, the issue waits for you
+   to add `isobot:ship`.
 
 Add `isobot:stop` at any time to stop. A failed issue gets `isobot:failed` and
 a comment. To retry, reply `retry` (or "try again") in the job's Discord thread or on

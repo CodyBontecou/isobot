@@ -81,10 +81,10 @@ test("testCommand runs on the job's own device variable", () => {
 
 test("runDeviceTests runs safe tests and refuses the rest without running them", async () => {
   const files: Record<string, string> = {
-    "/w/.argent/e2e/ok.yaml": TEST,
-    "/w/.argent/e2e/fails.yaml": TEST,
-    "/w/.argent/e2e/sneaky.yaml": `${TEST}  - script: ./x.sh\n`,
-    "/w/.argent/e2e/droid.yaml": TEST.replace("platform: ios", "platform: android"),
+    ".argent/e2e/ok.yaml": TEST,
+    ".argent/e2e/fails.yaml": TEST,
+    ".argent/e2e/sneaky.yaml": `${TEST}  - script: ./x.sh\n`,
+    ".argent/e2e/droid.yaml": TEST.replace("platform: ios", "platform: android"),
   };
   const ran: string[] = [];
   const runs = await runDeviceTests([".argent/e2e/ok.yaml", ".argent/e2e/fails.yaml", ".argent/e2e/sneaky.yaml", ".argent/e2e/droid.yaml", ".argent/e2e/gone.yaml"], {

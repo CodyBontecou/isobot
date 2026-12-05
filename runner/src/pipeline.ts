@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
-import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
+import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
@@ -106,7 +106,8 @@ export interface PipelineDeps {
 export interface CloudExecutor {
   repo(owner: string, repo: string): RepoOps;
   builder: Builder;
-  checks(cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac" }): Promise<CheckReport>;
+  /** `platforms`: the job devices the commands need booted, for checks that run on a Mac through the relay. */
+  checks(cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac"; platforms?: Platform[] }): Promise<CheckReport>;
 }
 
 interface Executor {
@@ -253,6 +254,14 @@ export class Pipeline {
   private toldMissing = new Set<string>();
   /** Follow-up work running beside the cycle (a merge and release after CI), by job id. */
   private background = new Map<string, Promise<void>>();
+  /**
+   * Releases (release.onMerge) running or waiting beside the cycle, by job id. A deploy takes minutes, and the loop
+   * (heartbeat, board, claims) must not wait for it. One repo's releases run one at a time, in the order its merges
+   * were seen, so an older merge's deploy never finishes after a newer one's; different repos release in parallel.
+   */
+  private releases = new Map<string, Promise<void>>();
+  /** The last release queued for each repo, which the next one waits for. */
+  private releaseChains = new Map<string, Promise<void>>();
   /** Set on SIGTERM/SIGINT: builds dying because their processes were killed are interruptions, not failures. */
   private shuttingDown = false;
   private viewer?: string;
@@ -286,7 +295,30 @@ export class Pipeline {
 
   /** Resolves once follow-up work started in the background (merges and releases after CI) has finished. */
   async settled(): Promise<void> {
-    while (this.background.size) await Promise.all(this.background.values());
+    while (this.background.size || this.releases.size) await Promise.all([...this.background.values(), ...this.releases.values()]);
+  }
+
+  /** Jobs whose release is running or queued beside the cycle. */
+  get releasing(): string[] {
+    return [...this.releases.keys()];
+  }
+
+  /** Runs `work` after the repo's earlier releases, without the caller waiting for it. */
+  private queueRelease(job: Job, work: () => Promise<void>): void {
+    if (this.releases.has(job.id)) return;
+    const repoKey = `${job.owner}/${job.repo}`.toLowerCase();
+    const before = this.releaseChains.get(repoKey) ?? Promise.resolve();
+    const tracked: Promise<void> = before.then(async () => {
+      // Stopping: it never started, so its ledger entry is absent and resumeReleases() runs it on the next start.
+      if (this.shuttingDown) return;
+      await work();
+    }).catch(error => console.warn(`[release] ${job.id}: ${(error as Error).message}`))
+      .finally(() => {
+        this.releases.delete(job.id);
+        if (this.releaseChains.get(repoKey) === tracked) this.releaseChains.delete(repoKey);
+      });
+    this.releaseChains.set(repoKey, tracked);
+    this.releases.set(job.id, tracked);
   }
 
   /** Moves approved issues (ready label) into the local queue and claims them on GitHub. */
@@ -990,7 +1022,7 @@ export class Pipeline {
         await reviveDevices();
         await this.feed(job, { phase: "checking" }, `🔨 Builder:\n${quote(summary || "(no summary)", 15)}`);
         for (;;) {
-          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env, checksOn: policy.checksOn });
+          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env, checksOn: policy.checksOn, ...(ex.remote && checkDevices.length ? { platforms: checkDevices } : {}) });
           const report = lease && checkDevices.length ? await lease.use(checkDevices, checkRun, { maxWaitMs: CHECKS_WAIT_MS }) : await checkRun();
           store.event(job.id, "checks", report.passed ? "passed" : "failed",
             { type: "checks", v: 1, passed: report.passed, failed: report.results.filter(r => !r.ok).map(r => r.command) });
@@ -1025,9 +1057,13 @@ export class Pipeline {
       let deviceRuns: DeviceRun[] = [];
       let deviceRunSha: string | null = null;
       let deviceRounds = 0;
-      // Content is judged as writing, not on a device.
-      const devicePlatforms = lease && !ex.remote && job.kind !== "content" ? lease.platforms ?? [] : [];
-      const deviceOut = `${mediaDir}-e2e`;
+      // Content is judged as writing, not on a device. A cloud build runs them on a Mac through the relay, on the
+      // same job devices its builder used there.
+      const devicePlatforms = job.kind === "content" ? []
+        : ex.remote ? (policy.macRelay ? platformsOf(policy.devices) : [])
+        : lease?.platforms ?? [];
+      // On the relay the Mac's checkout of the job is the only writable place the runner can name.
+      const deviceOut = ex.remote ? RELAY_DEVICE_OUT : `${mediaDir}-e2e`;
       for (;;) {
         // The owner spoke up (Discord thread, issue comment, `runner say`): their note comes first.
         if (noteRounds < MAX_NOTE_ROUNDS) {
@@ -1071,7 +1107,7 @@ export class Pipeline {
         if (devicePlatforms.length && deviceRunSha !== sha) {
           deviceRunSha = sha;
           const tests = changedTests((await repo.diffStat(baseSha, sha)).files);
-          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease!, workspace!, tests, deviceOut) : [];
+          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms }, tests, deviceOut) : [];
         }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
@@ -1255,12 +1291,25 @@ export class Pipeline {
    * The change's e2e tests, run by the runner itself on the job's devices (deviceChecks.ts), each under the check
    * sandbox with only that platform's device held. Failures are evidence for the reviewer, not a failed build.
    */
-  private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease, workspace: string, tests: string[], out: string): Promise<DeviceRun[]> {
+  private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease | null, repo: RepoOps,
+    at: { workspace: string; sha: string; platforms: Platform[] }, tests: string[], out: string): Promise<DeviceRun[]> {
     await this.feed(job, { phase: "checking" }, `📱 Running the change's device tests: ${tests.slice(0, MAX_DEVICE_TESTS).map(t => `\`${path.basename(t, ".yaml")}\``).join(", ")}`);
+    const { workspace, sha, platforms } = at;
     const runs = await runDeviceTests(tests, {
-      workspace, platforms: lease.platforms, out,
-      run: (command, platform) => lease.use([platform],
-        () => ex.checks(workspace, [command], { env: lease.env, timeoutMs: DEVICE_TEST_TIMEOUT_MS }), { maxWaitMs: CHECKS_WAIT_MS }),
+      workspace, platforms, out,
+      // A cloud build's workspace is in its sandbox: the test comes from the commit, and runs on a Mac through the
+      // relay (its check sandbox, the job's relay devices: the ones the builder installed the app on).
+      ...(ex.remote ? {
+        read: async (file: string) => {
+          const text = await repo.show?.(sha, file);
+          if (text == null) throw new Error(`${file} isn't in ${sha}`);
+          return text;
+        },
+        run: (command: string, platform: Platform) => ex.checks(workspace, [command], { checksOn: "mac", timeoutMs: DEVICE_TEST_TIMEOUT_MS, platforms: [platform] }),
+      } : {
+        run: (command: string, platform: Platform) => lease!.use([platform],
+          () => ex.checks(workspace, [command], { env: lease!.env, timeoutMs: DEVICE_TEST_TIMEOUT_MS }), { maxWaitMs: CHECKS_WAIT_MS }),
+      }),
     });
     const passed = runs.filter(r => r.ok).length;
     this.deps.store.event(job.id, "device_tests", `${passed} of ${runs.length} passed`, {
@@ -1848,7 +1897,7 @@ export class Pipeline {
       }
       for (const issue of issues) {
         const id = storeId(owner, repo, issue.number);
-        if (this.running.has(id)) continue;
+        if (this.running.has(id) || this.releases.has(id)) continue;
         if (this.deps.role === "builder" || ((this.deps.role === "auto" || this.deps.role === "control") && !this.deps.leading?.())) {
           // The primary (or leader) closes the issue and strips the labels; a builder only drops a job of its own and its leftovers.
           const job = store.get(id);
@@ -1971,7 +2020,7 @@ export class Pipeline {
   private async resumeReleases(): Promise<void> {
     const { store } = this.deps;
     for (const job of store.inState("merged", "awaiting_ship")) {
-      if (this.running.has(job.id) || job.prNumber === null) continue;
+      if (this.running.has(job.id) || this.releases.has(job.id) || job.prNumber === null) continue;
       const merge = store.effect(mergeKey(job.id, job.prNumber));
       if (merge?.status !== "done" || !merge.result) continue;
       const mergeSha = JSON.parse(merge.result) as string;
@@ -2033,10 +2082,20 @@ export class Pipeline {
         if (prior.status === "started") await this.reportInterrupted(job, key, "merge", mergeSha);
         return;
       } else {
-        await this.runRelease(job, key, mergeSha, policy);
-        if (store.get(job.id)?.state !== "released") return;
+        // Beside the cycle: the deploy, then the ship step if it passed.
+        this.queueRelease(job, async () => {
+          await this.runRelease(job, key, mergeSha, policy);
+          if (store.get(job.id)?.state === "released") await this.awaitShip(job, policy);
+        });
+        return;
       }
     }
+    await this.awaitShip(job, policy);
+  }
+
+  /** A repo with onShip commands waits for the ship label after its release. */
+  private async awaitShip(job: Job, policy: RepoPolicy): Promise<void> {
+    const { github, store } = this.deps;
     if (policy.release.onShip.length) {
       store.update(job.id, { state: "awaiting_ship" });
       await github.comment(job.owner, job.repo, job.number,
