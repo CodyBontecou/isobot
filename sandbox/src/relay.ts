@@ -1,11 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  bundleKey, JOB_IDLE_MS, KEEP_DONE_MS, MAX_ATTEMPTS, needsOf, parseCaps, parseFromAgent, pickAgent, QUEUE_LIMIT_MS, queueReason,
-  type AgentInfo, type Capability, type Task, type TaskInput, type TaskResult, type TaskState, type ToAgent,
+  bundleKey, GRANT_KEEP_MS, GRANT_WAIT_MS, grantKey, JOB_IDLE_MS, MAX_GRANTS_PER_JOB, KEEP_DONE_MS, MAX_ATTEMPTS, needsOf, parseCaps, parseFromAgent, pickAgent, QUEUE_LIMIT_MS, queueReason,
+  type AgentInfo, type Capability, type Grant, type GrantRequest, type Task, type TaskInput, type TaskResult, type TaskState, type ToAgent,
 } from "./relayCore.js";
 
 export interface RelayEnv {
   RELAY_BUNDLES: R2Bucket;
+}
+
+interface GrantRow extends Record<string, SqlStorageValue> {
+  id: string; job: string; repo: string; path: string; reason: string; state: string;
+  created: number; decided: number | null; note: string | null; bytes: number | null; late: number; consumed: number;
 }
 
 interface Attachment { id: string; caps: Capability[]; slots: number }
@@ -37,6 +42,10 @@ export class RelayHub extends DurableObject<RelayEnv> {
       agent TEXT, attempts INTEGER NOT NULL DEFAULT 0, result TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL)`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state, created)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS jobs (job TEXT PRIMARY KEY, repo TEXT NOT NULL, agent TEXT, last INTEGER NOT NULL)");
+    // Owner grants: decided by the owner's helper, never by a Mac agent or a sandbox.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS grants (
+      id TEXT PRIMARY KEY, job TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, state TEXT NOT NULL,
+      created INTEGER NOT NULL, decided INTEGER, note TEXT, bytes INTEGER, late INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0)`);
     // Keepalive pings are answered without waking the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -114,12 +123,61 @@ export class RelayHub extends DurableObject<RelayEnv> {
     return { state: "queued", waitingMs: now - row.created, reason: queueReason(task, this.agents()) };
   }
 
+  /** A sandbox asks for a path on the owner's Mac; `job` and `repo` come from the Worker. */
+  async requestGrant(job: string, repo: string, request: GrantRequest): Promise<{ id: string }> {
+    // Asked again for a path the owner already approved for this job (a revision after a late approval): reuse it.
+    const approved = this.rows<GrantRow>("SELECT * FROM grants WHERE job = ? AND path = ? AND state = 'approved' ORDER BY decided DESC", job, request.path)[0];
+    if (approved) {
+      this.sql.exec("UPDATE grants SET consumed = 1 WHERE id = ?", approved.id);
+      return { id: approved.id };
+    }
+    const count = this.rows<{ n: number } & Record<string, SqlStorageValue>>("SELECT COUNT(*) AS n FROM grants WHERE job = ?", job)[0]?.n ?? 0;
+    if (count >= MAX_GRANTS_PER_JOB) throw new Error(`this job already asked ${count} times`);
+    const id = crypto.randomUUID();
+    this.sql.exec("INSERT INTO grants (id, job, repo, path, reason, state, created) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+      id, job, repo, request.path, request.reason, Date.now());
+    await this.schedule();
+    return { id };
+  }
+
+  /** One of the job's own grants. */
+  readGrant(job: string, id: string): Grant | null {
+    const row = this.rows<GrantRow>("SELECT * FROM grants WHERE id = ? AND job = ?", id, job)[0];
+    return row ? toGrant(row) : null;
+  }
+
+  /** For the owner: requests waiting for an answer, and unanswered ones that can still be approved late. */
+  openGrants(): Grant[] {
+    return this.rows<GrantRow>("SELECT * FROM grants WHERE state IN ('pending', 'expired') ORDER BY created").map(toGrant);
+  }
+
+  /** For the runner: late approvals whose job hasn't been revised with them yet. */
+  lateGrants(): Grant[] {
+    return this.rows<GrantRow>("SELECT * FROM grants WHERE state = 'approved' AND late = 1 AND consumed = 0 ORDER BY decided").map(toGrant);
+  }
+
+  /** For the runner: the job was queued to revise with this late approval. */
+  consumeGrant(id: string): void {
+    this.sql.exec("UPDATE grants SET consumed = 1 WHERE id = ?", id);
+  }
+
+  /** For the owner: the answer. An approval comes after its copy is stored (grantKey); an expired request can still be approved. */
+  decideGrant(id: string, approved: boolean, note: string, bytes: number | null): Grant {
+    const row = this.rows<GrantRow>("SELECT * FROM grants WHERE id = ?", id)[0];
+    if (!row) throw new Error("no such grant");
+    if (row.state !== "pending" && row.state !== "expired") throw new Error(`the grant is already ${row.state}`);
+    this.sql.exec("UPDATE grants SET state = ?, decided = ?, note = ?, bytes = ?, late = ? WHERE id = ?",
+      approved ? "approved" : "denied", Date.now(), note.slice(0, 1000), bytes, approved && row.state === "expired" ? 1 : 0, id);
+    return toGrant(this.rows<GrantRow>("SELECT * FROM grants WHERE id = ?", id)[0]);
+  }
+
   /** The runner is done with a job: its Mac drops the checkout and devices, and its snapshots go. */
   async endJob(job: string): Promise<void> {
     const home = this.rows<{ agent: string | null } & Record<string, SqlStorageValue>>("SELECT agent FROM jobs WHERE job = ?", job)[0]?.agent;
     if (home) this.send(home, { t: "end", job });
     for (const row of this.rows("SELECT * FROM tasks WHERE job = ? AND state = 'queued'", job)) this.finish(row, "the job ended");
     this.sql.exec("DELETE FROM jobs WHERE job = ?", job);
+    // Its grants outlive the workspace (a revision reuses them, a late approval revives the job); the alarm sweeps them.
     await this.deleteBundles(job);
   }
 
@@ -145,6 +203,11 @@ export class RelayHub extends DurableObject<RelayEnv> {
       this.finish(row, `waited ${Math.round(QUEUE_LIMIT_MS / 60_000)} minutes for a Mac: ${queueReason(JSON.parse(row.body) as Task, this.agents())}`);
     }
     this.sql.exec("DELETE FROM tasks WHERE state = 'done' AND updated < ?", now - KEEP_DONE_MS);
+    this.sql.exec("UPDATE grants SET state = 'expired', note = 'the owner did not answer in time' WHERE state = 'pending' AND created < ?", now - GRANT_WAIT_MS);
+    for (const row of this.rows<GrantRow>("SELECT * FROM grants WHERE created < ?", now - GRANT_KEEP_MS)) {
+      await this.env.RELAY_BUNDLES.delete(grantKey(row.job, row.id));
+      this.sql.exec("DELETE FROM grants WHERE id = ?", row.id);
+    }
     for (const row of this.rows<{ job: string } & Record<string, SqlStorageValue>>("SELECT job FROM jobs WHERE last < ?", now - JOB_IDLE_MS)) await this.endJob(row.job);
     this.dispatch();
     await this.schedule();
@@ -191,7 +254,10 @@ export class RelayHub extends DurableObject<RelayEnv> {
   }
 
   private async deleteBundles(job: string): Promise<void> {
-    const prefix = bundleKey(job, "").replace(/\.bundle$/, "");
+    await this.deletePrefix(bundleKey(job, "").replace(/\.bundle$/, ""));
+  }
+
+  private async deletePrefix(prefix: string): Promise<void> {
     let cursor: string | undefined;
     do {
       const page = await this.env.RELAY_BUNDLES.list({ prefix, cursor });
@@ -202,11 +268,19 @@ export class RelayHub extends DurableObject<RelayEnv> {
 
   /** Keeps the alarm going while anything is queued, running or held by a job. */
   private async schedule(): Promise<void> {
-    const open = this.rows<{ n: number } & Record<string, SqlStorageValue>>("SELECT (SELECT COUNT(*) FROM tasks WHERE state != 'done') + (SELECT COUNT(*) FROM jobs) AS n")[0]?.n ?? 0;
+    const open = this.rows<{ n: number } & Record<string, SqlStorageValue>>("SELECT (SELECT COUNT(*) FROM tasks WHERE state != 'done') + (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM grants) AS n")[0]?.n ?? 0;
     if (open > 0 && (await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + TICK_MS);
   }
 
   private rows<T extends Record<string, SqlStorageValue> = TaskRow>(query: string, ...bindings: SqlStorageValue[]): T[] {
     return this.sql.exec<T>(query, ...bindings).toArray();
   }
+}
+
+function toGrant(row: GrantRow): Grant {
+  return {
+    id: row.id, job: row.job, repo: row.repo, path: row.path, reason: row.reason, state: row.state as Grant["state"],
+    created: row.created, decided: row.decided ?? null, note: row.note ?? null, bytes: row.bytes ?? null,
+    late: row.late === 1, consumed: row.consumed === 1,
+  };
 }

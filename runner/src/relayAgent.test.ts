@@ -195,7 +195,22 @@ test("cloud builders of macRelay repositories get the relay MCP server, configur
   assert.match(session!.rules, /mcp__isobot__shell/);
   assert.match(session!.rules, /\(ios\)/);
   assert.deepEqual(JSON.parse(files.get("/isobot/mcp/app-job/relay.json")!), {
-    cwd: "/workspace/app-job", relayUrl: "https://isobot-sandbox.example.workers.dev", baseFile: "/isobot/base/app-job", devices: ["ios"],
+    cwd: "/workspace/app-job", relayUrl: "https://isobot-sandbox.example.workers.dev", baseFile: "/isobot/base/app-job", devices: ["ios"], mac: true, grants: false,
+  });
+  assert.doesNotMatch(session!.rules, /request_files/);
+});
+
+test("ownerGrants gives a cloud builder request_files, with or without the Mac tools", async () => {
+  const files = new Map<string, string>();
+  const api = {
+    status: async () => ({ running: true, repo: "codybontecou/site" }),
+    writeFile: async (_name: string, file: string, data: Buffer | string) => { files.set(file, String(data)); },
+  } as unknown as SandboxApi;
+  const session = await relayTools(api, "https://relay.example", () => ({ ownerGrants: true, platforms: ["ios"] }))("/workspace/site-job");
+  assert.match(session!.rules, /mcp__isobot__request_files/);
+  assert.doesNotMatch(session!.rules, /mcp__isobot__shell/);
+  assert.deepEqual(JSON.parse(files.get("/isobot/mcp/site-job/relay.json")!), {
+    cwd: "/workspace/site-job", relayUrl: "https://relay.example", baseFile: "/isobot/base/site-job", devices: [], mac: false, grants: true,
   });
 });
 

@@ -56,6 +56,7 @@ import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { mirrorDoctorLine, restoreStoreOnStart, startStoreMirror, storeMirrorCommand, STORE_MIRROR_FLUSH_MS } from "./storeMirror.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
+import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
@@ -178,7 +179,7 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   const deny = ((config.builder.settings?.permissions as { deny?: string[] } | undefined)?.deny) ?? [];
   const relayPolicy = (repo: string) => {
     const policy = policyFor(config, repo);
-    return { macRelay: policy.macRelay, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
+    return { macRelay: policy.macRelay, ownerGrants: policy.ownerGrants, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
   };
   const sessionTools = relayTools(api, env.sandbox.url, relayPolicy);
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
@@ -318,6 +319,11 @@ function runtime(): Runtime {
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
+    // Owner grants approved after their build moved on revise the job (docs/owner-helper.md).
+    ...(env.sandbox ? (() => {
+      const relay = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
+      return { lateGrants: () => relay.lateGrants(), consumeGrant: (id: string) => relay.consumeGrant(id) };
+    })() : {}),
     // searchConsole is set up below; merges only happen once the runner runs.
     onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
@@ -1776,7 +1782,10 @@ async function main(): Promise<void> {
       };
       // Each expanded job's issue description, read once per run.
       const issues = new Map<string, string[] | "loading" | { error: string }>();
+      // File requests from cloud builders (owner grants, docs/owner-helper.md): answered here, in the owner's account.
+      const owner = ownerGrantsFromEnv();
       return runQueueTui({
+        ...(owner ? { requests: { read: () => owner.open(), approve: id => owner.approve(id), deny: id => owner.deny(id) } } : {}),
         snapshot: async () => {
           const snap = await snapshot();
           rateInBackground();
@@ -2357,3 +2366,14 @@ main().catch(error => {
   console.error("[runner] fatal:", error instanceof Error ? error.message : error);
   process.exit(1);
 });
+
+/** The owner's side of owner grants, when ~/Library/Application Support/isobot-owner/owner.env is set up. */
+function ownerGrantsFromEnv(): OwnerGrants | null {
+  const dir = process.env.ISOBOT_OWNER_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot-owner");
+  try {
+    const config = ownerConfig(parseEnvFile(readFileSync(path.join(dir, "owner.env"), "utf8")), homedir());
+    return config ? new OwnerGrants(config) : null;
+  } catch {
+    return null;
+  }
+}

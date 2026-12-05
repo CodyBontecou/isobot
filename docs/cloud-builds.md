@@ -102,6 +102,12 @@ must be running.
 
 `INSTANCE_TYPE` in `sandbox/wrangler.jsonc` sets the Container size (default `standard-2`).
 
+## Files on the owner's Mac
+
+With `"ownerGrants": true` a cloud builder also gets `mcp__isobot__request_files`: it asks for a path under the
+owner's home, the owner approves or denies it in their `isobot queue` tab in Rex, and an approved copy appears
+read-only in `_granted/<id>/` for that job only. See [owner grants](owner-helper.md).
+
 ## Mac relay
 
 A cloud builder works on Linux, so it can't run `xcodebuild`, a simulator or an emulator. For repositories with

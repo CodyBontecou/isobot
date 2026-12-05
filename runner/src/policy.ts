@@ -175,6 +175,11 @@ export function skipMarkers(patch: string): { path: string; marker: string }[] {
 }
 
 /** Minimal glob: `**` spans directories, `*` stays within one, `?` is one character. Case-insensitive. */
+/** Paths under _granted/ (the owner's shared copies, sandbox/relay/mcp.mjs), at any depth. */
+export function grantedPaths(files: string[]): string[] {
+  return files.filter(f => f === "_granted" || f.startsWith("_granted/") || f.includes("/_granted/"));
+}
+
 export function matchesGlob(file: string, glob: string): boolean {
   let pattern = "";
   for (let i = 0; i < glob.length; i++) {

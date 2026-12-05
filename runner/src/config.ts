@@ -96,6 +96,12 @@ export interface RepoPolicy {
    */
   macRelay?: boolean;
   /**
+   * Cloud builds of this repository may ask the owner for a path on their Mac (`request_files`). The owner's
+   * helper asks in Discord and shares a filtered, read-only copy for that job only (docs/owner-helper.md).
+   * Default false.
+   */
+  ownerGrants?: boolean;
+  /**
    * Where a cloud build's runner checks run: "sandbox" (the job's Linux Container, the default) or "mac" (a Mac
    * through the relay, in a checkout of the sandbox's commit, with the job's devices). Needs `macRelay`.
    */

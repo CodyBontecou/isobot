@@ -185,6 +185,7 @@
     ]
   },
   "defaults": {
+    "ownerGrants": true,
     "autonomy": "merge",
     "checks": [],
     "protectedPaths": [
