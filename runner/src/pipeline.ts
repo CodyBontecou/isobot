@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
-import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
+import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
@@ -101,7 +101,8 @@ export interface PipelineDeps {
 export interface CloudExecutor {
   repo(owner: string, repo: string): RepoOps;
   builder: Builder;
-  checks(cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac" }): Promise<CheckReport>;
+  /** `platforms`: the job devices the commands need booted, for checks that run on a Mac through the relay. */
+  checks(cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac"; platforms?: Platform[] }): Promise<CheckReport>;
 }
 
 interface Executor {
@@ -982,7 +983,7 @@ export class Pipeline {
         await reviveDevices();
         await this.feed(job, { phase: "checking" }, `🔨 Builder:\n${quote(summary || "(no summary)", 15)}`);
         for (;;) {
-          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env, checksOn: policy.checksOn });
+          const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env, checksOn: policy.checksOn, ...(ex.remote && checkDevices.length ? { platforms: checkDevices } : {}) });
           const report = lease && checkDevices.length ? await lease.use(checkDevices, checkRun, { maxWaitMs: CHECKS_WAIT_MS }) : await checkRun();
           store.event(job.id, "checks", report.passed ? "passed" : "failed",
             { type: "checks", v: 1, passed: report.passed, failed: report.results.filter(r => !r.ok).map(r => r.command) });
@@ -1017,9 +1018,13 @@ export class Pipeline {
       let deviceRuns: DeviceRun[] = [];
       let deviceRunSha: string | null = null;
       let deviceRounds = 0;
-      // Content is judged as writing, not on a device.
-      const devicePlatforms = lease && !ex.remote && job.kind !== "content" ? lease.platforms ?? [] : [];
-      const deviceOut = `${mediaDir}-e2e`;
+      // Content is judged as writing, not on a device. A cloud build runs them on a Mac through the relay, on the
+      // same job devices its builder used there.
+      const devicePlatforms = job.kind === "content" ? []
+        : ex.remote ? (policy.macRelay ? platformsOf(policy.devices) : [])
+        : lease?.platforms ?? [];
+      // On the relay the Mac's checkout of the job is the only writable place the runner can name.
+      const deviceOut = ex.remote ? RELAY_DEVICE_OUT : `${mediaDir}-e2e`;
       for (;;) {
         // The owner spoke up (Discord thread, issue comment, `runner say`): their note comes first.
         if (noteRounds < MAX_NOTE_ROUNDS) {
@@ -1063,7 +1068,7 @@ export class Pipeline {
         if (devicePlatforms.length && deviceRunSha !== sha) {
           deviceRunSha = sha;
           const tests = changedTests((await repo.diffStat(baseSha, sha)).files);
-          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease!, workspace!, tests, deviceOut) : [];
+          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms }, tests, deviceOut) : [];
         }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
@@ -1244,12 +1249,25 @@ export class Pipeline {
    * The change's e2e tests, run by the runner itself on the job's devices (deviceChecks.ts), each under the check
    * sandbox with only that platform's device held. Failures are evidence for the reviewer, not a failed build.
    */
-  private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease, workspace: string, tests: string[], out: string): Promise<DeviceRun[]> {
+  private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease | null, repo: RepoOps,
+    at: { workspace: string; sha: string; platforms: Platform[] }, tests: string[], out: string): Promise<DeviceRun[]> {
     await this.feed(job, { phase: "checking" }, `📱 Running the change's device tests: ${tests.slice(0, MAX_DEVICE_TESTS).map(t => `\`${path.basename(t, ".yaml")}\``).join(", ")}`);
+    const { workspace, sha, platforms } = at;
     const runs = await runDeviceTests(tests, {
-      workspace, platforms: lease.platforms, out,
-      run: (command, platform) => lease.use([platform],
-        () => ex.checks(workspace, [command], { env: lease.env, timeoutMs: DEVICE_TEST_TIMEOUT_MS }), { maxWaitMs: CHECKS_WAIT_MS }),
+      workspace, platforms, out,
+      // A cloud build's workspace is in its sandbox: the test comes from the commit, and runs on a Mac through the
+      // relay (its check sandbox, the job's relay devices: the ones the builder installed the app on).
+      ...(ex.remote ? {
+        read: async (file: string) => {
+          const text = await repo.show?.(sha, file);
+          if (text == null) throw new Error(`${file} isn't in ${sha}`);
+          return text;
+        },
+        run: (command: string, platform: Platform) => ex.checks(workspace, [command], { checksOn: "mac", timeoutMs: DEVICE_TEST_TIMEOUT_MS, platforms: [platform] }),
+      } : {
+        run: (command: string, platform: Platform) => lease!.use([platform],
+          () => ex.checks(workspace, [command], { env: lease!.env, timeoutMs: DEVICE_TEST_TIMEOUT_MS }), { maxWaitMs: CHECKS_WAIT_MS }),
+      }),
     });
     const passed = runs.filter(r => r.ok).length;
     this.deps.store.event(job.id, "device_tests", `${passed} of ${runs.length} passed`, {

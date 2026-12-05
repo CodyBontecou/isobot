@@ -230,6 +230,11 @@ test("checksOn mac: each runner check goes through the relay script in the job's
   assert.equal(report.results[1].output, "(waited for a Mac)\n** TEST FAILED **");
   assert.deepEqual(started[0].argv, ["node", "/usr/local/lib/isobot/relay-mcp.mjs", "check", "/isobot/mcp/app-job/relay.json", "./contracts.sh", "60000"]);
 
+  // Devices the runner names go along (a script that uses $ANDROID_SERIAL inside), only ones the job has.
+  started.length = 0;
+  await checks("/workspace/app-job", ["./contracts.sh"], { checksOn: "mac", timeoutMs: 60_000, platforms: ["ios", "android"] });
+  assert.deepEqual(started[0].argv.slice(-2), ["60000", "ios"]);
+
   // Without checksOn mac (a content job, or the default), checks run in the sandbox itself.
   started.length = 0;
   await checks("/workspace/app-job", ["npm test"], {});
@@ -243,6 +248,23 @@ test("relay script check mode: the command runs on a Mac with up to 90 minutes",
   const relay = { shell: async (args: unknown, max: number) => { calls.push([args, max]); return { exitCode: 0, timedOut: false, output: "" }; } };
   await check(relay, "xcodebuild test", 80 * 60_000);
   assert.deepEqual(calls, [[{ command: "xcodebuild test", timeoutMinutes: 80 }, 90]]);
+});
+
+test("relay script check mode: named devices boot along with the ones the command implies", async () => {
+  const { check, parsePlatforms } = await mcp() as unknown as {
+    check: (relay: unknown, command: string, timeoutMs: number, platforms?: string[]) => Promise<RelayResult>;
+    parsePlatforms: (arg?: string) => string[];
+  };
+  const calls: unknown[] = [];
+  const relay = { shell: async (args: unknown) => { calls.push(args); return { exitCode: 0, timedOut: false, output: "" }; } };
+  await check(relay, "bash scripts/ci/android.sh", 60_000, parsePlatforms("android"));
+  await check(relay, "xcodebuild -destination id=$ISOBOT_IOS_SIMULATOR", 60_000, parsePlatforms("android,watchos"));
+  await check(relay, "make", 60_000, parsePlatforms(undefined));
+  assert.deepEqual(calls, [
+    { command: "bash scripts/ci/android.sh", timeoutMinutes: 1, devices: ["android"] },
+    { command: "xcodebuild -destination id=$ISOBOT_IOS_SIMULATOR", timeoutMinutes: 1, devices: ["android", "ios"] },
+    { command: "make", timeoutMinutes: 1 },
+  ]);
 });
 
 test("checksOn mac needs the relay; content jobs keep their checks in the sandbox", async () => {

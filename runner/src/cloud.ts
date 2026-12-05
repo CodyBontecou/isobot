@@ -199,7 +199,7 @@ export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: s
  * snapshot to the Mac and reports back, so nothing about the check depends on where the runner is.
  */
 export function relayChecks(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => RelayPolicy, sleep?: (ms: number) => Promise<void>) {
-  return async (cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac" } = {}): Promise<CheckReport> => {
+  return async (cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac"; platforms?: Platform[] } = {}): Promise<CheckReport> => {
     // The job's policy decides (a content job's site checks stay in the sandbox on an app repository).
     const relay = options.checksOn === "mac" ? await relayConfig(api, relayUrl, policyOf, cwd) : null;
     if (!relay) return remoteChecks(api, cwd, commands, { timeoutMs: options.timeoutMs, env: options.env, sleep });
@@ -207,7 +207,10 @@ export function relayChecks(api: SandboxApi, relayUrl: string, policyOf: (repo: 
     const results: CheckReport["results"] = [];
     for (const command of commands) {
       // The relay can queue a check for a Mac for up to 30 minutes before it runs.
-      const run = await runRemote(api, sandboxFor(cwd), ["node", RELAY_MCP, "check", relay.file, command, String(timeoutMs)], { cwd, timeoutMs: timeoutMs + 40 * 60_000, sleep });
+      // Devices the runner knows the checks need, whatever the command line says (DeviceSpec `checks`).
+      const platforms = (options.platforms ?? []).filter(p => relay.policy.platforms.includes(p));
+      const argv = ["node", RELAY_MCP, "check", relay.file, command, String(timeoutMs), ...(platforms.length ? [platforms.join(",")] : [])];
+      const run = await runRemote(api, sandboxFor(cwd), argv, { cwd, timeoutMs: timeoutMs + 40 * 60_000, sleep });
       const reply = parseRelayCheck(run.stdout);
       const ok = Boolean(reply) && reply!.exitCode === 0 && !reply!.timedOut && !reply!.error;
       const output = reply

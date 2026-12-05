@@ -149,7 +149,9 @@ With `"checksOn": "mac"`, a cloud job's gate checks (the repository's `checks`, 
 through the relay too. Each check is one relay task: the relay script in the job's Container snapshots the
 workspace as the builder left it and waits for the result. So the Mac checks exactly the tree the reviewer reads
 and the runner pushes. The check gets the job's devices (`$ISOBOT_IOS_SIMULATOR`, `$ANDROID_SERIAL`) and up to 90
-minutes, as on a Mac, plus up to 30 minutes in the queue. A content job on the same repository checks its site in
+minutes, as on a Mac, plus up to 30 minutes in the queue. The Mac boots the devices a command names
+(`$ISOBOT_IOS_SIMULATOR`, `$ANDROID_SERIAL`, `adb`, connected Gradle tests) and the ones the repository's `devices`
+mark `checks: true`, for a script that uses a device without saying so on its command line. A content job on the same repository checks its site in
 the sandbox, because content checks are Linux builds.
 
 If no Mac is connected, the check fails after the queue limit with "no connected Mac", and the job retries like
