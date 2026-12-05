@@ -708,6 +708,8 @@ export interface HandoffConfig {
   workspace?: string;
   /** Working directory for those tabs, and for a repo with no local checkout. Default ~/dev. "~/" is expanded. */
   cwd?: string;
+  /** Rex session (by label) where the board's "Open in Claude Code" opens its tabs (claudeTab.ts). Default "isobot". */
+  rexSession?: string;
 }
 
 export interface AutoApproveConfig {
@@ -1152,7 +1154,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.handoff) {
     const h = config.handoff;
     if (h.enabled !== undefined && typeof h.enabled !== "boolean") fail("handoff.enabled must be true or false");
-    for (const key of ["herdrBin", "workspace", "cwd"] as const) {
+    for (const key of ["herdrBin", "workspace", "cwd", "rexSession"] as const) {
       if (h[key] !== undefined && (typeof h[key] !== "string" || !h[key])) fail(`handoff.${key} must be a non-empty string`);
     }
   }

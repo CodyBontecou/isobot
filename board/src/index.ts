@@ -1,11 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { checkSessionMutation, handleAccountRequest, resolveAccountSession, type AccountEnvironment } from "../../cloudflare/src/account-routes.js";
 import { AgentStore, BadAgentInput } from "./agent.js";
-import { BadAction, BadArtifacts, BadSnapshot, BoardStore, CALENDAR_MAX_DAYS, SUMMARY_MAX_DAYS, type IngestResult } from "./store.js";
+import { BadAction, BadArtifacts, BadSnapshot, BoardStore, CALENDAR_MAX_DAYS, SUMMARY_MAX_DAYS, type ActionLane, type IngestResult } from "./store.js";
 
 /**
  * The isobot board at bot.isolated.tech: a view of the runner (state, schedule, timeline) and its GitHub
- * work, with task actions (approve, stop, retry, dismiss) queued here for the runner to apply. The board has
+ * work, with task actions (approve, stop, retry, dismiss; and open in Claude Code, for the Mac runner) queued here for the runner to apply. The board has
  * no GitHub token: the runner takes the queue from its ingest answers and does the work itself. Runners push snapshots to /api/ingest with INGEST_TOKEN; people sign in with
  * GitHub through Pi's account service (the AccountAuth object in isobot-pi), so the same allowlist
  * and session code guard both. Agent conversations (agent.ts) go over WebSockets the Durable Object holds with
@@ -62,7 +62,19 @@ export default {
       // The runner's poll between pushes: just the queued actions.
       // The runner's agent connection: a WebSocket the Durable Object holds (BoardState.fetch).
       if (path === "/api/ingest/agent") return upgrade(request, env, "runner");
-      if (path === "/api/ingest/actions") return request.method === "GET" ? json({ actions: await env.BOARD.getByName("board").pendingActions() }) : json({ error: "Use GET" }, 405);
+      // `?for=mac`: the Mac runner's own poll, for actions only a Mac can do (open in Claude Code); it POSTs their results.
+      if (path === "/api/ingest/actions" && request.method === "GET") {
+        return json({ actions: await env.BOARD.getByName("board").pendingActions(url.searchParams.get("for") === "mac" ? "mac" : "runner") });
+      }
+      if (path === "/api/ingest/actions" && request.method === "POST") {
+        const text = await readText(request, 64_000);
+        if (text === null) return json({ error: "Too large" }, 413);
+        let body: unknown;
+        try { body = JSON.parse(text); } catch { return json({ error: "Invalid JSON" }, 400); }
+        const result = await env.BOARD.getByName("board").reportActions(body);
+        return "error" in result ? json({ error: result.error }, 400) : json(result);
+      }
+      if (path === "/api/ingest/actions") return json({ error: "Use GET or POST" }, 405);
       if (request.method !== "POST") return json({ error: "Use POST" }, 405);
       if (path === "/api/ingest/artifacts") {
         // The Artifacts view's list (scripts/push-artifacts.mjs): replaced whole on every push.
@@ -280,7 +292,17 @@ export class BoardState extends DurableObject<Env> {
 
   board() { return this.store.board(); }
 
-  pendingActions() { return this.store.pendingActions(); }
+  pendingActions(lane: ActionLane = "runner") { return this.store.pendingActions(new Date(), lane); }
+
+  /** The Mac runner's results for its actions; a malformed report comes back as `{ error }`. */
+  reportActions(body: unknown): { ok: true; updated: number } | { error: string } {
+    try {
+      return this.store.reportActions(body);
+    } catch (error) {
+      if (error instanceof BadSnapshot) return { error: error.message };
+      throw error;
+    }
+  }
 
   /** A bad click comes back as `{ error }` rather than an exception across RPC. */
   queueAction(input: { kind: unknown; repo: unknown; number: unknown; by: string }) {

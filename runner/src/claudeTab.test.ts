@@ -71,6 +71,14 @@ test("the event you were looking at goes in whole, and a long timeline keeps its
   assert.doesNotMatch(prompt, /event 1\n/);
 });
 
+test("an issue isobot hasn't built opens a new session given the issue", () => {
+  const tab = claudeTab(inputs({ job: job({ state: null, sessionId: null, branch: null, prNumber: null, attempts: 0 }), prUrl: null, events: [], followUps: [], sessionFile: null, workspace: null }));
+  assert.equal(tab.resumed, false);
+  assert.equal(tab.cwd, "/dev/app");
+  assert.match(tab.args.at(-1)!, /hasn't built it yet/);
+  assert.match(tab.args.at(-1)!, /now not built yet/);
+});
+
 test("findSession looks in every project directory, and only for a session id", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "claude-projects-"));
   mkdirSync(path.join(dir, "-work-app"));
@@ -85,7 +93,9 @@ test("openRexTab opens a Rex window running claude through the login shell", asy
   const calls: string[][] = [];
   const tab = claudeTab(inputs());
   await openRexTab(tab, { shell: "/bin/zsh", exec: async args => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; } });
-  assert.deepEqual(calls[0].slice(0, 8), ["window", "new", tab.label, "--cwd", tab.cwd, "--shell", "/bin/zsh", "--"]);
-  assert.equal(calls[0][8], "claude");
+  assert.deepEqual(calls[0].slice(0, 9), ["--autostart=false", "window", "new", tab.label, "--cwd", tab.cwd, "--shell", "/bin/zsh", "--"]);
+  assert.equal(calls[0][9], "claude");
+  await openRexTab(tab, { session: "isobot", exec: async args => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; } });
+  assert.deepEqual(calls[1].slice(0, 6), ["--autostart=false", "window", "new", "--session", "isobot", tab.label]);
   await assert.rejects(openRexTab(tab, { exec: async () => ({ code: 1, stdout: "", stderr: "no server" }) }), /no server/);
 });
