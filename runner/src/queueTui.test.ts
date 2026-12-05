@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { queueSnapshot, type QueueInputs, type QueueJob } from "./queue.js";
-import { apply, eventInspector, eventKey, eventRef, fill, initialState, issueSummary, jobDetails, jobsInOrder, parseInput, render, span, wrap, type Detail, type InspectEvent, type Layout, type TuiState } from "./queueTui.js";
+import { apply, eventInspector, eventKey, eventRef, fill, MORE_EVENTS, initialState, issueSummary, jobDetails, jobsInOrder, parseInput, render, span, wrap, type Detail, type InspectEvent, type Layout, type TuiState } from "./queueTui.js";
 import type { HistoryJob, JobState } from "./store.js";
 
 const NOW = new Date("2026-12-04T12:00:00Z");
@@ -23,11 +23,11 @@ function snap(jobs: HistoryJob[]) {
   return queueSnapshot(input);
 }
 
-const details = (job: QueueJob): Detail[] => [`details of ${job.id}`, "second line"];
+const details = (job: QueueJob, _all: boolean): Detail[] => [`details of ${job.id}`, "second line"];
 const texts = (lines: Detail[]) => lines.map(l => typeof l === "string" ? l : l.text);
 const st = (fields: Partial<TuiState>): TuiState => ({ ...initialState(), ...fields });
 const layout = (items: string[], rows: (string | null)[] = []): Layout =>
-  ({ items, hits: rows.flatMap((key, row) => key ? [{ row, from: 0, to: Infinity, key }] : []), nav: null, page: 10 });
+  ({ items, hits: rows.flatMap((key, row) => key ? [{ row, from: 0, to: Infinity, key }] : []), page: 10 });
 
 test("parseInput reads keys, arrows, clicks and the wheel", () => {
   assert.deepEqual(parseInput("j\x1b[Ak\r q"), [
@@ -73,7 +73,7 @@ test("apply moves the selection, toggles details and clicks rows", () => {
   assert.equal(apply(state, { type: "key", key: "quit" }, L).effect, "quit");
 });
 
-test("apply walks into a job's timeline and opens an event in the inspector, then steps and goes back", () => {
+test("apply walks into a job's timeline and opens and closes an event in place", () => {
   const e1 = eventKey("a", "#2");
   const e2 = eventKey("a", "#1");
   const L = layout(["a", e1, e2, "b"], [null, "a", e1, e2, "b"]);
@@ -81,21 +81,33 @@ test("apply walks into a job's timeline and opens an event in the inspector, the
   state = apply(state, { type: "key", key: "down" }, L).state;
   assert.equal(state.selected, e1, "↓ from an open job goes to its first event");
   state = apply(state, { type: "key", key: "toggle" }, L).state;
-  assert.equal(state.inspect, e1, "⏎ on an event opens it");
-  assert.deepEqual([...state.expanded], ["a"], "and leaves the job open");
-  const inspector: Layout = { items: [], hits: [{ row: 1, from: 2, to: 9, key: "@back" }, { row: 1, from: 24, to: 31, key: "@older" }], nav: { newer: null, older: "#1" }, page: 10 };
-  state = apply(state, { type: "key", key: "down" }, inspector).state;
-  assert.equal(state.inspectScroll, 1, "↓ scrolls the inspector");
-  state = apply(state, { type: "key", key: "right" }, inspector).state;
-  assert.equal(state.inspect, e2, "→ goes to the older event");
-  assert.equal(state.inspectScroll, 0);
-  assert.equal(apply(state, { type: "key", key: "left" }, inspector).state.inspect, e2, "no newer: stays");
-  assert.equal(apply(state, { type: "click", row: 1, column: 26 }, inspector).state.inspect, e2, "the older → link");
-  const back = apply(state, { type: "click", row: 1, column: 4 }, inspector).state;
-  assert.equal(back.inspect, null, "the ‹ queue link goes back");
-  assert.equal(back.selected, e2, "with the event it showed selected");
-  assert.equal(apply(state, { type: "key", key: "collapse" }, inspector).state.inspect, null, "so does Esc");
-  assert.equal(apply(st({ selected: "a" }), { type: "click", row: 3, column: 0 }, L).state.inspect, e2, "a click on an event opens it");
+  assert.deepEqual([...state.expanded].sort(), ["a", e1], "⏎ on an event opens it under its line, the job stays open");
+  assert.equal(state.selected, e1);
+  state = apply(state, { type: "key", key: "toggle" }, L).state;
+  assert.deepEqual([...state.expanded], ["a"], "again closes it");
+  state = apply(state, { type: "key", key: "right" }, L).state;
+  assert.deepEqual([...state.expanded].sort(), ["a", e1], "→ opens it");
+  state = apply(state, { type: "key", key: "left" }, L).state;
+  assert.deepEqual([...state.expanded], ["a"], "← closes the open event first");
+  assert.equal(state.selected, e1);
+  state = apply(state, { type: "key", key: "left" }, L).state;
+  assert.deepEqual([...state.expanded], [], "then its job");
+  assert.equal(state.selected, "a");
+  const clicked = apply(st({ selected: "a", expanded: new Set(["a"]) }), { type: "click", row: 3, column: 0 }, L).state;
+  assert.deepEqual([[...clicked.expanded].sort(), clicked.selected], [["a", e2], e2], "a click on an event opens it");
+  assert.equal(apply({ ...clicked, expanded: new Set(["a", e1, e2]) }, { type: "key", key: "collapse" }, L).state.expanded.size, 0, "Esc closes all");
+});
+
+test("apply reads through a tall open event before moving on", () => {
+  const e1 = eventKey("a", "#2");
+  const L: Layout = { ...layout(["a", e1, "b"]), hidden: { above: 0, below: 25 } };
+  const state = st({ selected: e1, expanded: new Set(["a", e1]), scroll: 4 });
+  assert.deepEqual([apply(state, { type: "key", key: "down" }, L).state.scroll, apply(state, { type: "key", key: "down" }, L).state.selected], [12, e1], "↓ scrolls a page less two");
+  assert.equal(apply(state, { type: "wheel", delta: 1 }, L).state.scroll, 7, "the wheel three lines");
+  assert.equal(apply(state, { type: "key", key: "up" }, L).state.selected, "a", "nothing hidden above: ↑ moves on");
+  const end: Layout = { ...L, hidden: { above: 5, below: 0 } };
+  assert.equal(apply(state, { type: "key", key: "down" }, end).state.selected, "b", "at its end ↓ moves on");
+  assert.equal(apply(state, { type: "key", key: "up" }, end).state.scroll, 0, "↑ scrolls back up");
 });
 
 test("render highlights the selection, shows details under an expanded row and maps rows to jobs", () => {
@@ -188,15 +200,18 @@ const EVENTS: InspectEvent[] = [
   { id: 10, at: "2026-12-04T11:55:00Z", kind: "checks", detail: "passed", data: { type: "checks", v: 1, passed: true, failed: [] }, runner: null },
 ];
 
-test("jobDetails makes timeline lines openable and says how many are older", () => {
+test("jobDetails makes timeline lines openable and the earlier ones too", () => {
   const j = jobsInOrder(snap([job(5, "pr_open")]))[0];
-  const lines = jobDetails(j, {
+  const inputs = {
     now: NOW, attempts: 0, lastError: null, followUps: [], issue: [], color: false, totalEvents: 9,
     events: EVENTS.slice(0, 2).map(e => ({ at: e.at, text: e.kind, runner: e.runner, ref: eventRef(e) })),
-  });
+  };
+  const lines = jobDetails(j, inputs);
   const events = lines.filter((l): l is { text: string; ref: string } => typeof l !== "string");
-  assert.deepEqual(events.map(e => e.ref), ["#12", "MacBook-Pro#11"]);
-  assert.ok(texts(lines).some(l => l.includes("7 earlier")));
+  assert.deepEqual(events.map(e => e.ref), ["#12", "MacBook-Pro#11", MORE_EVENTS]);
+  assert.match(events[2].text, /7 earlier/);
+  const all = jobDetails(j, { ...inputs, totalEvents: 2, showingAll: true });
+  assert.ok(all.some(l => typeof l !== "string" && l.ref === MORE_EVENTS && /only the recent/.test(l.text)), "and back to fewer");
 });
 
 test("render selects and highlights an event line, and maps it to its key", () => {
@@ -214,26 +229,45 @@ test("render selects and highlights an event line, and maps it to its key", () =
   assert.equal(gone.state.selected, "me/app#1");
 });
 
-test("render shows the inspector with a tappable bar, and falls back to the queue when the event is gone", () => {
+test("render unfolds an open event under its line and keeps it a single item", () => {
+  const s = snap([job(1, "building"), job(2, "queued")]);
+  const j = jobsInOrder(s)[0];
+  const withEvents = (): Detail[] => ["facts", { text: "  12-04 11:58 review", ref: "MacBook-Pro#11" }, { text: "  12-04 11:55 checks", ref: "#10" }];
+  const inspect = (job: QueueJob, ref: string, width: number) => eventInspector(job, EVENTS, ref, { now: NOW, width, color: false });
+  const key = eventKey(j.id, "MacBook-Pro#11");
+  const screen = render(s, st({ selected: key, expanded: new Set([j.id, key]) }), { width: 90, height: 80, details: withEvents, inspect, color: false });
+  const text = screen.lines.map(strip);
+  const row = text.findIndex(l => l.includes("11:58 review"));
+  const checks = text.findIndex(l => l.includes("11:55 checks"));
+  assert.ok(text.slice(row + 1, checks).some(l => /^ {12}confidence +0\.8/.test(l.trimEnd()) || /^ {14}confidence +0\.8/.test(l)), "its typed data sits under it, indented");
+  assert.ok(text.slice(row + 1, checks).some(l => l.includes("every word reached the file.")), "and its whole text");
+  assert.deepEqual(screen.items, [j.id, key, eventKey(j.id, "#10"), "me/app#2"], "its lines aren't items of their own");
+  assert.equal(screen.hits.find(h => h.row === row + 2)?.key, key, "a click on them closes it");
+  assert.match(screen.lines[row], /\x1b\[48;5;236m/);
+  assert.doesNotMatch(screen.lines[row + 2], /\x1b\[48;5;236m/, "only its own line is on the selection background");
+  const closed = render(s, st({ selected: key, expanded: new Set([j.id]) }), { width: 90, height: 80, details: withEvents, inspect, color: false });
+  assert.equal(closed.lines.map(strip).findIndex(l => l.includes("11:55 checks")), row + 1, "closed, nothing sits under it");
+});
+
+test("render scrolls through a tall open event and says what's hidden", () => {
   const s = snap([job(1, "building")]);
   const j = jobsInOrder(s)[0];
-  const inspect = (job: QueueJob, ref: string, width: number) => eventInspector(job, EVENTS, ref, { now: NOW, width, color: false, describe: e => e.kind });
-  const screen = render(s, st({ selected: "me/app#1", inspect: eventKey(j.id, "MacBook-Pro#11") }), { width: 90, height: 40, details, inspect, color: false });
-  const text = screen.lines.map(strip);
-  assert.match(text[1], /‹ queue +← newer +older → +app#1 · event 2 of 3/);
-  assert.deepEqual(screen.nav, { newer: "#12", older: "#10" });
-  for (const [key, label] of [["@back", "‹ queue"], ["@newer", "← newer"], ["@older", "older →"]]) {
-    const hit = screen.hits.find(h => h.key === key)!;
-    assert.equal(text[1].slice(hit.from, hit.to), label);
-  }
-  assert.ok(text.some(l => l.trim() === "review"));
-  const gone = render(s, st({ selected: "me/app#1", inspect: eventKey(j.id, "#99") }), { width: 90, height: 40, details, inspect, color: false });
-  assert.equal(gone.nav, null, "an event that's gone shows the queue");
+  const withEvents = (): Detail[] => [{ text: "  12-04 11:58 review", ref: "#11" }];
+  const inspect = () => ({ title: "", lines: Array.from({ length: 50 }, (_, i) => `line ${i}`), newer: null, older: null });
+  const key = eventKey(j.id, "#11");
+  const top = render(s, st({ selected: key, expanded: new Set([j.id, key]) }), { width: 80, height: 20, details: withEvents, inspect, color: false });
+  assert.match(strip(top.lines[1]), /11:58 review/, "opened, it starts at the top of the screen");
+  assert.deepEqual([top.hidden.above, top.hidden.below > 0], [0, true]);
+  const mid = render(s, { ...top.state, scroll: 20 }, { width: 80, height: 20, details: withEvents, inspect, color: false });
+  assert.equal(mid.state.scroll, 20, "scrolled inside it, the view stays put");
+  assert.ok(mid.hidden.above > 0 && mid.hidden.below > 0);
+  const past = render(s, { ...top.state, scroll: 45 }, { width: 80, height: 20, details: withEvents, inspect, color: false });
+  assert.equal(past.hidden.below, 0, "scrolled to its end");
 });
 
 test("eventInspector shows when, where, the typed data and the whole text", () => {
   const j = jobsInOrder(snap([job(5, "pr_open", { prNumber: 9 })]))[0];
-  const view = eventInspector(j, EVENTS, "MacBook-Pro#11", { now: NOW, width: 70, color: false, describe: () => "review 2: approve · confidence 0.80" })!;
+  const view = eventInspector(j, EVENTS, "MacBook-Pro#11", { now: NOW, width: 70, color: false })!;
   const text = view.lines.join("\n");
   assert.equal(view.title, "app#5 · event 2 of 3");
   assert.deepEqual([view.newer, view.older], ["#12", "#10"]);
@@ -242,7 +276,6 @@ test("eventInspector shows when, where, the typed data and the whole text", () =
   assert.match(text, /next +state:pr_open, 50 s later/);
   assert.match(text, /runner +MacBook-Pro \(from its shared history\)/);
   assert.match(text, /event +#11 in MacBook-Pro's events table · 2 of 3/);
-  assert.match(text, /PR +https:\/\/github.com\/me\/app\/pull\/9/);
   assert.match(text, /data +\(review v1\)/);
   assert.match(text, /confidence +0\.8/);
   assert.match(text, /concerns +none/);
@@ -250,8 +283,8 @@ test("eventInspector shows when, where, the typed data and the whole text", () =
   assert.match(text, /nits \(2\)\n +- one\n +- two/);
   assert.match(text, /every word reached the file\./, "the text is whole, not cut to one line");
   for (const line of view.lines) assert.ok(line.length <= 70, line);
-  assert.equal(eventInspector(j, EVENTS, "#404", { now: NOW, width: 70, describe: e => e.kind }), null);
-  const linked = eventInspector(j, EVENTS, "MacBook-Pro#11", { now: NOW, width: 70, describe: e => e.kind })!;
+  assert.equal(eventInspector(j, EVENTS, "#404", { now: NOW, width: 70 }), null);
+  const linked = eventInspector(j, EVENTS, "MacBook-Pro#11", { now: NOW, width: 70 })!;
   assert.ok(linked.lines.some(l => l.includes("\x1b]8;;https://github.com/me/app/pull/9\x1b\\")), "URLs in the text are links");
 });
 

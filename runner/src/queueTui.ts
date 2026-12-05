@@ -4,35 +4,38 @@ import { cut, programStatus, queueLines, visibleWidth, type QueueJob, type Queue
 /**
  * `runner queue --watch`: the queue as an interactive full-screen view. ↑/↓ (j/k) move a selection, Enter, Space or a
  * click/tap opens or closes a job's details under its row, and the view scrolls to keep the selection in sight. The
- * lines of a job's timeline are selectable too: Enter or a click on one opens the event inspector, a full-screen view
- * of everything kept about that event (exact time, gaps, runner, its typed data, its whole text), where ←/→ step
- * through the job's history and Esc goes back. It re-reads the queue every few seconds; keys redraw at once from the
- * last read. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
+ * lines of a job's timeline are selectable too, and open the same way: everything kept about that event (exact time,
+ * gaps, runner, its typed data, its whole text) unfolds under its line, in the queue, and folds away again. ↑/↓ read
+ * through an open event taller than the screen before moving on. It re-reads the queue every few seconds; keys redraw
+ * at once from the last read. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
  */
 
 export interface TuiState {
   /** The selected item: a job's id, or an event's item key (eventKey), or null before the first draw. */
   selected: string | null;
+  /** The open items: jobs' ids and events' item keys (an event shows while its job is open too). */
   expanded: Set<string>;
   /** First body line shown (the header stays put). */
   scroll: number;
-  /** The event open in the inspector (an item key), or null for the queue. */
-  inspect: string | null;
-  /** First inspector line shown. */
-  inspectScroll: number;
 }
 
 export function initialState(): TuiState {
-  return { selected: null, expanded: new Set(), scroll: 0, inspect: null, inspectScroll: 0 };
+  return { selected: null, expanded: new Set(), scroll: 0 };
 }
 
-/** A detail line under an expanded job; one with a ref is an event, selectable and openable in the inspector. */
+/**
+ * A detail line under an expanded job; one with a ref is selectable and opens in place: an event's everything, or for
+ * MORE_EVENTS the job's whole timeline.
+ */
 export type Detail = string | { text: string; ref: string };
 
 /** An event's item key: its job and its ref (eventRef), so selections survive refreshes. */
 export function eventKey(jobId: string, ref: string): string {
   return `${jobId}\n${ref}`;
 }
+
+/** The ref of the "… N earlier" line: opening it shows the job's whole timeline instead of its recent events. */
+export const MORE_EVENTS = "@more";
 
 function jobOf(key: string): string {
   return key.split("\n")[0];
@@ -42,7 +45,7 @@ function refOf(key: string): string | null {
   return key.includes("\n") ? key.slice(key.indexOf("\n") + 1) : null;
 }
 
-/** A clickable span of a screen row (to = Infinity: the rest of the row). Keys are item keys or @back/@newer/@older. */
+/** A clickable span of a screen row (to = Infinity: the rest of the row). Keys are item keys. */
 export interface Hit { row: number; from: number; to: number; key: string }
 
 export interface Screen {
@@ -52,13 +55,13 @@ export interface Screen {
   hits: Hit[];
   /** The selectable items in order: jobs and the events of expanded jobs. */
   items: string[];
-  /** In the inspector: the refs of the newer and older events of the same job. */
-  nav: { newer: string | null; older: string | null } | null;
+  /** Lines of the selected open event above and below the screen, when it's taller than the screen. */
+  hidden: { above: number; below: number };
   /** The state after the draw: the selection fixed up and scrolled into view. */
   state: TuiState;
 }
 
-/** What the inspector shows for one event. */
+/** What an open event shows under its line. */
 export interface InspectView {
   /** Where the event sits, e.g. "app#5 · event 3 of 18". */
   title: string;
@@ -71,13 +74,15 @@ export interface RenderOptions {
   width: number;
   height: number;
   color?: boolean;
-  /** A job's detail lines, shown under it while it's expanded. */
-  details: (job: QueueJob) => Detail[];
-  /** The inspector's view of one of the job's events (by ref), already wrapped to `width`; null when it's gone. */
+  /** A job's detail lines, shown under it while it's expanded; `all`: its whole timeline (MORE_EVENTS is open). */
+  details: (job: QueueJob, all: boolean) => Detail[];
+  /** Everything about one of the job's events (by ref), already wrapped to `width`; null when it's gone. */
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   footer?: string;
-  inspectFooter?: string;
 }
+
+/** How far an open event's lines sit in from the edge, under its timeline line. */
+const EVENT_INDENT = 12;
 
 /** A dark grey background (256-colour 236) for the selected row: a quiet bar, not the glare of reverse video. */
 const SELECT_BG = "\x1b[48;5;236m";
@@ -87,7 +92,8 @@ export function jobsInOrder(snap: QueueSnapshot): QueueJob[] {
   return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
 }
 
-interface BodyLine extends QueueLine { ref?: string }
+/** `inner`: a line of an open event, under the event's own line (not highlighted with it). */
+interface BodyLine extends QueueLine { ref?: string; inner?: boolean }
 
 export function render(snap: QueueSnapshot, state: TuiState, options: RenderOptions): Screen {
   const width = Math.max(40, options.width);
@@ -97,16 +103,10 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const header = all[0];
   const jobs = jobsInOrder(snap);
   const byId = new Map(jobs.map(job => [job.id, job]));
-  const expanded = new Set([...state.expanded].filter(id => byId.has(id)));
+  const expanded = new Set([...state.expanded].filter(key => byId.has(jobOf(key))));
 
-  // The inspector, while its event is still there.
-  if (state.inspect && options.inspect) {
-    const job = byId.get(jobOf(state.inspect));
-    const view = job && options.inspect(job, refOf(state.inspect) ?? "", width - 4);
-    if (job && view) return renderInspector(header.text, view, { ...state, expanded }, width, height, color, options.inspectFooter);
-  }
-
-  // The body: the queue's lines, with each expanded job's details after its row (and note).
+  // The body: the queue's lines, with each expanded job's details after its row (and note), and each open event's
+  // everything after its timeline line.
   const body: BodyLine[] = [];
   const rest = all.slice(1);
   rest.forEach((line, i) => {
@@ -114,11 +114,17 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
     const next = rest[i + 1];
     const lastOfJob = line.jobId && (!next || next.jobId !== line.jobId);
     if (lastOfJob && expanded.has(line.jobId!)) {
-      for (const detail of options.details(byId.get(line.jobId!)!)) {
+      const job = byId.get(line.jobId!)!;
+      for (const detail of options.details(job, expanded.has(eventKey(job.id, MORE_EVENTS)))) {
         const text = typeof detail === "string" ? detail : detail.text;
         const ref = typeof detail === "string" ? undefined : detail.ref;
         // cut keeps a column for its ellipsis, so wrap one short of the edge.
         for (const piece of wrap(text, width - 9)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`        ${piece}`, width) });
+        if (!ref || ref === MORE_EVENTS || !expanded.has(eventKey(job.id, ref)) || !options.inspect) continue;
+        const view = options.inspect(job, ref, width - EVENT_INDENT - 1);
+        const inner = view ? view.lines : ["(this event is gone)"];
+        for (const piece of inner) body.push({ kind: "note", jobId: line.jobId, ref, inner: true, text: cut(`${" ".repeat(EVENT_INDENT)}${piece}`, width) });
+        body.push({ kind: "note", jobId: line.jobId, ref, inner: true, text: "" });
       }
       body.push({ kind: "blank", jobId: line.jobId, text: "" });
     }
@@ -136,22 +142,31 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   let selected = state.selected && items.includes(state.selected) ? state.selected
     : state.selected && byId.has(jobOf(state.selected)) ? jobOf(state.selected) : jobs[0]?.id ?? null;
 
-  // Scroll so the selected item, and as much of a job's details as fit, are on screen.
+  // Scroll so the selected item, and as much of a job's details (or an event's everything) as fit, are on screen.
   const room = height - 3; // header, then the body, a blank line and the footer
   let scroll = state.scroll;
   const isEvent = Boolean(selected && refOf(selected));
   const rowAt = body.findIndex(line => keyOf(line) === selected && (isEvent || line.kind === "row"));
+  let lastAt = rowAt;
+  // An open event taller than the screen is read by scrolling through it, so it only has to be partly in view.
+  let tall = false;
   if (rowAt !== -1) {
-    let lastAt = rowAt;
     if (isEvent) while (lastAt + 1 < body.length && keyOf(body[lastAt + 1]) === selected) lastAt++;
     else while (lastAt + 1 < body.length && body[lastAt + 1].jobId === selected) lastAt++;
+    tall = isEvent && lastAt - rowAt + 1 > room;
     // Scrolling up to a row brings its section title and severity divider with it.
     let top = rowAt;
     while (!isEvent && top > 0 && (body[top - 1].kind === "group" || body[top - 1].kind === "title")) top--;
-    if (rowAt < scroll) scroll = Math.max(0, top);
-    if (lastAt >= scroll + room) scroll = Math.min(rowAt, lastAt - room + 1);
+    if (tall) {
+      // Until you've scrolled into it, it starts at the top; once its line is above the screen, the view stays put.
+      if (lastAt < scroll || rowAt >= scroll) scroll = rowAt;
+    } else {
+      if (rowAt < scroll) scroll = Math.max(0, top);
+      if (lastAt >= scroll + room) scroll = Math.min(rowAt, lastAt - room + 1);
+    }
   }
   scroll = Math.max(0, Math.min(scroll, Math.max(0, body.length - room)));
+  const hidden = tall ? { above: Math.max(0, scroll - rowAt), below: Math.max(0, lastAt - (scroll + room - 1)) } : { above: 0, below: 0 };
 
   const shown = body.slice(scroll, scroll + room);
   const lines: string[] = [cut(header.text, width)];
@@ -159,7 +174,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   for (const line of shown) {
     let text = cut(line.text, width);
     const key = keyOf(line);
-    if (key && key === selected && (line.kind === "row" || line.ref)) text = highlight(text, width);
+    if (key && key === selected && (line.kind === "row" || line.ref) && !line.inner) text = highlight(text, width);
     if (key) hits.push({ row: lines.length, from: 0, to: Infinity, key });
     lines.push(text);
   }
@@ -167,35 +182,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const more = body.length > room ? `  ${scroll + 1}–${Math.min(body.length, scroll + room)} of ${body.length} lines` : "";
   lines.push("");
   lines.push(cut(dim(`${options.footer ?? ""}${more}`, color), width));
-  return { lines, hits, items, nav: null, state: { ...state, selected, expanded, scroll } };
-}
-
-function renderInspector(header: string, view: InspectView, state: TuiState, width: number, height: number, color: boolean, footer = ""): Screen {
-  // A bar of tappable links, then the event's lines scrolled.
-  const parts: { text: string; key: string | null }[] = [
-    { text: "‹ queue", key: "@back" },
-    { text: "← newer", key: view.newer ? "@newer" : null },
-    { text: "older →", key: view.older ? "@older" : null },
-  ];
-  const hits: Hit[] = [];
-  let bar = "  ";
-  let column = 2;
-  for (const part of parts) {
-    if (part.key) hits.push({ row: 1, from: column, to: column + part.text.length, key: part.key });
-    bar += (part.key ? part.text : dim(part.text, color)) + "    ";
-    column += part.text.length + 4;
-  }
-  bar += dim(view.title, color);
-
-  const room = height - 5; // header, bar, rule, then the body, a blank line and the footer
-  const scroll = Math.max(0, Math.min(state.inspectScroll, Math.max(0, view.lines.length - room)));
-  const lines = [cut(header, width), cut(bar, width), dim("  " + "─".repeat(Math.max(0, width - 4)), color)];
-  for (const line of view.lines.slice(scroll, scroll + room)) lines.push(cut(`  ${line}`, width));
-  while (lines.length < height - 2) lines.push("");
-  const more = view.lines.length > room ? `  ${scroll + 1}–${Math.min(view.lines.length, scroll + room)} of ${view.lines.length} lines` : "";
-  lines.push("");
-  lines.push(cut(dim(`${footer}${more}`, color), width));
-  return { lines, hits, items: [], nav: { newer: view.newer, older: view.older }, state: { ...state, inspectScroll: scroll } };
+  return { lines, hits, items, hidden, state: { ...state, selected, expanded, scroll } };
 }
 
 /**
@@ -291,17 +278,18 @@ export function parseInput(data: string): Input[] {
 
 export type Effect = "quit" | "refresh" | null;
 
-/** The last screen's map, which apply reads for clicks, movement and the inspector's neighbours. */
+/** The last screen's map, which apply reads for clicks, movement and reading through a tall open event. */
 export interface Layout {
   items: string[];
   hits: Hit[];
-  nav: Screen["nav"];
-  /** Items (or lines, in the inspector) a page key moves. */
+  /** Lines of the selected open event out of view above and below (Screen.hidden). */
+  hidden?: Screen["hidden"];
+  /** Items (or lines, inside a tall event) a page key moves. */
   page: number;
 }
 
 export function layoutOf(screen: Screen, page: number): Layout {
-  return { items: screen.items, hits: screen.hits, nav: screen.nav, page };
+  return { items: screen.items, hits: screen.hits, hidden: screen.hidden, page };
 }
 
 /** What a key, click or wheel turn does to the state. */
@@ -312,64 +300,47 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
     ? layout.hits.find(h => h.row === input.row && input.column >= h.from && input.column < h.to)?.key ?? null
     : null;
 
-  if (state.inspect) {
-    const jobId = jobOf(state.inspect);
-    const back = (): TuiState => ({ ...state, selected: state.inspect, inspect: null, inspectScroll: 0 });
-    const go = (ref: string | null | undefined): TuiState => ref ? { ...state, inspect: eventKey(jobId, ref), inspectScroll: 0 } : state;
-    const scrollBy = (n: number): TuiState => ({ ...state, inspectScroll: Math.max(0, state.inspectScroll + n) });
-    if (input.type === "click") {
-      if (hit === "@back") return { state: back(), effect: null };
-      if (hit === "@newer") return { state: go(layout.nav?.newer), effect: null };
-      if (hit === "@older") return { state: go(layout.nav?.older), effect: null };
-      return { state, effect: null };
-    }
-    if (input.type === "wheel") return { state: scrollBy(input.delta * 3), effect: null };
-    switch (input.key) {
-      case "up": return { state: scrollBy(-1), effect: null };
-      case "down": return { state: scrollBy(1), effect: null };
-      case "pageup": return { state: scrollBy(-layout.page), effect: null };
-      case "pagedown": return { state: scrollBy(layout.page), effect: null };
-      case "home": return { state: { ...state, inspectScroll: 0 }, effect: null };
-      case "end": return { state: { ...state, inspectScroll: Number.MAX_SAFE_INTEGER }, effect: null };
-      case "left": return { state: go(layout.nav?.newer), effect: null };
-      case "right": return { state: go(layout.nav?.older), effect: null };
-      case "collapse": case "back": case "toggle": return { state: back(), effect: null };
-      default: return { state, effect: null };
-    }
-  }
 
   const items = layout.items;
   const at = state.selected ? items.indexOf(state.selected) : -1;
   const move = (to: number): TuiState => items.length ? { ...state, selected: items[Math.max(0, Math.min(items.length - 1, to))] } : state;
+  // Inside a tall open event, ↑/↓ (and the wheel) scroll through it before moving to the next item.
+  const above = layout.hidden?.above ?? 0;
+  const below = layout.hidden?.below ?? 0;
+  const step = (delta: number, lines: number): TuiState =>
+    delta > 0 && below > 0 ? { ...state, scroll: state.scroll + Math.min(below, lines) }
+      : delta < 0 && above > 0 ? { ...state, scroll: Math.max(0, state.scroll - Math.min(above, lines)) }
+        : move(at + delta);
+  // A job opens or closes its details; an event its everything, under its line.
   const open = (key: string | null): TuiState => {
     if (!key) return state;
-    // An event opens the inspector; a job opens or closes its details.
-    if (refOf(key)) return { ...state, selected: key, inspect: key, inspectScroll: 0 };
     const expanded = new Set(state.expanded);
     if (expanded.has(key)) expanded.delete(key);
     else expanded.add(key);
     return { ...state, selected: key, expanded };
   };
+  // ← closes the selected event if it's open, else its job; → opens the selected item.
   const setOpen = (on: boolean): TuiState => {
     if (!state.selected) return state;
-    const id = jobOf(state.selected);
     const expanded = new Set(state.expanded);
-    if (on) expanded.add(id);
-    else expanded.delete(id);
+    if (on) { expanded.add(state.selected); return { ...state, expanded }; }
+    if (refOf(state.selected) && expanded.has(state.selected)) { expanded.delete(state.selected); return { ...state, expanded }; }
+    const id = jobOf(state.selected);
+    expanded.delete(id);
     return { ...state, selected: id, expanded };
   };
   if (input.type === "click") return { state: open(hit), effect: null };
-  if (input.type === "wheel") return { state: move(Math.max(0, at) + input.delta), effect: null };
+  if (input.type === "wheel") return { state: step(input.delta, 3), effect: null };
   switch (input.key) {
-    case "up": return { state: move(at - 1), effect: null };
-    case "down": return { state: move(at + 1), effect: null };
+    case "up": return { state: step(-1, Math.max(1, layout.page - 2)), effect: null };
+    case "down": return { state: step(1, Math.max(1, layout.page - 2)), effect: null };
     case "pageup": return { state: move(at - layout.page), effect: null };
     case "pagedown": return { state: move(at + layout.page), effect: null };
     case "home": return { state: move(0), effect: null };
     case "end": return { state: move(items.length - 1), effect: null };
     case "toggle": return { state: open(state.selected), effect: null };
     case "left": case "back": return { state: setOpen(false), effect: null };
-    case "right": return { state: state.selected && refOf(state.selected) ? open(state.selected) : setOpen(true), effect: null };
+    case "right": return { state: setOpen(true), effect: null };
     case "collapse": return { state: { ...state, selected: state.selected && jobOf(state.selected), expanded: new Set() }, effect: null };
     default: return { state, effect: null };
   }
@@ -379,8 +350,8 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
 
 export interface TuiOptions {
   snapshot: () => Promise<QueueSnapshot>;
-  details: (job: QueueJob) => Detail[];
-  /** The inspector's view of one of a job's events; without it, timeline lines aren't openable. */
+  details: (job: QueueJob, all: boolean) => Detail[];
+  /** Everything about one of a job's events, shown under its line when it's open; without it, they don't open. */
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   /** Called when a job is expanded, e.g. to fetch its issue; `redraw` shows what it found. */
   onExpand?: (job: QueueJob, redraw: () => void) => void;
@@ -393,10 +364,9 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   let state = initialState();
   let snap: QueueSnapshot | null = null;
   let error: string | null = null;
-  let layout: Layout = { items: [], hits: [], nav: null, page: 1 };
+  let layout: Layout = { items: [], hits: [], page: 1 };
   let reading = false;
-  const footer = `↑↓ select · ⏎ or click: details, or a timeline line's everything · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
-  const inspectFooter = "←→ newer/older event · ↑↓ scroll · esc or ⌫: back to the queue · q quits";
+  const footer = `↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -405,9 +375,9 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, inspectFooter });
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer });
     state = screen.state;
-    layout = layoutOf(screen, Math.max(1, height - 6));
+    layout = layoutOf(screen, Math.max(1, height - 3));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
     out.write(`\x1b[H${screen.lines.map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J${programStatus(snap)}`);
   };
@@ -476,8 +446,10 @@ export interface DetailInputs {
   now: Date;
   /** The job's events, newest first (Store.historyEvents), already described in words. */
   events: { at: string; text: string; runner: string | null; ref?: string }[];
-  /** How many events the job has in all, when there are more than `events`. */
+  /** How many events the job has in all; more than `events` gets a "… N earlier" line that opens the rest. */
   totalEvents?: number;
+  /** `events` is the whole timeline because the "… N earlier" line is open: it then offers to show fewer. */
+  showingAll?: boolean;
   /** Pending follow-ups, in words (inspect.ts followUpLines). */
   followUps: string[];
   /** The issue's description: lines, "loading", or an error message. */
@@ -520,12 +492,13 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
     if (d.issue.length) lines.push(label("about"));
     for (const l of d.issue) lines.push(`  ${l}`);
   } else lines.push(label(`couldn't read the issue: ${d.issue.error}`));
-  if (d.events.length) lines.push(label(d.events.some(e => e.ref) ? "recent  (select one, ⏎ or click: everything about it)" : "recent"));
+  if (d.events.length) lines.push(label(d.events.some(e => e.ref) ? `${d.showingAll ? "timeline" : "recent"}  (select one, ⏎ or click: open or close everything about it)` : "recent"));
   for (const e of d.events) {
     const text = `  ${label(clockOf(e.at))} ${e.text}${e.runner ? label(` @${e.runner}`) : ""}`;
     lines.push(e.ref ? { text, ref: e.ref } : text);
   }
-  if (d.totalEvents && d.totalEvents > d.events.length) lines.push(label(`  … ${d.totalEvents - d.events.length} earlier (open one, then → for older)`));
+  if (d.totalEvents && d.totalEvents > d.events.length) lines.push({ text: label(`  … ${d.totalEvents - d.events.length} earlier  (⏎ or click: show them)`), ref: MORE_EVENTS });
+  else if (d.showingAll) lines.push({ text: label("  … show only the recent ones"), ref: MORE_EVENTS });
   return lines;
 }
 
@@ -558,9 +531,9 @@ function linkOf(url: string, color: boolean): string {
   return color ? `\x1b]8;;${url}\x1b\\\x1b[4m${url}\x1b[24m\x1b]8;;\x1b\\` : url;
 }
 
-// ── The event inspector ──────────────────────────────────────────────────────
+// ── An open event ────────────────────────────────────────────────────────────
 
-/** One stored event, as the inspector reads it (Store.historyEventRecords). */
+/** One stored event, as an open event reads it (Store.historyEventRecords). */
 export interface InspectEvent {
   /** Its row id in the events table of the runner that wrote it. */
   id: number;
@@ -581,13 +554,12 @@ export interface InspectOptions {
   now: Date;
   width: number;
   color?: boolean;
-  /** One line for the event (events.ts describeEvent). */
-  describe: (event: InspectEvent) => string;
 }
 
 /**
- * Everything kept about one of a job's events, for the inspector: when (exact, and the gaps to its neighbours), where,
- * what (its typed data, field by field, lists in full) and its whole text. `events` is the job's history, newest first.
+ * Everything kept about one of a job's events, shown under its timeline line when it's open: when (exact, and the gaps
+ * to its neighbours), where, what (its typed data, field by field, lists in full) and its whole text. `events` is the
+ * job's history, newest first. It sits inside the job's details, so it doesn't repeat the job's issue and PR.
  */
 export function eventInspector(job: QueueJob, events: InspectEvent[], ref: string, o: InspectOptions): InspectView | null {
   const index = events.findIndex(e => eventRef(e) === ref);
@@ -598,7 +570,6 @@ export function eventInspector(job: QueueJob, events: InspectEvent[], ref: strin
   const color = o.color ?? true;
   const width = Math.max(30, o.width);
   const label = (s: string) => color ? `\x1b[2m${s}\x1b[22m` : s;
-  const bold = (s: string) => color ? `\x1b[1m${s}\x1b[22m` : s;
   const links = (s: string) => color ? s.replace(/https?:\/\/[^\s)>\]`"']+/g, url => linkOf(url, true)) : s;
   const lines: string[] = [];
   // A label column, then text wrapped under itself.
@@ -608,18 +579,13 @@ export function eventInspector(job: QueueJob, events: InspectEvent[], ref: strin
   };
   const at = Date.parse(event.at);
 
-  lines.push(bold(event.kind));
-  for (const piece of fill(o.describe(event), width)) lines.push(links(piece));
-  lines.push("");
+  field("kind", event.kind);
   field("when", `${longTime(event.at)} · ${ago(event.at, o.now)}`);
   field("", event.at);
   if (older) field("prev", `${older.kind}, ${span(at - Date.parse(older.at))} earlier`);
   if (newer) field("next", `${newer.kind}, ${span(Date.parse(newer.at) - at)} later`);
   field("runner", event.runner ? `${event.runner} (from its shared history)` : "this Mac");
   field("event", `#${event.id} in ${event.runner ? `${event.runner}'s` : "this Mac's"} events table · ${index + 1} of ${events.length} for this job${events.length >= 500 ? "+" : ""}`);
-  field("job", `${job.id} · now ${job.state.replace("_", " ")}`);
-  field("issue", job.issueUrl);
-  if (job.prUrl) field("PR", job.prUrl);
 
   if (event.data) {
     lines.push("", `${label("data")}  ${label(`(${event.data.type} v${event.data.v})`)}`);
