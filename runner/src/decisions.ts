@@ -104,11 +104,11 @@ export function severityFrom(answer: Answer | undefined): { level: Severity; p: 
 }
 
 /**
- * Sources that are a person's own documents (emails, the owner's Vox.md voice notes). Owner rule (2026-12-05): never
- * send a user's documents off their devices, so these are never sent to the decision model. Public or shared feedback
- * (GitHub issues, Discord messages, App Store reviews) is.
+ * Sources that are a user's own documents: the owner's Vox.md voice notes. Owner rule (2026-12-05): never send a
+ * user's documents off their devices, so these are never sent to the decision model. Inbound feedback (emails,
+ * GitHub issues, Discord messages, App Store reviews) is.
  */
-export const PRIVATE_SOURCES: ReadonlySet<TriageItem["source"]> = new Set(["email", "vox"]);
+export const PRIVATE_SOURCES: ReadonlySet<TriageItem["source"]> = new Set(["vox"]);
 
 export class Decisions {
   private active = 0;
