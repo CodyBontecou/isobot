@@ -102,7 +102,7 @@ test("the queue keeps which rater decided", async () => {
 
 // ---- Triage (shadow) ---------------------------------------------------------------------------------------------
 
-function triageSetup(items: { id: string; repo: string | null; text: string; source?: "discord" | "email" }[]) {
+function triageSetup(items: { id: string; repo: string | null; text: string; source?: "discord" | "email" | "vox" | "appstore" }[]) {
   const config = { ...loadConfig(), autoApprove: undefined };
   const store = new Store(":memory:");
   const builder = new FakeBuilder();
@@ -164,6 +164,24 @@ test("triage asks Jev about each item in the background and keeps Claude's decis
   decisions.triageShadow(sources[0] ? (await sources[0].collect()).items : [], ["codybontecou/time.md"]);
   await decisions.settled();
   assert.equal(jev.asked.length, 0);
+});
+
+test("a user's own documents (emails, Vox.md notes) are never sent to Jev; public feedback is", async () => {
+  const { config, store, builder, sources, github } = triageSetup([
+    { id: "discord:1", repo: "codybontecou/time.md", text: "export is broken" },
+    { id: "email:1", repo: null, text: "private email body", source: "email" },
+    { id: "vox:1", repo: null, text: "private voice note", source: "vox" },
+    { id: "appstore:1", repo: "codybontecou/time.md", text: "crashes on launch", source: "appstore" },
+  ]);
+  const jev = fakeJev(() => ({ actionable: { type: "noul", noul: 0.5 } }));
+  const decisions = new Decisions(store, jev.decider, quiet);
+  await triage({ config, store, github, builder, notifier: new Notifier(), sources, decisions });
+  await decisions.settled();
+  const sent = jev.asked.map(a => String(a.state.message));
+  assert.deepEqual(sent.sort(), ["crashes on launch", "export is broken"]);
+  assert.ok(!sent.some(m => m.includes("private")), "email and Vox text never leaves the machine");
+  assert.equal(store.hasDecision("triage", "email:1"), false);
+  assert.equal(store.hasDecision("triage", "vox:1"), false);
 });
 
 test("a failing or hanging Jev never fails or holds up triage", async () => {

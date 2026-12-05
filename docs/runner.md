@@ -808,7 +808,7 @@ it gives no reasons. Without the key nothing asks it and everything works as bef
 | Where | Mode | Asked | Calls |
 | --- | --- | --- | --- |
 | [Severity](#the-queue-in-rex) | live, with fallback | a score over low, medium, high, critical, from the issue's repository, origin, labels, title and description (first 6,000 characters) | once per issue the rules don't rate |
-| [Triage](#approval-by-scope) | shadow | per item: `actionable` (should it become a proposal), `kind` (bug, feature, chore), `scope` (small, major), and `repo` among the configured repositories when the item came without one | once per inbound item |
+| [Triage](#approval-by-scope) | shadow | per item, except emails and Vox.md notes: `actionable` (should it become a proposal), `kind` (bug, feature, chore), `scope` (small, major), and `repo` among the configured repositories when the item came without one | once per inbound item |
 | [Auto-retry](#when-things-go-wrong) | shadow | `retry_outcome`: worth_retrying, needs_owner, already_resolved or blocked_by_environment, from the issue title, the last error and the builder's last summary | once per automatic retry |
 
 **Severity** uses Jev's answer when its confidence is at least `SEVERITY_MIN_CONFIDENCE` (0.6), taking the level
@@ -824,7 +824,7 @@ the background; nothing waits for them.
 
 Every call has a 10 s timeout, at most three run at once per process, and a failure (a 429 included) is logged,
 stored as the row's error and otherwise ignored; a triage item whose call failed is asked again on its next pass.
-Only text the matching Claude call already gets is sent, with token shapes redacted: never an item's author or
+A user's own documents never leave their devices: emails and Vox.md voice notes are never sent to Jev (`PRIVATE_SOURCES`), so they get no triage answers; only public or shared feedback (GitHub issues, Discord messages, App Store reviews) is. Otherwise only text the matching Claude call already gets is sent, with token shapes redacted: never an item's author or
 email address, item ids, or secrets. The key lives only in `runner.env`, which builders can't read, and like the
 runner's other secrets it's never in a builder's or check's environment.
 

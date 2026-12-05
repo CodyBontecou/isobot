@@ -103,6 +103,13 @@ export function severityFrom(answer: Answer | undefined): { level: Severity; p: 
   return { level, p, confidence: answer.confidence ?? p };
 }
 
+/**
+ * Sources that are a person's own documents (emails, the owner's Vox.md voice notes). Owner rule (2026-12-05): never
+ * send a user's documents off their devices, so these are never sent to the decision model. Public or shared feedback
+ * (GitHub issues, Discord messages, App Store reviews) is.
+ */
+export const PRIVATE_SOURCES: ReadonlySet<TriageItem["source"]> = new Set(["email", "vox"]);
+
 export class Decisions {
   private active = 0;
   private waiting: (() => void)[] = [];
@@ -201,6 +208,7 @@ export class Decisions {
       return { ...decision, answers: { ...decision.answers, repo } };
     };
     for (const item of items) {
+      if (PRIVATE_SOURCES.has(item.source)) continue;
       let known: boolean;
       try {
         known = this.store.hasDecision("triage", item.id);
