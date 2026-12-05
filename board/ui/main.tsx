@@ -467,7 +467,7 @@ const ACTION_LABEL: Record<ActionKind, { label: string; doing: string; icon: Rea
   retry: { label: 'Retry', doing: 'Queuing a retry', icon: <RotateCcw size={13} /> },
   stop: { label: 'Stop', doing: 'Stopping', icon: <Square size={12} /> },
   dismiss: { label: 'Dismiss', doing: 'Dismissing', icon: <Trash2 size={13} />, tone: 'danger' },
-  claude: { label: 'Claude', doing: 'Opening in Claude Code on your Mac', icon: <SquareTerminal size={13} /> },
+  claude: { label: 'Claude', doing: 'Opening Claude', icon: <SquareTerminal size={13} /> },
 };
 
 /** What an action is about: an issue, by its repository and number. */

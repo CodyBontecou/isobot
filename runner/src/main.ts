@@ -1418,7 +1418,7 @@ function startMacActions(rt: Runtime): (() => void) | null {
   const actions = new MacActions({
     url: rt.env.board.url, token: rt.env.board.token,
     repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
-    claude: async (issue, by) => `${await openJobInClaude(rt, issue, { session, via: `the board${by ? ` by @${by}` : ""}` })} (Rex session "${session}")`,
+    claude: (issue, by) => openJobInClaude(rt, issue, { session, via: `the board${by ? ` by @${by}` : ""}` }),
   });
   console.log(`[mac-actions] the board's "Open in Claude Code" opens tabs in Rex session "${session}"`);
   return actions.start();

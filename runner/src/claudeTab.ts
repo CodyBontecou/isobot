@@ -135,7 +135,7 @@ export function claudeTab(i: ClaudeTabInputs): ClaudeTab {
     const cwd = (choice.cwd && existsSync(choice.cwd) ? choice.cwd : null) || (!busy && i.workspace) || i.checkout || i.fallbackCwd;
     const since = choice.since ? i.events.filter(e => e.at > choice.since!) : [];
     const args = ["--resume", choice.sessionId, ...(since.length ? [resumePrompt(i, since)] : [])];
-    const summary = `resumed your ${short} conversation${since.length ? `, with ${since.length} event${since.length === 1 ? "" : "s"} since` : ""}`;
+    const summary = `opened ${short} in Claude Code (your conversation${since.length ? `, ${since.length} event${since.length === 1 ? "" : "s"} since` : ""})`;
     return { cwd, label, args, sessionId: choice.sessionId, mode: "resume", resumed: true, summary };
   }
 
@@ -149,7 +149,7 @@ export function claudeTab(i: ClaudeTabInputs): ClaudeTab {
   const args = resumed
     ? ["--resume", job.sessionId!, "--fork-session", ...ownId, "--name", name, prompt]
     : [...ownId, "--name", name, prompt];
-  const summary = resumed ? `opened ${short} in Claude Code: the builder's session, forked` : `opened ${short} in Claude Code: a new conversation with its timeline`;
+  const summary = `opened ${short} in Claude Code (${resumed ? "the builder's session, forked" : "a new conversation"})`;
   return { cwd, label, args, sessionId: i.newSessionId ?? null, mode: resumed ? "fork" : "new", resumed, summary };
 }
 
