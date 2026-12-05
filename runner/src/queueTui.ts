@@ -1,6 +1,7 @@
 import type { EventData } from "./events.js";
 import type { RequestView } from "./owner.js";
 import { changedJobs, changeText, dropSeen, markSeen, newestFirst, SEEN_KEEP_MS, trackChanges, type QueueChange } from "./queueChanges.js";
+import { hyperlink, inline, markdownLines, sanitize, shortUrl } from "./queueMarkdown.js";
 import { cut, NARROW, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
 
 /**
@@ -30,7 +31,8 @@ export function initialState(): TuiState {
  * A detail line under an expanded job; one with a ref is selectable and opens in place: an event's everything, or for
  * MORE_EVENTS the job's whole timeline.
  */
-export type Detail = string | { text: string; ref: string };
+/** A line under an open job: `ref` makes it selectable (a timeline line); `lines` is how many lines it may wrap to (3). */
+export type Detail = string | { text: string; ref?: string; lines?: number };
 
 /** An event's item key: its job and its ref (eventRef), so selections survive refreshes. */
 export function eventKey(jobId: string, ref: string): string {
@@ -222,8 +224,9 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
       for (const detail of options.details(job, expanded.has(eventKey(job.id, MORE_EVENTS)))) {
         const text = typeof detail === "string" ? detail : detail.text;
         const ref = typeof detail === "string" ? undefined : detail.ref;
+        const most = typeof detail === "string" ? undefined : detail.lines;
         // cut keeps a column for its ellipsis, so wrap one short of the edge.
-        for (const piece of wrap(text, width - indent.details - 1)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`${" ".repeat(indent.details)}${piece}`, width) });
+        for (const piece of wrap(text, width - indent.details - 1, most)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`${" ".repeat(indent.details)}${piece}`, width) });
         if (!ref || ref === MORE_EVENTS || !expanded.has(eventKey(job.id, ref)) || !options.inspect) continue;
         const view = options.inspect(job, ref, width - indent.event - 1);
         const inner = view ? view.lines : ["(this event is gone)"];
@@ -299,7 +302,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
 export function wrap(text: string, width: number, max = 3): string[] {
   if (text.includes("\x1b")) return wrapStyled(text, width, max);
   if (text.length <= width || width < 20) return [text];
-  const indent = " ".repeat(Math.min(12, /^\s*(?:[-*]\s+|\d+\.\s+)?/.exec(text)![0].length));
+  const indent = " ".repeat(Math.min(12, /^\s*(?:[-*•☐☑]\s+|\d+\.\s+)?/.exec(text)![0].length));
   const out: string[] = [];
   let rest = text;
   while (rest.length > 0 && out.length < max) {
@@ -733,8 +736,8 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
     const why = job.severityBy === "claude" ? `rated by Claude${job.severityWhy ? `: ${job.severityWhy}` : ""}` : "from the issue";
     lines.push(`${label("severity")} ${job.severity} ${label(`(${why})`)}`);
   } else lines.push(label("severity not rated yet"));
-  lines.push(`${label("issue ")} ${link(job.issueUrl)}`);
-  if (job.prUrl) lines.push(`${label("PR    ")} ${link(job.prUrl)}`);
+  lines.push(`${label("issue ")} ${color ? hyperlink(job.issueUrl, shortUrl(job.issueUrl), true) : job.issueUrl}`);
+  if (job.prUrl) lines.push(`${label("PR    ")} ${color ? hyperlink(job.prUrl, shortUrl(job.prUrl), true) : job.prUrl}`);
   if (d.lastError) {
     const errorLines = d.lastError.split("\n").map(l => l.trim()).filter(Boolean).slice(0, 4);
     errorLines.forEach((l, i) => lines.push(`${label(i ? "      " : "error ")} ${l}`));
@@ -743,11 +746,11 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
   if (d.issue === "loading") lines.push(label("reading the issue…"));
   else if (Array.isArray(d.issue)) {
     if (d.issue.length) lines.push(label("about"));
-    for (const l of d.issue) lines.push(`  ${l}`);
+    for (const l of markdownLines(d.issue, color)) lines.push({ text: `  ${l}`, lines: ISSUE_LINE_WRAP });
   } else lines.push(label(`couldn't read the issue: ${d.issue.error}`));
   if (d.events.length) lines.push(label(d.events.some(e => e.ref) ? `${d.showingAll ? "timeline" : "recent"}  (select one, ⏎ or click: open or close everything about it)` : "recent"));
   for (const e of d.events) {
-    const text = `  ${label(clockOf(e.at))} ${e.text}${e.runner ? label(` @${e.runner}`) : ""}`;
+    const text = `  ${label(clockOf(e.at))} ${inline(sanitize(e.text), color)}${e.runner ? label(` @${e.runner}`) : ""}`;
     lines.push(e.ref ? { text, ref: e.ref } : text);
   }
   if (d.totalEvents && d.totalEvents > d.events.length) lines.push({ text: label(`  … ${d.totalEvents - d.events.length} earlier  (⏎ or click: show them)`), ref: MORE_EVENTS });
@@ -755,16 +758,29 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
   return lines;
 }
 
-/** The first lines of an issue's description worth reading: no HTML comments, footers, images or blank lines. */
-export function issueSummary(body: string | null, max = 6): string[] {
+/** How many lines one line of an issue's description may wrap to: a table row of advisories runs long. */
+const ISSUE_LINE_WRAP = 8;
+
+/**
+ * The first lines of an issue's description worth reading, still markdown (jobDetails renders them): no HTML comments,
+ * footers, images, rules or blank lines. A table's rule line doesn't count toward `max`.
+ */
+export function issueSummary(body: string | null, max = 14): string[] {
   const text = (body ?? "")
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<sub>[\s\S]*?<\/sub>/g, "")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/<img[^>]*>/g, "");
-  const lines = text.split("\n").map(l => l.replace(/^#+\s*/, "").replace(/\s+$/, ""))
-    .filter(l => l.trim() && !/^-{3,}$/.test(l.trim()));
-  return lines.slice(0, max).map(l => l.slice(0, 300)).concat(lines.length > max ? ["…"] : []);
+  const lines = sanitize(text).split("\n").map(l => l.replace(/\s+$/, ""))
+    .filter(l => l.trim() && !/^(?:-{3,}|\*{3,}|_{3,})$/.test(l.trim()));
+  const out: string[] = [];
+  let kept = 0;
+  for (const l of lines) {
+    if (kept >= max) { out.push("…"); break; }
+    out.push(l.slice(0, 2000));
+    if (!/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l) || !l.includes("|")) kept++;
+  }
+  return out;
 }
 
 function ago(iso: string, now: Date): string {
@@ -862,10 +878,10 @@ export function eventInspector(job: QueueJob, events: InspectEvent[], ref: strin
   lines.push("");
   if (event.detail) {
     lines.push(label(`text  (${event.detail.length} characters${event.detail.length >= 4000 ? ", cut at 4000 when kept" : ""})`));
-    for (const raw of event.detail.replace(/\r/g, "").split("\n")) {
-      if (!raw.trim()) { if (lines.at(-1) !== "") lines.push(""); continue; }
-      const indent = /^\s*(?:[-*]\s+|\d+\.\s+)?/.exec(raw)![0].length;
-      fill(raw.trimEnd(), width - 2, Math.min(indent, 12)).forEach(piece => lines.push(`  ${links(piece)}`));
+    const raw = event.detail.replace(/\r/g, "").split("\n").map(l => l.trimEnd());
+    for (const line of markdownLines(raw, color)) {
+      if (!visibleWidth(line)) { if (lines.at(-1) !== "") lines.push(""); continue; }
+      for (const piece of wrap(line, width - 2, Infinity)) lines.push(`  ${piece}`);
     }
   } else lines.push(label("no text"));
   return { title: `${job.id.replace(/^[^/]+\//, "")} · event ${index + 1} of ${events.length}`, lines, newer: newer && eventRef(newer), older: older && eventRef(older) };
