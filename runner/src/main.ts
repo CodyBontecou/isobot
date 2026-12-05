@@ -1794,13 +1794,14 @@ async function main(): Promise<void> {
             .catch(error => issues.set(job.id, { error: (error as Error).message.split("\n")[0] }))
             .finally(redraw);
         },
-        details: job => {
+        details: (job, all) => {
           const local = rt.store.historyJob(job.id);
           const events = rt.store.historyEventRecords(job.id);
           return jobDetails(job, {
             now: new Date(),
-            events: events.slice(0, 6).map(e => ({ at: e.at, text: describeEvent(e.kind, e.detail, null), runner: e.runner, ref: eventRef(e) })),
+            events: (all ? events : events.slice(0, 6)).map(e => ({ at: e.at, text: describeEvent(e.kind, e.detail, null), runner: e.runner, ref: eventRef(e) })),
             totalEvents: events.length,
+            showingAll: all && events.length > 6,
             followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
             issue: issues.get(job.id) ?? "loading",
             lastError: local?.lastError ?? null,
@@ -1808,7 +1809,7 @@ async function main(): Promise<void> {
           });
         },
         inspect: (job, ref, width) => eventInspector(job, rt.store.historyEventRecords(job.id), ref, {
-          now: new Date(), width, describe: e => describeEvent(e.kind, e.detail, e.data),
+          now: new Date(), width,
         }),
       });
     }

@@ -572,7 +572,7 @@ export class Store {
     return [...local, ...peers].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
   }
 
-  /** One job's events on every runner, newest first, with their row ids and typed data (the queue's event inspector). */
+  /** One job's events on every runner, newest first, with their row ids and typed data (what an open event shows in the queue). */
   historyEventRecords(jobId: string, limit = 500): { id: number; at: string; kind: string; detail: string | null; data: EventData | null; runner: string | null }[] {
     const local = (this.db.prepare("SELECT id, at, kind, detail, data FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as { id: number; at: string; kind: string; detail: string | null; data: string | null }[])
       .map(row => ({ ...row, data: parseData(row.data), runner: null as string | null }));
