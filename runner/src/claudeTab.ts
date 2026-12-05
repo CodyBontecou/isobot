@@ -116,7 +116,7 @@ export function claudeTab(i: ClaudeTabInputs): ClaudeTab {
   const args = resumed
     ? ["--resume", job.sessionId!, "--fork-session", "--name", name, prompt]
     : ["--name", name, prompt];
-  const summary = resumed ? `opened ${short} in Claude Code: the builder's session, forked` : `opened ${short} in Claude Code with its timeline`;
+  const summary = `opened ${short} in Claude Code (${resumed ? "the builder's session" : "new session"})`;
   return { cwd, label, args, resumed, summary };
 }
 
