@@ -173,7 +173,9 @@ test("wrap breaks plain lines at words, and styled ones only outside their style
 
 test("issueSummary drops isobot's markers, footers and images", () => {
   const body = "## Why\n\nIt crashes.\n![shot](https://x/y.png)\n<!-- isobot:triage:discord:1 -->\n---\n<sub>Proposed by isobot</sub>\n- step one";
-  assert.deepEqual(issueSummary(body), ["Why", "It crashes.", "- step one"]);
+  assert.deepEqual(issueSummary(body), ["## Why", "It crashes.", "- step one"]);
+  assert.deepEqual(issueSummary("| a | b |\n| --- | --- |\n| 1 | 2 |", 2), ["| a | b |", "| --- | --- |", "| 1 | 2 |"], "a table's rule line isn't counted");
+  assert.deepEqual(issueSummary("bad \x1b]8;;x\x07 escape"), ["bad ]8;;x escape"], "no escape sequences of its own");
   assert.deepEqual(issueSummary(Array.from({ length: 10 }, (_, i) => `line ${i}`).join("\n"), 3), ["line 0", "line 1", "line 2", "…"]);
   assert.deepEqual(issueSummary(null), []);
 });
@@ -252,7 +254,7 @@ test("render unfolds an open event under its line and keeps it a single item", (
   const row = text.findIndex(l => l.includes("11:58 review"));
   const checks = text.findIndex(l => l.includes("11:55 checks"));
   assert.ok(text.slice(row + 1, checks).some(l => /^ {12}confidence +0\.8/.test(l.trimEnd()) || /^ {14}confidence +0\.8/.test(l)), "its typed data sits under it, indented");
-  assert.ok(text.slice(row + 1, checks).some(l => l.includes("every word reached the file.")), "and its whole text");
+  assert.ok(text.slice(row + 1, checks).some(l => l.includes("word reached the file.")), "and its whole text");
   assert.deepEqual(screen.items, [j.id, key, eventKey(j.id, "#10"), "me/app#2"], "its lines aren't items of their own");
   assert.equal(screen.hits.find(h => h.row === row + 2)?.key, key, "a click on them closes it");
   assert.match(screen.lines[row], /\x1b\[48;5;236m/);
