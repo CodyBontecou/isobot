@@ -248,6 +248,14 @@ export class Pipeline {
   private toldMissing = new Set<string>();
   /** Follow-up work running beside the cycle (a merge and release after CI), by job id. */
   private background = new Map<string, Promise<void>>();
+  /**
+   * Releases (release.onMerge) running or waiting beside the cycle, by job id. A deploy takes minutes, and the loop
+   * (heartbeat, board, claims) must not wait for it. One repo's releases run one at a time, in the order its merges
+   * were seen, so an older merge's deploy never finishes after a newer one's; different repos release in parallel.
+   */
+  private releases = new Map<string, Promise<void>>();
+  /** The last release queued for each repo, which the next one waits for. */
+  private releaseChains = new Map<string, Promise<void>>();
   /** Set on SIGTERM/SIGINT: builds dying because their processes were killed are interruptions, not failures. */
   private shuttingDown = false;
   private viewer?: string;
@@ -281,7 +289,30 @@ export class Pipeline {
 
   /** Resolves once follow-up work started in the background (merges and releases after CI) has finished. */
   async settled(): Promise<void> {
-    while (this.background.size) await Promise.all(this.background.values());
+    while (this.background.size || this.releases.size) await Promise.all([...this.background.values(), ...this.releases.values()]);
+  }
+
+  /** Jobs whose release is running or queued beside the cycle. */
+  get releasing(): string[] {
+    return [...this.releases.keys()];
+  }
+
+  /** Runs `work` after the repo's earlier releases, without the caller waiting for it. */
+  private queueRelease(job: Job, work: () => Promise<void>): void {
+    if (this.releases.has(job.id)) return;
+    const repoKey = `${job.owner}/${job.repo}`.toLowerCase();
+    const before = this.releaseChains.get(repoKey) ?? Promise.resolve();
+    const tracked: Promise<void> = before.then(async () => {
+      // Stopping: it never started, so its ledger entry is absent and resumeReleases() runs it on the next start.
+      if (this.shuttingDown) return;
+      await work();
+    }).catch(error => console.warn(`[release] ${job.id}: ${(error as Error).message}`))
+      .finally(() => {
+        this.releases.delete(job.id);
+        if (this.releaseChains.get(repoKey) === tracked) this.releaseChains.delete(repoKey);
+      });
+    this.releaseChains.set(repoKey, tracked);
+    this.releases.set(job.id, tracked);
   }
 
   /** Moves approved issues (ready label) into the local queue and claims them on GitHub. */
@@ -1828,7 +1859,7 @@ export class Pipeline {
       }
       for (const issue of issues) {
         const id = storeId(owner, repo, issue.number);
-        if (this.running.has(id)) continue;
+        if (this.running.has(id) || this.releases.has(id)) continue;
         if (this.deps.role === "builder" || ((this.deps.role === "auto" || this.deps.role === "control") && !this.deps.leading?.())) {
           // The primary (or leader) closes the issue and strips the labels; a builder only drops a job of its own and its leftovers.
           const job = store.get(id);
@@ -1951,7 +1982,7 @@ export class Pipeline {
   private async resumeReleases(): Promise<void> {
     const { store } = this.deps;
     for (const job of store.inState("merged", "awaiting_ship")) {
-      if (this.running.has(job.id) || job.prNumber === null) continue;
+      if (this.running.has(job.id) || this.releases.has(job.id) || job.prNumber === null) continue;
       const merge = store.effect(mergeKey(job.id, job.prNumber));
       if (merge?.status !== "done" || !merge.result) continue;
       const mergeSha = JSON.parse(merge.result) as string;
@@ -2013,10 +2044,20 @@ export class Pipeline {
         if (prior.status === "started") await this.reportInterrupted(job, key, "merge", mergeSha);
         return;
       } else {
-        await this.runRelease(job, key, mergeSha, policy);
-        if (store.get(job.id)?.state !== "released") return;
+        // Beside the cycle: the deploy, then the ship step if it passed.
+        this.queueRelease(job, async () => {
+          await this.runRelease(job, key, mergeSha, policy);
+          if (store.get(job.id)?.state === "released") await this.awaitShip(job, policy);
+        });
+        return;
       }
     }
+    await this.awaitShip(job, policy);
+  }
+
+  /** A repo with onShip commands waits for the ship label after its release. */
+  private async awaitShip(job: Job, policy: RepoPolicy): Promise<void> {
+    const { github, store } = this.deps;
     if (policy.release.onShip.length) {
       store.update(job.id, { state: "awaiting_ship" });
       await github.comment(job.owner, job.repo, job.number,
