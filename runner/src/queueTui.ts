@@ -1,31 +1,70 @@
+import type { EventData } from "./events.js";
 import { cut, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
 
 /**
  * `runner queue --watch`: the queue as an interactive full-screen view. ↑/↓ (j/k) move a selection, Enter, Space or a
- * click/tap opens or closes a job's details under its row, and the view scrolls to keep the selection in sight. It
- * re-reads the queue every few seconds; keys redraw at once from the last read. The pieces below are pure so they
- * can be tested; runQueueTui wires them to the terminal.
+ * click/tap opens or closes a job's details under its row, and the view scrolls to keep the selection in sight. The
+ * lines of a job's timeline are selectable too: Enter or a click on one opens the event inspector, a full-screen view
+ * of everything kept about that event (exact time, gaps, runner, its typed data, its whole text), where ←/→ step
+ * through the job's history and Esc goes back. It re-reads the queue every few seconds; keys redraw at once from the
+ * last read. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
  */
 
 export interface TuiState {
-  /** The selected job's id, or null before the first draw. */
+  /** The selected item: a job's id, or an event's item key (eventKey), or null before the first draw. */
   selected: string | null;
   expanded: Set<string>;
   /** First body line shown (the header stays put). */
   scroll: number;
+  /** The event open in the inspector (an item key), or null for the queue. */
+  inspect: string | null;
+  /** First inspector line shown. */
+  inspectScroll: number;
 }
 
 export function initialState(): TuiState {
-  return { selected: null, expanded: new Set(), scroll: 0 };
+  return { selected: null, expanded: new Set(), scroll: 0, inspect: null, inspectScroll: 0 };
 }
+
+/** A detail line under an expanded job; one with a ref is an event, selectable and openable in the inspector. */
+export type Detail = string | { text: string; ref: string };
+
+/** An event's item key: its job and its ref (eventRef), so selections survive refreshes. */
+export function eventKey(jobId: string, ref: string): string {
+  return `${jobId}\n${ref}`;
+}
+
+function jobOf(key: string): string {
+  return key.split("\n")[0];
+}
+
+function refOf(key: string): string | null {
+  return key.includes("\n") ? key.slice(key.indexOf("\n") + 1) : null;
+}
+
+/** A clickable span of a screen row (to = Infinity: the rest of the row). Keys are item keys or @back/@newer/@older. */
+export interface Hit { row: number; from: number; to: number; key: string }
 
 export interface Screen {
   /** Exactly `height` lines, each cut to the width. */
   lines: string[];
-  /** For each screen row, the job it belongs to (for clicks). */
-  jobAt: (string | null)[];
+  /** What a click at a row and column hits. */
+  hits: Hit[];
+  /** The selectable items in order: jobs and the events of expanded jobs. */
+  items: string[];
+  /** In the inspector: the refs of the newer and older events of the same job. */
+  nav: { newer: string | null; older: string | null } | null;
   /** The state after the draw: the selection fixed up and scrolled into view. */
   state: TuiState;
+}
+
+/** What the inspector shows for one event. */
+export interface InspectView {
+  /** Where the event sits, e.g. "app#5 · event 3 of 18". */
+  title: string;
+  lines: string[];
+  newer: string | null;
+  older: string | null;
 }
 
 export interface RenderOptions {
@@ -33,8 +72,11 @@ export interface RenderOptions {
   height: number;
   color?: boolean;
   /** A job's detail lines, shown under it while it's expanded. */
-  details: (job: QueueJob) => string[];
+  details: (job: QueueJob) => Detail[];
+  /** The inspector's view of one of the job's events (by ref), already wrapped to `width`; null when it's gone. */
+  inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   footer?: string;
+  inspectFooter?: string;
 }
 
 /** A dark grey background (256-colour 236) for the selected row: a quiet bar, not the glare of reverse video. */
@@ -45,6 +87,8 @@ export function jobsInOrder(snap: QueueSnapshot): QueueJob[] {
   return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
 }
 
+interface BodyLine extends QueueLine { ref?: string }
+
 export function render(snap: QueueSnapshot, state: TuiState, options: RenderOptions): Screen {
   const width = Math.max(40, options.width);
   const height = Math.max(6, options.height);
@@ -53,13 +97,17 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const header = all[0];
   const jobs = jobsInOrder(snap);
   const byId = new Map(jobs.map(job => [job.id, job]));
-
-  // Keep the selection on the same job across refreshes; when it's gone, take the first.
-  let selected = state.selected && byId.has(state.selected) ? state.selected : jobs[0]?.id ?? null;
   const expanded = new Set([...state.expanded].filter(id => byId.has(id)));
 
+  // The inspector, while its event is still there.
+  if (state.inspect && options.inspect) {
+    const job = byId.get(jobOf(state.inspect));
+    const view = job && options.inspect(job, refOf(state.inspect) ?? "", width - 4);
+    if (job && view) return renderInspector(header.text, view, { ...state, expanded }, width, height, color, options.inspectFooter);
+  }
+
   // The body: the queue's lines, with each expanded job's details after its row (and note).
-  const body: QueueLine[] = [];
+  const body: BodyLine[] = [];
   const rest = all.slice(1);
   rest.forEach((line, i) => {
     body.push(line);
@@ -67,23 +115,39 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
     const lastOfJob = line.jobId && (!next || next.jobId !== line.jobId);
     if (lastOfJob && expanded.has(line.jobId!)) {
       for (const detail of options.details(byId.get(line.jobId!)!)) {
+        const text = typeof detail === "string" ? detail : detail.text;
+        const ref = typeof detail === "string" ? undefined : detail.ref;
         // cut keeps a column for its ellipsis, so wrap one short of the edge.
-        for (const piece of wrap(detail, width - 9)) body.push({ kind: "note", jobId: line.jobId, text: cut(`        ${piece}`, width) });
+        for (const piece of wrap(text, width - 9)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`        ${piece}`, width) });
       }
       body.push({ kind: "blank", jobId: line.jobId, text: "" });
     }
   });
+  const keyOf = (line: BodyLine): string | null =>
+    line.kind === "row" ? line.jobId ?? null : line.kind === "note" && line.jobId ? (line.ref ? eventKey(line.jobId, line.ref) : line.jobId) : null;
+  const items: string[] = [];
+  for (const line of body) {
+    const key = keyOf(line);
+    if (key && (line.kind === "row" || line.ref) && items.at(-1) !== key) items.push(key);
+  }
 
-  // Scroll so the selected row, and as much of its details as fit, are on screen.
+  // Keep the selection on the same item across refreshes; an event that's gone falls back to its job, a job that's
+  // gone to the first.
+  let selected = state.selected && items.includes(state.selected) ? state.selected
+    : state.selected && byId.has(jobOf(state.selected)) ? jobOf(state.selected) : jobs[0]?.id ?? null;
+
+  // Scroll so the selected item, and as much of a job's details as fit, are on screen.
   const room = height - 3; // header, then the body, a blank line and the footer
   let scroll = state.scroll;
-  const rowAt = body.findIndex(line => line.kind === "row" && line.jobId === selected);
+  const isEvent = Boolean(selected && refOf(selected));
+  const rowAt = body.findIndex(line => keyOf(line) === selected && (isEvent || line.kind === "row"));
   if (rowAt !== -1) {
     let lastAt = rowAt;
-    while (lastAt + 1 < body.length && body[lastAt + 1].jobId === selected) lastAt++;
+    if (isEvent) while (lastAt + 1 < body.length && keyOf(body[lastAt + 1]) === selected) lastAt++;
+    else while (lastAt + 1 < body.length && body[lastAt + 1].jobId === selected) lastAt++;
     // Scrolling up to a row brings its section title and severity divider with it.
     let top = rowAt;
-    while (top > 0 && (body[top - 1].kind === "group" || body[top - 1].kind === "title")) top--;
+    while (!isEvent && top > 0 && (body[top - 1].kind === "group" || body[top - 1].kind === "title")) top--;
     if (rowAt < scroll) scroll = Math.max(0, top);
     if (lastAt >= scroll + room) scroll = Math.min(rowAt, lastAt - room + 1);
   }
@@ -91,20 +155,47 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
 
   const shown = body.slice(scroll, scroll + room);
   const lines: string[] = [cut(header.text, width)];
-  const jobAt: (string | null)[] = [null];
+  const hits: Hit[] = [];
   for (const line of shown) {
     let text = cut(line.text, width);
-    if (line.kind === "row" && line.jobId === selected) text = highlight(text, width);
+    const key = keyOf(line);
+    if (key && key === selected && (line.kind === "row" || line.ref)) text = highlight(text, width);
+    if (key) hits.push({ row: lines.length, from: 0, to: Infinity, key });
     lines.push(text);
-    jobAt.push(line.kind === "row" || line.kind === "note" ? line.jobId ?? null : null);
   }
-  while (lines.length < height - 2) { lines.push(""); jobAt.push(null); }
+  while (lines.length < height - 2) lines.push("");
   const more = body.length > room ? `  ${scroll + 1}–${Math.min(body.length, scroll + room)} of ${body.length} lines` : "";
   lines.push("");
-  jobAt.push(null);
   lines.push(cut(dim(`${options.footer ?? ""}${more}`, color), width));
-  jobAt.push(null);
-  return { lines, jobAt, state: { selected, expanded, scroll } };
+  return { lines, hits, items, nav: null, state: { ...state, selected, expanded, scroll } };
+}
+
+function renderInspector(header: string, view: InspectView, state: TuiState, width: number, height: number, color: boolean, footer = ""): Screen {
+  // A bar of tappable links, then the event's lines scrolled.
+  const parts: { text: string; key: string | null }[] = [
+    { text: "‹ queue", key: "@back" },
+    { text: "← newer", key: view.newer ? "@newer" : null },
+    { text: "older →", key: view.older ? "@older" : null },
+  ];
+  const hits: Hit[] = [];
+  let bar = "  ";
+  let column = 2;
+  for (const part of parts) {
+    if (part.key) hits.push({ row: 1, from: column, to: column + part.text.length, key: part.key });
+    bar += (part.key ? part.text : dim(part.text, color)) + "    ";
+    column += part.text.length + 4;
+  }
+  bar += dim(view.title, color);
+
+  const room = height - 5; // header, bar, rule, then the body, a blank line and the footer
+  const scroll = Math.max(0, Math.min(state.inspectScroll, Math.max(0, view.lines.length - room)));
+  const lines = [cut(header, width), cut(bar, width), dim("  " + "─".repeat(Math.max(0, width - 4)), color)];
+  for (const line of view.lines.slice(scroll, scroll + room)) lines.push(cut(`  ${line}`, width));
+  while (lines.length < height - 2) lines.push("");
+  const more = view.lines.length > room ? `  ${scroll + 1}–${Math.min(view.lines.length, scroll + room)} of ${view.lines.length} lines` : "";
+  lines.push("");
+  lines.push(cut(dim(`${footer}${more}`, color), width));
+  return { lines, hits, items: [], nav: { newer: view.newer, older: view.older }, state: { ...state, inspectScroll: scroll } };
 }
 
 /**
@@ -142,8 +233,8 @@ function dim(text: string, on: boolean): string {
 // ── Input ────────────────────────────────────────────────────────────────────
 
 export type Input =
-  | { type: "key"; key: "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "quit" | "refresh" | "other" }
-  | { type: "click"; row: number }
+  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "other" }
+  | { type: "click"; row: number; column: number }
   | { type: "wheel"; delta: number };
 
 /** Splits what the terminal sent into keys, clicks and wheel turns (SGR mouse reports). */
@@ -156,9 +247,10 @@ export function parseInput(data: string): Input[] {
     const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rest);
     if (mouse) {
       const button = Number(mouse[1]);
+      const column = Number(mouse[2]) - 1;
       const row = Number(mouse[3]) - 1;
       if (mouse[4] === "M" && (button & 64) === 64) out.push({ type: "wheel", delta: (button & 1) ? 1 : -1 });
-      else if (mouse[4] === "M" && (button & 3) === 0 && (button & 32) === 0) out.push({ type: "click", row });
+      else if (mouse[4] === "M" && (button & 3) === 0 && (button & 32) === 0) out.push({ type: "click", row, column });
       i += mouse[0].length;
       continue;
     }
@@ -167,6 +259,8 @@ export function parseInput(data: string): Input[] {
       const [, , params, final] = csi;
       if (final === "A") key("up");
       else if (final === "B") key("down");
+      else if (final === "C") key("right");
+      else if (final === "D") key("left");
       else if (final === "H") key("home");
       else if (final === "F") key("end");
       else if (final === "~" && params === "5") key("pageup");
@@ -181,9 +275,12 @@ export function parseInput(data: string): Input[] {
     if (c === "\x1b") key("collapse");
     else if (c === "k") key("up");
     else if (c === "j") key("down");
+    else if (c === "h" || c === "[") key("left");
+    else if (c === "l" || c === "]") key("right");
     else if (c === "g") key("home");
     else if (c === "G") key("end");
     else if (c === "\r" || c === "\n" || c === " ") key("toggle");
+    else if (c === "\x7f" || c === "\b") key("back");
     else if (c === "q" || c === "\x03") key("quit");
     else if (c === "r") key("refresh");
     else key("other");
@@ -194,30 +291,86 @@ export function parseInput(data: string): Input[] {
 
 export type Effect = "quit" | "refresh" | null;
 
-/** What a key, click or wheel turn does to the state. `jobAt` is the last screen's row map, for clicks. */
-export function apply(state: TuiState, input: Input, jobs: string[], jobAt: (string | null)[], page: number): { state: TuiState; effect: Effect } {
-  const at = state.selected ? jobs.indexOf(state.selected) : -1;
-  const move = (to: number): TuiState => jobs.length ? { ...state, selected: jobs[Math.max(0, Math.min(jobs.length - 1, to))] } : state;
-  const toggle = (id: string | null): TuiState => {
-    if (!id) return state;
+/** The last screen's map, which apply reads for clicks, movement and the inspector's neighbours. */
+export interface Layout {
+  items: string[];
+  hits: Hit[];
+  nav: Screen["nav"];
+  /** Items (or lines, in the inspector) a page key moves. */
+  page: number;
+}
+
+export function layoutOf(screen: Screen, page: number): Layout {
+  return { items: screen.items, hits: screen.hits, nav: screen.nav, page };
+}
+
+/** What a key, click or wheel turn does to the state. */
+export function apply(state: TuiState, input: Input, layout: Layout): { state: TuiState; effect: Effect } {
+  if (input.type === "key" && input.key === "quit") return { state, effect: "quit" };
+  if (input.type === "key" && input.key === "refresh") return { state, effect: "refresh" };
+  const hit = input.type === "click"
+    ? layout.hits.find(h => h.row === input.row && input.column >= h.from && input.column < h.to)?.key ?? null
+    : null;
+
+  if (state.inspect) {
+    const jobId = jobOf(state.inspect);
+    const back = (): TuiState => ({ ...state, selected: state.inspect, inspect: null, inspectScroll: 0 });
+    const go = (ref: string | null | undefined): TuiState => ref ? { ...state, inspect: eventKey(jobId, ref), inspectScroll: 0 } : state;
+    const scrollBy = (n: number): TuiState => ({ ...state, inspectScroll: Math.max(0, state.inspectScroll + n) });
+    if (input.type === "click") {
+      if (hit === "@back") return { state: back(), effect: null };
+      if (hit === "@newer") return { state: go(layout.nav?.newer), effect: null };
+      if (hit === "@older") return { state: go(layout.nav?.older), effect: null };
+      return { state, effect: null };
+    }
+    if (input.type === "wheel") return { state: scrollBy(input.delta * 3), effect: null };
+    switch (input.key) {
+      case "up": return { state: scrollBy(-1), effect: null };
+      case "down": return { state: scrollBy(1), effect: null };
+      case "pageup": return { state: scrollBy(-layout.page), effect: null };
+      case "pagedown": return { state: scrollBy(layout.page), effect: null };
+      case "home": return { state: { ...state, inspectScroll: 0 }, effect: null };
+      case "end": return { state: { ...state, inspectScroll: Number.MAX_SAFE_INTEGER }, effect: null };
+      case "left": return { state: go(layout.nav?.newer), effect: null };
+      case "right": return { state: go(layout.nav?.older), effect: null };
+      case "collapse": case "back": case "toggle": return { state: back(), effect: null };
+      default: return { state, effect: null };
+    }
+  }
+
+  const items = layout.items;
+  const at = state.selected ? items.indexOf(state.selected) : -1;
+  const move = (to: number): TuiState => items.length ? { ...state, selected: items[Math.max(0, Math.min(items.length - 1, to))] } : state;
+  const open = (key: string | null): TuiState => {
+    if (!key) return state;
+    // An event opens the inspector; a job opens or closes its details.
+    if (refOf(key)) return { ...state, selected: key, inspect: key, inspectScroll: 0 };
     const expanded = new Set(state.expanded);
-    if (expanded.has(id)) expanded.delete(id);
-    else expanded.add(id);
+    if (expanded.has(key)) expanded.delete(key);
+    else expanded.add(key);
+    return { ...state, selected: key, expanded };
+  };
+  const setOpen = (on: boolean): TuiState => {
+    if (!state.selected) return state;
+    const id = jobOf(state.selected);
+    const expanded = new Set(state.expanded);
+    if (on) expanded.add(id);
+    else expanded.delete(id);
     return { ...state, selected: id, expanded };
   };
-  if (input.type === "click") return { state: toggle(jobAt[input.row] ?? null), effect: null };
+  if (input.type === "click") return { state: open(hit), effect: null };
   if (input.type === "wheel") return { state: move(Math.max(0, at) + input.delta), effect: null };
   switch (input.key) {
     case "up": return { state: move(at - 1), effect: null };
     case "down": return { state: move(at + 1), effect: null };
-    case "pageup": return { state: move(at - page), effect: null };
-    case "pagedown": return { state: move(at + page), effect: null };
+    case "pageup": return { state: move(at - layout.page), effect: null };
+    case "pagedown": return { state: move(at + layout.page), effect: null };
     case "home": return { state: move(0), effect: null };
-    case "end": return { state: move(jobs.length - 1), effect: null };
-    case "toggle": return { state: toggle(state.selected), effect: null };
-    case "collapse": return { state: { ...state, expanded: new Set() }, effect: null };
-    case "quit": return { state, effect: "quit" };
-    case "refresh": return { state, effect: "refresh" };
+    case "end": return { state: move(items.length - 1), effect: null };
+    case "toggle": return { state: open(state.selected), effect: null };
+    case "left": case "back": return { state: setOpen(false), effect: null };
+    case "right": return { state: state.selected && refOf(state.selected) ? open(state.selected) : setOpen(true), effect: null };
+    case "collapse": return { state: { ...state, selected: state.selected && jobOf(state.selected), expanded: new Set() }, effect: null };
     default: return { state, effect: null };
   }
 }
@@ -226,7 +379,9 @@ export function apply(state: TuiState, input: Input, jobs: string[], jobAt: (str
 
 export interface TuiOptions {
   snapshot: () => Promise<QueueSnapshot>;
-  details: (job: QueueJob) => string[];
+  details: (job: QueueJob) => Detail[];
+  /** The inspector's view of one of a job's events; without it, timeline lines aren't openable. */
+  inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   /** Called when a job is expanded, e.g. to fetch its issue; `redraw` shows what it found. */
   onExpand?: (job: QueueJob, redraw: () => void) => void;
   seconds: number;
@@ -238,9 +393,10 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   let state = initialState();
   let snap: QueueSnapshot | null = null;
   let error: string | null = null;
-  let jobAt: (string | null)[] = [];
+  let layout: Layout = { items: [], hits: [], nav: null, page: 1 };
   let reading = false;
-  const footer = `↑↓ select · ⏎ or click: details · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
+  const footer = `↑↓ select · ⏎ or click: details, or a timeline line's everything · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
+  const inspectFooter = "←→ newer/older event · ↑↓ scroll · esc or ⌫: back to the queue · q quits";
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -249,9 +405,9 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, footer });
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, inspectFooter });
     state = screen.state;
-    jobAt = screen.jobAt;
+    layout = layoutOf(screen, Math.max(1, height - 6));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
     out.write(`\x1b[H${screen.lines.map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J${programStatus(snap)}`);
   };
@@ -289,10 +445,9 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
           return;
         }
         const jobs = jobsInOrder(snap);
-        const ids = jobs.map(job => job.id);
         for (const event of parseInput(chunk.toString())) {
           const before = state.expanded;
-          const result = apply(state, event, ids, jobAt, Math.max(1, (out.rows ?? 40) - 6));
+          const result = apply(state, event, layout);
           state = result.state;
           if (result.effect === "quit") return quit();
           if (result.effect === "refresh") void refresh();
@@ -320,7 +475,9 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
 export interface DetailInputs {
   now: Date;
   /** The job's events, newest first (Store.historyEvents), already described in words. */
-  events: { at: string; text: string; runner: string | null }[];
+  events: { at: string; text: string; runner: string | null; ref?: string }[];
+  /** How many events the job has in all, when there are more than `events`. */
+  totalEvents?: number;
   /** Pending follow-ups, in words (inspect.ts followUpLines). */
   followUps: string[];
   /** The issue's description: lines, "loading", or an error message. */
@@ -332,11 +489,11 @@ export interface DetailInputs {
 }
 
 /** The lines shown under an expanded job. Links are OSC 8 hyperlinks, so they open on the device you're looking at. */
-export function jobDetails(job: QueueJob, d: DetailInputs): string[] {
+export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
   const color = d.color ?? true;
   const label = (s: string) => color ? `\x1b[2m${s}\x1b[22m` : s;
-  const link = (url: string) => color ? `\x1b]8;;${url}\x1b\\\x1b[4m${url}\x1b[24m\x1b]8;;\x1b\\` : url;
-  const lines: string[] = [];
+  const link = (url: string) => linkOf(url, color);
+  const lines: Detail[] = [];
   const facts = [
     job.state.replace("_", " "),
     `from ${job.origin ?? "?"}`,
@@ -363,8 +520,12 @@ export function jobDetails(job: QueueJob, d: DetailInputs): string[] {
     if (d.issue.length) lines.push(label("about"));
     for (const l of d.issue) lines.push(`  ${l}`);
   } else lines.push(label(`couldn't read the issue: ${d.issue.error}`));
-  if (d.events.length) lines.push(label("recent"));
-  for (const e of d.events) lines.push(`  ${label(clockOf(e.at))} ${e.text}${e.runner ? label(` @${e.runner}`) : ""}`);
+  if (d.events.length) lines.push(label(d.events.some(e => e.ref) ? "recent  (select one, ⏎ or click: everything about it)" : "recent"));
+  for (const e of d.events) {
+    const text = `  ${label(clockOf(e.at))} ${e.text}${e.runner ? label(` @${e.runner}`) : ""}`;
+    lines.push(e.ref ? { text, ref: e.ref } : text);
+  }
+  if (d.totalEvents && d.totalEvents > d.events.length) lines.push(label(`  … ${d.totalEvents - d.events.length} earlier (open one, then → for older)`));
   return lines;
 }
 
@@ -391,4 +552,139 @@ function ago(iso: string, now: Date): string {
 function clockOf(iso: string): string {
   const d = new Date(iso);
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+function linkOf(url: string, color: boolean): string {
+  return color ? `\x1b]8;;${url}\x1b\\\x1b[4m${url}\x1b[24m\x1b]8;;\x1b\\` : url;
+}
+
+// ── The event inspector ──────────────────────────────────────────────────────
+
+/** One stored event, as the inspector reads it (Store.historyEventRecords). */
+export interface InspectEvent {
+  /** Its row id in the events table of the runner that wrote it. */
+  id: number;
+  at: string;
+  kind: string;
+  detail: string | null;
+  data: EventData | null;
+  /** The peer runner that wrote it, or null for this Mac. */
+  runner: string | null;
+}
+
+/** An event's ref, unique across runners: ids are per runner. */
+export function eventRef(event: { id: number; runner: string | null }): string {
+  return `${event.runner ?? ""}#${event.id}`;
+}
+
+export interface InspectOptions {
+  now: Date;
+  width: number;
+  color?: boolean;
+  /** One line for the event (events.ts describeEvent). */
+  describe: (event: InspectEvent) => string;
+}
+
+/**
+ * Everything kept about one of a job's events, for the inspector: when (exact, and the gaps to its neighbours), where,
+ * what (its typed data, field by field, lists in full) and its whole text. `events` is the job's history, newest first.
+ */
+export function eventInspector(job: QueueJob, events: InspectEvent[], ref: string, o: InspectOptions): InspectView | null {
+  const index = events.findIndex(e => eventRef(e) === ref);
+  if (index === -1) return null;
+  const event = events[index];
+  const newer = events[index - 1] ?? null;
+  const older = events[index + 1] ?? null;
+  const color = o.color ?? true;
+  const width = Math.max(30, o.width);
+  const label = (s: string) => color ? `\x1b[2m${s}\x1b[22m` : s;
+  const bold = (s: string) => color ? `\x1b[1m${s}\x1b[22m` : s;
+  const links = (s: string) => color ? s.replace(/https?:\/\/[^\s)>\]`"']+/g, url => linkOf(url, true)) : s;
+  const lines: string[] = [];
+  // A label column, then text wrapped under itself.
+  const field = (name: string, text: string) => {
+    const pad = `${name.padEnd(8)} `;
+    fill(text, width - pad.length).forEach((piece, i) => lines.push(`${i ? " ".repeat(pad.length) : label(pad)}${links(piece)}`));
+  };
+  const at = Date.parse(event.at);
+
+  lines.push(bold(event.kind));
+  for (const piece of fill(o.describe(event), width)) lines.push(links(piece));
+  lines.push("");
+  field("when", `${longTime(event.at)} · ${ago(event.at, o.now)}`);
+  field("", event.at);
+  if (older) field("prev", `${older.kind}, ${span(at - Date.parse(older.at))} earlier`);
+  if (newer) field("next", `${newer.kind}, ${span(Date.parse(newer.at) - at)} later`);
+  field("runner", event.runner ? `${event.runner} (from its shared history)` : "this Mac");
+  field("event", `#${event.id} in ${event.runner ? `${event.runner}'s` : "this Mac's"} events table · ${index + 1} of ${events.length} for this job${events.length >= 500 ? "+" : ""}`);
+  field("job", `${job.id} · now ${job.state.replace("_", " ")}`);
+  field("issue", job.issueUrl);
+  if (job.prUrl) field("PR", job.prUrl);
+
+  if (event.data) {
+    lines.push("", `${label("data")}  ${label(`(${event.data.type} v${event.data.v})`)}`);
+    for (const [key, value] of Object.entries(event.data)) {
+      if (key === "type" || key === "v" || value === undefined) continue;
+      const name = humanize(key);
+      if (Array.isArray(value)) {
+        if (!value.length) { lines.push(`  ${label(name.padEnd(14))} none`); continue; }
+        lines.push(`  ${label(`${name} (${value.length})`)}`);
+        for (const item of value) {
+          fill(typeof item === "string" ? item : JSON.stringify(item), width - 6).forEach((piece, i) => lines.push(`    ${i ? "  " : "- "}${links(piece)}`));
+        }
+      } else {
+        const text = typeof value === "boolean" ? (value ? "yes" : "no") : typeof value === "object" ? JSON.stringify(value) : String(value);
+        const pad = `  ${name.padEnd(14)} `;
+        fill(text, width - pad.length).forEach((piece, i) => lines.push(`${i ? " ".repeat(pad.length) : label(pad)}${links(piece)}`));
+      }
+    }
+  }
+
+  lines.push("");
+  if (event.detail) {
+    lines.push(label(`text  (${event.detail.length} characters${event.detail.length >= 4000 ? ", cut at 4000 when kept" : ""})`));
+    for (const raw of event.detail.replace(/\r/g, "").split("\n")) {
+      if (!raw.trim()) { if (lines.at(-1) !== "") lines.push(""); continue; }
+      const indent = /^\s*(?:[-*]\s+|\d+\.\s+)?/.exec(raw)![0].length;
+      fill(raw.trimEnd(), width - 2, Math.min(indent, 12)).forEach(piece => lines.push(`  ${links(piece)}`));
+    }
+  } else lines.push(label("no text"));
+  return { title: `${job.id.replace(/^[^/]+\//, "")} · event ${index + 1} of ${events.length}`, lines, newer: newer && eventRef(newer), older: older && eventRef(older) };
+}
+
+/** Word-wraps plain text to `width` with no line limit; continuation lines get `indent` spaces. */
+export function fill(text: string, width: number, indent = 0): string[] {
+  if (text.length <= width) return [text];
+  const out: string[] = [];
+  let rest = text;
+  while (rest.length) {
+    const lead = out.length ? " ".repeat(indent) : "";
+    const room = Math.max(10, width - lead.length);
+    if (rest.length <= room) { out.push(lead + rest); break; }
+    let at = rest.lastIndexOf(" ", room);
+    if (at < room / 2) at = room;
+    out.push(lead + rest.slice(0, at).trimEnd());
+    rest = rest.slice(at).trimStart();
+  }
+  return out;
+}
+
+function humanize(key: string): string {
+  return key.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+}
+
+function longTime(iso: string): string {
+  return new Date(iso).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short" });
+}
+
+/** A duration in words: "42 s", "3 min", "2 h 5 min", "3 days 4 h". */
+export function span(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+  const days = Math.floor(h / 24);
+  return h % 24 ? `${days} days ${h % 24} h` : `${days} days`;
 }
