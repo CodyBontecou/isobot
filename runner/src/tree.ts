@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { CardUpdate } from "./notify.js";
 import type { Job } from "./store.js";
@@ -118,8 +118,8 @@ export interface IntakeDeps {
   config: TreeConfig;
   piUrl: string;
   piToken: string;
-  /** Local markers live in <home>/tree/<tree>/<node>/<attempt>/. */
-  home: string;
+  /** Where claims and hand-overs are recorded: the runner's store, so they survive a fresh disk (the control container). */
+  markers: TreeMarkers;
   runnerId: string;
   /** Ready and auto: the owner's own app sent it, like an @isobot ticket. */
   labels: string[];
@@ -134,8 +134,19 @@ export interface IntakeDeps {
   log?: (line: string) => void;
 }
 
-interface Claimed { entry: PendingTreeNode }
+/** Key-value records (the store's cursors in the runner). */
+export interface TreeMarkers {
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+  delete(key: string): void;
+  list(prefix: string): { key: string; value: string }[];
+}
+
 interface Handed { number: number; url: string; repo: string }
+/** One claimed attempt: `issue` is set once it's handed over (or refused). */
+interface Marker { entry: PendingTreeNode; issue?: Handed | { refused: string } }
+
+const MARKER_PREFIX = "tree:intake:";
 
 /** The leader's half: sent turns → claimed nodes → ready issues. */
 export class TreeIntake {
@@ -147,8 +158,14 @@ export class TreeIntake {
 
   private log(line: string): void { (this.deps.log ?? console.log)(`[tree] ${line}`); }
 
-  private dir(entry: PendingTreeNode): string {
-    return path.join(this.deps.home, "tree", entry.tree.id, entry.node.id, String(entry.attempt ?? 1));
+  private key(entry: PendingTreeNode): string {
+    return `${MARKER_PREFIX}${entry.tree.id}/${entry.node.id}/${entry.attempt ?? 1}`;
+  }
+
+  private marker(key: string): Marker | null {
+    const value = this.deps.markers.get(key);
+    if (!value) return null;
+    try { return JSON.parse(value) as Marker; } catch { return null; }
   }
 
   async pending(): Promise<PendingTreeNode[]> {
@@ -161,7 +178,7 @@ export class TreeIntake {
     const handed: string[] = [];
     for (const claimed of this.unfinished()) {
       try {
-        handed.push(await this.handOver(claimed.entry, this.dir(claimed.entry)));
+        handed.push(await this.handOver(claimed.entry, this.key(claimed.entry)));
       } catch (error) {
         this.log(`${claimed.entry.tree.id}/${claimed.entry.node.id} still has no issue, retrying next poll: ${(error as Error).message}`);
       }
@@ -178,19 +195,13 @@ export class TreeIntake {
   }
 
   /** Nodes this runner claimed whose issue a crash (or GitHub) kept from being made. */
-  private unfinished(): Claimed[] {
-    const root = path.join(this.deps.home, "tree");
-    if (!existsSync(root)) return [];
-    const found: Claimed[] = [];
-    for (const tree of readdirSync(root)) {
-      for (const node of safeList(path.join(root, tree))) {
-        for (const attempt of safeList(path.join(root, tree, node))) {
-          const dir = path.join(root, tree, node, attempt);
-          if (existsSync(path.join(dir, "claimed.json")) && !existsSync(path.join(dir, "issue.json"))) {
-            try { found.push(JSON.parse(readFileSync(path.join(dir, "claimed.json"), "utf8")) as Claimed); } catch { /* unreadable: leave it */ }
-          }
-        }
-      }
+  private unfinished(): Marker[] {
+    const found: Marker[] = [];
+    for (const { value } of this.deps.markers.list(MARKER_PREFIX)) {
+      try {
+        const marker = JSON.parse(value) as Marker;
+        if (!marker.issue && marker.entry) found.push(marker);
+      } catch { /* unreadable: leave it */ }
     }
     return found;
   }
@@ -198,34 +209,33 @@ export class TreeIntake {
   async process(entry: PendingTreeNode): Promise<string | null> {
     const { tree, node } = entry;
     const name = `${tree.id}/${node.id}`;
-    const dir = this.dir(entry);
+    const key = this.key(entry);
     // Handed over already: the claim must have failed to register. Never a second issue.
-    if (existsSync(path.join(dir, "issue.json"))) return null;
+    if (this.marker(key)?.issue) return null;
     const repo = tree.repo?.trim() ?? "";
     const refuse = !repo ? `the tree has no repo`
       : !REPO.test(repo) ? `\`${repo}\` isn't an owner/repo`
       : !this.deps.knowsRepo(repo) ? `isobot doesn't build \`${repo}\`: add it to \`repos\` in runner/config/isobot.json (autonomy \`pr\` or above) and send the turn again`
       : null;
-    mkdirSync(dir, { recursive: true });
-    writeJson(path.join(dir, "claimed.json"), { entry } satisfies Claimed);
+    this.deps.markers.set(key, JSON.stringify({ entry } satisfies Marker));
     const claim = await this.api.call<{ node: TreeNode }>("POST", runPath(tree.id, node.id, "claim"), { runner: this.deps.runnerId });
     if (!claim.ok) {
       // Another runner got it first, or it was taken back: not ours.
-      rmSync(dir, { recursive: true, force: true });
+      this.deps.markers.delete(key);
       this.log(`${name}: claim refused (${claim.status}): ${claim.error}`);
       return null;
     }
     if (refuse) {
-      writeJson(path.join(dir, "issue.json"), { refused: refuse });
+      this.deps.markers.set(key, JSON.stringify({ entry, issue: { refused: refuse } } satisfies Marker));
       await this.api.must("POST", runPath(tree.id, node.id, "done"), { status: "failed", response: `Not built: ${refuse}.` });
       this.log(`${name}: not built: ${refuse}`);
       return null;
     }
-    return this.handOver(entry, dir);
+    return this.handOver(entry, key);
   }
 
   /** Makes the issue (or approves the turn's earlier one again), records it, and tells the node. */
-  private async handOver(entry: PendingTreeNode, dir: string): Promise<string> {
+  private async handOver(entry: PendingTreeNode, key: string): Promise<string> {
     const { tree, node } = entry;
     const target = tree.repo!.trim();
     const [owner, repo] = target.split("/");
@@ -237,7 +247,7 @@ export class TreeIntake {
     } else {
       issue = await this.deps.createIssue(owner, repo, issueTitle(tree, node), issueBody(entry), this.deps.labels);
     }
-    writeJson(path.join(dir, "issue.json"), { number: issue.number, url: issue.url, repo: target } satisfies Handed);
+    this.deps.markers.set(key, JSON.stringify({ entry, issue: { number: issue.number, url: issue.url, repo: target } satisfies Handed } satisfies Marker));
     this.log(`${tree.id}/${node.id} → ${issue.url}`);
     await this.api.call("POST", runPath(tree.id, node.id, "log"), { msg: `Issue #${issue.number}: ${issue.url}` }).catch(() => undefined);
     return issue.url;

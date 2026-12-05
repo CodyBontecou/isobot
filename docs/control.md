@@ -46,17 +46,23 @@ Connect's API, so it can move once `asc` has a credentials file in the container
 
 ## What a duty needs in the container
 
+Since 2026-12-05 every duty that doesn't need a Mac is in `cloudDuties`, except `content` (below).
+
 | Duty | Needs, in `RUNNER_ENV` / `RUNNER_FILES` |
 | --- | --- |
 | `auto-retry`, `pr-sweep`, `outcomes` | nothing beyond the base (GitHub token, Claude token for the review eval) |
-| `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file |
-| `security` | `osv-scanner` and `gitleaks` in the image (not there yet) |
-| `site-audit`, `content` | Claude; `content` also OpenSEO and `indexnow` for two sites |
-| `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude |
-| `chat`, `board` | Discord bot token, board URL/token; chat's App Store tools need `asc` credentials |
-| `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` with a credentials file (the Mac keeps its key in the keychain) and the Google key |
+| `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file (`.config/isobot/play-isobot-aso.json`) |
+| `security` | `osv-scanner` and `gitleaks`, in the image (pinned to the Macs' versions) |
+| `site-audit` | Claude |
+| `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude, `asc` for App Store reviews |
+| `chat`, `board` | Discord bot token, chat channel, board URL/token; chat's App Store tools need `asc` |
+| `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` (in the image) with `.asc/config.json` + `.asc/keys/AuthKey.p8` as files and `ASC_BYPASS_KEYCHAIN=1`; `ASC_VENDOR_NUMBER`; the Google key |
 | `artifacts` | the Claude OAuth token |
-| `tree` | Prompt Tree keeps markers in `tree/`, which a fresh disk loses: move it after those are in the store |
+| `tree` | Pi URL/token. Its claim markers are store cursors (`tree:intake:*`), so they come back with the store mirror |
+| `content` | **stays on a Mac for now**: its research and publish steps use the OpenSEO MCP, which logs in only by OAuth through Claude Code's keychain (no API key) |
+
+`.config/isobot` is on the agents' deny list (`defaultDenyPaths`), like `.asc`, so builders and agents can't read
+these key files.
 
 The base `RUNNER_ENV`: `ISOBOT_GITHUB_TOKEN`, `ISOBOT_HEARTBEAT_URL` (the watchdog, for the lease and the store
 mirror), `CLAUDE_CODE_OAUTH_TOKEN`, `ISOBOT_DISCORD_BOT_TOKEN` and `ISOBOT_DISCORD_CHANNEL_ID` (job cards and

@@ -64,13 +64,24 @@ function worker(initial: PendingTreeNode[]) {
   return { calls, fetcher, fail, setPending: (p: PendingTreeNode[]) => { pending = p; } };
 }
 
+function memoryMarkers() {
+  const map = new Map<string, string>();
+  return {
+    map,
+    get: (key: string) => map.get(key) ?? null,
+    set: (key: string, value: string) => { map.set(key, value); },
+    delete: (key: string) => { map.delete(key); },
+    list: (prefix: string) => [...map].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => ({ key, value })),
+  };
+}
+
 function intake(initial: PendingTreeNode[], overrides: Partial<IntakeDeps> = {}) {
-  const home = mkdtempSync(path.join(tmpdir(), "isobot-tree-"));
+  const markers = memoryMarkers();
   const w = worker(initial);
   const issues: { owner: string; repo: string; title: string; body: string; labels: string[] }[] = [];
   const approved: { number: number; comment: string; labels: string[] }[] = [];
   const deps: IntakeDeps = {
-    config: { enabled: true }, piUrl: "https://pi.test", piToken: "runner-token", home, runnerId: "mini",
+    config: { enabled: true }, piUrl: "https://pi.test", piToken: "runner-token", markers, runnerId: "mini",
     labels: ["isobot:ready", "isobot:auto"], fetcher: w.fetcher, log: () => {},
     knowsRepo: repo => repo.toLowerCase() === "someone/tab",
     createIssue: async (owner, repo, title, body, labels) => {
@@ -81,7 +92,7 @@ function intake(initial: PendingTreeNode[], overrides: Partial<IntakeDeps> = {})
     approveAgain: async (_owner, _repo, number, comment, labels) => { approved.push({ number, comment, labels }); },
     ...overrides,
   };
-  return { deps, home, w, issues, approved, intake: new TreeIntake(deps) };
+  return { deps, markers, w, issues, approved, intake: new TreeIntake(deps) };
 }
 
 test("a sent turn is claimed and becomes one ready issue in the tree's repo", async () => {
@@ -95,7 +106,7 @@ test("a sent turn is claimed and becomes one ready issue in the tree's repo", as
   assert.equal(claim.path, "/api/tree/runs/tab/t2/claim");
   assert.deepEqual(claim.body, { runner: "mini" });
   assert.deepEqual(h.w.calls.find(c => c.path.endsWith("/log"))!.body, { msg: "Issue #41: https://github.com/someone/tab/issues/41" });
-  assert.ok(existsSync(path.join(h.home, "tree", "tab", "t2", "1", "issue.json")));
+  assert.match(h.markers.get("tree:intake:tab/t2/1") ?? "", /"issue":\{"number":41/);
   assert.deepEqual(await h.intake.poll(), [], "nothing left");
   assert.equal(h.issues.length, 1);
 });
@@ -118,7 +129,7 @@ test("a claim another runner won makes no issue", async () => {
   h.intake.pending = async () => { await original(); return [listed]; };
   await h.intake.poll();
   assert.equal(h.issues.length, 0);
-  assert.equal(readdirSync(path.join(h.home, "tree", "tab", "t2")).length, 0);
+  assert.equal(h.markers.map.size, 0);
 });
 
 test("a turn claimed before a crash gets its issue on the next poll, without claiming twice", async () => {
@@ -139,7 +150,7 @@ test("a failed turn sent again goes back to its open issue", async () => {
   assert.deepEqual(await h.intake.poll(), ["https://github.com/someone/tab/issues/9"]);
   assert.equal(h.issues.length, 0);
   assert.deepEqual(h.approved.map(a => [a.number, a.labels]), [[9, ["isobot:ready", "isobot:auto"]]]);
-  assert.ok(existsSync(path.join(h.home, "tree", "tab", "t2", "2", "issue.json")));
+  assert.match(h.markers.get("tree:intake:tab/t2/2") ?? "", /"issue":\{"number":9/);
 
   const closed = intake([entry({ attempt: 2 }, { run: { issue: 9 } })], { issueOpen: async () => false });
   await closed.intake.poll();
