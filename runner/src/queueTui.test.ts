@@ -220,7 +220,7 @@ test("render shows the inspector with a tappable bar, and falls back to the queu
   const inspect = (job: QueueJob, ref: string, width: number) => eventInspector(job, EVENTS, ref, { now: NOW, width, color: false, describe: e => e.kind });
   const screen = render(s, st({ selected: "me/app#1", inspect: eventKey(j.id, "MacBook-Pro#11") }), { width: 90, height: 40, details, inspect, color: false });
   const text = screen.lines.map(strip);
-  assert.match(text[1], /‹ queue +← newer +older → +app#1 · event 2 of 3/);
+  assert.match(text[1], /‹ queue +← newer +older → +⌁ open in Claude Code +app#1 · event 2 of 3/);
   assert.deepEqual(screen.nav, { newer: "#12", older: "#10" });
   for (const [key, label] of [["@back", "‹ queue"], ["@newer", "← newer"], ["@older", "older →"]]) {
     const hit = screen.hits.find(h => h.key === key)!;
@@ -260,4 +260,38 @@ test("fill wraps without a line limit and span says durations in words", () => {
   assert.ok(lines.length > 5 && lines.every(l => l.length <= 30));
   assert.ok(lines[1].startsWith("  "));
   assert.deepEqual([span(42_000), span(180_000), span(125 * 60_000), span(76 * 3_600_000)], ["42 s", "3 min", "2 h 5 min", "3 days 4 h"]);
+});
+
+test("c opens the selected job, or the event in the inspector, in Claude Code; its links do too", () => {
+  const ev = eventKey("a", "#2");
+  const L = layout(["a", ev, "b"], [null, "a", "@claude:a", ev, "b"]);
+  assert.deepEqual(parseInput("c"), [{ type: "key", key: "claude" }]);
+  assert.deepEqual(apply(st({ selected: "b" }), { type: "key", key: "claude" }, L).effect, { claude: "b" });
+  assert.deepEqual(apply(st({ selected: ev }), { type: "key", key: "claude" }, L).effect, { claude: ev });
+  assert.equal(apply(st({}), { type: "key", key: "claude" }, L).effect, null, "nothing selected yet");
+  const clicked = apply(st({ selected: "b", expanded: new Set(["a"]) }), { type: "click", row: 2, column: 3 }, L);
+  assert.deepEqual(clicked.effect, { claude: "a" });
+  assert.equal(clicked.state.selected, "a");
+  assert.deepEqual([...clicked.state.expanded], ["a"], "the link doesn't close the job");
+  const inspecting = st({ selected: ev, inspect: ev });
+  assert.deepEqual(apply(inspecting, { type: "key", key: "claude" }, L).effect, { claude: ev });
+  const bar: Layout = { items: [], hits: [{ row: 1, from: 40, to: 60, key: "@claude" }], nav: null, page: 10 };
+  assert.deepEqual(apply(inspecting, { type: "click", row: 1, column: 45 }, bar).effect, { claude: ev });
+});
+
+test("render makes the Claude Code link clickable but not selectable, and shows a status line", () => {
+  const s = snap([job(1, "failed", { lastError: "boom" }), job(2, "queued")]);
+  const withLink = (j: QueueJob): Detail[] => jobDetails(j, { now: NOW, events: [], followUps: [], issue: [], lastError: null, attempts: 0, color: false, claude: true });
+  const screen = render(s, st({ selected: "me/app#1", expanded: new Set(["me/app#1"]) }), { width: 100, height: 30, color: false, details: withLink, status: "opened app#1" });
+  const row = screen.lines.findIndex(l => l.includes("open in Claude Code"));
+  assert.ok(row > 0);
+  assert.ok(screen.hits.some(h => h.row === row && h.key === "@claude:me/app#1"));
+  assert.ok(!screen.items.some(i => i.startsWith("@")));
+  assert.equal(screen.lines.at(-1), "opened app#1");
+  const inspector = render(s, st({ selected: eventKey("me/app#1", "#1"), inspect: eventKey("me/app#1", "#1") }), {
+    width: 100, height: 20, color: false, details: withLink,
+    inspect: () => ({ title: "app#1 · event 1 of 1", lines: ["x"], newer: null, older: null }),
+  });
+  assert.ok(inspector.hits.some(h => h.row === 1 && h.key === "@claude"));
+  assert.match(inspector.lines[1], /open in Claude Code/);
 });

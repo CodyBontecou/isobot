@@ -6,7 +6,8 @@ import { cut, programStatus, queueLines, visibleWidth, type QueueJob, type Queue
  * click/tap opens or closes a job's details under its row, and the view scrolls to keep the selection in sight. The
  * lines of a job's timeline are selectable too: Enter or a click on one opens the event inspector, a full-screen view
  * of everything kept about that event (exact time, gaps, runner, its typed data, its whole text), where ←/→ step
- * through the job's history and Esc goes back. It re-reads the queue every few seconds; keys redraw at once from the
+ * through the job's history and Esc goes back. `c` opens the selected job (or the inspected event) in Claude Code in a
+ * new Rex tab (claudeTab.ts). It re-reads the queue every few seconds; keys redraw at once from the
  * last read. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
  */
 
@@ -26,8 +27,11 @@ export function initialState(): TuiState {
   return { selected: null, expanded: new Set(), scroll: 0, inspect: null, inspectScroll: 0 };
 }
 
-/** A detail line under an expanded job; one with a ref is an event, selectable and openable in the inspector. */
-export type Detail = string | { text: string; ref: string };
+/**
+ * A detail line under an expanded job; one with a ref is an event, selectable and openable in the inspector, and one
+ * with an action is a link a click runs (not selectable: its key works anywhere in the job).
+ */
+export type Detail = string | { text: string; ref: string } | { text: string; action: "claude" };
 
 /** An event's item key: its job and its ref (eventRef), so selections survive refreshes. */
 export function eventKey(jobId: string, ref: string): string {
@@ -42,7 +46,7 @@ function refOf(key: string): string | null {
   return key.includes("\n") ? key.slice(key.indexOf("\n") + 1) : null;
 }
 
-/** A clickable span of a screen row (to = Infinity: the rest of the row). Keys are item keys or @back/@newer/@older. */
+/** A clickable span of a screen row (to = Infinity: the rest of the row). Keys are item keys, @back/@newer/@older/@claude, or @claude:<job id>. */
 export interface Hit { row: number; from: number; to: number; key: string }
 
 export interface Screen {
@@ -77,6 +81,8 @@ export interface RenderOptions {
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   footer?: string;
   inspectFooter?: string;
+  /** A passing message (what a key did), shown instead of the footer. */
+  status?: string | null;
 }
 
 /** A dark grey background (256-colour 236) for the selected row: a quiet bar, not the glare of reverse video. */
@@ -87,7 +93,7 @@ export function jobsInOrder(snap: QueueSnapshot): QueueJob[] {
   return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
 }
 
-interface BodyLine extends QueueLine { ref?: string }
+interface BodyLine extends QueueLine { ref?: string; action?: string }
 
 export function render(snap: QueueSnapshot, state: TuiState, options: RenderOptions): Screen {
   const width = Math.max(40, options.width);
@@ -103,7 +109,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   if (state.inspect && options.inspect) {
     const job = byId.get(jobOf(state.inspect));
     const view = job && options.inspect(job, refOf(state.inspect) ?? "", width - 4);
-    if (job && view) return renderInspector(header.text, view, { ...state, expanded }, width, height, color, options.inspectFooter);
+    if (job && view) return renderInspector(header.text, view, { ...state, expanded }, width, height, color, options.status ?? options.inspectFooter);
   }
 
   // The body: the queue's lines, with each expanded job's details after its row (and note).
@@ -116,9 +122,10 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
     if (lastOfJob && expanded.has(line.jobId!)) {
       for (const detail of options.details(byId.get(line.jobId!)!)) {
         const text = typeof detail === "string" ? detail : detail.text;
-        const ref = typeof detail === "string" ? undefined : detail.ref;
+        const ref = typeof detail === "string" || !("ref" in detail) ? undefined : detail.ref;
+        const action = typeof detail !== "string" && "action" in detail ? detail.action : undefined;
         // cut keeps a column for its ellipsis, so wrap one short of the edge.
-        for (const piece of wrap(text, width - 9)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`        ${piece}`, width) });
+        for (const piece of wrap(text, width - 9)) body.push({ kind: "note", jobId: line.jobId, ref, action, text: cut(`        ${piece}`, width) });
       }
       body.push({ kind: "blank", jobId: line.jobId, text: "" });
     }
@@ -160,13 +167,14 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
     let text = cut(line.text, width);
     const key = keyOf(line);
     if (key && key === selected && (line.kind === "row" || line.ref)) text = highlight(text, width);
-    if (key) hits.push({ row: lines.length, from: 0, to: Infinity, key });
+    if (line.action && line.jobId) hits.push({ row: lines.length, from: 0, to: Infinity, key: `@${line.action}:${line.jobId}` });
+    else if (key) hits.push({ row: lines.length, from: 0, to: Infinity, key });
     lines.push(text);
   }
   while (lines.length < height - 2) lines.push("");
   const more = body.length > room ? `  ${scroll + 1}–${Math.min(body.length, scroll + room)} of ${body.length} lines` : "";
   lines.push("");
-  lines.push(cut(dim(`${options.footer ?? ""}${more}`, color), width));
+  lines.push(cut(options.status ?? dim(`${options.footer ?? ""}${more}`, color), width));
   return { lines, hits, items, nav: null, state: { ...state, selected, expanded, scroll } };
 }
 
@@ -176,6 +184,7 @@ function renderInspector(header: string, view: InspectView, state: TuiState, wid
     { text: "‹ queue", key: "@back" },
     { text: "← newer", key: view.newer ? "@newer" : null },
     { text: "older →", key: view.older ? "@older" : null },
+    { text: "⌁ open in Claude Code", key: "@claude" },
   ];
   const hits: Hit[] = [];
   let bar = "  ";
@@ -194,7 +203,7 @@ function renderInspector(header: string, view: InspectView, state: TuiState, wid
   while (lines.length < height - 2) lines.push("");
   const more = view.lines.length > room ? `  ${scroll + 1}–${Math.min(view.lines.length, scroll + room)} of ${view.lines.length} lines` : "";
   lines.push("");
-  lines.push(cut(dim(`${footer}${more}`, color), width));
+  lines.push(cut(footer.includes("\x1b") ? footer : dim(`${footer}${more}`, color), width));
   return { lines, hits, items: [], nav: { newer: view.newer, older: view.older }, state: { ...state, inspectScroll: scroll } };
 }
 
@@ -233,7 +242,7 @@ function dim(text: string, on: boolean): string {
 // ── Input ────────────────────────────────────────────────────────────────────
 
 export type Input =
-  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "other" }
+  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "claude" | "other" }
   | { type: "click"; row: number; column: number }
   | { type: "wheel"; delta: number };
 
@@ -283,13 +292,15 @@ export function parseInput(data: string): Input[] {
     else if (c === "\x7f" || c === "\b") key("back");
     else if (c === "q" || c === "\x03") key("quit");
     else if (c === "r") key("refresh");
+    else if (c === "c") key("claude");
     else key("other");
     i++;
   }
   return out;
 }
 
-export type Effect = "quit" | "refresh" | null;
+/** What apply asks the terminal to do: quit, re-read, or open an item (a job id or event key) in Claude Code. */
+export type Effect = "quit" | "refresh" | { claude: string } | null;
 
 /** The last screen's map, which apply reads for clicks, movement and the inspector's neighbours. */
 export interface Layout {
@@ -308,6 +319,10 @@ export function layoutOf(screen: Screen, page: number): Layout {
 export function apply(state: TuiState, input: Input, layout: Layout): { state: TuiState; effect: Effect } {
   if (input.type === "key" && input.key === "quit") return { state, effect: "quit" };
   if (input.type === "key" && input.key === "refresh") return { state, effect: "refresh" };
+  if (input.type === "key" && input.key === "claude") {
+    const target = state.inspect ?? state.selected;
+    return { state, effect: target ? { claude: target } : null };
+  }
   const hit = input.type === "click"
     ? layout.hits.find(h => h.row === input.row && input.column >= h.from && input.column < h.to)?.key ?? null
     : null;
@@ -321,6 +336,7 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
       if (hit === "@back") return { state: back(), effect: null };
       if (hit === "@newer") return { state: go(layout.nav?.newer), effect: null };
       if (hit === "@older") return { state: go(layout.nav?.older), effect: null };
+      if (hit === "@claude") return { state, effect: { claude: state.inspect } };
       return { state, effect: null };
     }
     if (input.type === "wheel") return { state: scrollBy(input.delta * 3), effect: null };
@@ -358,6 +374,10 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
     else expanded.delete(id);
     return { ...state, selected: id, expanded };
   };
+  if (input.type === "click" && hit?.startsWith("@claude:")) {
+    const id = hit.slice("@claude:".length);
+    return { state: { ...state, selected: id }, effect: { claude: id } };
+  }
   if (input.type === "click") return { state: open(hit), effect: null };
   if (input.type === "wheel") return { state: move(Math.max(0, at) + input.delta), effect: null };
   switch (input.key) {
@@ -384,6 +404,8 @@ export interface TuiOptions {
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   /** Called when a job is expanded, e.g. to fetch its issue; `redraw` shows what it found. */
   onExpand?: (job: QueueJob, redraw: () => void) => void;
+  /** `c` or a click on "open in Claude Code": opens the job (and the event, by ref, if one's in view); says what opened. */
+  onClaude?: (job: QueueJob, ref: string | null) => Promise<string>;
   seconds: number;
 }
 
@@ -395,8 +417,25 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   let error: string | null = null;
   let layout: Layout = { items: [], hits: [], nav: null, page: 1 };
   let reading = false;
-  const footer = `↑↓ select · ⏎ or click: details, or a timeline line's everything · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
-  const inspectFooter = "←→ newer/older event · ↑↓ scroll · esc or ⌫: back to the queue · q quits";
+  let status: { text: string; until: number } | null = null;
+  const claudeKey = options.onClaude ? " · c: open in Claude Code" : "";
+  const footer = `↑↓ select · ⏎ or click: details, or a timeline line's everything${claudeKey} · esc: close all · q quits · every ${options.seconds}s`;
+  const inspectFooter = `←→ newer/older event · ↑↓ scroll${claudeKey} · esc or ⌫: back to the queue · q quits`;
+  const say = (text: string, ok: boolean) => {
+    status = { text: `\x1b[${ok ? 32 : 31}m${text}\x1b[39m`, until: Date.now() + 8000 };
+    draw();
+    setTimeout(draw, 8100);
+  };
+  const openInClaude = (key: string) => {
+    if (!options.onClaude || !snap) return;
+    const id = key.split("\n")[0];
+    const job = jobsInOrder(snap).find(j => j.id === id);
+    if (!job) return;
+    say(`opening ${job.repo}#${job.number} in Claude Code…`, true);
+    options.onClaude(job, refOf(key))
+      .then(text => say(text, true))
+      .catch(error => say(`couldn't open Claude Code: ${(error as Error).message.split("\n")[0]}`, false));
+  };
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -405,7 +444,8 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, inspectFooter });
+    if (status && Date.now() > status.until) status = null;
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, inspectFooter, status: status?.text ?? null });
     state = screen.state;
     layout = layoutOf(screen, Math.max(1, height - 6));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
@@ -451,6 +491,7 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
           state = result.state;
           if (result.effect === "quit") return quit();
           if (result.effect === "refresh") void refresh();
+          if (result.effect && typeof result.effect === "object") openInClaude(result.effect.claude);
           for (const id of state.expanded) {
             if (!before.has(id)) {
               const job = jobs.find(j => j.id === id);
@@ -486,6 +527,8 @@ export interface DetailInputs {
   lastError: string | null;
   attempts: number;
   color?: boolean;
+  /** Show the "open in Claude Code" link. */
+  claude?: boolean;
 }
 
 /** The lines shown under an expanded job. Links are OSC 8 hyperlinks, so they open on the device you're looking at. */
@@ -508,6 +551,7 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
     const why = job.severityBy === "claude" ? `rated by Claude${job.severityWhy ? `: ${job.severityWhy}` : ""}` : "from the issue";
     lines.push(`${label("severity")} ${job.severity} ${label(`(${why})`)}`);
   } else lines.push(label("severity not rated yet"));
+  if (d.claude) lines.push({ text: `${label("talk  ")} ⌁ open in Claude Code ${label("(c, or click: a new Rex tab that knows this job)")}`, action: "claude" });
   lines.push(`${label("issue ")} ${link(job.issueUrl)}`);
   if (job.prUrl) lines.push(`${label("PR    ")} ${link(job.prUrl)}`);
   if (d.lastError) {
