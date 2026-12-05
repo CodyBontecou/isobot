@@ -2,7 +2,10 @@
   "pollSeconds": 60,
   "triageMinutes": 30,
   "maxConcurrentJobs": 3,
-  "cloudDuties": ["auto-retry"],
+  "cloudDuties": [
+    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
+    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "tree"
+  ],
   "deviceBudget": {
     "ios": 1,
     "android": 1,
