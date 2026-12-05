@@ -1,3 +1,4 @@
+import type { BudgetPlan } from "./budget.js";
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { configuredRepos, policyFor, type RunnerConfig } from "./config.js";
@@ -57,6 +58,8 @@ export interface ChatToolDeps {
   /** The chat model's working directory; checkouts and saved uploads live under it. */
   chatDir: string;
   live(): LiveStatus;
+  /** The Claude token budget's plan (budget.ts), when the runner has one. */
+  budget?(): BudgetPlan;
   setPaused(paused: boolean): void;
   card(jobId: string): Card | null;
   /** Runs the asc CLI (App Store Connect). readOnly makes asc refuse every mutating request. */
@@ -111,7 +114,7 @@ export const ASC_WRITE = new Set(["versions", "localizations", "metadata", "buil
   "submit", "release", "release-notes", "app-events", "xcode-cloud"]);
 /** Flags that would read local files or the environment, write files, or switch credentials. */
 export const CHAT_TOOLS = [
-  tool("status", "The runner right now: running and queued builds, pauses, the last error, and the 15 most recent jobs.", {}),
+  tool("status", "The runner right now: running and queued builds, pauses, the Claude token budget (the week's use, its reset, which severities may start), the last error, and the 15 most recent jobs.", {}),
   tool("needs_me", "Everything waiting on the owner: PRs to review or merge, jobs ready to ship, failed jobs and releases, triage proposals awaiting approval.", {}),
   tool("job", "One isobot job in detail: state, status card, recent events and errors, its PR and CI state.", { repo: REPO(), number: NUM("Issue number") }, ["repo", "number"]),
   tool("issues", "Open issues in a repository, optionally with one label (e.g. isobot:proposed, isobot:failed).", { repo: REPO(), label: { type: "string" } }, ["repo"]),
@@ -300,8 +303,9 @@ async function dispatch(name: string, args: Record<string, unknown>, deps: ChatT
   }
 }
 
-export function status(deps: Pick<ChatToolDeps, "store" | "live">) {
+export function status(deps: Pick<ChatToolDeps, "store" | "live" | "budget">) {
   const live = deps.live();
+  const plan = deps.budget?.();
   return {
     building: live.activeJobs,
     queued: deps.store.historyInState("queued").map(j => j.id),
@@ -309,6 +313,8 @@ export function status(deps: Pick<ChatToolDeps, "store" | "live">) {
     blocked: deps.store.followUps().filter(f => f.kind === "blocked").map(f => ({ id: f.jobId, on: (JSON.parse(f.payload) as { on?: string[] }).on ?? [] })),
     paused: live.manuallyPaused,
     usageLimitPauseUntil: deps.store.pausedUntil(),
+    // The week's Claude use and what the budget holds back (budget.ts), in fractions of the week.
+    ...(plan ? { tokenBudget: { mode: plan.mode, why: plan.why, open: plan.open, utilization: plan.utilization ?? null, resetAt: plan.resetAt ?? null, availableForIsobot: plan.available ?? null, forecastToReset: plan.demand ?? null } } : {}),
     lastCycleError: live.lastCycleError,
     lastTriageAt: live.lastTriageAt,
     recentJobs: deps.store.history(15).map(brief),

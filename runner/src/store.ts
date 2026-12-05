@@ -196,6 +196,8 @@ export class Store {
     `);
     const eventColumns = (this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map(c => c.name);
     if (!eventColumns.includes("data")) this.db.exec("ALTER TABLE events ADD COLUMN data TEXT");
+    // The token budget reads its usage records by kind (eventsOfKind).
+    this.db.exec("CREATE INDEX IF NOT EXISTS events_kind ON events (kind, at)");
     const columns = (this.db.prepare("PRAGMA table_info(jobs)").all() as { name: string }[]).map(c => c.name);
     if (!columns.includes("not_before")) this.db.exec("ALTER TABLE jobs ADD COLUMN not_before TEXT");
     if (!columns.includes("revising")) this.db.exec("ALTER TABLE jobs ADD COLUMN revising INTEGER NOT NULL DEFAULT 0");
@@ -233,6 +235,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS peer_events_job ON peer_events (job_id, at);
       CREATE INDEX IF NOT EXISTS peer_events_at ON peer_events (at);
+      CREATE INDEX IF NOT EXISTS peer_events_kind ON peer_events (kind, at);
     `);
     // Store mirror (storeMirror.ts, docs/runner.md#store-mirror): while journaling is on, every write to a durable
     // table notes its primary key here, newest seq last, and the mirror sends the row's current value (or its
@@ -586,16 +589,16 @@ export class Store {
   peerEventsSince(afterAt: string, options: { jobId?: string; limit?: number } = {}): (StoredEvent & { runner: string })[] {
     const rows = (options.jobId
       ? this.db.prepare("SELECT * FROM peer_events WHERE at > ? AND job_id = ? ORDER BY at LIMIT ?").all(afterAt, options.jobId, options.limit ?? 500)
-      : this.db.prepare("SELECT * FROM peer_events WHERE at > ? ORDER BY at LIMIT ?").all(afterAt, options.limit ?? 500)) as unknown as (EventRow & { runner: string })[];
+      : this.db.prepare("SELECT * FROM peer_events WHERE at > ? AND kind != 'usage' ORDER BY at LIMIT ?").all(afterAt, options.limit ?? 500)) as unknown as (EventRow & { runner: string })[];
     return rows.map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
   }
 
   /** Events of these kinds since `sinceIso` on every runner (this Mac's and its peers'), oldest first, with their typed data. */
   eventsOfKind(kinds: string[], sinceIso: string, limit = 5000): (StoredEvent & { runner: string | null })[] {
     const marks = kinds.map(() => "?").join(", ");
-    const local = (this.db.prepare(`SELECT * FROM events WHERE kind IN (${marks}) AND at >= ? ORDER BY at LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as EventRow[])
+    const local = (this.db.prepare(`SELECT * FROM events WHERE kind IN (${marks}) AND at >= ? ORDER BY at, id LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as EventRow[])
       .map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: null }));
-    const peers = (this.db.prepare(`SELECT * FROM peer_events WHERE kind IN (${marks}) AND at >= ? ORDER BY at LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as (EventRow & { runner: string })[])
+    const peers = (this.db.prepare(`SELECT * FROM peer_events WHERE kind IN (${marks}) AND at >= ? ORDER BY at, id LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as (EventRow & { runner: string })[])
       .map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
     return [...local, ...peers].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
   }
@@ -706,11 +709,14 @@ export class Store {
     return this.db.prepare("SELECT at, kind, detail FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as never;
   }
 
-  /** Events after `afterId` (all jobs, or one), oldest first, with their typed data where they have it. */
+  /**
+   * Events after `afterId` (all jobs, or one), oldest first, with their typed data where they have it. Across all
+   * jobs it leaves out the per-call `usage` records (budget.ts): eventsOfKind reads those.
+   */
   eventsSince(afterId: number, options: { jobId?: string; limit?: number } = {}): StoredEvent[] {
     const rows = (options.jobId
       ? this.db.prepare("SELECT * FROM events WHERE id > ? AND job_id = ? ORDER BY id LIMIT ?").all(afterId, options.jobId, options.limit ?? 500)
-      : this.db.prepare("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?").all(afterId, options.limit ?? 500)) as unknown as EventRow[];
+      : this.db.prepare("SELECT * FROM events WHERE id > ? AND kind != 'usage' ORDER BY id LIMIT ?").all(afterId, options.limit ?? 500)) as unknown as EventRow[];
     return rows.map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data) }));
   }
 

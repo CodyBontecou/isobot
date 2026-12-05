@@ -9,7 +9,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
-import { cloudDutyErrors } from "./duties.js";
+import { cloudDutyErrors, isDuty, type Duty } from "./duties.js";
+import { BUDGET_CLASSES, type BudgetClass, type BudgetSettings } from "./budget.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
@@ -601,6 +602,16 @@ export interface DeviceBudgetConfig {
   slim?: boolean;
 }
 
+/** The Claude token budget's settings (budget.ts BudgetSettings), all optional. */
+export interface BudgetConfig extends Partial<BudgetSettings> {
+  /** false: record usage but hold nothing back. */
+  enabled?: boolean;
+  /** The model the limits probe asks for one token. */
+  probeModel?: string;
+  /** A duty's budget class over budget.ts DUTY_CLASS, e.g. { "aso": "low" }. */
+  duties?: Partial<Record<Duty, BudgetClass>>;
+}
+
 export interface RunnerConfig {
   pollSeconds: number;
   triageMinutes: number;
@@ -620,6 +631,12 @@ export interface RunnerConfig {
    * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
    */
   governor?: Partial<GovernorConfig> | false;
+  /**
+   * The Claude token budget (budget.ts, docs/runner.md#token-budget): holds low-severity work back for more urgent
+   * work as the week's limit fills, and releases what's unneeded before the weekly reset. On by default when
+   * CLAUDE_CODE_OAUTH_TOKEN is set.
+   */
+  budget?: BudgetConfig;
   /** The i18n train (i18n.ts): nightly translations of every app and site into `languages`; off without it. */
   i18n?: I18nLimits;
   /** Runner-wide device slots; see DeviceBudgetConfig. */
@@ -999,6 +1016,21 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.labels && !config.labels.hotfix) config.labels.hotfix = "isobot:hotfix";
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
+  }
+  if (config.budget) {
+    const b = config.budget;
+    const fraction = (key: "ownerShare" | "criticalFloor" | "surplusMargin") => {
+      if (b[key] !== undefined && !(typeof b[key] === "number" && b[key]! >= 0 && b[key]! <= 1)) fail(`budget.${key} must be 0-1 (a fraction of the week)`);
+    };
+    fraction("ownerShare"); fraction("criticalFloor"); fraction("surplusMargin");
+    if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail("budget.enabled must be true or false");
+    if (b.surplusHours !== undefined && !(typeof b.surplusHours === "number" && b.surplusHours >= 0 && b.surplusHours <= 168)) fail("budget.surplusHours must be 0-168");
+    if (b.lookbackDays !== undefined && !(Number.isInteger(b.lookbackDays) && b.lookbackDays >= 1 && b.lookbackDays <= 60)) fail("budget.lookbackDays must be 1-60");
+    if (b.probeMinutes !== undefined && !(typeof b.probeMinutes === "number" && b.probeMinutes >= 5 && b.probeMinutes <= 120)) fail("budget.probeMinutes must be 5-120");
+    for (const [duty, cls] of Object.entries(b.duties ?? {})) {
+      if (!isDuty(duty)) fail(`budget.duties: unknown duty "${duty}"`);
+      if (!(BUDGET_CLASSES as string[]).includes(cls as string)) fail(`budget.duties.${duty} must be one of ${BUDGET_CLASSES.join(", ")}`);
+    }
   }
   if (config.scrawl) {
     const sc = config.scrawl;

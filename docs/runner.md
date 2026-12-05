@@ -161,6 +161,41 @@ counts as medium for that pass. A queued job moves up one severity for each day 
 built. Content work on this Mac keeps its own slots (`content.maxConcurrentJobs`) whatever its severity. Severities are kept in
 `queue-origins.json`, shared with the queue view, so each issue is rated once.
 
+### Token budget
+
+isobot builds on your Claude subscription, and you use the same plan yourself. Its weekly limit resets at a fixed
+time. Without a budget, low work (translations, posts, backlog) spends the week as fast as it arrives, and a crash fix
+filed on day six waits for the reset. The budget ([budget.ts](../runner/src/budget.ts)) works out which severities may
+start now:
+
+- **What work costs.** Every Claude call on the subscription is recorded (`claude -p` reports its tokens and what
+  they would cost at API prices) with the job, duty and severity it ran for, as a `usage` event. The
+  [shared history](#sharing-the-lead-auto) carries these to every runner, the control container included. They stay out
+  of job timelines and the board's event feed. Cloud sandbox builds are billed to the API key and aren't counted.
+- **Where the week stands.** Every 15 min each runner asks for one token with `CLAUDE_CODE_OAUTH_TOKEN` and reads the
+  week's use and reset time from the `anthropic-ratelimit-unified-7d-*` response headers. (The usage endpoint behind
+  Claude Code's `/usage` needs a login scope that a `claude setup-token` token doesn't have.) Your own use is in that
+  figure too.
+- **The forecast.** From the last 28 days: what each severity spends per hour, and what a typical job of each costs,
+  converted to a share of the week by this week's ratio of use to tracked dollars. Because your own use is in that
+  ratio, the forecast errs on the side of holding back.
+- **Reserves.** What isobot may still use is `1 − used − ownerShare × (time left / week)`: your share (20%) is kept
+  free in proportion to the time left, since your use so far is already counted. A severity starts only if what's left,
+  after the critical floor (5%), your chat/board/Prompt Tree work and every higher severity's forecast, covers a typical
+  job of its own. Critical work and your own requests are never held, and revisions of a PR you commented on always
+  start. Low and medium duties (content, i18n, site audit, job review, beta posts, ASO research, pricing, the review
+  eval) wait the same way. A held job stays queued; it doesn't use up attempts.
+- **Surplus.** In the last 24 h before the reset, when more than 5% is left beyond the forecast, everything starts and
+  content gets one more slot at a time, because budget unused at the reset is lost.
+
+With no reading from the last 90 min, no figure from Anthropic (it may leave it out while the week is under its first
+warning), or less than 12 h of tracked use, nothing is held back. The usage-limit pause stays as the backstop.
+`runner budget [--refresh]` shows the week, the forecast per class, and which severities are open. `status`, the
+queue view's header and the staff chat's `status` tool show it in one line, and the queue marks each held job.
+Settings live in `budget` in `runner/config/isobot.json`: `ownerShare`, `criticalFloor`, `surplusHours`,
+`surplusMargin`, `lookbackDays`, `probeMinutes`, `enabled: false` (keep recording but hold nothing), and `duties`
+(a duty's class, e.g. `{ "aso": "low" }`).
+
 Changes go through the runner's CLI (`job`, `say`, `pause`, `resume`), so they're the same label changes the board
 and Discord make. The queue lists every runner's jobs; pause and resume act on the Mac Rex runs on.
 
@@ -653,7 +688,8 @@ the hour resets and carries on by itself.
   are used up. Each runner marks its own failed or stopped jobs closed once their issue or PR was closed on GitHub.
   Stopped jobs with an open issue are never retried: stopping is your call.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
-  without using up attempts. `status` shows the pause.
+  without using up attempts. `status` shows the pause. The [token budget](#token-budget) holds lower-severity work
+  back before it comes to that.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on
   it again instead of building from scratch (`♻️ Trying again after a temporary problem`).
 - **A job device that stopped mid-job** (an idle reaper, memory pressure, someone shutting it down): before every

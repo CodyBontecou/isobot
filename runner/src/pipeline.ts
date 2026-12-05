@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { withUsage, type UsageScope } from "./budget.js";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue } from "./dashboard.js";
 import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
@@ -95,6 +96,18 @@ export interface PipelineDeps {
   slots?(local: number): number;
   /** The order to start runnable jobs in (priority.ts); unset: oldest first. */
   startOrder?(jobs: Job[]): Job[];
+  /** The Claude token budget (budget.ts); unset: nothing is held. */
+  budget?: JobBudget;
+}
+
+/** The pipeline's view of the token budget (budget.ts). */
+export interface JobBudget {
+  /** Whether this job may start on the subscription now. */
+  allows(job: Job): boolean;
+  /** Who the job's model calls are for, for the usage records. */
+  scope(job: Job): UsageScope;
+  /** Near the weekly reset with budget to spare: one more content slot. */
+  extraContentSlot(): boolean;
 }
 
 /** Where one job's workspace, builder and checks live. */
@@ -658,7 +671,8 @@ export class Pipeline {
   startQueued(): Promise<void>[] {
     const started: Promise<void>[] = [];
     if (this.deps.store.pausedUntil()) return started;
-    const contentLimit = this.deps.config.content?.maxConcurrentJobs ?? 1;
+    const { budget } = this.deps;
+    const contentLimit = (this.deps.config.content?.maxConcurrentJobs ?? 1) + (budget?.extraContentSlot() ? 1 : 0);
     const cloudLimit = this.deps.config.maxCloudJobs ?? DEFAULT_MAX_CLOUD_JOBS;
     const lanes = [...this.lanes.values()];
     let local = lanes.filter(lane => !lane.cloud).length;
@@ -676,6 +690,9 @@ export class Pipeline {
         cloudRepos.add(lane.repo);
       } else {
         if (local >= slots) continue;
+        // Local builds run on the Claude subscription: the budget may hold this severity for more urgent work.
+        // A revision always starts: the owner is waiting on it.
+        if (budget && !job.revising && !budget.allows(job)) continue;
         // Content work takes its own few slots, so a day of posts never holds up app builds.
         if (lane.content && localContent >= contentLimit) continue;
         local++;
@@ -683,7 +700,8 @@ export class Pipeline {
       }
       this.running.add(job.id);
       this.lanes.set(job.id, lane);
-      started.push(this.build(job).finally(() => { this.running.delete(job.id); this.lanes.delete(job.id); }));
+      const build = budget ? withUsage(budget.scope(job), () => this.build(job)) : this.build(job);
+      started.push(build.finally(() => { this.running.delete(job.id); this.lanes.delete(job.id); }));
     }
     return started;
   }
