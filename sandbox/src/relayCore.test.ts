@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, needsOf, parseCaps, parseFromAgent, parseInput, pickAgent, queueReason, type AgentInfo, relayRoute } from "./relayCore.js";
+import { DEFAULT_TIMEOUT_MS, grantKey, MAX_TIMEOUT_MS, needsOf, parseGrantRequest, parseCaps, parseFromAgent, parseInput, pickAgent, queueReason, type AgentInfo, relayRoute } from "./relayCore.js";
 
 const sha = (c: string) => c.repeat(40);
 const mac = (id: string, caps: AgentInfo["caps"], slots = 1, busy = 0): AgentInfo => ({ id, caps, slots, busy });
@@ -56,4 +56,21 @@ test("relay paths: the Mac's socket and downloads vs the runner's calls (/relay/
   assert.equal(relayRoute("/relay/agents"), "runner");
   assert.equal(relayRoute("/relay/jobs/app-job"), "runner");
   assert.equal(relayRoute("/tasks"), null);
+});
+
+test("a grant request names a path under the owner's home and a reason", () => {
+  assert.deepEqual(parseGrantRequest({ path: " ~/dev/designs/logo.sketch ", reason: "the app icon source" }), { path: "~/dev/designs/logo.sketch", reason: "the app icon source" });
+  assert.throws(() => parseGrantRequest({ path: "/etc/passwd", reason: "x" }), /under the owner's home/);
+  assert.throws(() => parseGrantRequest({ path: "~", reason: "x" }), /under the owner's home/);
+  assert.throws(() => parseGrantRequest({ path: "~/dev/../.ssh", reason: "x" }), /\.\./);
+  assert.throws(() => parseGrantRequest({ path: "~/dev/a\nb", reason: "x" }), /control characters/);
+  assert.throws(() => parseGrantRequest({ path: "~/dev/a", reason: "  " }), /reason/);
+  assert.equal(parseGrantRequest({ path: "~/a", reason: "r".repeat(900) }).reason.length, 500);
+  assert.equal(grantKey("job-1", "abc"), "grants/job-1/abc.tgz");
+});
+
+test("the owner's helper has its own relay routes", () => {
+  assert.equal(relayRoute("/relay/owner/grants"), "owner");
+  assert.equal(relayRoute("/relay/owner"), "owner");
+  assert.equal(relayRoute("/relay/ownership"), "runner");
 });

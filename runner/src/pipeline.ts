@@ -17,7 +17,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
-import { evaluateGate, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
+import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
 import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
@@ -1174,6 +1174,9 @@ export class Pipeline {
       if (!review) throw new Error("review did not run");
 
       const diff = await repo.diffStat(baseSha, sha);
+      // Files the owner shared for this job only (request_files) never leave the sandbox, even force-added.
+      const granted = grantedPaths(diff.files.map(f => f.path));
+      if (granted.length) throw new Error(`the change includes files the owner shared for this job only (${granted.slice(0, 5).join(", ")}); they are never pushed`);
       // A build that outlived its lease (the Mac slept mid-build) never pushes over the runner that took it over.
       if (!(await this.stillOurs(job))) return;
       await this.feed(job, { phase: "pushing" });

@@ -143,17 +143,68 @@ export function parseFromAgent(raw: string): FromAgent | null {
   return null;
 }
 
+/**
+ * Owner grants (docs/owner-helper.md): a builder asks for a path on the owner's Mac; the owner's helper asks the
+ * owner, and on approval uploads a filtered, read-only copy for that one job. Nothing here reads the owner's files.
+ */
+export type GrantState = "pending" | "approved" | "denied" | "expired";
+
+export interface GrantRequest {
+  /** A path under the owner's home, written as ~/… */
+  path: string;
+  /** Why the job needs it, in the builder's words (shown to the owner, never acted on). */
+  reason: string;
+}
+
+export interface Grant extends GrantRequest {
+  id: string;
+  job: string;
+  repo: string;
+  state: GrantState;
+  created: number;
+  decided: number | null;
+  /** The owner's helper's note: what was shared, or why not. */
+  note: string | null;
+  bytes: number | null;
+}
+
+/** How long a request waits for the owner before it expires. */
+export const GRANT_WAIT_MS = 30 * 60_000;
+/** Largest copy the owner's helper may upload for one grant. */
+export const MAX_GRANT_BYTES = 200 * 1024 * 1024;
+/** Requests one job may make. */
+export const MAX_GRANTS_PER_JOB = 10;
+
+/** Validates a builder's request; throws a message meant for the builder. */
+export function parseGrantRequest(raw: unknown): GrantRequest {
+  const body = (raw ?? {}) as Record<string, unknown>;
+  const p = typeof body.path === "string" ? body.path.trim() : "";
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+  if (!p.startsWith("~/") || p.length < 3) throw new Error("path must be under the owner's home, written ~/…");
+  if (p.length > 300 || /[\0\n\r]/.test(p)) throw new Error("path is too long or has control characters");
+  if (p.split("/").some(part => part === "..")) throw new Error("path may not contain ..");
+  if (!reason) throw new Error("reason is required: say what you need from it and why");
+  return { path: p, reason: reason.slice(0, 500) };
+}
+
+/** R2 key of a grant's copy. */
+export function grantKey(job: string, id: string): string {
+  return `grants/${job}/${id}.tgz`;
+}
+
 /** R2 key of a workspace snapshot. */
 export function bundleKey(job: string, head: string): string {
   return `bundles/${job}/${head}.bundle`;
 }
 
 /**
- * Who a /relay path is for: "agent" (a Mac, RELAY_AGENT_TOKEN: the WebSocket and snapshot downloads) or "runner"
- * (SANDBOX_API_TOKEN: /relay/agents, /relay/jobs/...). Exact segments: /relay/agents is the runner's.
+ * Who a /relay path is for: "agent" (a Mac, RELAY_AGENT_TOKEN: the WebSocket and snapshot downloads), "owner"
+ * (the owner's helper, RELAY_OWNER_TOKEN: grants) or "runner" (SANDBOX_API_TOKEN: /relay/agents, /relay/jobs/...).
+ * Exact segments: /relay/agents is the runner's.
  */
-export function relayRoute(pathname: string): "agent" | "runner" | null {
+export function relayRoute(pathname: string): "agent" | "owner" | "runner" | null {
   if (pathname === "/relay/agent" || pathname.startsWith("/relay/agent/")) return "agent";
+  if (pathname === "/relay/owner" || pathname.startsWith("/relay/owner/")) return "owner";
   if (pathname.startsWith("/relay/")) return "runner";
   return null;
 }

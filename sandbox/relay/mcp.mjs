@@ -4,12 +4,12 @@
 // commit of everything in it (tracked or not, ignored files left out) on top of the commit the job started from.
 // No credentials here: requests to the relay host are answered by the sandbox Worker, which knows which job this is.
 //
-// Usage: node mcp.mjs <config.json>   with {"cwd", "relayUrl", "baseFile", "devices": ["ios", ...]}
+// Usage: node mcp.mjs <config.json>   with {"cwd", "relayUrl", "baseFile", "devices": ["ios", ...], "mac": true, "grants": true}
 //        node mcp.mjs check <config.json> <command> [timeoutMs]
 //          One of the runner's gate checks on a Mac: prints the result as a JSON line, exits with the command's code.
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -19,10 +19,36 @@ const exec = promisify(execFile);
 const POLL_MS = 3_000;
 const OUTPUT_CHARS = 12_000;
 const SNAPSHOT_REF = "refs/isobot/relay";
+const GRANT_POLL_MS = 10_000;
+// The hub expires a request after 30 minutes; wait a little longer for its answer.
+const GRANT_WAIT_MS = 35 * 60_000;
+export const GRANT_DIR = "_granted";
 // A fixed date makes the snapshot of an unchanged workspace the same commit, so it isn't uploaded twice.
 const FIXED_DATE = "1970-01-01T00:00:00Z";
 
-export function tools(devices) {
+const requestFiles = {
+  name: "request_files",
+  description: [
+    "Ask the owner for read-only access to a file or folder on their Mac, for this job only. Use it only when the task can't be done without something that isn't in this repository (a design file, a sibling project, a dataset the issue names).",
+    "The owner is asked in Discord and decides; this call waits for the answer (up to 30 minutes). If approved, a filtered copy (no .env files, keys, .git or node_modules) appears read-only in _granted/<id>/ in this workspace.",
+    "_granted/ is excluded from git: never copy its contents into the repository unless the task says to, and never quote secrets from it. If refused or unanswered, carry on without it and say so in your summary.",
+  ].join(" "),
+  inputSchema: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: "The path on the owner's Mac, under their home, e.g. ~/dev/designs/onboarding (exact; ask for the smallest thing that works)." },
+      reason: { type: "string", description: "What you need from it and why, in one or two sentences. The owner sees this." },
+    },
+    required: ["path", "reason"],
+  },
+};
+
+export function tools(devices, { mac = true, grants = false } = {}) {
+  const list = mac ? macTools(devices) : [];
+  return grants ? [...list, requestFiles] : list;
+}
+
+function macTools(devices) {
   const platforms = { type: "array", items: { type: "string", enum: ["ios", "android"] } };
   const shell = {
     name: "shell",
@@ -144,6 +170,74 @@ export class Relay {
   device(args) {
     return this.run({ kind: "device", platform: args.platform }, Date.now() + 40 * 60_000);
   }
+
+  /** Asks the owner for a path, waits for the answer, and unpacks an approved copy into _granted/<id>/ (read-only). */
+  async requestFiles(args, deadlineMs = Date.now() + GRANT_WAIT_MS) {
+    const { id } = await this.call("POST", "/relay/grants", { path: args.path, reason: args.reason });
+    let grant;
+    for (;;) {
+      await this.sleep(GRANT_POLL_MS);
+      grant = await this.call("GET", `/relay/grants/${id}`);
+      if (grant.state !== "pending") break;
+      if (Date.now() > deadlineMs) return { exitCode: null, timedOut: true, output: "", error: "no answer from the owner in time; carry on without it" };
+    }
+    if (grant.state !== "approved") {
+      return { exitCode: 1, timedOut: false, output: "", error: `${grant.state}${grant.note ? `: ${grant.note}` : ""}. Carry on without it and say so in your summary.` };
+    }
+    const response = await this.fetch(`${this.config.relayUrl.replace(/\/$/, "")}/relay/grants/${id}/files`);
+    if (!response.ok) throw new Error(`relay GET /relay/grants/${id}/files: ${response.status}`);
+    const dest = path.join(this.config.cwd, GRANT_DIR, id);
+    await unpack(Buffer.from(await response.arrayBuffer()), dest);
+    await excludeFromGit(this.config.cwd);
+    const files = await listFiles(dest);
+    const shown = files.slice(0, 40).map(f => `  ${path.relative(this.config.cwd, path.join(dest, f))}`);
+    return {
+      exitCode: 0, timedOut: false,
+      output: [`approved: ${files.length} file(s) in ${path.join(GRANT_DIR, id)}/ (read-only, not in git)${grant.note ? `\n${grant.note}` : ""}`, ...shown,
+        ...(files.length > 40 ? [`  … ${files.length - 40} more`] : [])].join("\n"),
+    };
+  }
+}
+
+/** Unpacks a grant's tar.gz into `dest` and makes it read-only. tar refuses absolute and .. member names itself. */
+export async function unpack(tgz, dest) {
+  await mkdir(dest, { recursive: true });
+  const file = path.join(await mkdtemp(path.join(tmpdir(), "isobot-grant-")), "copy.tgz");
+  try {
+    await writeFile(file, tgz);
+    await exec("tar", ["-xzf", file, "-C", dest, "--no-same-owner", "--no-same-permissions"], { maxBuffer: 16 * 1024 * 1024 });
+  } finally {
+    await rm(path.dirname(file), { recursive: true, force: true });
+  }
+  await readOnly(dest);
+}
+
+async function readOnly(dir) {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const p = path.join(dir, entry.name);
+    if (entry.isDirectory()) await readOnly(p);
+    else if (entry.isFile()) await chmod(p, 0o444);
+  }
+  await chmod(dir, 0o555);
+}
+
+async function listFiles(dir, prefix = "") {
+  const out = [];
+  for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = path.join(prefix, entry.name);
+    if (entry.isDirectory()) out.push(...await listFiles(path.join(dir, entry.name), rel));
+    else out.push(rel);
+  }
+  return out;
+}
+
+/** _granted/ never reaches a commit, a snapshot for the Mac, or a pushed branch. */
+export async function excludeFromGit(cwd) {
+  const file = path.join(cwd, ".git", "info", "exclude");
+  const line = `/${GRANT_DIR}/`;
+  let current = "";
+  try { current = await readFile(file, "utf8"); } catch { await mkdir(path.dirname(file), { recursive: true }); }
+  if (!current.split("\n").includes(line)) await appendFile(file, `${current && !current.endsWith("\n") ? "\n" : ""}${line}\n`);
 }
 
 function text(id, body, isError = false) {
@@ -167,15 +261,18 @@ export async function handle(relay, request) {
     case "ping":
       return reply({});
     case "tools/list":
-      return reply({ tools: tools(relay.config.devices) });
+      return reply({ tools: tools(relay.config.devices, relay.config) });
     case "tools/call": {
       const name = request.params?.name;
       const args = request.params?.arguments ?? {};
       let result;
-      if (name === "shell") {
+      if (name === "request_files" && relay.config.grants) {
+        if (typeof args.path !== "string" || typeof args.reason !== "string") return text(request.id, "path and reason are required", true);
+        result = await relay.requestFiles(args);
+      } else if (name === "shell" && relay.config.mac !== false) {
         if (typeof args.command !== "string" || !args.command.trim()) return text(request.id, "command is required", true);
         result = await relay.shell(args);
-      } else if (name === "device" && relay.config.devices.length) {
+      } else if (name === "device" && relay.config.mac !== false && relay.config.devices.length) {
         if (!relay.config.devices.includes(args.platform)) return text(request.id, `this job has no ${args.platform} device`, true);
         result = await relay.device(args);
       } else {

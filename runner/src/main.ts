@@ -178,7 +178,7 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   const deny = ((config.builder.settings?.permissions as { deny?: string[] } | undefined)?.deny) ?? [];
   const relayPolicy = (repo: string) => {
     const policy = policyFor(config, repo);
-    return { macRelay: policy.macRelay, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
+    return { macRelay: policy.macRelay, ownerGrants: policy.ownerGrants, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
   };
   const sessionTools = relayTools(api, env.sandbox.url, relayPolicy);
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {

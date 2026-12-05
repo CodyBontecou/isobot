@@ -172,7 +172,7 @@ const RELAY_MCP = "/usr/local/lib/isobot/relay-mcp.mjs";
  * `device` tools (sandbox/relay/mcp.mjs), configured per session in the Container. `relayUrl` is the sandbox
  * Worker itself: the Container's requests to it are answered by the Worker's outbound handler, which knows the job.
  */
-export interface RelayPolicy { macRelay?: boolean; platforms: Platform[] }
+export interface RelayPolicy { macRelay?: boolean; ownerGrants?: boolean; platforms: Platform[] }
 
 /** The relay script's config for a workspace, written into its Container; null when the repo doesn't use the relay. */
 async function relayConfig(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => RelayPolicy, cwd: string): Promise<{ file: string; policy: RelayPolicy } | null> {
@@ -180,16 +180,28 @@ async function relayConfig(api: SandboxApi, relayUrl: string, policyOf: (repo: s
   const { repo } = await api.status(name);
   if (!repo) return null;
   const policy = policyOf(repo);
-  if (!policy.macRelay) return null;
+  if (!policy.macRelay && !policy.ownerGrants) return null;
   const file = `/isobot/mcp/${name}/relay.json`;
-  await api.writeFile(name, file, JSON.stringify({ cwd, relayUrl, baseFile: baseFile(name), devices: policy.platforms }));
+  await api.writeFile(name, file, JSON.stringify({
+    cwd, relayUrl, baseFile: baseFile(name), devices: policy.macRelay ? policy.platforms : [], mac: Boolean(policy.macRelay), grants: Boolean(policy.ownerGrants),
+  }));
   return { file, policy };
 }
+
+/** What a builder is told about `request_files` (sandbox/relay/mcp.mjs). */
+export const GRANT_RULES = [
+  "",
+  "Files on the owner's Mac:",
+  "- `mcp__isobot__request_files` asks the owner for a read-only copy of a path on their Mac (a design file, a sibling project, a dataset the issue names). Use it only when the task can't be done without it, and ask for the smallest path. It waits for the owner's answer; if refused or unanswered, carry on without it and say so.",
+  "- An approved copy lands in `_granted/<id>/`, which git ignores. Don't commit it or paste secrets from it.",
+].join("\n");
 
 export function relayTools(api: SandboxApi, relayUrl: string, policyOf: (repo: string) => RelayPolicy) {
   return async (cwd: string): Promise<{ server: McpServer; rules: string } | null> => {
     const relay = await relayConfig(api, relayUrl, policyOf, cwd);
-    return relay ? { server: { command: "node", args: [RELAY_MCP, relay.file] }, rules: relayToolRules(relay.policy.platforms) } : null;
+    if (!relay) return null;
+    const rules = [relay.policy.macRelay ? relayToolRules(relay.policy.platforms) : "", relay.policy.ownerGrants ? GRANT_RULES : ""].filter(Boolean).join("\n");
+    return { server: { command: "node", args: [RELAY_MCP, relay.file] }, rules };
   };
 }
 
@@ -202,6 +214,7 @@ export function relayChecks(api: SandboxApi, relayUrl: string, policyOf: (repo: 
   return async (cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string>; checksOn?: "sandbox" | "mac" } = {}): Promise<CheckReport> => {
     // The job's policy decides (a content job's site checks stay in the sandbox on an app repository).
     const relay = options.checksOn === "mac" ? await relayConfig(api, relayUrl, policyOf, cwd) : null;
+    if (relay && !relay.policy.macRelay) return remoteChecks(api, cwd, commands, { timeoutMs: options.timeoutMs, env: options.env, sleep });
     if (!relay) return remoteChecks(api, cwd, commands, { timeoutMs: options.timeoutMs, env: options.env, sleep });
     const timeoutMs = options.timeoutMs ?? 45 * 60_000;
     const results: CheckReport["results"] = [];

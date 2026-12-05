@@ -4,7 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import { CodexLogin } from "./codexLogin.js";
 import { ANTHROPIC_PLACEHOLDER, decide, needsChatgpt, OPENAI_PLACEHOLDER, PLACEHOLDER_TOKEN, type OutboundContext } from "./policy.js";
 import { RelayHub } from "./relay.js";
-import { bundleKey, parseInput, relayRoute } from "./relayCore.js";
+import { bundleKey, grantKey, MAX_GRANT_BYTES, parseGrantRequest, parseInput, relayRoute } from "./relayCore.js";
 
 export { CodexLogin, RelayHub };
 
@@ -36,6 +36,8 @@ export interface Env {
   RELAY: DurableObjectNamespace<RelayHub>;
   RELAY_BUNDLES: R2Bucket;
   RELAY_AGENT_TOKEN?: string;
+  /** The owner's helper (runner/src/ownerMain.ts): answers grants and uploads their copies. Not the Macs' token. */
+  RELAY_OWNER_TOKEN?: string;
   /** This Worker's own host name. Sandbox requests to it never leave Cloudflare: Outbound answers them. */
   RELAY_HOST?: string;
   /** The ChatGPT login cloud Codex runs on, when the owner stored one (codexLogin.ts). */
@@ -384,6 +386,9 @@ async function codexLoginRoute(request: Request, url: URL, env: Env): Promise<Re
  *   PUT  /relay/bundles/:head   (raw git bundle)   → stores the workspace snapshot
  *   POST /relay/tasks           {kind, ...}        → {id}
  *   GET  /relay/tasks/:id                          → TaskState
+ *   POST /relay/grants          {path, reason}     → {id}       a path on the owner's Mac, for this job
+ *   GET  /relay/grants/:id                         → Grant
+ *   GET  /relay/grants/:id/files                   → the approved copy (tar.gz)
  */
 async function relayForSandbox(request: Request, url: URL, env: Env, props: OutboundProps): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
@@ -400,6 +405,19 @@ async function relayForSandbox(request: Request, url: URL, env: Env, props: Outb
     if (request.method === "GET" && parts[1] === "tasks" && parts.length === 3) {
       const state = await hub(env).read(props.name, parts[2]);
       return state ? Response.json(state) : new Response("no such task\n", { status: 404 });
+    }
+    if (parts[1] === "grants") {
+      if (request.method === "POST" && parts.length === 2) {
+        return Response.json(await hub(env).requestGrant(props.name, props.repo, parseGrantRequest(await request.json())));
+      }
+      const grant = parts[2] ? await hub(env).readGrant(props.name, parts[2]) : null;
+      if (!grant) return new Response("no such grant\n", { status: 404 });
+      if (request.method === "GET" && parts.length === 3) return Response.json(grant);
+      if (request.method === "GET" && parts[3] === "files" && parts.length === 4) {
+        if (grant.state !== "approved") return new Response(`the grant is ${grant.state}\n`, { status: 409 });
+        const object = await env.RELAY_BUNDLES.get(grantKey(props.name, grant.id));
+        return object ? new Response(object.body) : new Response("the copy is gone\n", { status: 410 });
+      }
     }
     return new Response("not found\n", { status: 404 });
   } catch (error) {
@@ -421,6 +439,37 @@ async function relayForAgent(request: Request, url: URL, env: Env): Promise<Resp
     return object ? new Response(object.body) : new Response("not found\n", { status: 404 });
   }
   return new Response("not found\n", { status: 404 });
+}
+
+/**
+ * The owner's helper (`Authorization: Bearer $RELAY_OWNER_TOKEN`), on the owner's own account:
+ *   GET  /relay/owner/grants                         → {grants: Grant[]}  (pending)
+ *   PUT  /relay/owner/grants/:id/files?note=…  (tar.gz) → Grant   stores the copy, then approves
+ *   POST /relay/owner/grants/:id/deny   {note}        → Grant
+ */
+async function relayForOwner(request: Request, url: URL, env: Env): Promise<Response> {
+  if (!authorized(request, env, env.RELAY_OWNER_TOKEN)) return new Response("unauthorized\n", { status: 401 });
+  const parts = url.pathname.split("/").filter(Boolean);
+  try {
+    if (request.method === "GET" && parts[2] === "grants" && parts.length === 3) return Response.json({ grants: await hub(env).pendingGrants() });
+    if (parts[2] !== "grants" || !parts[3] || parts.length !== 5) return new Response("not found\n", { status: 404 });
+    const id = parts[3];
+    if (request.method === "PUT" && parts[4] === "files") {
+      const length = Number(request.headers.get("content-length") ?? NaN);
+      if (!(length > 0) || length > MAX_GRANT_BYTES) return new Response("a copy needs a content-length under 200 MB\n", { status: 413 });
+      const pending = (await hub(env).pendingGrants()).find(g => g.id === id);
+      if (!pending) return new Response("no pending grant with that id\n", { status: 409 });
+      await env.RELAY_BUNDLES.put(grantKey(pending.job, id), request.body);
+      return Response.json(await hub(env).decideGrant(id, true, url.searchParams.get("note") ?? "", length));
+    }
+    if (request.method === "POST" && parts[4] === "deny") {
+      const body = await request.json().catch(() => ({})) as { note?: unknown };
+      return Response.json(await hub(env).decideGrant(id, false, typeof body.note === "string" ? body.note : "the owner said no", null));
+    }
+    return new Response("not found\n", { status: 404 });
+  } catch (error) {
+    return new Response(`${(error as Error).message}\n`, { status: 400 });
+  }
 }
 
 /**
@@ -460,6 +509,7 @@ export default {
     if (url.pathname === "/health") return Response.json({ ok: true });
     const relay = relayRoute(url.pathname);
     if (relay === "agent") return relayForAgent(request, url, env);
+    if (relay === "owner") return relayForOwner(request, url, env);
     if (!authorized(request, env)) return new Response("unauthorized\n", { status: 401 });
     if (relay === "runner") return relayForRunner(request, url, env);
     if (url.pathname === "/codex/login" || url.pathname === "/codex/login/renew") return codexLoginRoute(request, url, env);
