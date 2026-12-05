@@ -58,6 +58,7 @@ import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActi
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
+import { claudeTab, findSession, openRexTab } from "./claudeTab.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
 import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
@@ -611,6 +612,35 @@ function asoClient(config: RunnerConfig, home: string): AsoClient {
 }
 
 /** `owner/repo#12`, or `repo#12` for a configured repository. */
+/**
+ * Opens a job in a new Rex tab with Claude Code (claudeTab.ts): the builder's session forked when this Mac has it,
+ * else a new session given the job. `ref` is an event to put first. Returns what opened, in a line.
+ */
+async function openJobInClaude(rt: Runtime, jobId: string, ref: string | null = null, options: { print?: boolean; session?: string } = {}): Promise<string> {
+  const job = rt.store.historyJob(jobId);
+  if (!job) throw new Error(`${jobId} isn't a job this runner knows`);
+  const issue = await rt.github.issue(job.owner, job.repo, job.number).catch(error => ({ error: (error as Error).message.split("\n")[0] }));
+  const workspace = job.branch ? rt.repoFor(job.owner, job.repo).workspacePath(job.branch) : null;
+  const dev = path.join(homedir(), "dev");
+  const checkout = [job.repo, job.repo.toLowerCase()].map(r => path.join(dev, r)).find(dir => existsSync(path.join(dir, ".git"))) ?? null;
+  const tab = claudeTab({
+    job: { ...job, ref: `${job.owner}/${job.repo}#${job.number}` },
+    issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
+    prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
+    issue, events: rt.store.historyEventRecords(job.id), focus: ref,
+    followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
+    describe: e => describeEvent(e.kind, e.detail, e.data),
+    // A peer's builder session lives on that Mac.
+    sessionFile: job.runner ? null : findSession(job.sessionId, path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects")),
+    workspace: workspace && existsSync(path.join(workspace, ".git")) ? workspace : null,
+    checkout, fallbackCwd: existsSync(dev) ? dev : homedir(), now: new Date(),
+  });
+  if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}`;
+  await openRexTab(tab, { session: options.session });
+  rt.store.event(job.id, "opened_in_claude", `${tab.resumed ? "forked the builder's session" : "new session with the job as context"} in ${tab.cwd}`);
+  return tab.summary;
+}
+
 function resolveIssue(config: RunnerConfig, target: string): { owner: string; repo: string; number: number } | null {
   const match = /^(?:([\w.-]+)\/)?([\w.-]+)#(\d+)$/.exec(target);
   if (!match) return null;
@@ -1629,6 +1659,9 @@ const HELP = `isobot runner
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
   verify <repo#n>...  Re-check open PRs left for you: device checks become e2e tests the runner runs on test devices
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
+  claude <repo#n> [--print] [--session <rex session>]
+                      Open the job in a new Rex tab with Claude Code: the builder's session forked if this Mac has it,
+                      else a new session given the issue and the whole timeline (--print shows the prompt instead)
   inspect [repo#n] [--follow] [--json]
                       Timeline of what isobot did, across jobs or for one, and what it will check next
   grants [repo]       Who may approve, stop, merge, chat and hand off, and each repo's merge rules
@@ -1805,8 +1838,10 @@ async function main(): Promise<void> {
             issue: issues.get(job.id) ?? "loading",
             lastError: local?.lastError ?? null,
             attempts: local?.attempts ?? 0,
+            claude: true,
           });
         },
+        onClaude: (job, ref) => openJobInClaude(rt, job.id, ref),
         inspect: (job, ref, width) => eventInspector(job, rt.store.historyEventRecords(job.id), ref, {
           now: new Date(), width, describe: e => describeEvent(e.kind, e.detail, e.data),
         }),
@@ -1975,6 +2010,19 @@ async function main(): Promise<void> {
       }
       console.log(result.message);
       if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    case "claude": {
+      const args = process.argv.slice(3);
+      const target = args.find((a, i) => !a.startsWith("--") && args[i - 1] !== "--session");
+      const ref = target ? resolveIssue(rt.config, target) : null;
+      if (!ref) {
+        console.error("Usage: claude <owner/repo#n | repo#n> [--print] [--session <rex session>]");
+        process.exitCode = 2;
+        return;
+      }
+      const session = args.includes("--session") ? args[args.indexOf("--session") + 1] : undefined;
+      console.log(await openJobInClaude(rt, Store.jobId(ref.owner, ref.repo, ref.number), null, { print: args.includes("--print"), session }));
       return;
     }
     case "inspect": {

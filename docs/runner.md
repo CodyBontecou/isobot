@@ -92,9 +92,28 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 | Action | Does |
 | --- | --- |
-| `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. ↑/↓ (or j/k, the wheel) select a job; Enter, Space or a click/tap opens its details under it (state, origin, runner, age, attempts, issue and PR links, the error, what it waits for, the issue's first lines, its recent timeline); again closes them, Esc closes all, ←/→ close or open the selected one. The timeline's lines are selectable too: ↓ walks into an open job's events, and Enter or a click opens the **event inspector**, a full-screen view of everything kept about that event: its exact time (local and UTC), how long after the previous event and before the next, the runner that wrote it and its event id, the job's issue and PR, its typed data field by field (a review's verdict, confidence, risk and every concern, blocker and nit; a gate's reasons; a CI wait) and its whole text, not cut to one line. In the inspector ↑/↓ scroll, ←/→ (h/l, or the tappable *← newer* / *older →*) step through the job's whole history, and Esc, Backspace or *‹ queue* go back. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops |
-| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
+| `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. ↑/↓ (or j/k, the wheel) select a job; Enter, Space or a click/tap opens its details under it (state, origin, runner, age, attempts, issue and PR links, the error, what it waits for, the issue's first lines, its recent timeline); again closes them, Esc closes all, ←/→ close or open the selected one. The timeline's lines are selectable too: ↓ walks into an open job's events, and Enter or a click opens the **event inspector**, a full-screen view of everything kept about that event: its exact time (local and UTC), how long after the previous event and before the next, the runner that wrote it and its event id, the job's issue and PR, its typed data field by field (a review's verdict, confidence, risk and every concern, blocker and nit; a gate's reasons; a CI wait) and its whole text, not cut to one line. In the inspector ↑/↓ scroll, ←/→ (h/l, or the tappable *← newer* / *older →*) step through the job's whole history, and Esc, Backspace or *‹ queue* go back. **c** (or the tappable *⌁ open in Claude Code* in a job's details and the inspector's bar) opens the selected job in Claude Code in a new Rex tab ([Open in Claude Code](#open-in-claude-code)). The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops |
+| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), open it in Claude Code, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
+
+#### Open in Claude Code
+
+`c` in the queue, **Open it in Claude Code** in *Manage a Job…*, or `runner claude <repo#n>` opens a new Rex tab with an
+interactive Claude Code session that already knows the job, to ask about it or pick the work up yourself
+([claudeTab.ts](../runner/src/claudeTab.ts)):
+
+- **The builder's session, forked**, when this Mac has it (`~/.claude/projects/*/<session>.jsonl`): you get its whole
+  conversation, and a first message catches it up on what the runner recorded since (reviews, CI, notes, failures, the
+  state now) and tells it it's no longer the unattended builder. The builder's own session stays as it was.
+- **A new session given the job** otherwise (a cloud or MacBook build, or no session yet): the issue, PR, branch, last
+  error, what it waits on, and the whole timeline with each event's text and data (the newest ~40 KB).
+
+In the inspector, the event you're looking at goes in whole as well. The context is framed as data (it quotes the
+issue's author, reviewers and tools), and Claude is asked to say where the job stands and wait, and not to push,
+comment or relabel unless you ask. The tab opens in the job's workspace when it's on disk and nothing is building in
+it, else in `~/dev/<repo>`, else `~/dev`; it runs through your login shell with your own Claude sign-in, and none of
+the runner's tokens. Opening one logs `opened_in_claude` on the job's timeline. `runner claude <repo#n> --print`
+shows the prompt instead.
 
 Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox`, `app store`, `scrawl`, `tree` and
 `chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `site audit`, `seo`, `content`,
