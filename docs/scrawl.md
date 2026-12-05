@@ -48,7 +48,7 @@ The bundle stays on the runner, so a builder (or you) can run `scrawl zoom <bund
 ## Privacy
 
 All the app repos are public. The images and recording on the issue are public too, and so is the narration.
-Record only what you're happy to publish: sample data, not your real health data or location history. To keep
+Record only what you're happy to publish: sample data, not your real health data, location history or screen time. To keep
 one private, discard it on the strip instead of sending.
 
 ## Setup
@@ -81,8 +81,10 @@ node scripts/scrawl-link.mjs isome      # one app
 | GitSync.md Android | `syncmdscrawl` | `com.bontecou.syncmd(.debug)` |
 | Vox.md iOS | `voxboard` | `bontecou.Voxboard` |
 | Vox.md Android | `voxscrawl` | `md.vox.android` |
+| screentime.md iOS and Android | `screentimescrawl` | `tech.isolated.screentime` |
 
-Only debug builds include ScrawlKit. Opening a new link replaces the Mac pairing: that app's captures then go
+Only debug builds include ScrawlKit. screentime.md is an Expo app: its debug builds get ScrawlKit only when
+prebuilt with `SCREENTIME_SCRAWL=1` (screentime.md `docs/scrawl.md`), and one link pairs either platform. Opening a new link replaces the Mac pairing: that app's captures then go
 to isobot instead of the Mac's Scrawl/herdr. To go back, open a `scrawl link --scheme <scheme>` link from the
 Mac; to unpair, open `<scheme>://scrawl?reset=1`.
 
