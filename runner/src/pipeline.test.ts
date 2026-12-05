@@ -1635,6 +1635,49 @@ test("handBack gives up this runner's claims at once, keeping the local jobs", a
   assert.equal(store.get("codybontecou/time.md#91")!.state, "queued");
 });
 
+test("a runner that doesn't build hands a queued job to one that does, and drops it once taken over", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 92, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  const id = "codybontecou/time.md#92";
+  // As a PR waiting for the owner whose note queued a revision.
+  const issue = github.get(OWNER, NAME, 92);
+  issue.labels = issue.labels.filter(l => l !== "isobot:building").concat("isobot:review");
+  const lease = () => github.comments.filter(c => c.key.endsWith("#92") && c.body.includes("isobot:lease")).at(-1)!.body;
+  const until = () => Date.parse(/until=([^ ]+) -->/.exec(lease())![1]);
+
+  assert.deepEqual(await pipeline.handOffQueued(), [id]);
+  assert.deepEqual(await pipeline.handOffQueued(), [], "once");
+  assert.ok(github.get(OWNER, NAME, 92).labels.includes("isobot:building"), "takeover looks for building");
+  assert.ok(!github.get(OWNER, NAME, 92).labels.includes("isobot:review"));
+  assert.ok(until() < clock.t, "lapsed");
+
+  // Its own lease renewal leaves it lapsed while nobody has taken it.
+  clock.t += 5 * 60_000;
+  await pipeline.renewLeases();
+  assert.ok(until() < clock.t, "not claimed back");
+  assert.equal(store.get(id)!.state, "queued");
+
+  // A runner that builds takes it over: this one drops its copy.
+  github.addComment(OWNER, NAME, 92, `♻️ taking it over\n\n${leaseMarker("control", new Date(clock.t + 10 * 60_000))}`);
+  await pipeline.renewLeases();
+  assert.equal(store.get(id), null);
+  assert.ok(store.eventsSince(0, { jobId: id }).some(e => e.kind === "claim" && /taken over by control/.test(e.detail ?? "")));
+});
+
+test("takeover continues the PR on the branch the other runner recorded, even after a title change", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 93, "A new title", ["isobot:building"]);
+  github.addComment(OWNER, NAME, 93, `🤖 isobot picked this up\n\n${leaseMarker("mini", new Date(clock.t - 60_000))}`);
+  github.addPull(OWNER, NAME, 300, "Old title", "isobot/93-old-title");
+  store.applyPeerHistory([{ runner: "mini", kind: "job", key: "codybontecou/time.md#93", value:
+    JSON.stringify({ id: "codybontecou/time.md#93", owner: OWNER, repo: NAME, number: 93, title: "Old title", state: "queued", branch: "isobot/93-old-title", prNumber: 300, updatedAt: new Date(clock.t - 120_000).toISOString(), createdAt: new Date(clock.t - 120_000).toISOString() }) } as never]);
+  await pipeline.adoptLapsed();
+  const job = store.get("codybontecou/time.md#93")!;
+  assert.equal(job.prNumber, 300);
+  assert.equal(job.branch, "isobot/93-old-title");
+});
+
 // Typed events.
 
 test("a build records typed events for checks, review, PR, CI and the gate", async () => {

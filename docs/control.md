@@ -110,7 +110,10 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
 1. Add `ISOBOT_BUILDS=on` to the container's `RUNNER_ENV` and redeploy. It claims approved issues beside the Macs
    (claim leases keep them apart). Its cloud builds run Apple checks through the relay like any other.
 2. Set `ISOBOT_BUILDS=off` in each Mac's runner.env and restart them. They finish the jobs they have, then only
-   lead `main` and serve the relay.
+   lead `main` and serve the relay. A job of theirs that needs a build again (a note on a PR waiting for you,
+   `runner verify`) is handed off: the Mac labels the issue `isobot:building`, lets its claim lapse and stops
+   renewing it, and a runner that builds takes it over on its next pass, continuing the same PR branch. The Mac
+   drops its copy once the new claim shows up.
 3. To go back, flip the two settings again.
 
 ## Restarts and updates

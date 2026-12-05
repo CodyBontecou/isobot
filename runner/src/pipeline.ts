@@ -228,6 +228,8 @@ interface MergeContext {
 }
 
 const leaseKey = (id: string) => `lease:${id}`;
+/** Set while a job is handed off to a runner that builds (handOffQueued). */
+const handOffKey = (id: string) => `handoff:${id}`;
 const progressKey = (id: string) => `progress:${id}`;
 const checkpointKey = (id: string) => `checkpoint:${id}`;
 /** A Prompt Tree job's node and branches (tree.ts), read from its issue's marker and kept for the job's later events. */
@@ -491,12 +493,14 @@ export class Pipeline {
     const until = new Date(this.now().getTime() + LEASE_MS);
     const commentId = await github.comment(job.owner, job.repo, job.number, `${text}\n\n${leaseMarker(this.runnerId, until)}`);
     store.setCursor(leaseKey(job.id), JSON.stringify({ commentId, until: until.toISOString(), text }));
+    store.setCursor(handOffKey(job.id), "");
     const contenders = liveLeases(await github.issueComments(job.owner, job.repo, job.number), await this.viewerLogin(), this.now())
       .filter(lease => lease.id > baseline).sort((a, b) => a.id - b.id);
     const winner = contenders[0];
     if (winner && winner.runner !== this.runnerId) {
       store.forget(job.id);
       store.setCursor(leaseKey(job.id), "");
+      store.setCursor(handOffKey(job.id), "");
       store.event(job.id, "claim", `lost to ${winner.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "lost", holder: winner.runner });
       console.warn(`[discover] ${job.id}: runner ${winner.runner} claimed it first; leaving it to that runner`);
       return false;
@@ -527,6 +531,11 @@ export class Pipeline {
       try {
         const lease = JSON.parse(raw) as { commentId: number; until: string; text: string };
         if (Date.parse(lease.until) - this.now().getTime() > LEASE_RENEW_MS) continue;
+        // Handed off (handOffQueued): drop it once another runner has it, and never claim it back.
+        if (store.cursor(handOffKey(job.id))) {
+          await this.stillOurs(job);
+          continue;
+        }
         // Lapsed (this Mac slept, or was off): another runner may have taken the issue over meanwhile. A running
         // build finds out itself before it pushes or merges.
         if (Date.parse(lease.until) <= this.now().getTime() && !(await this.stillOurs(job, { forget: !this.running.has(job.id) }))) continue;
@@ -565,6 +574,7 @@ export class Pipeline {
       store.event(job.id, "claim", `taken over by ${taker.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "superseded", holder: taker.runner });
       store.forget(job.id);
       store.setCursor(leaseKey(job.id), "");
+      store.setCursor(handOffKey(job.id), "");
       console.warn(`[lease] ${job.id}: runner ${taker.runner} took it over while this one's claim had lapsed; dropping it here`);
     }
     return false;
@@ -604,6 +614,8 @@ export class Pipeline {
           const last = leases.at(-1);
           // No claim at all: not a runner's job (or one from before leases). A live one: its runner is on it.
           if (!last || leases.some(l => Date.parse(l.until) > this.now().getTime())) continue;
+          // The branch the other runner built on (shared history): the title, and with it the slug, may have changed.
+          const knownBranch = store.historyJob(storeId(owner, repo, issue.number))?.branch ?? null;
           const job = store.enqueue(owner, repo, issue.number, issue.title, pull ? "issue" : this.kindOf(owner, repo, issue));
           if (!job) continue;
           let pr: PullRequest | null = null;
@@ -612,7 +624,7 @@ export class Pipeline {
             if (pr.state !== "open" || pr.merged || !pr.headRef) { store.forget(job.id); continue; }
             store.update(job.id, { prNumber: issue.number, branch: pr.headRef, revising: true });
           } else {
-            const branch = this.rememberTree(job.id, issue.body)?.branch ?? `isobot/${issue.number}-${slug(issue.title)}`;
+            const branch = this.rememberTree(job.id, issue.body)?.branch ?? knownBranch ?? `isobot/${issue.number}-${slug(issue.title)}`;
             pr = await github.findPull(owner, repo, branch);
             if (pr?.state === "open" && !pr.merged) store.update(job.id, { prNumber: pr.number, branch, revising: true });
             else pr = null;
@@ -654,6 +666,37 @@ export class Pipeline {
         given.push(job.id);
       } catch (error) {
         console.warn(`[lease] ${job.id}: couldn't hand it back: ${(error as Error).message}`);
+      }
+    }
+    return given;
+  }
+
+  /**
+   * On a runner that doesn't build (ISOBOT_BUILDS=off): its claimed jobs that need a build again (a note on a PR
+   * waiting for you, `runner verify`, a retry) go to the runners that do. Without this they'd wait here forever:
+   * this runner keeps its claims alive, and takeover (adoptLapsed) only looks at lapsed claims on `isobot:building`
+   * issues. The issue gets that label and a lapsed claim; the local job stays (renewEach no longer renews it) until
+   * the taker's claim shows up, then it is dropped as taken over.
+   */
+  async handOffQueued(): Promise<string[]> {
+    const { github, store } = this.deps;
+    const given: string[] = [];
+    const past = new Date(this.now().getTime() - 1000);
+    for (const job of store.inState("queued")) {
+      if (this.running.has(job.id) || store.cursor(handOffKey(job.id))) continue;
+      const raw = store.cursor(leaseKey(job.id));
+      if (!raw) continue;
+      try {
+        const lease = JSON.parse(raw) as { commentId: number; until: string; text: string };
+        await github.addLabels(job.owner, job.repo, job.number, [this.labels.building]);
+        await github.removeLabel(job.owner, job.repo, job.number, this.labels.review).catch(() => undefined);
+        await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, past)}`);
+        store.setCursor(leaseKey(job.id), JSON.stringify({ ...lease, until: past.toISOString() }));
+        store.setCursor(handOffKey(job.id), past.toISOString());
+        store.event(job.id, "claim", "handed off: this runner doesn't build", { type: "claim", v: 1, runner: this.runnerId, outcome: "handed_back" });
+        given.push(job.id);
+      } catch (error) {
+        console.warn(`[lease] ${job.id}: couldn't hand it off: ${(error as Error).message}`);
       }
     }
     return given;

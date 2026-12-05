@@ -1041,6 +1041,11 @@ async function loop(rt: Runtime): Promise<void> {
         // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
         const building = !battery && rt.env.builds;
         if (building) await rt.pipeline.discover();
+        // A runner that doesn't build hands its jobs that need a build to the ones that do.
+        if (!rt.env.builds) {
+          const given = await rt.pipeline.handOffQueued().catch(error => { console.warn(`[lease] hand-off: ${(error as Error).message}`); return []; });
+          if (given.length) console.log(`[runner] handed off to a runner that builds: ${given.join(", ")}`);
+        }
         // Another Mac's lapsed claims (it slept or was switched off mid-job): every runner with room takes them over.
         if (building && !selfUpdate?.pending && Date.now() - lastAdopt > ADOPT_EVERY_MS) {
           lastAdopt = Date.now();
