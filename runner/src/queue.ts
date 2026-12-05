@@ -206,6 +206,8 @@ export interface FormatOptions {
   timeZone?: string;
   /** Jobs whose details are open (queueTui.ts); their rows get ▾. */
   expanded?: ReadonlySet<string>;
+  /** Jobs that changed since the owner last looked (queueChanges.ts); their rows get a ✦ where ▾ goes. */
+  changed?: ReadonlySet<string>;
 }
 
 /** Below this many columns (a phone) the queue goes compact: a short header, and fewer columns or a title line. */
@@ -275,7 +277,8 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const all = [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
   const refWidth = Math.max(8, ...all.map(job => shortRef(job).length));
   const originWidth = Math.min(11, Math.max(6, ...all.map(job => (job.origin ?? "?").length)));
-  // The lead: a bar in the severity's colour, ▾ when the details are open, then the marker or queue position.
+  // The lead: a bar in the severity's colour, ▾ when the details are open (✦ when it changed since you looked), then the
+  // marker or queue position.
   const tint = (severity: Severity | null, text: string) => {
     if (!color) return text;
     if (severity === "critical") return `${ESC}1;31m${text}${ESC}22;39m`;
@@ -284,7 +287,8 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
     if (severity === "low") return style.color(32, text, true);
     return style.dim(text, true);
   };
-  const lead = (job: QueueJob, mark: string) => `${job.severity ? tint(job.severity, "▌") : " "}${options.expanded?.has(job.id) ? "▾" : " "}${mark.padStart(3)} `;
+  const flag = (job: QueueJob) => options.expanded?.has(job.id) ? "▾" : options.changed?.has(job.id) ? (color ? `${ESC}1;93m✦${ESC}22;39m` : "✦") : " ";
+  const lead = (job: QueueJob, mark: string) => `${job.severity ? tint(job.severity, "▌") : " "}${flag(job)}${mark.padStart(3)} `;
   const now = new Date(snap.at);
   const ageWidth = Math.max(3, ...all.map(job => ageDays(job.openedAt, now).length));
   const sev = (job: QueueJob) => job.severity === "low" ? style.dim("low".padEnd(8), color) : tint(job.severity, (job.severity ?? "–").padEnd(8));

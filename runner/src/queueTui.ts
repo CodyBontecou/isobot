@@ -1,5 +1,6 @@
 import type { EventData } from "./events.js";
 import type { RequestView } from "./owner.js";
+import { changedJobs, changeText, dropSeen, markSeen, newestFirst, SEEN_KEEP_MS, trackChanges, type QueueChange } from "./queueChanges.js";
 import { cut, NARROW, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
 
 /**
@@ -8,7 +9,8 @@ import { cut, NARROW, programStatus, queueLines, visibleWidth, type QueueJob, ty
  * lines of a job's timeline are selectable too, and open the same way: everything kept about that event (exact time,
  * gaps, runner, its typed data, its whole text) unfolds under its line, in the queue, and folds away again. ↑/↓ read
  * through an open event taller than the screen before moving on. It re-reads the queue every few seconds; keys redraw
- * at once from the last read. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
+ * at once from the last read. What changed between reads (queueChanges.ts) is listed on top and its rows marked ✦ until
+ * you've looked and moved on. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
  */
 
 export interface TuiState {
@@ -84,6 +86,8 @@ export interface RenderOptions {
   shortFooter?: string;
   /** File requests waiting on the owner (owner.ts), pinned above the jobs with Approve / Deny buttons. */
   requests?: RequestBlock;
+  /** What changed since the owner last looked (queueChanges.ts), listed above the jobs; each row opens its job. */
+  changes?: QueueChange[];
 }
 
 /** The requests block: what's open, and what's happening to each (sharing…, or why it failed). */
@@ -149,6 +153,29 @@ export function requestLines(block: RequestBlock, now: number, color: boolean): 
 
 interface Button { from: number; to: number; key: string }
 
+/** The most changes listed; the rest are counted. */
+const CHANGES_SHOWN = 6;
+
+/**
+ * The "what changed" block: a title, then the newest changes, one line each. A job's line carries its id, so a tap on
+ * it opens the job and scrolls to it.
+ */
+export function changeLines(changes: QueueChange[], now: Date, color: boolean): BodyLine[] {
+  if (!changes.length) return [];
+  const bright = (t: string) => color ? `\x1b[1;93m${t}\x1b[22;39m` : t;
+  const faint = (t: string) => color ? `\x1b[2m${t}\x1b[22m` : t;
+  const lines: BodyLine[] = [{ kind: "blank", text: "" }];
+  lines.push({ kind: "title", text: `${bright(`✦ What changed (${changes.length})`)}${faint("  since you last looked · c clears")}` });
+  const list = newestFirst(changes);
+  for (const change of list.slice(0, CHANGES_SHOWN)) {
+    const when = faint(` · ${ago(change.at, now)}${change.title ? ` · ${change.title}` : ""}`);
+    const text = `  ${bright("✦")} ${changeText(change)}${when}`;
+    lines.push({ kind: "note", text, ...(change.ref ? { key: change.key } : {}) });
+  }
+  if (list.length > CHANGES_SHOWN) lines.push({ kind: "note", text: faint(`    and ${list.length - CHANGES_SHOWN} more`) });
+  return lines;
+}
+
 /** How far a job's details, and an open event's lines under its timeline line, sit in from the edge. */
 function indents(width: number): { details: number; event: number } {
   return width < NARROW ? { details: 4, event: 6 } : { details: 8, event: 12 };
@@ -172,7 +199,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const width = Math.max(40, options.width);
   const height = Math.max(6, options.height);
   const color = options.color ?? true;
-  const all = queueLines(snap, { width, color, expanded: state.expanded });
+  const all = queueLines(snap, { width, color, expanded: state.expanded, changed: changedJobs(options.changes ?? []) });
   const indent = indents(width);
   const header = all[0];
   const jobs = jobsInOrder(snap);
@@ -181,7 +208,10 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
 
   // The body: the queue's lines, with each expanded job's details after its row (and note), and each open event's
   // everything after its timeline line.
-  const body: BodyLine[] = options.requests ? requestLines(options.requests, Date.now(), color) : [];
+  const body: BodyLine[] = [
+    ...(options.requests ? requestLines(options.requests, Date.now(), color) : []),
+    ...changeLines(options.changes ?? [], new Date(snap.at), color),
+  ];
   const rest = all.slice(1);
   rest.forEach((line, i) => {
     body.push(line);
@@ -360,8 +390,10 @@ function dim(text: string, on: boolean): string {
 // ── Input ────────────────────────────────────────────────────────────────────
 
 export type Input =
-  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "approve" | "deny" | "other" }
+  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "approve" | "deny" | "clear" | "other" }
   | { type: "click"; row: number; column: number }
+  /** The terminal's focus reports (mode 1004): the owner came to the tab or left it. */
+  | { type: "focus"; in: boolean }
   | { type: "wheel"; delta: number };
 
 /** Splits what the terminal sent into keys, clicks and wheel turns (SGR mouse reports). */
@@ -388,6 +420,7 @@ export function parseInput(data: string): Input[] {
       else if (final === "B") key("down");
       else if (final === "C") key("right");
       else if (final === "D") key("left");
+      else if ((final === "I" || final === "O") && !params && rest[1] === "[") out.push({ type: "focus", in: final === "I" });
       else if (final === "H") key("home");
       else if (final === "F") key("end");
       else if (final === "~" && params === "5") key("pageup");
@@ -412,14 +445,15 @@ export function parseInput(data: string): Input[] {
     else if (c === "r") key("refresh");
     else if (c === "a") key("approve");
     else if (c === "d") key("deny");
+    else if (c === "c") key("clear");
     else key("other");
     i++;
   }
   return out;
 }
 
-/** `request`: Approve or Deny was pressed on a file request (requestLines). */
-export type Effect = "quit" | "refresh" | { request: string; action: "approve" | "deny" } | null;
+/** `clear`: drop the "what changed" list. `request`: Approve or Deny was pressed on a file request (requestLines). */
+export type Effect = "quit" | "refresh" | "clear" | { request: string; action: "approve" | "deny" } | null;
 
 /** The last screen's map, which apply reads for clicks, movement and reading through a tall open event. */
 export interface Layout {
@@ -439,6 +473,8 @@ export function layoutOf(screen: Screen, page: number): Layout {
 export function apply(state: TuiState, input: Input, layout: Layout): { state: TuiState; effect: Effect } {
   if (input.type === "key" && input.key === "quit") return { state, effect: "quit" };
   if (input.type === "key" && input.key === "refresh") return { state, effect: "refresh" };
+  if (input.type === "key" && input.key === "clear") return { state, effect: "clear" };
+  if (input.type === "focus") return { state, effect: null };
   const hit = input.type === "click"
     ? layout.hits.find(h => h.row === input.row && input.column >= h.from && input.column < h.to)?.key ?? null
     : null;
@@ -514,8 +550,18 @@ export interface TuiOptions {
   };
 }
 
-/** What the tab tells Rex: waiting on the owner while a file request is open, otherwise the queue's own status. */
-export function tabStatus(snap: QueueSnapshot, open: number): string {
+/**
+ * What the tab tells Rex: waiting on the owner while a file request is open, otherwise the queue's own status; with the
+ * newest change the owner hasn't seen yet, so the tab's line says what moved, not only how things stand.
+ */
+export function tabStatus(snap: QueueSnapshot, open: number, changes: QueueChange[] = []): string {
+  const unseen = newestFirst(changes).filter(c => !c.seen);
+  if (!open && unseen.length) {
+    const status = programStatus(snap);
+    const state = /state=(\w+)/.exec(status)![1];
+    const msg = `✦ ${changeText(unseen[0]).replace(/\s+/g, " ")}${unseen.length > 1 ? ` (+${unseen.length - 1} more)` : ""}`;
+    return `\x1b]7501;state=${state}:app=isobot:msg=${Buffer.from(msg, "utf8").toString("base64")}\x1b\\`;
+  }
   if (!open) return programStatus(snap);
   const msg = `${open} file request${open === 1 ? "" : "s"} waiting for you`;
   return `\x1b]7501;state=blocked:kind=permission:app=isobot:msg=${Buffer.from(msg, "utf8").toString("base64")}\x1b\\`;
@@ -530,8 +576,12 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   let layout: Layout = { items: [], hits: [], page: 1 };
   let reading = false;
   const block: RequestBlock = { views: [], status: new Map(), recent: [] };
-  const footer = `${options.requests ? "a/d or click: approve/deny a file request · " : ""}↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
-  const shortFooter = `${options.requests ? "tap: open/close, approve/deny" : "tap: open/close"} · esc: close all · q quits`;
+  // What changed since the owner last looked. `focused` follows the terminal's focus reports; it stays null in a
+  // terminal that sends none, and then a key or tap is what says they looked.
+  let changes: QueueChange[] = [];
+  let focused: boolean | null = null;
+  const footer = `${options.requests ? "a/d or click: approve/deny a file request · " : ""}c: clear changes · ↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
+  const shortFooter = `${options.requests ? "tap: open/close, approve/deny" : "tap: open/close"} · c clears ✦ · q quits`;
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -540,17 +590,23 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, shortFooter, requests: options.requests ? block : undefined });
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, shortFooter, requests: options.requests ? block : undefined, changes });
     state = screen.state;
     layout = layoutOf(screen, Math.max(1, height - 3));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
-    out.write(`\x1b[H${screen.lines.map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J${tabStatus(snap, block.views.length)}`);
+    out.write(`\x1b[H${screen.lines.map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J${tabStatus(snap, block.views.length, changes)}`);
   };
   const refresh = async () => {
     if (reading) return;
     reading = true;
     try {
-      snap = await options.snapshot();
+      const next = await options.snapshot();
+      const now = new Date();
+      changes = trackChanges(snap, next, changes);
+      // Watching while it changed counts as seeing it; without focus reports, seen ones go after a while.
+      if (focused) changes = markSeen(changes, now);
+      if (focused === null) changes = dropSeen(changes, now, SEEN_KEEP_MS);
+      snap = next;
       error = null;
       if (options.requests) {
         try {
@@ -586,13 +642,13 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       .catch(e => { block.status.set(id, `failed: ${(e as Error).message} (r to refresh)`); setTimeout(() => { block.status.delete(id); draw(); }, 30_000); draw(); });
   };
 
-  // Alternate screen, hidden cursor, mouse clicks and wheel (SGR reports).
-  out.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h");
+  // Alternate screen, hidden cursor, mouse clicks and wheel (SGR reports), focus reports.
+  out.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?1004h");
   let timer: NodeJS.Timeout | undefined;
   await new Promise<void>(resolve => {
     const quit = () => {
       clearInterval(timer);
-      out.write("\x1b]7501;state=clear\x1b\\\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+      out.write("\x1b]7501;state=clear\x1b\\\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
       if (input.isTTY) input.setRawMode(false);
       input.pause();
       resolve();
@@ -607,11 +663,16 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
         }
         const jobs = jobsInOrder(snap);
         for (const event of parseInput(chunk.toString())) {
+          // Coming to the tab, a key or a tap: the owner has seen the changes. Leaving it: the seen ones go.
+          if (event.type === "focus") focused = event.in;
+          if (event.type === "focus" && !event.in) changes = dropSeen(changes, new Date());
+          else changes = markSeen(changes, new Date());
           const before = state.expanded;
           const result = apply(state, event, layout);
           state = result.state;
           if (result.effect === "quit") return quit();
           if (result.effect === "refresh") void refresh();
+          if (result.effect === "clear") changes = [];
           if (result.effect && typeof result.effect === "object") answer(result.effect.request, result.effect.action);
           for (const id of state.expanded) {
             if (!before.has(id)) {
