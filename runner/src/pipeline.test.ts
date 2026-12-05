@@ -180,10 +180,12 @@ test("a review whose only doubts need the owner stops the rounds and lists them 
   const { github, pipeline, builder, store } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
   });
-  builder.reviews = [{
-    verdict: "approve", confidence: 0.78, risk: "medium", summary: "Correct as far as the simulator goes",
+  const needsOwner = {
+    verdict: "approve" as const, confidence: 0.78, risk: "medium" as const, summary: "Correct as far as the simulator goes",
     concerns: [], blockers: ["Stereo capture is unverified on a real iPhone"],
-  }];
+  };
+  // The final review after CI keeps the blocker: CI can't show it either.
+  builder.reviews = [needsOwner, { ...needsOwner, confidence: 0.9 }];
   github.add(OWNER, NAME, 34, "Stereo", ["isobot:ready"]);
   await cycle(pipeline);
   assert.equal(builder.reviseFeedback.length, 0);
@@ -1288,17 +1290,48 @@ test("failed CI never gets a final review: the PR goes to the owner", async () =
   assert.match(github.commentsFor(OWNER, NAME, 62).at(-1)!, /GitHub CI is failure/);
 });
 
-test("an approval with blockers goes to the owner before CI, with its score among the reasons", async () => {
+test("a blocker CI settles is cleared by the final review, and the change merges", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [
+    { ...scoreShort, blockers: ["Confirm the CI e2e run passes before merging"] },
+    { verdict: "approve", confidence: 0.92, risk: "low", summary: "E2E covers sign-in and passed", concerns: [], blockers: [] },
+  ];
+  github.add(OWNER, NAME, 63, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviewInputs.length, 2, "waited for CI and reviewed again");
+  const final = builder.reviewInputs[1].ci;
+  assert.deepEqual(final?.stage === "passed" ? final.earlier.blockers : null, ["Confirm the CI e2e run passes before merging"]);
+  assert.deepEqual(github.merged, [100]);
+});
+
+test("a blocker the final review keeps goes to the owner, whatever the score", async () => {
   const { github, pipeline, builder, store } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
     config.builder.maxReviewRounds = 0;
   });
-  builder.reviews = [{ ...scoreShort, blockers: ["Pick which sign-in providers stay"] }];
-  github.add(OWNER, NAME, 63, "Update vulnerable dependencies", ["isobot:ready"]);
+  const blocker = "Pick which sign-in providers stay";
+  builder.reviews = [{ ...scoreShort, blockers: [blocker] }, { ...scoreShort, confidence: 0.95, risk: "low", blockers: [blocker] }];
+  github.add(OWNER, NAME, 66, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.equal(store.get(`${REPO}#66`)!.state, "pr_open");
+  assert.match(github.commentsFor(OWNER, NAME, 66).at(-1)!, /final review, after CI, left a question for you[\s\S]*sign-in providers/);
+});
+
+test("an approval with open concerns goes to the owner before CI, with its score among the reasons", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [{ ...scoreShort, concerns: ["Empty list crashes at a.ts:12"] }];
+  github.add(OWNER, NAME, 67, "Update vulnerable dependencies", ["isobot:ready"]);
   await cycle(pipeline);
   assert.equal(builder.reviewInputs.length, 1, "no final review");
-  assert.ok(!store.eventsSince(0, { jobId: `${REPO}#63` }).some(e => e.kind === "ci"), "doesn't wait for CI");
-  assert.match(github.commentsFor(OWNER, NAME, 63).at(-1)!, /confidence 0\.78 is below 0\.85[\s\S]*sign-in providers/);
+  assert.ok(!store.eventsSince(0, { jobId: `${REPO}#67` }).some(e => e.kind === "ci"), "doesn't wait for CI");
+  assert.match(github.commentsFor(OWNER, NAME, 67).at(-1)!, /confidence 0\.78 is below 0\.85/);
 });
 
 test("an owner hold before CI still lists the review's score", async () => {

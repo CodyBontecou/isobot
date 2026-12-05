@@ -1348,6 +1348,9 @@ export class Pipeline {
     if ((await this.readNotes(job)).fresh.length) decision.reasons.push("you sent a note isobot hasn't applied yet; it will revise the PR with it next");
     // Sibling turns are alternatives built on the same parent, so which one lands is the owner's call, whatever the repo's autonomy.
     if (parseTreeMarker(current.body) || this.treeRef(job.id)) decision.reasons.push("Prompt Tree turns stay open as PRs: sibling turns are alternatives, so you choose which one to merge");
+    // The final review decides which blockers CI settled; one it keeps is still the owner's to decide.
+    const kept = context.audited ? context.review.blockers ?? [] : [];
+    if (kept.length) decision.reasons.push(`the final review, after CI, left ${kept.length === 1 ? "a question" : `${kept.length} questions`} for you`);
     const ownerHold = decision.reasons.length > before || hasLabel(current, this.labels.stop) || (!owner && policy.autonomy !== "merge");
     // Handed over before CI for another reason: the owner still hears what the review fell short on.
     if (reviewAfterCi && decision.reasons.length && scoreOnly(context.review)) decision.reasons.push(...reviewShortfalls(context.review, effective));

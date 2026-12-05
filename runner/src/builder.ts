@@ -993,6 +993,7 @@ export function ciSection(ci: ReviewInput["ci"]): string {
     `Its concerns:\n${list(ci.earlier.concerns)}`,
     `Its blockers:\n${list(ci.earlier.blockers ?? [])}`,
     "Your confidence decides the merge, and nothing runs after you. Count the passing jobs toward it for what they really test (open the workflow files to see), and check the earlier review's points against the diff yourself. A doubt that CI has now settled no longer counts against the change; one CI doesn't test still does.",
+    "Decide each earlier blocker again: leave out one CI has settled, and list again, under blockers, one it hasn't. Any blocker you list goes to the owner and keeps the change from merging, so don't drop one just to let it through.",
   ].join("\n\n");
 }
 

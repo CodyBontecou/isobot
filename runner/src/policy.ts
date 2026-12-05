@@ -23,9 +23,9 @@ export interface GateInput {
   /** The repository's merge breaker (outcomes.ts): set while a recent bad isobot merge holds automatic merges back. */
   hold?: { until: string; reason: string } | null;
   /**
-   * A final review still comes after GitHub CI (requireCi): a clean approval's confidence and risk are left to it, so
-   * a doubt CI can settle doesn't hand the PR to the owner before CI runs. A change request, open concerns or
-   * blockers still count now: those are the builder's or the owner's, and a second reviewer doesn't clear them.
+   * A final review still comes after GitHub CI (requireCi): an approval with no open concerns leaves its confidence,
+   * risk and blockers to it, so a doubt CI can settle doesn't hand the PR to the owner before CI runs. A change
+   * request or open concerns still count now. A blocker the final review keeps still goes to the owner (gate()).
    */
   reviewAfterCi?: boolean;
 }
@@ -48,9 +48,12 @@ export function reviewShortfalls(review: Review, policy: Pick<RepoPolicy, "minRe
   return reasons;
 }
 
-/** An approval with nothing open: whatever it falls short on is its confidence or risk, which a later review can settle. */
+/**
+ * An approval with no open concerns: what it falls short on (confidence, risk, blockers) is a judgement the final
+ * review after CI can make again. Concerns are code problems the builder had its rounds for; CI doesn't settle them.
+ */
 export function scoreOnly(review: Review): boolean {
-  return review.verdict === "approve" && review.concerns.length === 0 && (review.blockers ?? []).length === 0;
+  return review.verdict === "approve" && review.concerns.length === 0;
 }
 
 /** How much an approval's confidence must rise over two review rounds to be worth a third. */

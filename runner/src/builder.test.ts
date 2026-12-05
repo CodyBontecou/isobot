@@ -157,4 +157,5 @@ test("the reviewer hears GitHub CI is coming before it, and gets its jobs and th
   assert.match(passed, /- E2E Tests: success/);
   assert.match(passed, /confidence 0\.78 \(risk medium\)[\s\S]*Needs the e2e run/);
   assert.match(passed, /Its blockers:\n- Check sign-in/);
+  assert.match(passed, /Decide each earlier blocker again/);
 });
