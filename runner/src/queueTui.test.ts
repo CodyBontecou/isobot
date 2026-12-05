@@ -148,14 +148,26 @@ test("render scrolls so the selected job and its details are in view", () => {
   assert.ok(top.lines.map(strip).some(l => l.startsWith("Queued (40)")));
 });
 
-test("wrap breaks plain lines at words and leaves styled ones whole", () => {
+test("wrap breaks plain lines at words, and styled ones only outside their styles", () => {
   assert.deepEqual(wrap("short", 40), ["short"]);
   const long = "- one two three four five six seven eight nine ten eleven twelve thirteen";
   const lines = wrap(long, 30);
   assert.ok(lines.length > 1 && lines.length <= 3);
   for (const l of lines) assert.ok(l.length <= 30, l);
   assert.ok(lines[1].startsWith("  "), "continues under the list item's text");
-  assert.deepEqual(wrap("\x1b[2mstyled\x1b[22m " + "x".repeat(80), 30).length, 1);
+  // A timeline line: the dim clock stays whole, a link is never split, and each piece is short enough.
+  const url = "https://github.com/me/app/pull/12";
+  const styled = `  \x1b[2m12-04 11:53\x1b[22m pr: opened \x1b]8;;${url}\x1b\\${url}\x1b]8;;\x1b\\ for review today`;
+  const pieces = wrap(styled, 30);
+  assert.ok(pieces.length > 1, "it wraps");
+  assert.equal(pieces.map(strip).map(p => p.trim()).join(" "), strip(styled).trim(), "nothing is lost");
+  assert.ok(pieces.some(p => strip(p).trim() === url), "the link sits whole on its own line");
+  for (const p of pieces) assert.equal((p.match(/\x1b\]8;;/g) ?? []).length % 2, 0, `link opened and closed: ${JSON.stringify(p)}`);
+  assert.ok(pieces[0].includes("\x1b[2m12-04 11:53\x1b[22m"));
+  // A dim span across a break is closed at the line's end and opened again on the next.
+  const dimmed = wrap(`severity low \x1b[2m(rated by Claude: a cosmetic gap above the clock)\x1b[22m`, 30);
+  assert.ok(dimmed.length > 1);
+  assert.ok(dimmed[0].endsWith("\x1b[0m") && dimmed[1].includes("\x1b[2m"), JSON.stringify(dimmed));
   assert.match(wrap("word ".repeat(100), 30).at(-1)!, /…$/, "the last line says there's more");
 });
 
@@ -293,4 +305,26 @@ test("fill wraps without a line limit and span says durations in words", () => {
   assert.ok(lines.length > 5 && lines.every(l => l.length <= 30));
   assert.ok(lines[1].startsWith("  "));
   assert.deepEqual([span(42_000), span(180_000), span(125 * 60_000), span(76 * 3_600_000)], ["42 s", "3 min", "2 h 5 min", "3 days 4 h"]);
+});
+
+test("a phone-width queue drops columns, puts titles under their rows and shortens header and footer", () => {
+  const jobs = [job(1, "queued", { title: "Fix the crash when the sync stops halfway" }), job(2, "queued", { title: "Second" })];
+  const wide = render(snap(jobs), st({}), { width: 120, height: 20, details, footer: "long footer", shortFooter: "short" });
+  const wideText = wide.lines.map(strip);
+  assert.ok(wideText.some(l => l.includes("app#1") && l.includes("Fix the crash")), "wide: the title is on the row");
+  assert.ok(wideText.at(-1)!.startsWith("long footer"));
+
+  const phone = render(snap(jobs), st({ selected: "me/app#1", expanded: new Set(["me/app#1"]) }), { width: 40, height: 30, details, footer: "long footer", shortFooter: "short" });
+  const text = phone.lines.map(strip);
+  for (const l of text) assert.ok(l.length <= 40, `fits: ${l}`);
+  let at = text.findIndex(l => l.includes("app#1 "));
+  assert.ok(at > 0 && !text[at].includes("Fix"), "the row keeps its columns");
+  assert.match(text[at + 1], /^ {6}Fix the crash when the sync stops *$/, "and the title follows on its own line,");
+  assert.match(text[at + 2], /^ {6}halfway *$/, "whole while the job is open");
+  at++;
+  assert.ok(phone.lines[at].includes("\x1b[48;5;236m") && phone.lines[at + 1].includes("\x1b[48;5;236m"), "both lines are selected");
+  assert.ok(phone.hits.some(h => h.row === at + 1 && h.key === "me/app#1"), "tapping the title opens the job");
+  assert.match(text[at + 2], /^ {4}details of me\/app#1/, "details sit 4 in, not 8");
+  assert.ok(text.at(-1)!.startsWith("short"), "the short footer");
+  assert.doesNotMatch(text[0], /heartbeat/, "the header drops its words");
 });

@@ -81,12 +81,21 @@ test("program status: working while building, blocked when paused, error when do
 test("text view lists each section and fits the width", () => {
   const text = formatQueue(queueSnapshot(inputs([job(1, "building"), job(2, "queued", { title: "x".repeat(200) })], {
     facts: id => id === "me/app#1" ? { origin: "crash", at: "", severity: "high", severityBy: "rule", openedAt: "2026-11-20T12:00:00Z" } : null,
-  })), { width: 60, timeZone: "UTC" });
+  })), { width: 90, timeZone: "UTC" });
   assert.match(text, /^isobot {2}alive \(heartbeat 30s ago\) {2}· 12:00/);
   assert.match(text, /Building \(1\)\n▌ {3}● app#1 +crash +high +14d +Issue 1/);
   assert.match(text, /Queued \(1\)\n {3}1\. app#2 +\? +– +\d+d +x/);
   assert.match(text, /Waiting on CI, review or merge \(0\)\n {2}nothing/);
-  for (const line of text.split("\n")) assert.ok([...line].length <= 60, line);
+  for (const line of text.split("\n")) assert.ok([...line].length <= 90, line);
+});
+
+test("a narrow text view drops the severity column first, then the origin", () => {
+  const jobs = [job(1, "queued", { title: "A title that wants room" })];
+  const facts = () => ({ origin: "github", at: "", severity: "high" as const, severityBy: "rule" as const, openedAt: "2026-11-20T12:00:00Z" });
+  const at = (width: number) => formatQueue(queueSnapshot(inputs(jobs, { facts })), { width, timeZone: "UTC" }).split("\n").find(l => l.includes("app#1"))!;
+  assert.match(at(70), /app#1 +github +\d+d +A title/);
+  assert.doesNotMatch(at(70), /high/);
+  assert.match(at(46), /app#1 +\d+d +A title/, "the title keeps the row while it has 24 columns");
 });
 
 test("every section's columns line up, whatever its marker or queue number", () => {
