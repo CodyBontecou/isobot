@@ -39,7 +39,7 @@ export interface QueueJob {
   /** How bad it is (severity.ts), or null while it isn't rated yet. */
   severity: Severity | null;
   /** "rule" when isobot wrote it down, "claude" when a model rated it; with the model's reason. */
-  severityBy: "rule" | "claude" | null;
+  severityBy: "rule" | "claude" | "jev" | null;
   severityWhy: string | null;
   /** When the GitHub issue was opened, or the job's creation when that isn't known yet. */
   openedAt: string;

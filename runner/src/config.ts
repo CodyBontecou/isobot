@@ -828,6 +828,8 @@ export function runnerRole(value: string | undefined): RunnerRole {
 export interface Environment {
   home: string;
   githubToken: string;
+  /** OPENROUTER_API_KEY: the decision model (decisions.ts). Without it nothing asks Jev. Never passed to builders. */
+  openrouterKey?: string;
   piUrl?: string;
   piToken?: string;
   discordWebhookUrl?: string;
@@ -1554,6 +1556,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   return {
     home,
     githubToken,
+    openrouterKey: env.OPENROUTER_API_KEY?.trim() || undefined,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,
     discordWebhookUrl: env.ISOBOT_DISCORD_WEBHOOK_URL,

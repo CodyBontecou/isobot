@@ -42,6 +42,11 @@ export interface AutoRetryDeps {
   leading?: boolean;
   /** Pipeline.rebuild: adds the ready label after checking the issue is open and not stopped. */
   rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }>;
+  /**
+   * Called once per retry started, with its attempt number: the decision model's shadow guess (decisions.ts
+   * retryShadow). It runs in the background and changes nothing here; a throw is ignored.
+   */
+  shadow?(job: HistoryJob, attempt: number): void;
 }
 
 export interface AutoRetryResult {
@@ -134,6 +139,11 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
     await github.note(job.owner, job.repo, job.number, retryNote(job, attempt)).catch(() => undefined);
     store.setCursor(ledgerKey(job.id), JSON.stringify({ count: attempt, at: now.toISOString() } satisfies AutoRetryLedger));
     store.event(job.id, "auto_retry", `${job.runner ? `failed on ${job.runner}; ` : ""}retry ${attempt} of ${AUTO_RETRY_DELAYS_MS.length}: ${(job.lastError ?? "").split("\n")[0].slice(0, 200)}`);
+    try {
+      deps.shadow?.(job, attempt);
+    } catch {
+      // A shadow never stops a retry.
+    }
     result.retried.push(job.id);
   }
   return result;

@@ -52,14 +52,20 @@ export interface IssueFacts {
   /** When the issue was opened (ISO), if GitHub said. */
   openedAt?: string;
   severity?: Severity;
-  /** "rule": from what isobot wrote (severity.ts ruleSeverity); "claude": rated by a small model call. */
-  severityBy?: "rule" | "claude";
-  /** The model's reason, in a few words. */
+  /**
+   * "rule": from what isobot wrote (severity.ts ruleSeverity); "claude": rated by a small Claude call; "jev": by the
+   * decision model, confident enough to skip that call (decisions.ts).
+   */
+  severityBy?: "rule" | "claude" | "jev";
+  /** The model's reason, in a few words (Jev gives none: its level and probability instead). */
   severityWhy?: string;
   /** 2 once read with open dates and severities; entries the origin-only version wrote are read again once. */
   v?: 2;
   at: string;
 }
+
+/** A model's rating; `by` says which model decided (default: Claude). */
+export interface SeverityRating { severity: string; why: string; by?: "claude" | "jev" }
 
 export interface CachedIssue extends OriginIssue {
   createdAt?: string;
@@ -145,7 +151,7 @@ export class OriginCache {
    * Rates the jobs no rule could, with `rate` (a small model call), `concurrency` at a time. Saves after each, so a
    * long first pass shows up as it goes. Returns how many it rated. A rating that fails is tried again next time.
    */
-  async rate(jobs: JobRef[], lookup: (job: JobRef) => Promise<CachedIssue>, rate: (issue: CachedIssue, origin: string, job: JobRef) => Promise<{ severity: string; why: string }>, concurrency = 2): Promise<number> {
+  async rate(jobs: JobRef[], lookup: (job: JobRef) => Promise<CachedIssue>, rate: (issue: CachedIssue, origin: string, job: JobRef) => Promise<SeverityRating>, concurrency = 2): Promise<number> {
     const todo = jobs.filter(job => this.entries[job.id]?.origin && !this.entries[job.id]?.severity);
     let rated = 0;
     await pool(todo, concurrency, async job => {
@@ -156,7 +162,7 @@ export class OriginCache {
         const result = await rate(issue, facts.origin, job);
         if (!isSeverity(result.severity)) return;
         this.load();
-        this.entries[job.id] = { ...facts, ...this.entries[job.id], severity: result.severity, severityBy: "claude", severityWhy: result.why.slice(0, 120), at: new Date().toISOString() };
+        this.entries[job.id] = { ...facts, ...this.entries[job.id], severity: result.severity, severityBy: result.by ?? "claude", severityWhy: result.why.slice(0, 120), at: new Date().toISOString() };
         this.dirty = true;
         this.save();
         rated++;

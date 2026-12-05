@@ -248,6 +248,17 @@ export class Store {
       INSERT OR IGNORE INTO mirror_state (id, journaling) VALUES (1, 0);
       ${MIRROR_TABLES.map(mirrorTriggers).join("\n")}
     `);
+    // Shadow answers from a decision model (decisions.ts, docs/runner.md#decision-model): one row per question set
+    // asked about a subject (a job's severity, a triage item, one auto-retry), with the decision isobot actually
+    // went by beside it (`baseline`). Kept on this Mac only: not mirrored, not shared, never sent to the board.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS decisions (
+        kind TEXT NOT NULL, subject TEXT NOT NULL, job_id TEXT, at TEXT NOT NULL,
+        model TEXT, answers TEXT, error TEXT, cost REAL, latency_ms INTEGER,
+        baseline TEXT, baseline_at TEXT,
+        PRIMARY KEY (kind, subject)
+      );
+    `);
   }
 
   /** Whether writes are being journaled for the store mirror. */
@@ -822,9 +833,63 @@ export class Store {
     return Boolean(this.db.prepare("SELECT 1 FROM seen WHERE source = ? AND item = ?").get(source, item));
   }
 
+  /** Stores a decision model's answers (or why there are none) about a subject; the baseline beside it is kept. */
+  recordDecision(kind: DecisionKind, subject: string, fields: { jobId?: string | null; model?: string | null; answers?: unknown; error?: string | null; cost?: number | null; latencyMs?: number | null }, now = new Date()): void {
+    this.db.prepare(`INSERT INTO decisions (kind, subject, job_id, at, model, answers, error, cost, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (kind, subject) DO UPDATE SET job_id = coalesce(excluded.job_id, decisions.job_id), at = excluded.at, model = excluded.model,
+        answers = excluded.answers, error = excluded.error, cost = excluded.cost, latency_ms = excluded.latency_ms`)
+      .run(kind, subject, fields.jobId ?? null, now.toISOString(), fields.model ?? null, fields.answers === undefined || fields.answers === null ? null : JSON.stringify(fields.answers),
+        fields.error ? fields.error.slice(0, 500) : null, fields.cost ?? null, fields.latencyMs ?? null);
+  }
+
+  /** Stores what isobot actually decided about a subject (Claude's triage, Haiku's severity), beside the model's answers. */
+  recordDecisionBaseline(kind: DecisionKind, subject: string, baseline: unknown, jobId: string | null = null, now = new Date()): void {
+    this.db.prepare(`INSERT INTO decisions (kind, subject, job_id, at, baseline, baseline_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (kind, subject) DO UPDATE SET baseline = excluded.baseline, baseline_at = excluded.baseline_at, job_id = coalesce(excluded.job_id, decisions.job_id)`)
+      .run(kind, subject, jobId, now.toISOString(), JSON.stringify(baseline), now.toISOString());
+  }
+
+  /** Whether the model already answered about this subject (a failed attempt doesn't count). */
+  hasDecision(kind: DecisionKind, subject: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM decisions WHERE kind = ? AND subject = ? AND answers IS NOT NULL").get(kind, subject));
+  }
+
+  /** Stored decision rows of one kind, oldest first, optionally only those since `sinceIso`. */
+  decisionRows(kind: DecisionKind, sinceIso = ""): DecisionRow[] {
+    const rows = this.db.prepare("SELECT * FROM decisions WHERE kind = ? AND at >= ? ORDER BY at").all(kind, sinceIso) as {
+      kind: DecisionKind; subject: string; job_id: string | null; at: string; model: string | null; answers: string | null; error: string | null;
+      cost: number | null; latency_ms: number | null; baseline: string | null; baseline_at: string | null;
+    }[];
+    const parse = (text: string | null): unknown => {
+      if (text === null) return null;
+      try { return JSON.parse(text); } catch { return null; }
+    };
+    return rows.map(row => ({
+      kind: row.kind, subject: row.subject, jobId: row.job_id, at: row.at, model: row.model, answers: parse(row.answers),
+      error: row.error, cost: row.cost, latencyMs: row.latency_ms, baseline: parse(row.baseline), baselineAt: row.baseline_at,
+    }));
+  }
+
   close(): void {
     this.db.close();
   }
+}
+
+/** What a decision row is about: a job's severity, a triage item, or one automatic retry of a job. */
+export type DecisionKind = "severity" | "triage" | "retry";
+
+export interface DecisionRow {
+  kind: DecisionKind;
+  subject: string;
+  jobId: string | null;
+  at: string;
+  model: string | null;
+  answers: unknown;
+  error: string | null;
+  cost: number | null;
+  latencyMs: number | null;
+  baseline: unknown;
+  baselineAt: string | null;
 }
 
 export interface StoredEvent {
