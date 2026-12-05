@@ -19,9 +19,13 @@ builder (sandbox) ── request_files(path, reason) ──▶ relay hub (grants
    `~/Library`, `~/.config`, `~/.claude`, and the agents' deny list), a link that leads outside your home, and every
    file that looks like a secret or key (`.env*`, `.p8`, `.p12`, `.pem`, `.key`, keystores, provisioning profiles,
    credential files) are listed under ⚠️ before you decide. Approve shares them too.
+   The copy is also scanned **by content** with gitleaks (`brew install gitleaks`, already on the Macs). It finds a
+   token pasted into a `.py` file or a private key in a `.txt`, and each finding is listed as
+   `secret found: <rule> in <file>:<line>`. The secret itself is never shown. Without gitleaks the request says it
+   wasn't scanned.
 4. Click or tap **[ Approve ]** or **[ Deny ]**, or select the request and press `a` or `d`. Approve copies the path
-   again, here, in your account. If a new secret file has appeared since it was shown, it refuses and shows the
-   request again. The copy leaves out `.git`, `node_modules`, build folders and links, and is capped at 200 MB or
+   again, here, in your account. If a new secret file has appeared, or a new secret is found inside a file, since it
+   was shown, it refuses and shows the request again. The copy leaves out `.git`, `node_modules`, build folders and links, and is capped at 200 MB or
    20,000 files. It's uploaded for that one job.
 5. The builder gets it read-only in `_granted/<id>/`, which is in `.git/info/exclude`. The runner refuses to push a
    change with anything under `_granted/`, even force-added.
