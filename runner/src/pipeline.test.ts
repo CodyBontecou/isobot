@@ -683,6 +683,7 @@ test("a human merge of a pr_open job triggers the release step", async () => {
   assert.equal(store.get("codybontecou/time.md#17")!.state, "pr_open");
   await github.merge(OWNER, NAME, 100);
   await pipeline.followUp();
+  await pipeline.settled();
   assert.ok(repo.calls.includes("checkout merge-100 release__17-merge"));
   assert.equal(store.get("codybontecou/time.md#17")!.state, "released");
   assert.ok(!github.get(OWNER, NAME, 17).labels.includes("isobot:review"));
@@ -1681,6 +1682,7 @@ test("a restart right after isobot merged releases from the merge instead of bui
   const next = restarted(t);
   await next.recover();
   await Promise.all(next.startQueued());
+  await next.settled();
   assert.equal(t.github.pulls.size, 1, "no second PR");
   assert.equal(t.builder.implementCalls, 1, "the builder isn't run again");
   assert.equal(releases(t, 60), 1, "the release runs on the merge commit");
@@ -1770,6 +1772,7 @@ test("a replaySafe release a restart interrupted runs again by itself", async ()
   const next = restarted(t);
   await next.recover();
   await next.followUp();
+  await next.settled();
   assert.equal(releases(t, 62), 2);
   assert.equal(t.store.get(`${REPO}#62`)!.state, "released");
   assert.ok(!t.github.commentsFor(OWNER, NAME, 62).some(c => /interrupted/.test(c)));
@@ -1809,6 +1812,7 @@ test("a PR you merged while its revision waited is released, not revised", async
   assert.equal(t.store.get(`${REPO}#64`)!.state, "queued");
   await t.github.merge(OWNER, NAME, 100);
   await Promise.all(t.pipeline.startQueued());
+  await t.pipeline.settled();
   assert.deepEqual(t.builder.reviseFeedback, [], "no revision of a merged PR");
   assert.equal(releases(t, 64), 1);
   assert.equal(t.store.get(`${REPO}#64`)!.state, "released");
@@ -2168,4 +2172,38 @@ test("device rounds stop at review.deviceRounds, leaving the rest to the owner",
   assert.equal(builder.reviseFeedback.length, 1);
   assert.equal(github.merged.length, 0);
   assert.match(github.pulls.get(100)!.body, /Pick A or B[\s\S]*Capture survives a force-stop/);
+});
+
+test("releases run beside the cycle: followUp doesn't wait for a deploy, and one repo's deploys go one at a time, in merge order", async () => {
+  const t = setup(config => { config.repos[REPO] = { release: { onMerge: ["deploy"], onShip: [] } }; });
+  const deploys: { done: () => void }[] = [];
+  const pipeline = withCommands(t, commands => commands[0] === "deploy"
+    ? new Promise<CheckReport>(resolve => deploys.push({ done: () => resolve(passed(commands)) }))
+    : passed(commands));
+  t.github.add(OWNER, NAME, 80, "First", ["isobot:ready"]);
+  t.github.add(OWNER, NAME, 81, "Second", ["isobot:ready"]);
+  await pipeline.discover();
+  await Promise.all(pipeline.startQueued());
+  const first = t.store.get(`${REPO}#80`)!, second = t.store.get(`${REPO}#81`)!;
+  assert.equal(first.state, "pr_open");
+  assert.equal(second.state, "pr_open");
+  await t.github.merge(OWNER, NAME, first.prNumber!);
+  await t.github.merge(OWNER, NAME, second.prNumber!);
+
+  await pipeline.followUp(); // returns with both deploys still to finish
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  assert.equal(deploys.length, 1, "the second deploy waits for the first");
+  assert.deepEqual(pipeline.releasing.sort(), [`${REPO}#80`, `${REPO}#81`]);
+  await pipeline.followUp(); // a pass while they run doesn't queue them twice
+  deploys[0].done();
+  for (let i = 0; i < 20 && deploys.length < 2; i++) await tick();
+  assert.equal(deploys.length, 2);
+  assert.equal(t.store.get(`${REPO}#80`)!.state, "released");
+  assert.equal(t.store.get(`${REPO}#81`)!.state, "merged", "still deploying");
+  deploys[1].done();
+  await pipeline.settled();
+  assert.equal(t.store.get(`${REPO}#81`)!.state, "released");
+  assert.deepEqual(pipeline.releasing, []);
+  assert.equal(t.checkCalls.filter(c => c[0] === "deploy").length, 2, "each merge deployed once");
 });

@@ -1236,7 +1236,7 @@ async function loop(rt: Runtime): Promise<void> {
       // git and builds take a while: beside the cycle. It reports its own failures.
       void selfUpdate.tick().finally(() => { selfUpdating = false; });
     }
-    if (selfUpdate?.readyToRestart(rt.pipeline.activeJobs.length, runningChildren())) {
+    if (selfUpdate?.readyToRestart(rt.pipeline.activeJobs.length + rt.pipeline.releasing.length, runningChildren())) {
       await rt.notifier.discord(`♻️ isobot restarting into ${selfUpdate.pending!.sha.slice(0, 10)}`, [], { handoff: false }).catch(() => null);
       // launchd (KeepAlive) starts the new build.
       shutdown("self-update");
