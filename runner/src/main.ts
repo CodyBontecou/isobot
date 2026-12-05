@@ -52,6 +52,7 @@ import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
+import { PURSUIT_DELAYS_MS, pursuePrs, pursuitLine } from "./prPursuit.js";
 import { Decisions, decisionReport, formatDecisionReport, lastBuildSummary, severityRater } from "./decisions.js";
 import { jevDecider } from "./jev.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
@@ -682,6 +683,13 @@ const ARTIFACTS_RETRY_MS = 30 * 60_000;
 const PR_SWEEP_POLL_MS = 10 * 60_000;
 /** How often the leader retries failed jobs while idle (autoRetry.ts); each job waits its own backoff. */
 const AUTO_RETRY_EVERY_MS = 15 * 60_000;
+/** Whether a job's repository can merge without the owner at all: PR pursuit only works on those. */
+function canMergeAlone(config: RunnerConfig, job: { owner: string; repo: string }): boolean {
+  const policy = policyFor(config, `${job.owner}/${job.repo}`);
+  return policy.autonomy === "merge" || policy.ownerAutonomy === "merge";
+}
+/** How often the leader looks for held PRs to pursue while idle (prPursuit.ts); each job waits its own gap. */
+const PURSUIT_EVERY_MS = 15 * 60_000;
 /** How often the pricing train looks: reactions, outcomes, decisions (it reads store prices every 6 hours itself). */
 const PRICING_EVERY_MS = 15 * 60_000;
 
@@ -757,6 +765,8 @@ async function loop(rt: Runtime): Promise<void> {
   let prSweepRunning = false;
   let autoRetryRunning = false;
   let lastAutoRetry = 0;
+  let pursuitRunning = false;
+  let lastPursuit = 0;
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
   let lastSearchConsole = 0;
@@ -882,6 +892,8 @@ async function loop(rt: Runtime): Promise<void> {
     }
     items.push(every("auto-retry", "Auto-retry", AUTO_RETRY_EVERY_MS, lastAutoRetry, autoRetryRunning,
       `failed jobs with an open issue, while nothing is queued: ${AUTO_RETRY_DELAYS_MS.length} retries, ${AUTO_RETRY_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} after each failure`));
+    items.push(every("pr-pursuit", "PR pursuit", PURSUIT_EVERY_MS, lastPursuit, pursuitRunning,
+      `PRs the gate left to you, while nothing is queued: a judge sends each back to work or closes it, ${PURSUIT_DELAYS_MS.length} rounds, ${PURSUIT_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} apart`));
     if (rt.artifacts.enabled() && leads("artifacts")) {
       const last = rt.artifacts.lastAt();
       items.push({ id: "artifacts", name: "Artifacts", cadence: `every ${rt.artifacts.everyMs() / 3_600_000} h`, lastAt: last,
@@ -953,7 +965,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1229,6 +1241,22 @@ async function loop(rt: Runtime): Promise<void> {
             for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
           }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
             .finally(() => { autoRetryRunning = false; });
+        }
+        // Held PRs go back to work or close; nothing waits on the owner that a judge can settle (prPursuit.ts).
+        if (leads("pr-pursuit") && !pursuitRunning && !rt.store.pausedUntil() && Date.now() - lastPursuit > PURSUIT_EVERY_MS) {
+          lastPursuit = Date.now();
+          pursuitRunning = true;
+          void pursuePrs({
+            store: rt.store, github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
+            labels: { review: rt.config.labels.review, stop: rt.config.labels.stop },
+            canMerge: job => canMergeAlone(rt.config, job),
+          }).then(result => {
+            if (result.continued.length || result.closed.length || result.owner.length) {
+              console.log(`[pr-pursuit] continued ${result.continued.join(", ") || "none"}; closed ${result.closed.join(", ") || "none"}; left to you ${result.owner.join(", ") || "none"}`);
+            }
+            for (const line of result.skipped) console.warn(`[pr-pursuit] skipped ${line}`);
+          }).catch(error => console.warn(`[pr-pursuit] failed: ${(error as Error).message}`))
+            .finally(() => { pursuitRunning = false; });
         }
         if (leads("triage") && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
           lastTriage = Date.now();
@@ -1772,7 +1800,7 @@ async function main(): Promise<void> {
           `${beat!.manuallyPaused ? ", PAUSED" : ""}${rt.store.pausedUntil() ? `, usage-limit pause until ${rt.store.pausedUntil()}` : ""}`);
       // Every runner's jobs (history.ts); another Mac's are marked @runner.
       for (const job of rt.store.history(30)) {
-        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}${job.runner ? ` @${job.runner}` : ""}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}`);
+        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}${job.runner ? ` @${job.runner}` : ""}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}${pursuitLine(rt.store, job) ? `\n      ↻ ${pursuitLine(rt.store, job)}` : ""}`);
       }
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
@@ -1797,7 +1825,7 @@ async function main(): Promise<void> {
         return queueSnapshot({
           now, heartbeat: readHeartbeat(rt.env.home), aliveMs: rt.config.pollSeconds * 3000,
           paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
-          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), facts: id => origins.facts(id),
+          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), pursuitLine: job => job.kind === "issue" && canMergeAlone(rt.config, job) ? pursuitLine(rt.store, job) : null, facts: id => origins.facts(id),
         });
       };
       if (args.includes("--json")) return console.log(JSON.stringify(await snapshot(), null, 2));
