@@ -8,7 +8,7 @@
  * big). Keys, secrets, settings folders and links that leave home are flagged as sensitive, listed by name, and
  * shared only when the owner approves with that list in front of them.
  */
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultDenyPaths } from "./builder.js";
@@ -116,6 +116,49 @@ export async function pack(collected: Collected): Promise<Buffer> {
   }
 }
 
+/** A secret gitleaks found inside a file of the copy (redacted: the secret itself is never read back). */
+export interface SecretFinding { file: string; line: number; rule: string }
+
+/** Finds secrets inside the files of a copy; null when no scanner is installed. */
+export type SecretScanner = (abs: string, collected: Collected) => Promise<SecretFinding[] | null>;
+
+/** gitleaks on Homebrew or PATH; null when it isn't installed. */
+export function gitleaksBin(): string | null {
+  for (const bin of ["/opt/homebrew/bin/gitleaks", "/usr/local/bin/gitleaks"]) if (existsSync(bin)) return bin;
+  return null;
+}
+
+/**
+ * gitleaks over the requested path, by content (an API token in a .py file, a private key in a .txt), redacted.
+ * Findings outside the copy's files (in .git, node_modules) are dropped.
+ */
+export async function gitleaksScan(abs: string, collected: Collected, bin = gitleaksBin()): Promise<SecretFinding[] | null> {
+  if (!bin) return null;
+  const dir = mkdtempSync(path.join(tmpdir(), "isobot-scan-"));
+  try {
+    const report = path.join(dir, "report.json");
+    const result = await run(bin, ["dir", abs, "--redact", "--no-banner", "--no-color", "--exit-code", "0", "--report-format", "json", "--report-path", report, "--max-target-megabytes", "10"], {
+      cwd: dir, timeoutMs: 3 * 60_000,
+    });
+    if (result.code !== 0) throw new Error(`gitleaks failed: ${result.stderr.trim().split("\n").at(-1)?.slice(0, 200) ?? `exit ${result.code}`}`);
+    const raw = JSON.parse(readFileSync(report, "utf8") || "[]") as { File?: string; StartLine?: number; RuleID?: string }[];
+    const shared = new Set(collected.files);
+    const seen = new Set<string>();
+    const findings: SecretFinding[] = [];
+    for (const f of raw) {
+      const file = path.relative(collected.root, path.isAbsolute(f.File ?? "") ? f.File! : path.join(abs, f.File ?? ""));
+      const finding = { file, line: f.StartLine ?? 0, rule: f.RuleID ?? "secret" };
+      const key = `${finding.file}:${finding.line}:${finding.rule}`;
+      if (shared.has(file) && !seen.has(key)) { seen.add(key); findings.push(finding); }
+    }
+    return findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const findingKey = (f: SecretFinding) => `${f.file}:${f.line}:${f.rule}`;
+
 export function size(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
@@ -125,8 +168,10 @@ export interface RequestView {
   grant: GrantInfo;
   /** What approving would share, or why it can't be shared. */
   preview: Collected | { error: string };
-  /** Why it's sensitive (the path itself, and any secret files in it); empty when it isn't. */
+  /** Why it's sensitive (the path itself, secret files, secrets found inside files); empty when it isn't. */
   sensitive: string[];
+  /** Secrets gitleaks found inside the copy's files; null when it couldn't scan. */
+  findings: SecretFinding[] | null;
   visibility: "public" | "private" | "unknown";
 }
 
@@ -138,10 +183,12 @@ export interface OwnerConfig {
 
 export class OwnerGrants {
   private fetch: typeof fetch;
+  private scan: SecretScanner;
   private views = new Map<string, RequestView>();
 
-  constructor(private c: OwnerConfig, deps: { fetcher?: typeof fetch } = {}) {
+  constructor(private c: OwnerConfig, deps: { fetcher?: typeof fetch; scan?: SecretScanner } = {}) {
     this.fetch = deps.fetcher ?? fetch;
+    this.scan = deps.scan ?? ((abs, collected) => gitleaksScan(abs, collected));
   }
 
   /** Open requests, oldest first, each looked at once (previews are kept until the request is answered). */
@@ -157,7 +204,18 @@ export class OwnerGrants {
         if (!("error" in preview) && preview.secrets.length) {
           sensitive.push(`${preview.secrets.length} secret or key file(s): ${preview.secrets.slice(0, 4).map(f => path.basename(f)).join(", ")}${preview.secrets.length > 4 ? ", …" : ""}`);
         }
-        view = { grant, preview, sensitive, visibility: await this.visibility(grant.repo) };
+        let findings: SecretFinding[] | null = null;
+        if ("abs" in resolved && !("error" in preview)) {
+          try {
+            findings = await this.scan(resolved.abs, preview);
+            if (findings === null) sensitive.push("not scanned for secrets inside files: gitleaks isn't installed (brew install gitleaks)");
+            else for (const f of findings.slice(0, 5)) sensitive.push(`secret found: ${f.rule} in ${f.file.split("/").slice(1).join("/") || f.file}:${f.line}`);
+            if (findings && findings.length > 5) sensitive.push(`… and ${findings.length - 5} more secrets found inside files`);
+          } catch (error) {
+            sensitive.push(`not scanned for secrets inside files: ${(error as Error).message}`);
+          }
+        }
+        view = { grant, preview, sensitive, findings, visibility: await this.visibility(grant.repo) };
       }
       view = { ...view, grant };
       this.views.set(grant.id, view);
@@ -179,6 +237,16 @@ export class OwnerGrants {
     if (collected.secrets.some(f => !shown.includes(f))) {
       this.views.delete(id);
       throw new Error("new secret files appeared since it was shown; look again");
+    }
+    // Scanned again: a secret that wasn't in the list you approved stops it.
+    if (view.findings) {
+      const now = await this.scan(resolved.abs, collected).catch(() => null);
+      const known = new Set(view.findings.map(findingKey));
+      if (now === null) throw new Error("couldn't scan the copy for secrets again; try again");
+      if (now.some(f => !known.has(findingKey(f)))) {
+        this.views.delete(id);
+        throw new Error("new secrets were found inside files since it was shown; look again");
+      }
     }
     const tgz = await pack(collected);
     const note = `${collected.files.length} file(s) from ${view.grant.path}${view.grant.state === "expired" ? " (approved after the build moved on)" : ""}`;

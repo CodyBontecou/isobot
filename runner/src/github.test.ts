@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LABEL_DESCRIPTIONS } from "./github.js";
+import { isDnsFailure, LABEL_DESCRIPTIONS } from "./github.js";
 
 test("label descriptions fit GitHub's 100-character limit", () => {
   for (const [key, text] of Object.entries(LABEL_DESCRIPTIONS)) {
@@ -36,4 +36,11 @@ test("polling GETs are sent as conditional requests, and a 304 is answered from 
   await gh.comment("o", "r", 5, "hi");
   assert.equal(seen.at(-1)!.method, "POST");
   assert.equal(seen.at(-1)!.ifNoneMatch, null, "writes are never conditional");
+});
+
+test("a failed name lookup counts as unsent, so even a write may be sent again", () => {
+  assert.ok(isDnsFailure(Object.assign(new Error("request to https://api.github.com failed"), { cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.github.com"), { code: "ENOTFOUND" }) })));
+  assert.ok(isDnsFailure(new Error("getaddrinfo EAI_AGAIN api.github.com")));
+  assert.ok(!isDnsFailure(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })));
+  assert.ok(!isDnsFailure(Object.assign(new Error("Server Error"), { status: 502 })));
 });

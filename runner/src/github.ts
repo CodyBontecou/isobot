@@ -238,7 +238,9 @@ export class GitHub implements GitHubApi {
           const status = (error as { status?: number }).status;
           const headers = ((error as { response?: { headers?: Record<string, string> } }).response?.headers) ?? {};
           const rateLimited = status === 429 || (status === 403 && (headers["x-ratelimit-remaining"] === "0" || Boolean(headers["retry-after"])));
-          const retryable = rateLimited || (idempotent && (status === undefined || status >= 500));
+          // A name that didn't resolve means nothing reached GitHub, so even a write is safe to send again.
+          const unsent = isDnsFailure(error);
+          const retryable = rateLimited || unsent || (idempotent && (status === undefined || status >= 500));
           if (!retryable || attempt >= 3) throw error;
           const reset = Number(headers["x-ratelimit-reset"]) * 1000 - Date.now();
           const wait = Number(headers["retry-after"]) * 1000 || (Number.isFinite(reset) && reset > 0 ? reset : 2000 * 3 ** attempt);
@@ -716,4 +718,13 @@ function toIssue(owner: string, repo: string, item: {
 
 function toRun(run: { id: number; display_title?: string; name?: string | null; status: string | null; conclusion: string | null; head_sha: string; html_url: string; created_at: string }): WorkflowRun {
   return { id: run.id, name: run.display_title ?? run.name ?? "", status: run.status ?? "", conclusion: run.conclusion, headSha: run.head_sha, url: run.html_url, createdAt: run.created_at };
+}
+
+/** A request that failed looking up GitHub's address (ENOTFOUND, EAI_AGAIN), anywhere in its cause chain. */
+export function isDnsFailure(error: unknown): boolean {
+  for (let e = error as { code?: unknown; message?: unknown; cause?: unknown } | undefined, depth = 0; e && depth < 5; e = e.cause as typeof e, depth++) {
+    if (e.code === "ENOTFOUND" || e.code === "EAI_AGAIN") return true;
+    if (typeof e.message === "string" && /\b(ENOTFOUND|EAI_AGAIN)\b|getaddrinfo/.test(e.message)) return true;
+  }
+  return false;
 }
