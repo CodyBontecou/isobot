@@ -86,6 +86,9 @@ export function unsafeTest(text: string): string | null {
   return null;
 }
 
+/** Where a cloud build's device tests leave failure evidence: inside the Mac's checkout of the job (relayAgent.ts). */
+export const RELAY_DEVICE_OUT = ".isobot-e2e";
+
 export const DEVICE_ENV: Record<Platform, string> = { ios: "ISOBOT_IOS_SIMULATOR", android: "ANDROID_SERIAL" };
 
 /** The shell line that runs one test on the job's device. `test` matches TEST_PATH, `out` is the runner's own temp path. */
@@ -100,16 +103,17 @@ export interface DeviceTestDeps {
   /** Runs one command under the check sandbox with the job's device ids (Executor.checks via the lease). */
   run(command: string, platform: Platform): Promise<CheckReport>;
   out: string;
-  read?(file: string): string;
+  /** A test's text (default: from the workspace on disk). */
+  read?(file: string): string | Promise<string>;
 }
 
 /** Runs the change's e2e tests, each on its platform's job device, and reports every one (a failure doesn't stop the rest). */
 export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Promise<DeviceRun[]> {
-  const read = deps.read ?? ((file: string) => readFileSync(file, "utf8"));
+  const read = (file: string) => readFileSync(file, "utf8");
   const runs: DeviceRun[] = [];
   for (const test of tests.slice(0, MAX_DEVICE_TESTS)) {
     let text: string;
-    try { text = read(path.join(deps.workspace, test)); } catch { continue; }
+    try { text = await (deps.read ? deps.read(test) : read(path.join(deps.workspace, test))); } catch { continue; }
     const platform = testPlatform(text);
     const refuse = (why: string): DeviceRun => ({ test, platform: platform ?? "ios", ok: false, output: "", refused: why });
     if (!platform) { runs.push(refuse("its `requires:` block names neither ios nor android")); continue; }
@@ -147,6 +151,8 @@ export function deviceFeedback(checks: DeviceCheck[], runs: DeviceRun[], out: st
     "For each one, write an argent e2e test in `.argent/e2e/<name>.yaml` (load the `argent-create-e2e` skill first) and commit it. Each test:\n" +
       "- starts with a header comment (what it checks, prerequisites, side effects) and has `requires:` with `platform: ios` or `platform: android`;\n" +
       "- launches the app itself (`launch:` as its first real step), using sample or seeded data, never anything personal;\n" +
+      "- gets the app into the state it needs by itself, every run, on a freshly installed app: no onboarding left to finish by hand, no folder granted earlier through a system picker, no data from an earlier run. " +
+      "When the app has no way to start there, add one to the app in debug builds only (a launch argument or environment value that skips onboarding, seeds sample data or uses a folder inside the app's own container) and use it from the test;\n" +
       "- ends each claim with a check (`await-ui-element`, `assert`), not just taps, so a pass means the behaviour is there;\n" +
       "- is self-contained: no `script:` steps, no `run:` fragments, no `e2e-execute`, and no device ids. The runner refuses tests with any of these.\n" +
       "Build and install the app on your job device, then run each test there yourself through `mcp__isobot__shell` (`argent e2e run .argent/e2e/<name>.yaml --platform ios --device \"$ISOBOT_IOS_SIMULATOR\"`, or `--platform android --device \"$ANDROID_SERIAL\"`) until it passes. " +

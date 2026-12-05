@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import { Notifier } from "./notify.js";
-import { alreadyDone, buildTask, leaseMarker, parseBlockers, Pipeline, slug } from "./pipeline.js";
+import { alreadyDone, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps } from "./pipeline.js";
 import type { CheckReport } from "./policy.js";
 import { Store } from "./store.js";
 import { DISCORD_REPLY_MARKER } from "./notes.js";
@@ -17,7 +17,7 @@ const REPO = "codybontecou/time.md";
 const [OWNER, NAME] = REPO.split("/");
 const CHANNEL = "123456789012345678";
 
-function setup(configure: (config: RunnerConfig) => void = () => {}, checks: CheckReport[] = [], discord?: FakeDiscord, devices?: Devices, trees?: TreeJobObserver, onMerged?: (owner: string, repo: string) => void) {
+function setup(configure: (config: RunnerConfig) => void = () => {}, checks: CheckReport[] = [], discord?: FakeDiscord, devices?: Devices, trees?: TreeJobObserver, onMerged?: (owner: string, repo: string) => void, cloud?: PipelineDeps["cloud"]) {
   const config = testConfig();
   configure(config);
   const store = new Store(":memory:");
@@ -43,6 +43,7 @@ function setup(configure: (config: RunnerConfig) => void = () => {}, checks: Che
     devices,
     trees,
     onMerged,
+    cloud,
   });
   clocks.set(pipeline, { clock, store });
   return { config, store, github, builder, repo, pipeline, checkCalls, checkEnvs, checkHolds, clock };
@@ -2141,6 +2142,55 @@ test("device checks a simulator can settle go back to the builder as e2e tests t
   } finally {
     rmSync("/tmp/wt/isobot/40-fix-the-export", { recursive: true, force: true });
   }
+});
+
+test("a cloud build's device tests run on a Mac through the relay, and its checks boot the devices they need", async () => {
+  const devices = new FakeDevices();
+  const cloudBuilder = new FakeBuilder();
+  const cloudRepo = new FakeRepo();
+  const cloudChecks: { commands: string[]; checksOn?: string; platforms?: string[] }[] = [];
+  const { github, builder, pipeline, checkCalls, store } = setup(config => {
+    config.repos[REPO] = {
+      autonomy: "merge", requireCi: false, executor: "cloudflare", macRelay: true, checksOn: "mac",
+      checks: ["make test", "bash scripts/ci/android.sh"], devices: { android: { avd: "isobot-api35", checks: true } },
+    };
+  }, [], undefined, devices, undefined, undefined, {
+    repo: () => cloudRepo, builder: cloudBuilder,
+    checks: async (_cwd, commands, options) => {
+      cloudChecks.push({ commands, checksOn: options.checksOn, platforms: options.platforms });
+      return { configured: true, passed: true, results: commands.map(command => ({ command, ok: true, output: "" })) };
+    },
+  });
+  const test = ".argent/e2e/capture-survives-force-stop.yaml";
+  cloudBuilder.reviews = [
+    { verdict: "approve", confidence: 0.6, risk: "low", summary: "Right fix; the e2e hasn't run.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "A capture survives a force-stop", platform: "android", physical: false }] },
+    { verdict: "approve", confidence: 0.92, risk: "low", summary: "The runner's run shows it.", concerns: [], blockers: [], deviceChecks: [] },
+  ];
+  const firstDiff = cloudRepo.diff_;
+  cloudBuilder.during = () => {
+    if (!cloudBuilder.reviewInputs.length) return;
+    cloudRepo.diff_ = { ...firstDiff, files: [...firstDiff.files, { path: test, added: 5, removed: 0, binary: false }] };
+    cloudRepo.shown[test] = "version: 2\nrequires:\n  platform: android\nsteps:\n  - launch: { android: { app: com.example } }\n";
+  };
+  github.add(OWNER, NAME, 42, "Capture lost on force-stop", ["isobot:ready"]);
+  await cycle(pipeline);
+
+  assert.equal(cloudBuilder.reviseFeedback.length, 1, "one device round");
+  assert.match(cloudBuilder.reviseFeedback[0], /state it needs by itself/);
+  const e2e = cloudChecks.filter(c => c.commands[0].startsWith("argent e2e run"));
+  assert.deepEqual(e2e, [{
+    commands: [`argent e2e run '${test}' --platform android --device "$ANDROID_SERIAL" --output '.isobot-e2e'`],
+    checksOn: "mac", platforms: ["android"],
+  }]);
+  const gate = cloudChecks.filter(c => c.commands[0] === "make test");
+  assert.ok(gate.length >= 2);
+  assert.ok(gate.every(c => c.checksOn === "mac" && c.platforms?.join() === "android"), "checks name the devices a script uses inside");
+  assert.equal(cloudBuilder.reviewInputs[1].deviceRuns?.[0].ok, true);
+  assert.ok(store.events("codybontecou/time.md#42").some(e => e.kind === "device_tests"));
+  assert.deepEqual(github.merged, [100]);
+  assert.deepEqual(checkCalls, [], "nothing ran in this Mac's own sandbox");
+  assert.equal(builder.implementCalls, 0);
 });
 
 test("a device check that needs a real phone goes to the owner without a device round", async () => {
