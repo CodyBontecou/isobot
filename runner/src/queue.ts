@@ -86,6 +86,8 @@ export interface QueueInputs {
   followUps: FollowUp[];
   /** The auto-retry line for a failed job (autoRetry.ts autoRetryLine), or null. */
   retryLine: (job: HistoryJob) => string | null;
+  /** The PR pursuit line for a held PR (prPursuit.ts pursuitLine), or null. */
+  pursuitLine?: (job: HistoryJob) => string | null;
   /** What's known about a job's issue (origin.ts OriginCache), or null when nothing is yet. */
   facts?: (jobId: string) => IssueFacts | null;
 }
@@ -133,7 +135,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : null)),
       ...later.map(job => toJob(job, "queued", `retry after ${clock(job.notBefore!)}${job.lastError ? `: ${firstLine(job.lastError)}` : ""}`)),
     ].map((job, i) => ({ ...job, position: i + 1 }))),
-    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", waitingNote(job, follow.get(job.id), now)))),
+    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", [waitingNote(job, follow.get(job.id), now), input.pursuitLine?.(job)].filter(Boolean).join(" · ") || null))),
     failed: byPriority(of("failed").filter(job => job.updatedAt >= failedSince)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null))),

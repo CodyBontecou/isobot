@@ -659,6 +659,23 @@ the hour resets and carries on by itself.
   are used up. Each runner marks its own failed or stopped jobs closed once their issue or PR was closed on GitHub.
   Stopped jobs with an open issue are never retried: stopping is your call. With `OPENROUTER_API_KEY` set, each
   retry also records the [decision model](#decision-model)'s guess at how it will go; that changes nothing.
+- **A PR the gate left to you** (a score under the bar, a final-review blocker, open review or security concerns,
+  failed checks, a merge GitHub refused) doesn't sit there either: PR pursuit (`runner/src/prPursuit.ts`, duty
+  `pr-pursuit`) picks it up while nothing is queued, at most two per 15-minute pass, 0.5 h, 2 h, 6 h, 12 h, 24 h and
+  24 h after the job last changed (six rounds). A judge reads the issue, the gate's reasons and the job's history and
+  decides:
+  - **continue**: its instructions go on the issue as a note, so the runner revises the PR (main merged in, the
+    builder's session resumed, checks, review, the gate, and the final review after CI where CI is required). It
+    merges, or comes back for the next round.
+  - **close** (won't do, can't be done, unsafe, obsolete, duplicate, already done): the PR and the issue close with
+    the reason, and nothing waits on you. Only at confidence 0.8 or above; below that it goes on. Someone else's PR
+    (`isobot:land`) is never closed: that goes to you instead.
+  - **owner**: only you can settle it (your phone, data or accounts, money, a product call). It's left to you, with a
+    comment saying why, until a note of yours sends it back to work.
+
+  After the last round, `continue` isn't on offer: it closes or comes to you. Gate reasons only you can clear (a
+  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns) are never
+  pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on

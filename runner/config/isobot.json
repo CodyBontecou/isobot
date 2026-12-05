@@ -4,7 +4,7 @@
   "maxConcurrentJobs": 3,
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
-    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "tree"
+    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "tree"
   ],
   "deviceBudget": {
     "ios": 1,
