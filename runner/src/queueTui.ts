@@ -1,6 +1,6 @@
 import type { EventData } from "./events.js";
 import type { RequestView } from "./owner.js";
-import { cut, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
+import { cut, NARROW, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
 
 /**
  * `runner queue --watch`: the queue as an interactive full-screen view. ↑/↓ (j/k) move a selection, Enter, Space or a
@@ -80,6 +80,8 @@ export interface RenderOptions {
   /** Everything about one of the job's events (by ref), already wrapped to `width`; null when it's gone. */
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   footer?: string;
+  /** The footer used below NARROW columns, where the long one would be cut. */
+  shortFooter?: string;
   /** File requests waiting on the owner (owner.ts), pinned above the jobs with Approve / Deny buttons. */
   requests?: RequestBlock;
 }
@@ -147,8 +149,10 @@ export function requestLines(block: RequestBlock, now: number, color: boolean): 
 
 interface Button { from: number; to: number; key: string }
 
-/** How far an open event's lines sit in from the edge, under its timeline line. */
-const EVENT_INDENT = 12;
+/** How far a job's details, and an open event's lines under its timeline line, sit in from the edge. */
+function indents(width: number): { details: number; event: number } {
+  return width < NARROW ? { details: 4, event: 6 } : { details: 8, event: 12 };
+}
 
 /** A dark grey background (256-colour 236) for the selected row: a quiet bar, not the glare of reverse video. */
 const SELECT_BG = "\x1b[48;5;236m";
@@ -169,6 +173,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const height = Math.max(6, options.height);
   const color = options.color ?? true;
   const all = queueLines(snap, { width, color, expanded: state.expanded });
+  const indent = indents(width);
   const header = all[0];
   const jobs = jobsInOrder(snap);
   const byId = new Map(jobs.map(job => [job.id, job]));
@@ -188,11 +193,11 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
         const text = typeof detail === "string" ? detail : detail.text;
         const ref = typeof detail === "string" ? undefined : detail.ref;
         // cut keeps a column for its ellipsis, so wrap one short of the edge.
-        for (const piece of wrap(text, width - 9)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`        ${piece}`, width) });
+        for (const piece of wrap(text, width - indent.details - 1)) body.push({ kind: "note", jobId: line.jobId, ref, text: cut(`${" ".repeat(indent.details)}${piece}`, width) });
         if (!ref || ref === MORE_EVENTS || !expanded.has(eventKey(job.id, ref)) || !options.inspect) continue;
-        const view = options.inspect(job, ref, width - EVENT_INDENT - 1);
+        const view = options.inspect(job, ref, width - indent.event - 1);
         const inner = view ? view.lines : ["(this event is gone)"];
-        for (const piece of inner) body.push({ kind: "note", jobId: line.jobId, ref, inner: true, text: cut(`${" ".repeat(EVENT_INDENT)}${piece}`, width) });
+        for (const piece of inner) body.push({ kind: "note", jobId: line.jobId, ref, inner: true, text: cut(`${" ".repeat(indent.event)}${piece}`, width) });
         body.push({ kind: "note", jobId: line.jobId, ref, inner: true, text: "" });
       }
       body.push({ kind: "blank", jobId: line.jobId, text: "" });
@@ -252,7 +257,8 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   while (lines.length < height - 2) lines.push("");
   const more = body.length > room ? `  ${scroll + 1}–${Math.min(body.length, scroll + room)} of ${body.length} lines` : "";
   lines.push("");
-  lines.push(cut(dim(`${options.footer ?? ""}${more}`, color), width));
+  const footer = width < NARROW ? options.shortFooter ?? options.footer : options.footer;
+  lines.push(cut(dim(`${footer ?? ""}${more}`, color), width));
   return { lines, hits, items, hidden, state: { ...state, selected, expanded, scroll } };
 }
 
@@ -261,7 +267,8 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
  * with escape sequences (links, styles) are left whole and cut by the caller; at most `max` lines per detail.
  */
 export function wrap(text: string, width: number, max = 3): string[] {
-  if (text.includes("\x1b") || text.length <= width || width < 20) return [text];
+  if (text.includes("\x1b")) return wrapStyled(text, width, max);
+  if (text.length <= width || width < 20) return [text];
   const indent = " ".repeat(Math.min(12, /^\s*(?:[-*]\s+|\d+\.\s+)?/.exec(text)![0].length));
   const out: string[] = [];
   let rest = text;
@@ -275,6 +282,68 @@ export function wrap(text: string, width: number, max = 3): string[] {
   }
   if (rest) out[out.length - 1] = `${out[out.length - 1].slice(0, Math.max(0, width - 1))}…`;
   return out;
+}
+
+/**
+ * wrap for a line with styles and links: it breaks at spaces, never inside a link, and a style that runs across a break
+ * is closed at the end of the line and opened again on the next. Continuation lines go under the text past the leading
+ * spaces. A word too long for a line (a link) gets a line of its own, for the caller to cut.
+ */
+function wrapStyled(text: string, width: number, max: number): string[] {
+  if (visibleWidth(text) <= width || width < 20) return [text];
+  const indent = " ".repeat(Math.min(12, /^ */.exec(text)![0].length + 2));
+  // Where a line may break: the string index of each space outside a link, its visible column and the styles open there.
+  const breaks: { at: number; column: number; styles: string }[] = [];
+  const escape = /^(?:\x1b\[[0-9;]*[A-Za-z]|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\))/;
+  let inLink = false;
+  let styles: string[] = [];
+  let column = 0;
+  for (let i = 0; i < text.length;) {
+    const m = escape.exec(text.slice(i));
+    if (m) {
+      const seq = m[0];
+      if (seq.startsWith("\x1b]8;")) inLink = !/^\x1b\]8;[^;]*;(?:\x07|\x1b\\)$/.test(seq);
+      else if (seq.endsWith("m")) styles = sgr(styles, seq);
+      i += seq.length;
+      continue;
+    }
+    if (text[i] === " " && !inLink && column > indent.length) breaks.push({ at: i, column, styles: styles.join("") });
+    column++;
+    i++;
+  }
+  const out: string[] = [];
+  let from = 0;
+  let startColumn = 0;
+  let reopen = "";
+  const piece = (to?: number) => `${out.length ? indent + reopen : ""}${text.slice(from, to)}`;
+  while (out.length < max - 1) {
+    const room = out.length ? width - indent.length : width;
+    if (visibleWidth(text.slice(from)) <= room) break;
+    const after = breaks.filter(b => b.at > from);
+    const fits = after.filter(b => b.column - startColumn <= room);
+    const b = fits.at(-1) ?? after[0];
+    if (!b) break;
+    out.push(`${piece(b.at)}${b.styles ? "\x1b[0m" : ""}`);
+    from = b.at + 1;
+    startColumn = b.column + 1;
+    reopen = b.styles;
+  }
+  out.push(piece());
+  return out;
+}
+
+/** The SGR styles still open after `seq`: a reset closes what it names (22 bold/dim, 39 colour…), 0 closes all. */
+function sgr(open: string[], seq: string): string[] {
+  const code = seq.slice(2, -1);
+  const n = Number(code.split(";")[0] || 0);
+  if (n === 0) return [];
+  const closes: Record<number, (c: number) => boolean> = {
+    22: c => c === 1 || c === 2, 23: c => c === 3, 24: c => c === 4, 27: c => c === 7,
+    39: c => (c >= 30 && c <= 38) || (c >= 90 && c <= 97), 49: c => (c >= 40 && c <= 48) || (c >= 100 && c <= 107),
+  };
+  const close = closes[n];
+  if (close) return open.filter(s => !close(Number(s.slice(2, -1).split(";")[0])));
+  return [...open, seq];
 }
 
 /** The whole row on a dark grey background, out to the edge, so it reads as a selection bar. */
@@ -462,6 +531,7 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   let reading = false;
   const block: RequestBlock = { views: [], status: new Map(), recent: [] };
   const footer = `${options.requests ? "a/d or click: approve/deny a file request · " : ""}↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
+  const shortFooter = `${options.requests ? "tap: open/close, approve/deny" : "tap: open/close"} · esc: close all · q quits`;
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -470,7 +540,7 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, requests: options.requests ? block : undefined });
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, shortFooter, requests: options.requests ? block : undefined });
     state = screen.state;
     layout = layoutOf(screen, Math.max(1, height - 3));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
