@@ -58,6 +58,8 @@ export interface QueueSnapshot {
     pausedUntil: string | null;
     /** The load governor's last decision on this Mac (governor.ts), when it's on. */
     governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
+    /** The Claude token budget (budget.ts): which severities may start on the subscription. */
+    budget?: QueueBudget;
   };
   /** Every section is in priority order (byPriority): most severe first, then the oldest issue. */
   building: QueueJob[];
@@ -74,6 +76,12 @@ export const FAILED_WINDOW_MS = 48 * 3600_000;
 
 const WAITING: JobState[] = ["blocked", "awaiting_ci", "pr_open"];
 
+export interface QueueBudget {
+  mode: "off" | "open" | "reserving" | "surplus";
+  why: string;
+  open: Record<Severity, boolean>;
+}
+
 export interface QueueInputs {
   now: Date;
   heartbeat: Heartbeat | null;
@@ -88,6 +96,7 @@ export interface QueueInputs {
   retryLine: (job: HistoryJob) => string | null;
   /** What's known about a job's issue (origin.ts OriginCache), or null when nothing is yet. */
   facts?: (jobId: string) => IssueFacts | null;
+  budget?: QueueBudget;
 }
 
 export function queueSnapshot(input: QueueInputs): QueueSnapshot {
@@ -112,6 +121,11 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
   const of = (...states: JobState[]) => input.jobs.filter(job => states.includes(job.state));
 
   const queued = of("queued");
+  // Held by the token budget (budget.ts): its severity waits for more urgent work. Revisions always start.
+  const heldNote = (job: HistoryJob): string | null => {
+    const severity = input.facts?.(job.id)?.severity ?? "medium";
+    return input.budget?.mode === "reserving" && !input.budget.open[severity] ? `held by the token budget (${severity} waits for more urgent work)` : null;
+  };
   // The order the runner starts them in (priority.ts): revisions, then severity, then the oldest.
   const ready = startOrder(queued.filter(job => !job.notBefore || job.notBefore <= nowIso).sort(byCreated),
     job => input.facts?.(job.id)?.severity ?? null, now);
@@ -127,10 +141,11 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       paused: input.paused,
       pausedUntil: input.pausedUntil,
       ...(heartbeat?.governor ? { governor: heartbeat.governor } : {}),
+      ...(input.budget ? { budget: input.budget } : {}),
     },
     building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
     queued: byPriority([
-      ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : null)),
+      ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : heldNote(job))),
       ...later.map(job => toJob(job, "queued", `retry after ${clock(job.notBefore!)}${job.lastError ? `: ${firstLine(job.lastError)}` : ""}`)),
     ].map((job, i) => ({ ...job, position: i + 1 }))),
     waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", waitingNote(job, follow.get(job.id), now)))),
@@ -236,7 +251,12 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   // The load governor: how many builds this Mac allows now and why ("away · 3/4 builds").
   const load = g ? (g.paused ? style.color(31, `builds paused: ${g.why}`, color)
     : style.color(g.mode === "away" ? 32 : g.mode === "strained" || g.mode === "busy" ? 33 : 36, `${g.mode} · ${g.limit}/${g.ceiling} builds`, color) + style.dim(` (${g.why})`, color)) : "";
-  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", load].filter(Boolean);
+  const b = r.budget;
+  // The token budget, when it holds something back or has spare to spend before the weekly reset.
+  const held = b?.mode === "reserving" ? (Object.keys(b.open) as Severity[]).filter(sev => !b.open[sev]) : [];
+  const budget = b?.mode === "reserving" ? style.color(33, `budget: holding ${held.join(", ")}`, color)
+    : b?.mode === "surplus" ? style.color(32, "budget: surplus before the reset", color) : "";
+  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", budget, load].filter(Boolean);
   lines.push({ kind: "header", text: fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`) });
 
   const section = (title: string, code: number, jobs: QueueJob[], line: (job: QueueJob, i: number) => string, empty: string) => {

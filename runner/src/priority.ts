@@ -68,6 +68,11 @@ export class Priorities {
     this.origins.load();
   }
 
+  /** A job's severity as known now; not rated yet counts as medium (UNRATED). */
+  severityOf(jobId: string): Severity {
+    return this.origins.facts(jobId)?.severity ?? UNRATED;
+  }
+
   order<T extends JobRef>(jobs: T[], now = new Date()): T[] {
     return startOrder(jobs, job => this.origins.facts(job.id)?.severity ?? null, now);
   }
