@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { collect, OwnerGrants, ownerConfig, pack, parseEnvFile, resolveGrantPath, type Collected, type RequestView } from "./owner.js";
+import { collect, gitleaksBin, gitleaksScan, OwnerGrants, ownerConfig, pack, parseEnvFile, resolveGrantPath, type Collected, type RequestView, type SecretFinding } from "./owner.js";
 import { lateGrantFeedback } from "./pipeline.js";
 import { grantedPaths } from "./policy.js";
 import type { QueueSnapshot } from "./queue.js";
@@ -75,7 +75,7 @@ test("the queue shows what would be shared, and Approve uploads it", async () =>
   const { h, designs } = home();
   writeFileSync(path.join(designs, "AuthKey_XYZ.p8"), "key\n");
   const r = relay([{ id: "g1", job: "health-md-12-x", repo: "codybontecou/health-md", path: "~/dev/designs", reason: "the icon", created: 1, state: "pending" }]);
-  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher });
+  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher, scan: async () => [] });
   const [view] = await owner.open();
   assert.equal((view.preview as Collected).files.length, 3);
   assert.deepEqual(view.sensitive, ["1 secret or key file(s): AuthKey_XYZ.p8"]);
@@ -89,7 +89,7 @@ test("the queue shows what would be shared, and Approve uploads it", async () =>
 test("Approve refuses when a secret appeared after the request was shown", async () => {
   const { h, designs } = home();
   const r = relay([{ id: "g1", job: "j", repo: "o/r", path: "~/dev/designs", reason: "r", created: 1, state: "pending" }]);
-  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher });
+  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher, scan: async () => [] });
   await owner.open();
   writeFileSync(path.join(designs, ".env.local"), "SECRET=2\n");
   await assert.rejects(owner.approve("g1"), /new secret files appeared/);
@@ -99,7 +99,7 @@ test("Approve refuses when a secret appeared after the request was shown", async
 test("Deny tells the relay, and a late approval says the job will be revised", async () => {
   const { h } = home();
   const r = relay([{ id: "g1", job: "j", repo: "o/r", path: "~/dev/designs", reason: "r", created: 1, state: "expired" }, { id: "g2", job: "j", repo: "o/r", path: "~/dev/designs", reason: "r", created: 1, state: "pending" }]);
-  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher });
+  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher, scan: async () => [] });
   await owner.open();
   assert.match(await owner.approve("g1"), /isobot will revise the job/);
   await owner.deny("g2");
@@ -155,7 +155,7 @@ test("a refusal tells the builder to carry on without it", async () => {
 const snap = { runner: { alive: true, heartbeatAgeSeconds: 3, paused: false, pausedUntil: null }, building: [], queued: [], failed: [], waiting: [] } as unknown as QueueSnapshot;
 const view = (id: string, extra: Partial<RequestView> = {}): RequestView => ({
   grant: { id, job: "j", repo: "codybontecou/health-md", path: "~/dev/designs", reason: "the app icon source", created: Date.now(), state: "pending" },
-  preview: { root: "/", files: ["a", "b"], bytes: 2048, skipped: 0, secrets: [] }, sensitive: [], visibility: "private", ...extra,
+  preview: { root: "/", files: ["a", "b"], bytes: 2048, skipped: 0, secrets: [] }, sensitive: [], findings: [], visibility: "private", ...extra,
 });
 
 function screenOf(block: RequestBlock) {
@@ -212,4 +212,33 @@ test("owner.env needs only the relay URL and the owner token", () => {
 
 test("shared files are never pushed, wherever they end up", () => {
   assert.deepEqual(grantedPaths(["src/a.ts", "_granted/g1/x.svg", "app/_granted/y", "granted.md"]), ["_granted/g1/x.svg", "app/_granted/y"]);
+});
+
+test("secrets found inside ordinary files are listed, and a new one stops Approve", async () => {
+  const { h } = home();
+  const r = relay([{ id: "g1", job: "j", repo: "o/r", path: "~/dev/designs", reason: "r", created: 1, state: "pending" }]);
+  let findings: SecretFinding[] = [{ file: "designs/icons/app.svg", line: 3, rule: "generic-api-key" }];
+  const owner = new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher, scan: async () => findings });
+  const [view] = await owner.open();
+  assert.deepEqual(view.sensitive, ["secret found: generic-api-key in icons/app.svg:3"]);
+  findings = [...findings, { file: "designs/README.md", line: 1, rule: "github-pat" }];
+  await assert.rejects(owner.approve("g1"), /new secrets were found inside files/);
+  assert.equal(r.calls.filter(c => c.method === "PUT").length, 0);
+});
+
+test("without gitleaks the request says it wasn't scanned", async () => {
+  const { h } = home();
+  const r = relay([{ id: "g1", job: "j", repo: "o/r", path: "~/dev/designs", reason: "r", created: 1, state: "pending" }]);
+  const [view] = await new OwnerGrants({ sandboxUrl: "https://relay.test", ownerToken: "t", home: h }, { fetcher: r.fetcher, scan: async () => null }).open();
+  assert.match(view.sensitive.join(), /not scanned for secrets inside files: gitleaks isn't installed/);
+});
+
+test("gitleaks finds a key inside a normal file, only in what would be shared", { skip: !gitleaksBin() && "gitleaks isn't installed" }, async () => {
+  const { h, designs } = home();
+  const token = ["ghp", "_", "R7xKq2LmZ9vB4nT8wY1cD6fH3jS5pE0aUiQo"].join("");
+  writeFileSync(path.join(designs, "upload.py"), `import os\nTOKEN = "${token}"\n`);
+  writeFileSync(path.join(designs, ".git", "leaked"), `TOKEN = "${token}"\n`);
+  const abs = (resolveGrantPath("~/dev/designs", h) as { abs: string }).abs;
+  const found = await gitleaksScan(abs, collect(abs) as Collected);
+  assert.deepEqual(found?.map(f => [f.file, f.line]), [["designs/upload.py", 2]]);
 });
