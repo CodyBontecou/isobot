@@ -3,6 +3,7 @@
   "triageMinutes": 30,
   "maxConcurrentJobs": 3,
   "cloudDuties": ["auto-retry"],
+  "handoff": { "enabled": false },
   "deviceBudget": {
     "ios": 1,
     "android": 1,

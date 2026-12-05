@@ -84,7 +84,7 @@ instructions:
 
 The sandbox and permission rules are defence in depth on a personal account. On
 the mini, run the runner as a dedicated macOS user that holds no personal
-credentials; that is the real isolation boundary.
+credentials; that is the real isolation boundary ([the isobot account](mac-account.md)).
 
 ## Autonomy and gates
 
