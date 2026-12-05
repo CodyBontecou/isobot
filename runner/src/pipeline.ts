@@ -19,6 +19,7 @@ import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNot
 import type { CardUpdate, Notifier } from "./notify.js";
 import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
+import { sandboxName } from "./cloud.js";
 import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
 import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
@@ -95,6 +96,10 @@ export interface PipelineDeps {
   slots?(local: number): number;
   /** The order to start runnable jobs in (priority.ts); unset: oldest first. */
   startOrder?(jobs: Job[]): Job[];
+  /** Owner grants approved after their build moved on (sandbox relay); `job` is the sandbox name (sandboxName). */
+  lateGrants?(): Promise<{ id: string; job: string; path: string }[]>;
+  /** Marks a late grant as acted on, once its job is queued to revise. */
+  consumeGrant?(id: string): Promise<void>;
 }
 
 /** Where one job's workspace, builder and checks live. */
@@ -937,7 +942,10 @@ export class Pipeline {
         }
         await this.feed(job, { phase: "revising", notes: this.noteCount(job, notes.fresh.length) }, notes.fresh.length ? this.ackNotes(notes.fresh) : undefined);
         if (notes.fresh.length) noteRounds++;
+        const grantedLate = store.cursor(`grant-late:${job.id}`);
+        if (grantedLate) store.deleteCursor(`grant-late:${job.id}`);
         const asked = notes.fresh.length ? noteFeedback(notes.fresh)
+          : grantedLate ? lateGrantFeedback(JSON.parse(grantedLate) as string[])
           : landing ? LAND_FEEDBACK
           : "Re-read the task and the owner's follow-up notes, and make sure this branch satisfies all of them.";
         run = await builderStep(ids => builder.revise({
@@ -1731,6 +1739,8 @@ export class Pipeline {
     await this.renewLeases();
     await this.runFollowUps();
     await this.resumeReleases();
+    // Files the owner shared after a build moved on (owner grants): the job's PR is revised with them.
+    const late = this.deps.lateGrants ? await this.deps.lateGrants().catch(error => { console.warn(`[grants] ${(error as Error).message}`); return []; }) : [];
     for (const job of store.inState("pr_open")) {
       try {
         if (!job.prNumber) continue;
@@ -1750,6 +1760,13 @@ export class Pipeline {
           store.update(job.id, { state: "closed" });
           await github.removeLabel(job.owner, job.repo, job.number, this.labels.review);
           await this.feed(job, { phase: "closed" }, `⏹ ${pr.url} was closed without merging.`);
+        } else if (job.branch && late.some(g => g.job === sandboxName(job.owner, job.repo, job.branch!))) {
+          const granted = late.filter(g => g.job === sandboxName(job.owner, job.repo, job.branch!));
+          store.setCursor(`grant-late:${job.id}`, JSON.stringify(granted.map(g => g.path)));
+          for (const g of granted) await this.deps.consumeGrant?.(g.id);
+          store.update(job.id, { state: "queued", revising: true, attempts: 0 });
+          await this.feed(job, { phase: "queued", detail: "Revising the PR with the files you shared" },
+            `🔓 You shared ${granted.map(g => `\`${g.path}\``).join(", ")} after the build moved on; isobot will revise ${pr.url} with it.`);
         } else if ((await this.readNotes(job)).fresh.length) {
           // The owner asked for changes on the open PR: revise it, continuing the builder's session.
           store.update(job.id, { state: "queued", revising: true, attempts: 0 });
@@ -2361,4 +2378,13 @@ function reviewLine(review: Review): string {
     ...(review.deviceChecks ?? []).slice(0, 3).map(c => `- 📱 ${c.check}${c.physical ? " (real device)" : ""}`),
   ].join("\n");
   return `🔍 Review: **${review.verdict === "approve" ? "approved" : "changes requested"}** · confidence ${review.confidence.toFixed(2)} · risk ${review.risk}\n${quote(review.summary, 10)}${concerns ? `\n${concerns}` : ""}${blockers ? `\n${blockers}` : ""}`;
+}
+
+/** The revision after the owner shared files the build had asked for and stopped waiting on (owner grants). */
+export function lateGrantFeedback(paths: string[]): string {
+  return [
+    `The owner has now approved your earlier request_files request for ${paths.map(p => `\`${p}\``).join(", ")}. It came after you had moved on.`,
+    "Call `mcp__isobot__request_files` again with exactly the same path: it's approved, so the copy arrives at once in `_granted/<id>/`.",
+    "Then finish the part of the task you couldn't do without it, run the checks, and say in your summary what changed now that you have it.",
+  ].join("\n");
 }

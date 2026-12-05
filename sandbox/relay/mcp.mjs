@@ -30,8 +30,9 @@ const requestFiles = {
   name: "request_files",
   description: [
     "Ask the owner for read-only access to a file or folder on their Mac, for this job only. Use it only when the task can't be done without something that isn't in this repository (a design file, a sibling project, a dataset the issue names).",
-    "The owner is asked in Discord and decides; this call waits for the answer (up to 30 minutes). If approved, a filtered copy (no .env files, keys, .git or node_modules) appears read-only in _granted/<id>/ in this workspace.",
-    "_granted/ is excluded from git: never copy its contents into the repository unless the task says to, and never quote secrets from it. If refused or unanswered, carry on without it and say so in your summary.",
+    "The owner sees the request in their isobot queue and decides; this call waits for the answer (up to 30 minutes). If approved, a copy (without .git, node_modules or links) appears read-only in _granted/<id>/ in this workspace.",
+    "If they answer after you've moved on, isobot revises the job later and you can ask again for the same path: it then arrives at once.",
+    "_granted/ is excluded from git and never pushed: never copy its contents into the repository unless the task says to, and never print, log or quote keys or secrets from it. If refused or unanswered, carry on without it and say so in your summary.",
   ].join(" "),
   inputSchema: {
     type: "object",

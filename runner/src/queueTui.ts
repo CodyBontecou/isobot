@@ -1,4 +1,5 @@
 import type { EventData } from "./events.js";
+import type { RequestView } from "./owner.js";
 import { cut, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
 
 /**
@@ -79,7 +80,72 @@ export interface RenderOptions {
   /** Everything about one of the job's events (by ref), already wrapped to `width`; null when it's gone. */
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   footer?: string;
+  /** File requests waiting on the owner (owner.ts), pinned above the jobs with Approve / Deny buttons. */
+  requests?: RequestBlock;
 }
+
+/** The requests block: what's open, and what's happening to each (sharing…, or why it failed). */
+export interface RequestBlock {
+  views: RequestView[];
+  status: Map<string, string>;
+  /** Recent outcomes (shared, refused), shown for a while after the request is gone. */
+  recent: string[];
+}
+
+/** A request's item key, and its buttons' keys. */
+export const requestKey = (id: string) => `req:${id}`;
+const APPROVE_LABEL = "[ Approve ]";
+const DENY_LABEL = "[ Deny ]";
+const BUTTON_INDENT = 6;
+
+/** The block's lines: a title, then per request its row (selectable), the reason, what it would share, and its buttons. */
+export function requestLines(block: RequestBlock, now: number, color: boolean): BodyLine[] {
+  if (!block.views.length && !block.recent.length) return [];
+  const bold = (t: string) => color ? `\x1b[1m${t}\x1b[22m` : t;
+  const warn = (t: string) => color ? `\x1b[33m${t}\x1b[39m` : t;
+  const faint = (t: string) => color ? `\x1b[2m${t}\x1b[22m` : t;
+  const lines: BodyLine[] = [];
+  const count = block.views.length;
+  lines.push({ kind: "title", text: bold(count ? `🔐 Waiting on you · ${count} file request${count === 1 ? "" : "s"}` : "🔐 File requests") });
+  for (const view of block.views) {
+    const { grant, preview } = view;
+    const key = requestKey(grant.id);
+    const repo = grant.repo.split("/")[1] ?? grant.repo;
+    lines.push({ kind: "row", key, text: `  ${bold(repo)} wants ${bold(grant.path)}` });
+    lines.push({ kind: "note", key, text: `      “${grant.reason.replace(/\s+/g, " ").slice(0, 300)}”` });
+    const what = "error" in preview ? warn(`can't be shared: ${preview.error}`)
+      : `${preview.files.length} file(s), ${preview.bytes >= 1048576 ? `${(preview.bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(preview.bytes / 1024))} KB`}, read-only, this job only`;
+    const visibility = view.visibility === "private" ? "" : warn(` · ${view.visibility === "public" ? "public repo" : "maybe public"}: what it copies into the change is public`);
+    lines.push({ kind: "note", key, text: `      ${what}${visibility}` });
+    for (const reason of view.sensitive) lines.push({ kind: "note", key, text: `      ${warn(`⚠️ sensitive: ${reason}`)}` });
+    if (grant.state === "expired") lines.push({ kind: "note", key, text: `      ${faint(`asked ${ago(new Date(grant.created).toISOString(), new Date(now))}; the build moved on, so approving revises the job with it`)}` });
+    const status = block.status.get(grant.id);
+    if (status) {
+      lines.push({ kind: "note", key, text: `${" ".repeat(BUTTON_INDENT)}${status}` });
+    } else {
+      const approve = "error" in preview ? null : APPROVE_LABEL;
+      const deny = DENY_LABEL;
+      const buttons: Button[] = [];
+      let text = " ".repeat(BUTTON_INDENT);
+      if (approve) {
+        buttons.push({ from: text.length, to: text.length + approve.length, key: `${key}:approve` });
+        text += `${approve}  `;
+      }
+      buttons.push({ from: text.length, to: text.length + deny.length, key: `${key}:deny` });
+      text += deny;
+      const shown = color
+        ? text.replace(APPROVE_LABEL, `\x1b[1;30;42m${APPROVE_LABEL}\x1b[0m`).replace(DENY_LABEL, `\x1b[1;37;41m${DENY_LABEL}\x1b[0m`)
+        : text;
+      lines.push({ kind: "note", key, buttons, text: `${shown}${faint("   a / d")}` });
+    }
+    lines.push({ kind: "blank", text: "" });
+  }
+  for (const line of block.recent) lines.push({ kind: "note", text: `  ${faint(line)}` });
+  if (block.recent.length) lines.push({ kind: "blank", text: "" });
+  return lines;
+}
+
+interface Button { from: number; to: number; key: string }
 
 /** How far an open event's lines sit in from the edge, under its timeline line. */
 const EVENT_INDENT = 12;
@@ -92,8 +158,11 @@ export function jobsInOrder(snap: QueueSnapshot): QueueJob[] {
   return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
 }
 
-/** `inner`: a line of an open event, under the event's own line (not highlighted with it). */
-interface BodyLine extends QueueLine { ref?: string; inner?: boolean }
+/**
+ * `inner`: a line of an open event, under the event's own line (not highlighted with it). `key`: a request's item key
+ * (requestLines); `buttons`: clickable spans of the line.
+ */
+interface BodyLine extends Omit<QueueLine, "jobId"> { jobId?: string; ref?: string; inner?: boolean; key?: string; buttons?: Button[] }
 
 export function render(snap: QueueSnapshot, state: TuiState, options: RenderOptions): Screen {
   const width = Math.max(40, options.width);
@@ -107,7 +176,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
 
   // The body: the queue's lines, with each expanded job's details after its row (and note), and each open event's
   // everything after its timeline line.
-  const body: BodyLine[] = [];
+  const body: BodyLine[] = options.requests ? requestLines(options.requests, Date.now(), color) : [];
   const rest = all.slice(1);
   rest.forEach((line, i) => {
     body.push(line);
@@ -130,7 +199,8 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
     }
   });
   const keyOf = (line: BodyLine): string | null =>
-    line.kind === "row" ? line.jobId ?? null : line.kind === "note" && line.jobId ? (line.ref ? eventKey(line.jobId, line.ref) : line.jobId) : null;
+    line.key ? line.key
+    : line.kind === "row" ? line.jobId ?? null : line.kind === "note" && line.jobId ? (line.ref ? eventKey(line.jobId, line.ref) : line.jobId) : null;
   const items: string[] = [];
   for (const line of body) {
     const key = keyOf(line);
@@ -140,7 +210,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   // Keep the selection on the same item across refreshes; an event that's gone falls back to its job, a job that's
   // gone to the first.
   let selected = state.selected && items.includes(state.selected) ? state.selected
-    : state.selected && byId.has(jobOf(state.selected)) ? jobOf(state.selected) : jobs[0]?.id ?? null;
+    : state.selected && byId.has(jobOf(state.selected)) ? jobOf(state.selected) : items[0] ?? null;
 
   // Scroll so the selected item, and as much of a job's details (or an event's everything) as fit, are on screen.
   const room = height - 3; // header, then the body, a blank line and the footer
@@ -175,6 +245,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
     let text = cut(line.text, width);
     const key = keyOf(line);
     if (key && key === selected && (line.kind === "row" || line.ref) && !line.inner) text = highlight(text, width);
+    for (const b of line.buttons ?? []) hits.push({ row: lines.length, from: b.from, to: b.to, key: b.key });
     if (key) hits.push({ row: lines.length, from: 0, to: Infinity, key });
     lines.push(text);
   }
@@ -220,7 +291,7 @@ function dim(text: string, on: boolean): string {
 // ── Input ────────────────────────────────────────────────────────────────────
 
 export type Input =
-  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "other" }
+  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "approve" | "deny" | "other" }
   | { type: "click"; row: number; column: number }
   | { type: "wheel"; delta: number };
 
@@ -270,13 +341,16 @@ export function parseInput(data: string): Input[] {
     else if (c === "\x7f" || c === "\b") key("back");
     else if (c === "q" || c === "\x03") key("quit");
     else if (c === "r") key("refresh");
+    else if (c === "a") key("approve");
+    else if (c === "d") key("deny");
     else key("other");
     i++;
   }
   return out;
 }
 
-export type Effect = "quit" | "refresh" | null;
+/** `request`: Approve or Deny was pressed on a file request (requestLines). */
+export type Effect = "quit" | "refresh" | { request: string; action: "approve" | "deny" } | null;
 
 /** The last screen's map, which apply reads for clicks, movement and reading through a tall open event. */
 export interface Layout {
@@ -329,6 +403,13 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
     expanded.delete(id);
     return { ...state, selected: id, expanded };
   };
+  const button = hit && /^req:(.+):(approve|deny)$/.exec(hit);
+  if (button) return { state: { ...state, selected: requestKey(button[1]) }, effect: { request: button[1], action: button[2] as "approve" | "deny" } };
+  if (input.type === "key" && (input.key === "approve" || input.key === "deny")) {
+    const id = state.selected?.startsWith("req:") ? state.selected.slice(4) : null;
+    return { state, effect: id ? { request: id, action: input.key } : null };
+  }
+  if (input.type === "click" && hit?.startsWith("req:")) return { state: { ...state, selected: hit }, effect: null };
   if (input.type === "click") return { state: open(hit), effect: null };
   if (input.type === "wheel") return { state: step(input.delta, 3), effect: null };
   switch (input.key) {
@@ -356,6 +437,19 @@ export interface TuiOptions {
   /** Called when a job is expanded, e.g. to fetch its issue; `redraw` shows what it found. */
   onExpand?: (job: QueueJob, redraw: () => void) => void;
   seconds: number;
+  /** File requests (owner.ts): read with each refresh, answered from the buttons. Without it, none show. */
+  requests?: {
+    read(): Promise<RequestView[]>;
+    approve(id: string): Promise<string>;
+    deny(id: string): Promise<void>;
+  };
+}
+
+/** What the tab tells Rex: waiting on the owner while a file request is open, otherwise the queue's own status. */
+export function tabStatus(snap: QueueSnapshot, open: number): string {
+  if (!open) return programStatus(snap);
+  const msg = `${open} file request${open === 1 ? "" : "s"} waiting for you`;
+  return `\x1b]7501;state=blocked:kind=permission:app=isobot:msg=${Buffer.from(msg, "utf8").toString("base64")}\x1b\\`;
 }
 
 export async function runQueueTui(options: TuiOptions): Promise<void> {
@@ -366,7 +460,8 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   let error: string | null = null;
   let layout: Layout = { items: [], hits: [], page: 1 };
   let reading = false;
-  const footer = `↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
+  const block: RequestBlock = { views: [], status: new Map(), recent: [] };
+  const footer = `${options.requests ? "a/d or click: approve/deny a file request · " : ""}↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -375,11 +470,11 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer });
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, requests: options.requests ? block : undefined });
     state = screen.state;
     layout = layoutOf(screen, Math.max(1, height - 3));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
-    out.write(`\x1b[H${screen.lines.map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J${programStatus(snap)}`);
+    out.write(`\x1b[H${screen.lines.map(line => `${line}\x1b[K`).join("\r\n")}\x1b[J${tabStatus(snap, block.views.length)}`);
   };
   const refresh = async () => {
     if (reading) return;
@@ -387,12 +482,38 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
     try {
       snap = await options.snapshot();
       error = null;
+      if (options.requests) {
+        try {
+          block.views = await options.requests.read();
+        } catch (e) {
+          block.recent = [`couldn't read file requests: ${(e as Error).message}`];
+        }
+      }
     } catch (e) {
       error = (e as Error).message;
     } finally {
       reading = false;
     }
     draw();
+  };
+
+  /** Approve or Deny: runs in the background, the block shows progress and the outcome. */
+  const answer = (id: string, action: "approve" | "deny") => {
+    const view = block.views.find(v => v.grant.id === id);
+    if (!view || !options.requests || block.status.has(id)) return;
+    const what = `${view.grant.repo.split("/")[1] ?? view.grant.repo}: ${view.grant.path}`;
+    block.status.set(id, action === "approve" ? "sharing…" : "refusing…");
+    draw();
+    const done = (line: string) => {
+      block.status.delete(id);
+      block.views = block.views.filter(v => v.grant.id !== id);
+      block.recent = [line, ...block.recent].slice(0, 3);
+      setTimeout(() => { block.recent = block.recent.filter(l => l !== line); draw(); }, 5 * 60_000);
+      draw();
+    };
+    (action === "approve" ? options.requests.approve(id).then(result => done(`✓ ${what}: ${result}`))
+      : options.requests.deny(id).then(() => done(`✗ ${what}: refused`)))
+      .catch(e => { block.status.set(id, `failed: ${(e as Error).message} (r to refresh)`); setTimeout(() => { block.status.delete(id); draw(); }, 30_000); draw(); });
   };
 
   // Alternate screen, hidden cursor, mouse clicks and wheel (SGR reports).
@@ -421,6 +542,7 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
           state = result.state;
           if (result.effect === "quit") return quit();
           if (result.effect === "refresh") void refresh();
+          if (result.effect && typeof result.effect === "object") answer(result.effect.request, result.effect.action);
           for (const id of state.expanded) {
             if (!before.has(id)) {
               const job = jobs.find(j => j.id === id);

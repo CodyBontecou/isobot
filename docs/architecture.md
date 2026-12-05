@@ -73,8 +73,8 @@ instructions:
    to the workspace and toolchain caches and can't read credential folders or
    runner state. The runner copies the builder's commit into its own clone,
    diffs and judges it there, and pushes that exact commit with git hooks off.
-   A builder sees the owner's files only through `request_files`, one path per answer the owner gives
-   in Discord, copied read-only and never pushed ([owner-helper.md](owner-helper.md)).
+   A builder sees the owner's files only through `request_files`, one path per approval the owner gives
+   in the queue, copied read-only and never pushed ([owner-helper.md](owner-helper.md)).
    The runner's own checks (`npm test`, `xcodebuild test`…) execute
    builder-written code, so they run under a macOS sandbox profile with the
    same limits plus no keychain access. Changes to CI workflows are never

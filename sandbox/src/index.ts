@@ -442,8 +442,8 @@ async function relayForAgent(request: Request, url: URL, env: Env): Promise<Resp
 }
 
 /**
- * The owner's helper (`Authorization: Bearer $RELAY_OWNER_TOKEN`), on the owner's own account:
- *   GET  /relay/owner/grants                         → {grants: Grant[]}  (pending)
+ * The owner (`Authorization: Bearer $RELAY_OWNER_TOKEN`): the queue TUI in the owner's own account.
+ *   GET  /relay/owner/grants                         → {grants: Grant[]}  (pending, and expired ones still approvable)
  *   PUT  /relay/owner/grants/:id/files?note=…  (tar.gz) → Grant   stores the copy, then approves
  *   POST /relay/owner/grants/:id/deny   {note}        → Grant
  */
@@ -451,14 +451,14 @@ async function relayForOwner(request: Request, url: URL, env: Env): Promise<Resp
   if (!authorized(request, env, env.RELAY_OWNER_TOKEN)) return new Response("unauthorized\n", { status: 401 });
   const parts = url.pathname.split("/").filter(Boolean);
   try {
-    if (request.method === "GET" && parts[2] === "grants" && parts.length === 3) return Response.json({ grants: await hub(env).pendingGrants() });
+    if (request.method === "GET" && parts[2] === "grants" && parts.length === 3) return Response.json({ grants: await hub(env).openGrants() });
     if (parts[2] !== "grants" || !parts[3] || parts.length !== 5) return new Response("not found\n", { status: 404 });
     const id = parts[3];
     if (request.method === "PUT" && parts[4] === "files") {
       const length = Number(request.headers.get("content-length") ?? NaN);
       if (!(length > 0) || length > MAX_GRANT_BYTES) return new Response("a copy needs a content-length under 200 MB\n", { status: 413 });
-      const pending = (await hub(env).pendingGrants()).find(g => g.id === id);
-      if (!pending) return new Response("no pending grant with that id\n", { status: 409 });
+      const pending = (await hub(env).openGrants()).find(g => g.id === id);
+      if (!pending) return new Response("no open grant with that id\n", { status: 409 });
       await env.RELAY_BUNDLES.put(grantKey(pending.job, id), request.body);
       return Response.json(await hub(env).decideGrant(id, true, url.searchParams.get("note") ?? "", length));
     }
@@ -475,11 +475,18 @@ async function relayForOwner(request: Request, url: URL, env: Env): Promise<Resp
 /**
  * The runner's relay calls (SANDBOX_API_TOKEN):
  *   GET    /relay/agents      → the connected Macs
+ *   GET    /relay/late-grants → {grants}: approved after their job moved on, not yet acted on
+ *   POST   /relay/late-grants/:id/consumed → the runner queued the job's revision with it
  *   DELETE /relay/jobs/:name  → the job is over: its Mac drops the checkout and devices
  */
 async function relayForRunner(request: Request, url: URL, env: Env): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
   if (request.method === "GET" && parts[1] === "agents") return Response.json({ agents: await hub(env).agents() });
+  if (request.method === "GET" && parts[1] === "late-grants" && parts.length === 2) return Response.json({ grants: await hub(env).lateGrants() });
+  if (request.method === "POST" && parts[1] === "late-grants" && parts[3] === "consumed" && parts.length === 4) {
+    await hub(env).consumeGrant(parts[2]);
+    return new Response(null, { status: 204 });
+  }
   if (request.method === "DELETE" && parts[1] === "jobs" && NAME.test(parts[2] ?? "")) {
     await hub(env).endJob(parts[2]);
     return new Response(null, { status: 204 });

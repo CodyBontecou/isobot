@@ -105,8 +105,8 @@ must be running.
 ## Files on the owner's Mac
 
 With `"ownerGrants": true` a cloud builder also gets `mcp__isobot__request_files`: it asks for a path under the
-owner's home, the owner answers 🔓 or 🚫 in Discord, and an approved, filtered copy appears read-only in
-`_granted/<id>/` for that job only. See [the owner's helper](owner-helper.md).
+owner's home, the owner approves or denies it in their `isobot queue` tab in Rex, and an approved copy appears
+read-only in `_granted/<id>/` for that job only. See [owner grants](owner-helper.md).
 
 ## Mac relay
 

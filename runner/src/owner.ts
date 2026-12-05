@@ -1,41 +1,49 @@
 /**
- * The owner's helper (docs/owner-helper.md): a small process in the owner's own macOS account. The runner and the
- * relay agent live in the `isobot` account and can't read the owner's files; when a cloud builder asks for one
- * (`request_files`), this asks the owner in Discord and, on 🔓, uploads a filtered, read-only copy for that job.
- * It runs no agent and no repository code: it reads the requested path, filters it, tars it and uploads it.
+ * Owner grants, the owner's side (docs/owner-helper.md). Cloud builders and the `isobot` account can't read the
+ * owner's files; when a builder asks for one (`request_files`), the request shows in the owner's `isobot queue` tab in
+ * Rex with Approve / Deny buttons. Approving copies the path from the owner's own account, here, and uploads it for
+ * that one job. Nothing here runs an agent or repository code: it reads the requested path, tars it and uploads it.
+ *
+ * Nothing is refused outright except what can't be shared at all (a path that doesn't exist, the whole home, too
+ * big). Keys, secrets, settings folders and links that leave home are flagged as sensitive, listed by name, and
+ * shared only when the owner approves with that list in front of them.
  */
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { defaultDenyPaths } from "./builder.js";
 import { run } from "./proc.js";
 
-export const APPROVE = "🔓";
-export const DENY = "🚫";
 export const MAX_BYTES = 200 * 1024 * 1024;
 export const MAX_FILES = 20_000;
-const DISCORD = "https://discord.com/api/v10";
 
-/** Folders under home a grant never reaches, on top of the agents' deny list (builder.ts). */
-const NEVER = ["Library", ".claude", ".claude.json", ".config", ".local/share", ".pi", "Applications"];
-/** Directory names left out of every copy. */
-const SKIP_DIRS = new Set([".git", "node_modules", ".ssh", ".gnupg", ".aws", ".wrangler", ".venv", "DerivedData", ".derived", ".build", ".gradle"]);
-/** File names left out of every copy: secrets and keys. */
-const SKIP_FILES = [/^\.env(\..*)?$/i, /\.(pem|p8|p12|pfx|key|keystore|jks|mobileprovision|keychain(-db)?)$/i, /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/, /^\.(netrc|npmrc|pypirc|git-credentials)$/, /^\.DS_Store$/, /credentials(\.json)?$/i, /^service-account.*\.json$/i, /secrets?\.(json|ya?ml|toml|plist)$/i];
+/** Folders under home that hold keys, settings or app data: shareable only as flagged, sensitive items. */
+const SENSITIVE_DIRS = ["Library", ".claude", ".claude.json", ".config", ".local/share", ".pi"];
+/** Directory names left out of every copy: bulky and rebuilt by tools, never what a request is about. */
+const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "DerivedData", ".derived", ".build", ".gradle"]);
+/** File and folder names that hold secrets and keys: included only as flagged, sensitive items. */
+const SECRET_NAMES = [/^\.env(\..*)?$/i, /\.(pem|p8|p12|pfx|key|keystore|jks|mobileprovision|keychain(-db)?)$/i, /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/, /^\.(netrc|npmrc|pypirc|git-credentials)$/, /credentials(\.json)?$/i, /^service-account.*\.json$/i, /secrets?\.(json|ya?ml|toml|plist)$/i, /^\.(ssh|gnupg|aws|wrangler|kube|docker|asc|appstoreconnect)$/];
 
-export interface GrantInfo { id: string; job: string; repo: string; path: string; reason: string; created: number }
+export interface GrantInfo {
+  id: string; job: string; repo: string; path: string; reason: string; created: number;
+  /** pending: the builder is waiting. expired: it moved on; approving now revises the job with the files. */
+  state: "pending" | "expired";
+}
 
 export interface Collected {
   /** The folder the copy is made from (the path's parent), and the entries under it. */
   root: string;
   files: string[];
   bytes: number;
+  /** Links and dependency folders left out. */
   skipped: number;
+  /** Included files that look like secrets or keys (relative paths). */
+  secrets: string[];
 }
 
-/** The absolute, real path a grant may share, or why not. */
-export function resolveGrantPath(requested: string, home: string): { abs: string } | { error: string } {
-  if (!requested.startsWith("~/")) return { error: "only paths under your home are shared" };
+/** The absolute, real path a request names, and why it's sensitive; an error only when it can't be shared at all. */
+export function resolveGrantPath(requested: string, home: string): { abs: string; sensitive: string[] } | { error: string } {
+  if (!requested.startsWith("~/")) return { error: "only paths written ~/… are shared" };
   const realHome = realpathSync(home);
   let abs: string;
   try {
@@ -43,48 +51,52 @@ export function resolveGrantPath(requested: string, home: string): { abs: string
   } catch {
     return { error: "that path doesn't exist on the Mac" };
   }
-  if (abs === realHome || !abs.startsWith(`${realHome}/`)) return { error: "it points outside your home (or is your whole home)" };
-  const blocked = [...defaultDenyPaths(realHome), ...NEVER.map(n => path.join(realHome, n))];
+  if (abs === realHome) return { error: "that's your whole home folder" };
+  const sensitive: string[] = [];
+  if (!abs.startsWith(`${realHome}/`)) sensitive.push(`it leads outside your home, to ${abs}`);
+  const blocked = [...defaultDenyPaths(realHome), ...SENSITIVE_DIRS.map(n => path.join(realHome, n))];
   const hit = blocked.find(b => abs === b || abs.startsWith(`${b}/`));
-  if (hit) return { error: `${path.relative(realHome, hit)} is never shared (keys, settings or app data)` };
-  if (skipFile(path.basename(abs))) return { error: "that file looks like a secret or key" };
-  return { abs };
+  if (hit) sensitive.push(`~/${path.relative(realHome, hit)} holds keys, settings or app data`);
+  if (isSecret(path.basename(abs))) sensitive.push(`${path.basename(abs)} looks like a secret or key`);
+  return { abs, sensitive };
 }
 
-function skipFile(name: string): boolean {
-  return SKIP_FILES.some(re => re.test(name));
+function isSecret(name: string): boolean {
+  return SECRET_NAMES.some(re => re.test(name));
 }
 
-/** The files a copy of `abs` holds: no symlinks, secrets, keys, .git or dependency folders. */
+/** The files a copy of `abs` holds: no links or dependency folders; secrets are kept and listed. */
 export function collect(abs: string, limits = { bytes: MAX_BYTES, files: MAX_FILES }): Collected | { error: string } {
   const root = path.dirname(abs);
   const files: string[] = [];
+  const secrets: string[] = [];
   let bytes = 0;
   let skipped = 0;
-  const visit = (rel: string): string | null => {
+  const visit = (rel: string, inSecret: boolean): string | null => {
     const full = path.join(root, rel);
     const st = lstatSync(full);
     if (st.isSymbolicLink()) { skipped++; return null; }
+    const secret = inSecret || isSecret(path.basename(full));
     if (st.isDirectory()) {
       if (SKIP_DIRS.has(path.basename(full)) && rel !== path.basename(abs)) { skipped++; return null; }
       for (const name of readdirSync(full).sort()) {
-        const error = visit(path.join(rel, name));
+        const error = visit(path.join(rel, name), secret);
         if (error) return error;
       }
       return null;
     }
     if (!st.isFile()) { skipped++; return null; }
-    if (skipFile(path.basename(full))) { skipped++; return null; }
     bytes += st.size;
     files.push(rel);
-    if (files.length > limits.files) return `more than ${limits.files} files: ask for a smaller folder`;
-    if (bytes > limits.bytes) return `more than ${Math.round(limits.bytes / 1024 / 1024)} MB: ask for a smaller folder`;
+    if (secret) secrets.push(rel);
+    if (files.length > limits.files) return `more than ${limits.files} files`;
+    if (bytes > limits.bytes) return `more than ${Math.round(limits.bytes / 1024 / 1024)} MB`;
     return null;
   };
-  const error = visit(path.basename(abs));
+  const error = visit(path.basename(abs), false);
   if (error) return { error };
-  if (!files.length) return { error: "nothing left to share after leaving out secrets, keys, .git and dependencies" };
-  return { root, files, bytes, skipped };
+  if (!files.length) return { error: "nothing to share (only links or dependency folders)" };
+  return { root, files, bytes, skipped, secrets };
 }
 
 /** A tar.gz of exactly `files` (relative to `root`), with no macOS metadata. */
@@ -108,148 +120,87 @@ export function size(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/** Builder text shown in Discord: one line, no mentions or markdown links. */
-function quote(text: string, max: number): string {
-  return text.replace(/[\r\n]+/g, " ").replace(/[`@]/g, "'").slice(0, max);
-}
-
-export function askText(grant: GrantInfo, preview: Collected, visibility: "public" | "private" | "unknown"): string {
-  const warn = visibility === "private" ? "" : `\n⚠️ ${grant.repo} is ${visibility === "public" ? "a **public** repository" : "possibly public"}: whatever the builder copies into the change becomes public.`;
-  return [
-    `🔐 A build for **${grant.repo}** asks to read \`${quote(grant.path, 200)}\` on your Mac.`,
-    `> ${quote(grant.reason, 500)}`,
-    `It would get ${preview.files.length} file(s), ${size(preview.bytes)}, read-only, for this job only${preview.skipped ? ` (${preview.skipped} left out: secrets, keys, .git, dependencies, links)` : ""}.${warn}`,
-    `React ${APPROVE} to share or ${DENY} to refuse. It expires in 30 minutes.`,
-  ].join("\n");
+/** One request as the queue shows it. */
+export interface RequestView {
+  grant: GrantInfo;
+  /** What approving would share, or why it can't be shared. */
+  preview: Collected | { error: string };
+  /** Why it's sensitive (the path itself, and any secret files in it); empty when it isn't. */
+  sensitive: string[];
+  visibility: "public" | "private" | "unknown";
 }
 
 export interface OwnerConfig {
   sandboxUrl: string;
   ownerToken: string;
-  discordToken: string;
-  channelId: string;
-  /** Discord user ids whose reaction counts. */
-  ownerIds: string[];
   home: string;
-  /** Where the helper remembers which Discord message asks about which grant. */
-  stateFile: string;
 }
 
-interface Asked { messageId: string; abs: string }
-
-export class OwnerHelper {
+export class OwnerGrants {
   private fetch: typeof fetch;
-  private log: (line: string) => void;
+  private views = new Map<string, RequestView>();
 
-  constructor(private c: OwnerConfig, deps: { fetcher?: typeof fetch; log?: (line: string) => void } = {}) {
+  constructor(private c: OwnerConfig, deps: { fetcher?: typeof fetch } = {}) {
     this.fetch = deps.fetcher ?? fetch;
-    this.log = deps.log ?? (line => console.log(`[owner] ${line}`));
   }
 
-  /** One pass: ask about new requests, act on answered ones. */
-  async tick(): Promise<void> {
+  /** Open requests, oldest first, each looked at once (previews are kept until the request is answered). */
+  async open(): Promise<RequestView[]> {
     const { grants } = await this.relay<{ grants: GrantInfo[] }>("GET", "/relay/owner/grants");
-    const state = this.load();
-    const next: Record<string, Asked> = {};
+    const views: RequestView[] = [];
     for (const grant of grants) {
-      try {
-        const asked = state[grant.id];
-        if (!asked) {
-          const made = await this.ask(grant);
-          if (made) next[grant.id] = made;
-          continue;
+      let view = this.views.get(grant.id);
+      if (!view) {
+        const resolved = resolveGrantPath(grant.path, this.c.home);
+        const preview = "abs" in resolved ? collect(resolved.abs) : resolved;
+        const sensitive = "abs" in resolved ? [...resolved.sensitive] : [];
+        if (!("error" in preview) && preview.secrets.length) {
+          sensitive.push(`${preview.secrets.length} secret or key file(s): ${preview.secrets.slice(0, 4).map(f => path.basename(f)).join(", ")}${preview.secrets.length > 4 ? ", …" : ""}`);
         }
-        next[grant.id] = asked;
-        const answer = await this.answer(asked.messageId);
-        if (answer === "approve") {
-          await this.share(grant, asked);
-          delete next[grant.id];
-        } else if (answer === "deny") {
-          await this.relay("POST", `/relay/owner/grants/${grant.id}/deny`, { note: "the owner said no" });
-          await this.reply(asked.messageId, `${DENY} Refused.`);
-          this.log(`${grant.id}: refused ${grant.path}`);
-          delete next[grant.id];
-        }
-      } catch (error) {
-        this.log(`${grant.id}: ${(error as Error).message}`);
-        if (state[grant.id]) next[grant.id] = state[grant.id];
+        view = { grant, preview, sensitive, visibility: await this.visibility(grant.repo) };
       }
+      view = { ...view, grant };
+      this.views.set(grant.id, view);
+      views.push(view);
     }
-    this.save(next);
+    for (const id of this.views.keys()) if (!grants.some(g => g.id === id)) this.views.delete(id);
+    return views;
   }
 
-  /** Posts the question, or refuses at once when the path can't be shared. */
-  private async ask(grant: GrantInfo): Promise<Asked | null> {
-    const resolved = resolveGrantPath(grant.path, this.c.home);
-    const preview = "abs" in resolved ? collect(resolved.abs) : resolved;
-    if ("error" in preview) {
-      await this.relay("POST", `/relay/owner/grants/${grant.id}/deny`, { note: preview.error });
-      await this.post(`🔐 A build for **${grant.repo}** asked for \`${quote(grant.path, 200)}\`; refused automatically: ${preview.error}.`);
-      this.log(`${grant.id}: refused ${grant.path} automatically: ${preview.error}`);
-      return null;
-    }
-    const message = await this.post(askText(grant, preview, await this.visibility(grant.repo)));
-    for (const emoji of [APPROVE, DENY]) await this.discord("PUT", `/channels/${this.c.channelId}/messages/${message}/reactions/${encodeURIComponent(emoji)}/@me`);
-    this.log(`${grant.id}: asked about ${grant.path} for ${grant.repo}`);
-    return { messageId: message, abs: (resolved as { abs: string }).abs };
-  }
-
-  /** Copies again at answer time (the files may have changed), within the same rules. */
-  private async share(grant: GrantInfo, asked: Asked): Promise<void> {
-    const resolved = resolveGrantPath(grant.path, this.c.home);
-    const collected = "abs" in resolved && resolved.abs === asked.abs ? collect(resolved.abs) : { error: "the path changed since you were asked" };
-    if ("error" in collected) {
-      await this.relay("POST", `/relay/owner/grants/${grant.id}/deny`, { note: collected.error });
-      await this.reply(asked.messageId, `Couldn't share it: ${collected.error}.`);
-      return;
+  /** Copies the path again (it may have changed since it was shown) and uploads it for the job. */
+  async approve(id: string): Promise<string> {
+    const view = this.views.get(id);
+    if (!view) throw new Error("that request is gone");
+    const resolved = resolveGrantPath(view.grant.path, this.c.home);
+    if ("error" in resolved) throw new Error(resolved.error);
+    const collected = collect(resolved.abs);
+    if ("error" in collected) throw new Error(collected.error);
+    const shown = "error" in view.preview ? [] : view.preview.secrets;
+    if (collected.secrets.some(f => !shown.includes(f))) {
+      this.views.delete(id);
+      throw new Error("new secret files appeared since it was shown; look again");
     }
     const tgz = await pack(collected);
-    const note = `${collected.files.length} file(s) from ${grant.path}`;
-    await this.relay("PUT", `/relay/owner/grants/${grant.id}/files?note=${encodeURIComponent(note)}`, tgz);
-    await this.reply(asked.messageId, `${APPROVE} Shared ${collected.files.length} file(s), ${size(collected.bytes)}, with this job only.`);
-    this.log(`${grant.id}: shared ${note} (${size(tgz.length)} packed) with ${grant.job}`);
+    const note = `${collected.files.length} file(s) from ${view.grant.path}${view.grant.state === "expired" ? " (approved after the build moved on)" : ""}`;
+    await this.relay("PUT", `/relay/owner/grants/${id}/files?note=${encodeURIComponent(note)}`, tgz);
+    this.views.delete(id);
+    return `shared ${collected.files.length} file(s), ${size(collected.bytes)}${view.grant.state === "expired" ? "; isobot will revise the job with them" : ""}`;
   }
 
-  /** The owner's reaction, if any; a refusal wins over an approval. */
-  private async answer(messageId: string): Promise<"approve" | "deny" | null> {
-    const by = async (emoji: string) => {
-      const users = await this.discord("GET", `/channels/${this.c.channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}?limit=100`) as { id: string }[] | null;
-      return (users ?? []).some(u => this.c.ownerIds.includes(u.id));
-    };
-    if (await by(DENY)) return "deny";
-    if (await by(APPROVE)) return "approve";
-    return null;
+  async deny(id: string): Promise<void> {
+    await this.relay("POST", `/relay/owner/grants/${id}/deny`, { note: "the owner said no" });
+    this.views.delete(id);
   }
 
   private async visibility(repo: string): Promise<"public" | "private" | "unknown"> {
     try {
-      const response = await this.fetch(`https://api.github.com/repos/${repo}`, { headers: { "user-agent": "isobot-owner-helper" }, signal: AbortSignal.timeout(15_000) });
+      const response = await this.fetch(`https://api.github.com/repos/${repo}`, { headers: { "user-agent": "isobot-queue" }, signal: AbortSignal.timeout(15_000) });
       if (response.status === 404) return "private";
       if (!response.ok) return "unknown";
       return (await response.json() as { private?: boolean }).private ? "private" : "public";
     } catch {
       return "unknown";
     }
-  }
-
-  private async post(content: string): Promise<string> {
-    const message = await this.discord("POST", `/channels/${this.c.channelId}/messages`, { content, allowed_mentions: { parse: [] } }) as { id: string };
-    return message.id;
-  }
-
-  private async reply(messageId: string, content: string): Promise<void> {
-    await this.discord("POST", `/channels/${this.c.channelId}/messages`, { content, allowed_mentions: { parse: [] }, message_reference: { message_id: messageId, fail_if_not_exists: false } });
-  }
-
-  private async discord(method: string, route: string, body?: unknown): Promise<unknown> {
-    const response = await this.fetch(`${DISCORD}${route}`, {
-      method,
-      headers: { authorization: `Bot ${this.c.discordToken}`, "content-type": "application/json", "user-agent": "isobot-owner-helper (https://github.com, 0.1)" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!response.ok) throw new Error(`Discord ${method} ${route.replace(/\d{15,}/g, ":id")}: HTTP ${response.status}`);
-    return response.status === 204 ? null : response.json();
   }
 
   private async relay<T = unknown>(method: string, route: string, body?: unknown): Promise<T> {
@@ -263,15 +214,6 @@ export class OwnerHelper {
     if (!response.ok) throw new Error(`relay ${method} ${route.split("?")[0]}: HTTP ${response.status} ${(await response.text()).trim().slice(0, 200)}`);
     return await response.json() as T;
   }
-
-  private load(): Record<string, Asked> {
-    try { return JSON.parse(readFileSync(this.c.stateFile, "utf8")) as Record<string, Asked>; } catch { return {}; }
-  }
-
-  private save(state: Record<string, Asked>): void {
-    writeFileSync(`${this.c.stateFile}.tmp`, JSON.stringify(state), { mode: 0o600 });
-    renameSync(`${this.c.stateFile}.tmp`, this.c.stateFile);
-  }
 }
 
 /** Reads KEY=value lines (the owner.env format), ignoring comments. */
@@ -284,19 +226,9 @@ export function parseEnvFile(text: string): Record<string, string> {
   return env;
 }
 
-export function ownerConfig(env: Record<string, string>, home: string, stateDir: string): OwnerConfig {
-  const need = (key: string) => {
-    const value = env[key]?.trim();
-    if (!value) throw new Error(`${key} is missing from owner.env`);
-    return value;
-  };
-  return {
-    sandboxUrl: need("ISOBOT_SANDBOX_URL"),
-    ownerToken: need("ISOBOT_RELAY_OWNER_TOKEN"),
-    discordToken: need("ISOBOT_DISCORD_BOT_TOKEN"),
-    channelId: need("ISOBOT_DISCORD_CHANNEL_ID"),
-    ownerIds: need("ISOBOT_OWNER_DISCORD_IDS").split(",").map(s => s.trim()).filter(Boolean),
-    home,
-    stateFile: path.join(stateDir, "grants.json"),
-  };
+/** owner.env → config, or null when it isn't set up (the queue then shows no requests). */
+export function ownerConfig(env: Record<string, string>, home: string): OwnerConfig | null {
+  const sandboxUrl = env.ISOBOT_SANDBOX_URL?.trim();
+  const ownerToken = env.ISOBOT_RELAY_OWNER_TOKEN?.trim();
+  return sandboxUrl && ownerToken ? { sandboxUrl, ownerToken, home } : null;
 }

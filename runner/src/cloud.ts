@@ -84,6 +84,10 @@ export class HttpSandboxApi implements SandboxApi {
   }
   async writeFile(name: string, file: string, data: Buffer | string) { await this.call("PUT", `${this.sandbox(name)}/files?path=${encodeURIComponent(file)}`, undefined, data); }
   async endRelayJob(name: string) { await this.call("DELETE", `/relay/jobs/${name}`); }
+  async lateGrants(): Promise<{ id: string; job: string; path: string }[]> {
+    return ((await (await this.call("GET", "/relay/late-grants")).json()) as { grants: { id: string; job: string; path: string }[] }).grants;
+  }
+  async consumeGrant(id: string) { await this.call("POST", `/relay/late-grants/${encodeURIComponent(id)}/consumed`); }
   /** Cloud Codex's ChatGPT login, held by the Worker (docs/engines.md). */
   async codexLogin() { return (await (await this.call("GET", "/codex/login")).json()) as CodexLoginStatus; }
   async storeCodexLogin(authJson: unknown) { return (await (await this.call("PUT", "/codex/login", authJson)).json()) as CodexLoginStatus; }

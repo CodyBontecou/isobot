@@ -163,13 +163,18 @@ export interface Grant extends GrantRequest {
   state: GrantState;
   created: number;
   decided: number | null;
+  /** Approved after it expired: the job had moved on, so the runner revises it with the files (consumed once it has). */
+  late: boolean;
+  consumed: boolean;
   /** The owner's helper's note: what was shared, or why not. */
   note: string | null;
   bytes: number | null;
 }
 
-/** How long a request waits for the owner before it expires. */
+/** How long a builder waits for the owner before it moves on (the request can still be approved later). */
 export const GRANT_WAIT_MS = 30 * 60_000;
+/** How long requests and approved copies are kept: a late approval revives the job within this window. */
+export const GRANT_KEEP_MS = 7 * 24 * 60 * 60_000;
 /** Largest copy the owner's helper may upload for one grant. */
 export const MAX_GRANT_BYTES = 200 * 1024 * 1024;
 /** Requests one job may make. */
