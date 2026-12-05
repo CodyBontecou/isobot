@@ -572,6 +572,16 @@ export class Store {
     return [...local, ...peers].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
   }
 
+  /** One job's events on every runner, newest first, with their row ids and typed data (the queue's event inspector). */
+  historyEventRecords(jobId: string, limit = 500): { id: number; at: string; kind: string; detail: string | null; data: EventData | null; runner: string | null }[] {
+    const local = (this.db.prepare("SELECT id, at, kind, detail, data FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as { id: number; at: string; kind: string; detail: string | null; data: string | null }[])
+      .map(row => ({ ...row, data: parseData(row.data), runner: null as string | null }));
+    const peers = (this.db.prepare("SELECT id, at, kind, detail, data, runner FROM peer_events WHERE job_id = ? ORDER BY at DESC LIMIT ?").all(jobId, limit) as { id: number; at: string; kind: string; detail: string | null; data: string | null; runner: string }[])
+      .map(row => ({ ...row, data: parseData(row.data) }));
+    // Same instant: the higher id is the later one.
+    return [...local, ...peers].sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id).slice(0, limit);
+  }
+
   /** Other runners' events after `afterAt` (ISO), oldest first, for `runner inspect`. */
   peerEventsSince(afterAt: string, options: { jobId?: string; limit?: number } = {}): (StoredEvent & { runner: string })[] {
     const rows = (options.jobId

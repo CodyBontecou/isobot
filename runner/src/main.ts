@@ -56,7 +56,7 @@ import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { mirrorDoctorLine, restoreStoreOnStart, startStoreMirror, storeMirrorCommand, STORE_MIRROR_FLUSH_MS } from "./storeMirror.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
-import { issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
+import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
@@ -1792,15 +1792,20 @@ async function main(): Promise<void> {
         },
         details: job => {
           const local = rt.store.historyJob(job.id);
+          const events = rt.store.historyEventRecords(job.id);
           return jobDetails(job, {
             now: new Date(),
-            events: rt.store.historyEvents(job.id, 6).map(e => ({ at: e.at, text: describeEvent(e.kind, e.detail, null), runner: e.runner })),
+            events: events.slice(0, 6).map(e => ({ at: e.at, text: describeEvent(e.kind, e.detail, null), runner: e.runner, ref: eventRef(e) })),
+            totalEvents: events.length,
             followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
             issue: issues.get(job.id) ?? "loading",
             lastError: local?.lastError ?? null,
             attempts: local?.attempts ?? 0,
           });
         },
+        inspect: (job, ref, width) => eventInspector(job, rt.store.historyEventRecords(job.id), ref, {
+          now: new Date(), width, describe: e => describeEvent(e.kind, e.detail, e.data),
+        }),
       });
     }
     case "job": {
