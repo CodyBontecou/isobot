@@ -1,4 +1,4 @@
-import type { OriginCache, CachedIssue } from "./origin.js";
+import type { OriginCache, CachedIssue, SeverityRating } from "./origin.js";
 import { priorityOf, type Severity } from "./severity.js";
 
 /**
@@ -49,7 +49,7 @@ export class Priorities {
   constructor(
     private origins: OriginCache,
     private lookup: (job: IssueRef) => Promise<CachedIssue>,
-    private rate: (issue: CachedIssue, origin: string, job: IssueRef) => Promise<{ severity: string; why: string }>,
+    private rate: (issue: CachedIssue, origin: string, job: IssueRef) => Promise<SeverityRating>,
     private budgetMs = RATE_BUDGET_MS,
   ) {}
 

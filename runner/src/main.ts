@@ -51,7 +51,9 @@ import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
-import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
+import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
+import { Decisions, decisionReport, formatDecisionReport, lastBuildSummary, severityRater } from "./decisions.js";
+import { jevDecider } from "./jev.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { mirrorDoctorLine, restoreStoreOnStart, startStoreMirror, storeMirrorCommand, STORE_MIRROR_FLUSH_MS } from "./storeMirror.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
@@ -93,6 +95,8 @@ interface Runtime {
   store: Store;
   github: GitHub;
   pipeline: Pipeline;
+  /** The decision model's live severity and shadow answers (decisions.ts); null without OPENROUTER_API_KEY. */
+  decisions: Decisions | null;
   /** Severities of queued work, so it starts in priority order (priority.ts). */
   priorities: Priorities;
   /** How many builds this Mac runs right now (governor.ts); null when off. */
@@ -308,10 +312,13 @@ function runtime(): Runtime {
     },
     onNote: message => store.event(job.id, "engine", message),
   });
+  // The decision model (decisions.ts): only with OPENROUTER_API_KEY in runner.env; without it nothing asks Jev.
+  const jev = jevDecider(env.openrouterKey);
+  const decisions = jev ? new Decisions(store, jev) : null;
   // Queued work starts in priority order (priority.ts): severities kept with the queue view's (origin.ts).
   const priorities = new Priorities(OriginCache.in(env.home, config.labels.hotfix),
     job => github.issue(job.owner, job.repo, job.number),
-    (issue, origin, job) => builder.rateSeverity({ repo: `${job.owner}/${job.repo}`, origin, title: issue.title, body: issue.body ?? "", labels: issue.labels }));
+    severityRater(decisions, input => builder.rateSeverity(input)));
   // The governor measures how a Mac is being used; the control container isn't one.
   const governor = env.role === "control" || config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
     ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
@@ -583,7 +590,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1215,7 +1222,9 @@ async function loop(rt: Runtime): Promise<void> {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
+          void autoRetry({ store: rt.store, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
+            // Shadow only (decisions.ts): Jev's guess at how the retry goes, kept for `runner decisions`.
+            shadow: rt.decisions ? (job, attempt) => rt.decisions!.retryShadow(job, attempt, lastBuildSummary(rt.store, job.id)) : undefined }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
             for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
           }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
@@ -1535,6 +1544,9 @@ async function doctor(rt: Runtime): Promise<boolean> {
         : agents.message);
     }
   }
+  console.log(rt.decisions
+    ? "ℹ️  Jev (OPENROUTER_API_KEY): rates severities it is sure of and shadows triage and auto-retry; `decisions` reports agreement."
+    : "ℹ️  Jev is off (no OPENROUTER_API_KEY in runner.env): Haiku rates every severity, as before.");
   if (process.env.ANTHROPIC_API_KEY) console.log("ℹ️  ANTHROPIC_API_KEY is set in the runner's environment; builders never receive it, so they use the subscription login.");
   for (const { owner, repo } of configuredRepos(rt.config)) {
     try {
@@ -1614,6 +1626,10 @@ const HELP = `isobot runner
   run                 Loop forever: claim approved issues, build, review, merge, release, triage
   once                Claim and build whatever is approved right now, then exit
   triage              Run one triage pass over Discord, GitHub and email, then exit
+  decisions [--days n] [--json]
+                      How the decision model (Jev, with OPENROUTER_API_KEY) agrees with isobot: severities it decided
+                      or left to Haiku, its shadow triage answers against Claude's, and its auto-retry guesses against
+                      how the retries went (docs/runner.md#decision-model)
   status              Show recent jobs
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
@@ -1730,7 +1746,21 @@ async function main(): Promise<void> {
     case "triage": {
       acquireLock(rt.env);
       const report = await triage(rt);
+      await rt.decisions?.settled();
       console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "decisions": {
+      const args = process.argv.slice(3);
+      const at = args.indexOf("--days");
+      const days = at === -1 ? null : Number(args[at + 1]);
+      if (days !== null && !(days > 0 && days <= 3650)) { console.error("Usage: decisions [--days n] [--json]"); process.exitCode = 2; return; }
+      const report = decisionReport(rt.store, {
+        sinceIso: days ? new Date(Date.now() - days * 86_400_000).toISOString() : "",
+        retriesOf: id => ledger(rt.store, id).count,
+      });
+      if (!rt.decisions) console.error("ℹ️  OPENROUTER_API_KEY isn't set in runner.env, so nothing asks Jev; this is what was stored before.\n");
+      console.log(args.includes("--json") ? JSON.stringify(report, null, 1) : formatDecisionReport(report));
       return;
     }
     case "status": {
@@ -1781,9 +1811,8 @@ async function main(): Promise<void> {
       const rateInBackground = () => {
         if (rating || args.includes("--no-rate")) return;
         rating = true;
-        void origins.rate(shown(), lookup, (issue, origin, job) => rt.builder.rateSeverity({
-          repo: `${job.owner}/${job.repo}`, origin, title: issue.title, body: issue.body ?? "", labels: issue.labels,
-        })).catch(() => 0).finally(() => { rating = false; });
+        void origins.rate(shown(), lookup, severityRater(rt.decisions, input => rt.builder.rateSeverity(input)))
+          .catch(() => 0).finally(() => { rating = false; });
       };
       // Each expanded job's issue description, read once per run.
       const issues = new Map<string, string[] | "loading" | { error: string }>();

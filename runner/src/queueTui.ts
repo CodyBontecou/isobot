@@ -733,7 +733,8 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
   ];
   lines.push(facts.join(" · "));
   if (job.severity) {
-    const why = job.severityBy === "claude" ? `rated by Claude${job.severityWhy ? `: ${job.severityWhy}` : ""}` : "from the issue";
+    const why = job.severityBy === "claude" ? `rated by Claude${job.severityWhy ? `: ${job.severityWhy}` : ""}`
+      : job.severityBy === "jev" ? job.severityWhy || "rated by Jev" : "from the issue";
     lines.push(`${label("severity")} ${job.severity} ${label(`(${why})`)}`);
   } else lines.push(label("severity not rated yet"));
   lines.push(`${label("issue ")} ${color ? hyperlink(job.issueUrl, shortUrl(job.issueUrl), true) : job.issueUrl}`);

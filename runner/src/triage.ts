@@ -4,6 +4,7 @@ import type { Builder, TriageDecision, TriageItem } from "./builder.js";
 import { configuredRepos, type AppStoreConfig, type ImapAccount, type RunnerConfig } from "./config.js";
 import type { GitHubApi } from "./github.js";
 import { CONTROLS, PROPOSAL_CONTROLS, type Notifier } from "./notify.js";
+import type { Decisions } from "./decisions.js";
 import type { Store } from "./store.js";
 
 /** New inbound items since the last pass, plus the cursor moves to apply once triage succeeds. */
@@ -340,6 +341,8 @@ export interface TriageDeps {
   builder: Builder;
   notifier: Notifier;
   sources: Source[];
+  /** The decision model's shadow (decisions.ts): asked beside Claude, never acted on. Null or absent: off. */
+  decisions?: Decisions | null;
 }
 
 export interface TriageReport {
@@ -377,6 +380,12 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     if (await deps.github.isPublic(owner, repo).catch(() => true)) publicRepos.push(name);
   }
   const byId = new Map(items.map(item => [item.id, item]));
+  // Shadow only: Jev answers about each item in the background while Claude triages; nothing here waits for it.
+  try {
+    deps.decisions?.triageShadow(items, repos);
+  } catch (error) {
+    console.warn(`[triage] jev shadow: ${(error as Error).message}`);
+  }
   const proposals: TriageReport["proposals"] = [];
   const digests: string[] = [];
   const labels = deps.config.labels;
@@ -387,6 +396,11 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     const chunk = items.slice(start, start + TRIAGE_CHUNK);
     const result = await deps.builder.triage({ items: chunk, repos, publicRepos, maxProposals: Math.max(budget, 0), hints: deps.config.vox?.hints });
     if (result.digest) digests.push(result.digest);
+    try {
+      deps.decisions?.recordTriage(chunk, result.decisions);
+    } catch (error) {
+      console.warn(`[triage] jev shadow: ${(error as Error).message}`);
+    }
     const ranked = result.decisions.filter(d => d.action === "propose").sort((a, b) => b.confidence - a.confidence);
     const perItem = new Map<string, number>();
     for (const decision of ranked) {
