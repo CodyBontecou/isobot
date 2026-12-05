@@ -385,8 +385,9 @@ check, when) and checks the ones that are due on every cycle. So:
 
 - **A PR waiting for CI holds no build slot.** The job shows as `awaiting_ci`; the next job
   starts. CI is checked every 30 seconds. "No CI" is final after 5 minutes, and after 90
-  minutes of pending the PR is left to you. When CI settles, the gates run again on the issue
-  as it is then, and isobot merges (and releases) or hands the PR to you.
+  minutes of pending the PR is left to you. When CI passes, a final review sees its results
+  ([Review](review.md), step 7), the gates run again on the issue as it is then, and isobot
+  merges (and releases) or hands the PR to you.
 - **A restart loses nothing.** Follow-ups are in SQLite, so a runner restarted while a PR waits
   for CI carries on waiting instead of reviewing again.
 - A follow-up that keeps erroring is retried every 5 minutes; after five non-temporary errors the

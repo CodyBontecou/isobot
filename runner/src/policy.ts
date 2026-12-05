@@ -22,6 +22,12 @@ export interface GateInput {
   securityMinSeverity?: Severity;
   /** The repository's merge breaker (outcomes.ts): set while a recent bad isobot merge holds automatic merges back. */
   hold?: { until: string; reason: string } | null;
+  /**
+   * A final review still comes after GitHub CI (requireCi): an approval with no open concerns leaves its confidence,
+   * risk and blockers to it, so a doubt CI can settle doesn't hand the PR to the owner before CI runs. A change
+   * request or open concerns still count now. A blocker the final review keeps still goes to the owner (gate()).
+   */
+  reviewAfterCi?: boolean;
 }
 
 export interface GateDecision {
@@ -40,6 +46,14 @@ export function reviewShortfalls(review: Review, policy: Pick<RepoPolicy, "minRe
   if (review.confidence < policy.minReviewConfidence) reasons.push(`reviewer confidence ${review.confidence.toFixed(2)} is below ${policy.minReviewConfidence}`);
   if (review.risk === "high") reasons.push("the reviewer rated the change high risk");
   return reasons;
+}
+
+/**
+ * An approval with no open concerns: what it falls short on (confidence, risk, blockers) is a judgement the final
+ * review after CI can make again. Concerns are code problems the builder had its rounds for; CI doesn't settle them.
+ */
+export function scoreOnly(review: Review): boolean {
+  return review.verdict === "approve" && review.concerns.length === 0;
 }
 
 /** How much an approval's confidence must rise over two review rounds to be worth a third. */
@@ -86,7 +100,7 @@ export function evaluateGate(input: GateInput): GateDecision {
   if (input.issueLabels.some(label => label.toLowerCase() === input.stopLabel.toLowerCase())) reasons.push("the issue has the stop label");
   if (!checks.configured) reasons.push("no runner checks are configured for this repository");
   else if (!checks.passed) reasons.push("runner checks failed");
-  reasons.push(...reviewShortfalls(review, policy));
+  if (!(input.reviewAfterCi && scoreOnly(review))) reasons.push(...reviewShortfalls(review, policy));
   if (diff.files.length === 0) reasons.push("the change is empty");
   const stray = strayPaths(policy, diff);
   if (stray.protected.length) reasons.push(`touches protected paths: ${stray.protected.slice(0, 8).join(", ")}`);
