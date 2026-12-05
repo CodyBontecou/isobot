@@ -67,6 +67,7 @@ treats it the same way:
 | Stop (🛑) | Ready, building | `+isobot:stop`, `-isobot:ready` |
 | Retry (🔁) | Failed or stopped | `-isobot:stop`, `+isobot:ready` unless a build or PR is already on it |
 | Dismiss (🧹) | Any (asks "Close it?" first) | `+isobot:cleanup` (and `+isobot:stop` if building): the runner closes the issue as not planned and cleans up |
+| Claude | Any, and **Open in Claude Code** in a job's side pane | None: opens the task in Claude Code in a new Rex tab on your Mac ([below](#open-in-claude-code)) |
 
 How a click travels:
 
@@ -85,6 +86,29 @@ runner  ──next push (sent at once): actionResults──▶ board marks it do
   the pipeline's "who added it" check. Approving doesn't add `isobot:auto`, like ✅ in Discord.
 - While a click waits, the page refreshes every 4 seconds; the runner pushes a fresh GitHub read with the result,
   so the card moves columns within seconds of the runner applying it.
+
+### Open in Claude Code
+
+**Claude** on a task card, or **Open in Claude Code** in a job's side pane (a card's *timeline →*, a Done card, a
+row in Jobs), opens the task in an interactive Claude Code session in a new tab of Rex on your Mac. It's the same
+session as `c` in the terminal queue ([runner.md](runner.md#open-in-claude-code)): the builder's session forked when
+the Mac has it, else a new one given the issue and its whole timeline, or just the issue for a task isobot hasn't built.
+
+It can't go the way of the other buttons, because the runner that leads the board (and applies those) may be the
+control container, which has no Mac. So `claude` clicks are a lane of their own:
+
+```
+browser ──POST /api/actions {kind: "claude"}──▶ board: actions table, pending (never in a push's answer)
+Mac runner leading the handoff duty ──GET /api/ingest/actions?for=mac every 5 s──▶ the claude clicks
+runner: rex window new --session isobot … claude …  ──POST /api/ingest/actions {results}──▶ board marks it done or failed
+```
+
+- The tab opens in the Rex session named by `handoff.rexSession` (default `isobot`, which autotab files isobot work
+  in); a runner never starts a Rex server of its own (`--autostart=false`), so a Mac without one reports a failure.
+- A click nobody takes within 3 minutes is marked failed ("No Mac runner picked it up"), sooner than the others,
+  since a tab opening long after the click would surprise you. A click replaces a waiting one of its own lane only,
+  so it never withdraws a pending Approve.
+- It runs with the owner's own Claude sign-in through the login shell; none of the runner's tokens go to the tab.
 
 ## Agent
 

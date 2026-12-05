@@ -98,7 +98,8 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 #### Open in Claude Code
 
-`c` in the queue, **Open it in Claude Code** in *Manage a Job…*, or `runner claude <repo#n>` opens a new Rex tab with an
+`c` in the queue, **Open it in Claude Code** in *Manage a Job…*, **Claude** on the board ([board.md](board.md#open-in-claude-code)),
+or `runner claude <repo#n>` opens a new Rex tab with an
 interactive Claude Code session that already knows the job, to ask about it or pick the work up yourself
 ([claudeTab.ts](../runner/src/claudeTab.ts)):
 
@@ -106,7 +107,8 @@ interactive Claude Code session that already knows the job, to ask about it or p
   conversation, and a first message catches it up on what the runner recorded since (reviews, CI, notes, failures, the
   state now) and tells it it's no longer the unattended builder. The builder's own session stays as it was.
 - **A new session given the job** otherwise (a cloud or MacBook build, or no session yet): the issue, PR, branch, last
-  error, what it waits on, and the whole timeline with each event's text and data (the newest ~40 KB).
+  error, what it waits on, and the whole timeline with each event's text and data (the newest ~40 KB). An issue
+  isobot hasn't built (a proposed task on the board) gets the issue alone.
 
 In the inspector, the event you're looking at goes in whole as well. The context is framed as data (it quotes the
 issue's author, reviewers and tools), and Claude is asked to say where the job stands and wait, and not to push,
