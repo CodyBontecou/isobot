@@ -130,6 +130,8 @@ export interface GitHubApi {
   /** Closes a PR without merging it. */
   closePull(owner: string, repo: string, number: number): Promise<void>;
   ciState(owner: string, repo: string, sha: string): Promise<CiState>;
+  /** Each check run and commit status on a commit with its result, for the final review. Optional for fakes. */
+  ciJobs?(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]>;
   merge(owner: string, repo: string, number: number, sha: string, title: string): Promise<string>;
   ensureLabels(owner: string, repo: string, labels: Labels): Promise<void>;
   /** The commit the site's newest successful production deploy shipped, or null when there is none. */
@@ -518,6 +520,17 @@ export class GitHub implements GitHubApi {
       runs.map(run => ({ status: run.status, conclusion: run.conclusion })),
       statuses.data.statuses.map(status => status.state),
     );
+  }
+
+  async ciJobs(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]> {
+    const [runs, statuses] = await Promise.all([
+      this.octokit.paginate(this.octokit.checks.listForRef, { owner, repo, ref: sha, per_page: 100 }),
+      this.octokit.repos.getCombinedStatusForRef({ owner, repo, ref: sha }),
+    ]);
+    return [
+      ...runs.map(run => ({ name: run.name, conclusion: run.conclusion ?? run.status })),
+      ...statuses.data.statuses.map(status => ({ name: status.context, conclusion: status.state })),
+    ];
   }
 
   async latestDeploy(owner: string, repo: string, deploy: DeploySignal): Promise<string | null> {

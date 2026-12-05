@@ -227,6 +227,8 @@ test("reviewMetrics counts reviews per settled build, auto-merges, owner wait an
   const review = (job: string, round: number) => store.event(job, "review", "r", { type: "review", v: 1, round, verdict: "approve", confidence: 0.9, risk: "low" });
   // Job a: one review, isobot merged. Job b: three reviews, left to the owner, merged later.
   review("o/r#1", 1);
+  // The final review after CI isn't a round.
+  store.event("o/r#1", "review", "final", { type: "review", v: 1, round: 0, final: true, verdict: "approve", confidence: 0.92, risk: "low" });
   store.event("o/r#1", "gate", "merge", { type: "gate", v: 1, merge: true, reasons: [] });
   store.event("o/r#1", "state", null, { type: "state", v: 1, from: "awaiting_ci", to: "merged" });
   review("o/r#2", 1); review("o/r#2", 2); review("o/r#2", 3);

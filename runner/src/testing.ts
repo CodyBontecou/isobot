@@ -176,6 +176,9 @@ export class FakeGitHub implements GitHubApi {
   async updatePull(_owner: string, _repo: string, number: number, body: string): Promise<void> { this.pulls.get(number)!.body = body; }
   async closePull(_owner: string, _repo: string, number: number): Promise<void> { this.pulls.get(number)!.state = "closed"; }
   async ciState(): Promise<CiState> { return this.ci; }
+  /** The jobs ciJobs reports (the final review's evidence). */
+  ciJobList: { name: string; conclusion: string }[] = [{ name: "E2E Tests", conclusion: "success" }];
+  async ciJobs(): Promise<{ name: string; conclusion: string }[]> { return this.ciJobList; }
   async merge(_owner: string, _repo: string, number: number): Promise<string> {
     const pull = this.pulls.get(number)!;
     Object.assign(pull, { state: "closed", merged: true, mergeCommitSha: `merge-${number}` });

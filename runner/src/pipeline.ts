@@ -17,7 +17,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
-import { evaluateGate, reviewShortfalls, reviewStopReason, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
+import { evaluateGate, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
 import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
@@ -215,6 +215,10 @@ interface MergeContext {
   errors?: number;
   /** Set when the wait is a retry of a merge GitHub refused for a race (retryRefusedMerge), not the first CI wait. */
   mergeRetry?: boolean;
+  /** The commit the change started from, for the final review's diff. Follow-ups saved before it existed lack it. */
+  baseSha?: string;
+  /** `review` is the final review, made after GitHub CI passed (finalReview); a merge retry doesn't review again. */
+  audited?: boolean;
 }
 
 const leaseKey = (id: string) => `lease:${id}`;
@@ -1071,6 +1075,7 @@ export class Pipeline {
           cwd: workspace, task, diff: incremental ? await repo.diff(lastReviewedSha!, sha) : fullDiff, checks: formatChecks(checks),
           media: collectMedia(mediaDir).files.map(f => f.file), previous, content: job.kind === "content", guide: guide ?? undefined,
           ...(deviceRuns.length ? { deviceRuns } : {}),
+          ...(policy.requireCi ? { ci: { stage: "ahead" as const } } : {}),
           ...(incremental ? { sinceLast: { files: (await repo.diffStat(baseSha, sha)).files.map(f => f.path) } } : {}),
         });
         lastReviewedSha = sha;
@@ -1201,9 +1206,10 @@ export class Pipeline {
       if (limits.fileFollowUps && preExisting.size && job.kind === "issue") await this.fileFollowUps(job, pr, [...preExisting]);
       const context: MergeContext = {
         sha, prNumber: pr.number, prUrl: pr.url, title: issue.title, diff, checks, review, security: reviewed,
-        fingerprint: source.fingerprint, trusted: source.trusted, author: source.author,
+        fingerprint: source.fingerprint, trusted: source.trusted, author: source.author, baseSha,
       };
-      const gate = await this.gate(job, policy, context);
+      // With CI required, this review isn't the last word: the final review after CI decides on confidence and risk.
+      const gate = await this.gate(job, policy, context, policy.requireCi);
       if (gate.merge && policy.requireCi) {
         // CI is a follow-up, not a wait inside the build: the slot frees for the next job, and a restart keeps it.
         store.update(job.id, { state: "awaiting_ci" });
@@ -1321,7 +1327,7 @@ export class Pipeline {
   }
 
   /** The merge decision, from the build's results and the issue as it is now. Re-run right before merging. */
-  private async gate(job: Job, policy: RepoPolicy, context: MergeContext): Promise<GateDecision> {
+  private async gate(job: Job, policy: RepoPolicy, context: MergeContext, reviewAfterCi = false): Promise<GateDecision> {
     const current = await this.deps.github.issue(job.owner, job.repo, job.number);
     const owner = await this.ownerOriginated(current);
     const effective = owner ? { ...policy, autonomy: policy.ownerAutonomy ?? policy.autonomy } : policy;
@@ -1330,7 +1336,7 @@ export class Pipeline {
     const hold = job.kind === "issue" && effective.autonomy === "merge" ? activeHold(this.deps.store, job.owner, job.repo, this.now()) : null;
     const decision = evaluateGate({
       policy: effective, diff: context.diff, checks: context.checks, review: context.review, issueLabels: current.labels, stopLabel: this.labels.stop,
-      security: context.security, securityMinSeverity: limits.securityMinSeverity, hold,
+      security: context.security, securityMinSeverity: limits.securityMinSeverity, hold, reviewAfterCi,
     });
     if (!owner && policy.autonomy !== "merge" && policy.ownerAutonomy === "merge") {
       decision.reasons.push(`it isn't marked as yours; when you add \`${this.labels.auto}\` yourself, isobot merges once every gate passes`);
@@ -1343,6 +1349,8 @@ export class Pipeline {
     // Sibling turns are alternatives built on the same parent, so which one lands is the owner's call, whatever the repo's autonomy.
     if (parseTreeMarker(current.body) || this.treeRef(job.id)) decision.reasons.push("Prompt Tree turns stay open as PRs: sibling turns are alternatives, so you choose which one to merge");
     const ownerHold = decision.reasons.length > before || hasLabel(current, this.labels.stop) || (!owner && policy.autonomy !== "merge");
+    // Handed over before CI for another reason: the owner still hears what the review fell short on.
+    if (reviewAfterCi && decision.reasons.length && scoreOnly(context.review)) decision.reasons.push(...reviewShortfalls(context.review, effective));
     return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold };
   }
 
@@ -1476,10 +1484,13 @@ export class Pipeline {
     // The merge and release run beside the cycle, like a build, so a long release doesn't hold up claiming.
     const work = (async () => {
       try {
+        // CI passed on the reviewed commit: the final review sees its results and its confidence decides the merge.
+        const judged = outcome === "success" && policy.requireCi && !context.audited && context.baseSha
+          ? await this.finalReview(job, policy, context) : context;
         // Labels and issue text can change during a long CI run; judge again right before merging.
-        const gate = outcome === "success" ? await this.gate(job, policy, context)
+        const gate = outcome === "success" ? await this.gate(job, policy, judged)
           : { merge: false, reasons: [outcome === "none" ? "no GitHub CI reported on the PR" : `GitHub CI is ${outcome}`] };
-        await this.conclude(job, policy, context, gate);
+        await this.conclude(job, policy, judged, gate);
         // A raced merge goes back to waiting for CI (retryRefusedMerge); keep that follow-up.
         if (store.get(job.id)?.state !== "awaiting_ci") store.clearFollowUp(job.id, "ci");
       } catch (error) {
@@ -1487,6 +1498,39 @@ export class Pipeline {
       }
     })().finally(() => this.background.delete(job.id));
     this.background.set(job.id, work);
+  }
+
+  /**
+   * The last review, after GitHub CI passed on the commit: a fresh reviewer gets the change, CI's jobs and the review
+   * made before CI, and its verdict replaces that one for the gate. CI is evidence a review before it can't have, so
+   * a merge waits for this instead of a score that held back for "until CI passes". Every PR in a repo that
+   * requires CI gets one.
+   */
+  private async finalReview(job: Job, policy: RepoPolicy, context: MergeContext): Promise<MergeContext> {
+    const { github, store } = this.deps;
+    const ex = this.executor(job, policy);
+    const baseSha = context.baseSha!;
+    const { task } = await this.taskFor(await github.issue(job.owner, job.repo, job.number));
+    const jobs = await github.ciJobs?.(job.owner, job.repo, context.sha).catch(() => []) ?? [];
+    await this.feed(job, { phase: "reviewing" }, "🧾 GitHub CI passed. Final review with its results…");
+    const name = `final-review__${job.number}`;
+    const dir = await ex.repo.createWorkspace(name, context.sha);
+    try {
+      const earlier = context.review;
+      const review = await ex.builder.review({
+        cwd: dir, task, diff: await ex.repo.diff(baseSha, context.sha), checks: formatChecks(context.checks),
+        guide: (await this.reviewGuide(ex.repo, baseSha)) ?? undefined, content: job.kind === "content",
+        ci: { stage: "passed", jobs, earlier: { confidence: earlier.confidence, risk: earlier.risk, summary: earlier.summary, concerns: earlier.concerns, blockers: earlier.blockers ?? [] } },
+      });
+      store.event(job.id, "review", `final ${review.verdict} ${review.confidence} ${review.risk}: ${review.summary}`, {
+        type: "review", v: 1, round: 0, final: true, verdict: review.verdict, confidence: review.confidence, risk: review.risk,
+        concerns: review.concerns, blockers: review.blockers ?? [], nits: review.nits ?? [], preExisting: review.preExisting ?? [],
+      });
+      await this.deps.notifier.say(job, reviewLine(review).replace("🔍 Review:", "🔍 Final review, after CI:"));
+      return { ...context, review: { ...review, ...(earlier.deviceRuns ? { deviceRuns: earlier.deviceRuns } : {}) }, audited: true };
+    } finally {
+      await ex.repo.removeWorkspace(name).catch(() => undefined);
+    }
   }
 
   /**

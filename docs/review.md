@@ -44,6 +44,21 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    open the merge is yours.
 6. **Gate.** As before (checks, confidence, risk, protected paths, tests, trusted author, CI), plus open security
    findings and the repository's breaker.
+7. **Final review, after CI** (repositories with `requireCi`). A review before the push can't see GitHub CI, so it
+   isn't the last word there:
+   - The reviewer is told CI runs next and is waited for, so it doesn't mark a change down for tests only CI runs
+     (an e2e or visual suite) and never makes "CI must pass" a blocker.
+   - The gate before CI leaves a **clean approval's** confidence and risk to the final review: one with no open
+     concerns and no blockers. A change request, open concerns or blockers still go to you right away, with the
+     score among the reasons. A second reviewer never clears what was yours to decide.
+   - Once CI passes on the reviewed commit, a fresh reviewer gets the change, each CI job's result and the earlier
+     review. Its verdict replaces that one, and the gate runs again on it: it merges, or the PR goes to you with its
+     reasons. Failed or missing CI goes to you without a final review. A merge GitHub refused and retries doesn't
+     review again.
+
+   Every PR in such a repository gets one: one more reviewer call, after CI and outside the build slot. It came from
+   a dependency update that approved at 0.78 "until the CI e2e run passes", went to the owner, and sat there after
+   CI passed.
 
 ## Device checks
 

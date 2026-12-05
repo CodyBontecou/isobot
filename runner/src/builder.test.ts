@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { agentSettings, builderSettings, ClaudeCodeBuilder, CONTENT_REVIEW_RULES, defaultDenyPaths, parseResult, parseReview, parseTriage, previousReview, RESUME_PROMPT, revisePrompt } from "./builder.js";
+import { agentSettings, builderSettings, ciSection, ClaudeCodeBuilder, CONTENT_REVIEW_RULES, defaultDenyPaths, parseResult, parseReview, parseTriage, previousReview, RESUME_PROMPT, revisePrompt } from "./builder.js";
 import { testConfig } from "./testing.js";
 
 test("parses the CLI's JSON result, including after stray diagnostics", () => {
@@ -142,4 +142,19 @@ test("content reviews get the content rubric and the web; code reviews stay offl
   assert.equal(flag(calls[1], "--tools"), "Read,Grep,Glob");
   assert.ok(!calls[1].includes("--allowedTools"));
   assert.ok(!flag(calls[1], "--append-system-prompt").includes(CONTENT_REVIEW_RULES));
+});
+
+test("the reviewer hears GitHub CI is coming before it, and gets its jobs and the earlier review after it", () => {
+  assert.equal(ciSection(undefined), "");
+  const ahead = ciSection({ stage: "ahead" });
+  assert.match(ahead, /waits for it to pass on exactly this commit/);
+  assert.match(ahead, /"CI must pass" is never a blocker/);
+  const passed = ciSection({
+    stage: "passed", jobs: [{ name: "E2E Tests", conclusion: "success" }],
+    earlier: { confidence: 0.78, risk: "medium", summary: "Needs the e2e run", concerns: [], blockers: ["Check sign-in"] },
+  });
+  assert.match(passed, /final review/);
+  assert.match(passed, /- E2E Tests: success/);
+  assert.match(passed, /confidence 0\.78 \(risk medium\)[\s\S]*Needs the e2e run/);
+  assert.match(passed, /Its blockers:\n- Check sign-in/);
 });

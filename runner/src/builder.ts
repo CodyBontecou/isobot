@@ -164,6 +164,18 @@ export interface ReviewInput {
   content?: boolean;
   /** The change's e2e tests as the runner ran them on the job's devices (deviceChecks.ts). */
   deviceRuns?: DeviceRun[];
+  /**
+   * GitHub CI. `ahead`: the repository requires CI, so it runs on the PR after this review and a final review sees
+   * its results before anything merges. `passed`: that final review, on the commit CI passed, with the jobs it ran
+   * and the review made before CI.
+   */
+  ci?: { stage: "ahead" } | { stage: "passed"; jobs: CiJob[]; earlier: Pick<Review, "confidence" | "risk" | "summary" | "concerns" | "blockers"> };
+}
+
+/** One GitHub check run or commit status on a commit. */
+export interface CiJob {
+  name: string;
+  conclusion: string;
 }
 
 export interface VerifyInput {
@@ -954,7 +966,34 @@ export function reviewPrompt(input: ReviewInput, media = ""): string {
       `\`\`\`diff\n${input.diff}\n\`\`\``,
     ].join("\n\n")
     : `\n\n## Diff\n\`\`\`diff\n${input.diff}\n\`\`\``;
-  return `## Task\n${input.task}\n\n## Runner checks\n${input.checks}${formatDeviceRuns(input.deviceRuns ?? [])}${media}${guide}${previousReview(input.previous)}${diff}`;
+  return `## Task\n${input.task}\n\n## Runner checks\n${input.checks}${ciSection(input.ci)}${formatDeviceRuns(input.deviceRuns ?? [])}${media}${guide}${previousReview(input.previous)}${diff}`;
+}
+
+/**
+ * What the reviewer knows about GitHub CI. Before CI it is told CI is still to come and will be waited for, so it
+ * doesn't mark the change down for tests only CI runs (#10 on the website: 0.78 "until the e2e run passes", and
+ * nothing looked again once it did). After CI it gets the results as evidence for the final call.
+ */
+export function ciSection(ci: ReviewInput["ci"]): string {
+  if (!ci) return "";
+  if (ci.stage === "ahead") {
+    return [
+      "\n\n## GitHub CI",
+      "This repository's GitHub CI runs on the PR after your review. The runner waits for it to pass on exactly this commit, and a final review then sees its results before anything merges; a CI failure never merges.",
+      "So don't hold your confidence down for tests that only GitHub CI runs (an e2e or visual suite, a build on another platform): judge everything else as it stands, and name in your summary what you are counting on CI to show.",
+      "\"CI must pass\" is never a blocker or a concern: the runner already waits for it. Keep blockers for what CI can't show.",
+    ].join("\n");
+  }
+  const list = (items: string[]) => items.length ? items.map(c => `- ${c}`).join("\n") : "(none)";
+  return [
+    "\n\n## GitHub CI passed: this is the final review",
+    "GitHub CI finished on exactly this commit and passed. Its jobs:",
+    ci.jobs.length ? ci.jobs.map(j => `- ${j.name}: ${j.conclusion}`).join("\n") : "(GitHub reported success but listed no jobs)",
+    `Before CI ran, a review approved this change with confidence ${ci.earlier.confidence.toFixed(2)} (risk ${ci.earlier.risk}). It said:\n${ci.earlier.summary.trim().slice(0, 3000) || "(no summary)"}`,
+    `Its concerns:\n${list(ci.earlier.concerns)}`,
+    `Its blockers:\n${list(ci.earlier.blockers ?? [])}`,
+    "Your confidence decides the merge, and nothing runs after you. Count the passing jobs toward it for what they really test (open the workflow files to see), and check the earlier review's points against the diff yourself. A doubt that CI has now settled no longer counts against the change; one CI doesn't test still does.",
+  ].join("\n\n");
 }
 
 /** The previous round, for the reviewer prompt. The builder's response is its own claim, not evidence. */

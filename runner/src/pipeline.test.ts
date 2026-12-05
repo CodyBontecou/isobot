@@ -1232,6 +1232,101 @@ test("an interrupted build with no workspace left (a reboot cleared it) starts o
 
 // Follow-ups: CI is checked from SQLite between cycles instead of inside the build.
 
+// The final review: with CI required, a clean approval's score is judged again once CI has passed on the commit.
+
+const scoreShort = { verdict: "approve" as const, confidence: 0.78, risk: "medium" as const, summary: "Right, but the e2e suite only runs in CI", concerns: [], blockers: [] };
+
+test("a clean approval below the bar waits for CI, and the final review with CI's results merges it", async () => {
+  const { github, pipeline, builder, store, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [scoreShort, { verdict: "approve", confidence: 0.92, risk: "low", summary: "E2E passed on the commit", concerns: [] }];
+  github.add(OWNER, NAME, 60, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+
+  assert.deepEqual(github.merged, [100], "merged on the final review, not handed to the owner");
+  assert.equal(builder.reviewInputs.length, 2);
+  assert.deepEqual(builder.reviewInputs[0].ci, { stage: "ahead" });
+  const final = builder.reviewInputs[1].ci;
+  assert.equal(final?.stage, "passed");
+  if (final?.stage === "passed") {
+    assert.deepEqual(final.jobs, [{ name: "E2E Tests", conclusion: "success" }]);
+    assert.equal(final.earlier.confidence, 0.78);
+  }
+  assert.match(builder.reviewInputs[1].diff, /./, "the final review sees the whole change");
+  assert.ok(repo.calls.some(c => c.startsWith("remove final-review__60")), "its workspace is cleaned up");
+  const reviews = store.eventsSince(0, { jobId: `${REPO}#60` }).flatMap(e => e.data?.type === "review" ? [e.data] : []);
+  assert.deepEqual(reviews.map(r => [r.confidence, r.final ?? false]), [[0.78, false], [0.92, true]]);
+  assert.match(github.commentsFor(OWNER, NAME, 60).at(-1)!, /confidence 0\.92/);
+});
+
+test("a final review that still falls short leaves the merge to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [scoreShort, { ...scoreShort, confidence: 0.8, summary: "CI doesn't cover sign-in" }];
+  github.add(OWNER, NAME, 61, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.equal(store.get(`${REPO}#61`)!.state, "pr_open");
+  assert.match(github.commentsFor(OWNER, NAME, 61).at(-1)!, /confidence 0\.80 is below 0\.85/);
+});
+
+test("failed CI never gets a final review: the PR goes to the owner", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  github.ci = "failure";
+  builder.reviews = [scoreShort];
+  github.add(OWNER, NAME, 62, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.equal(builder.reviewInputs.length, 1);
+  assert.match(github.commentsFor(OWNER, NAME, 62).at(-1)!, /GitHub CI is failure/);
+});
+
+test("an approval with blockers goes to the owner before CI, with its score among the reasons", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [{ ...scoreShort, blockers: ["Pick which sign-in providers stay"] }];
+  github.add(OWNER, NAME, 63, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviewInputs.length, 1, "no final review");
+  assert.ok(!store.eventsSince(0, { jobId: `${REPO}#63` }).some(e => e.kind === "ci"), "doesn't wait for CI");
+  assert.match(github.commentsFor(OWNER, NAME, 63).at(-1)!, /confidence 0\.78 is below 0\.85[\s\S]*sign-in providers/);
+});
+
+test("an owner hold before CI still lists the review's score", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], protectedPaths: ["**"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [scoreShort];
+  github.add(OWNER, NAME, 64, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviewInputs.length, 1);
+  assert.match(github.commentsFor(OWNER, NAME, 64).at(-1)!, /protected paths[\s\S]*confidence 0\.78 is below 0\.85/);
+});
+
+test("without required CI the first review decides, and the reviewer isn't told CI is coming", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [scoreShort];
+  github.add(OWNER, NAME, 65, "Update vulnerable dependencies", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.equal(builder.reviewInputs.length, 1);
+  assert.equal(builder.reviewInputs[0].ci, undefined);
+  assert.match(github.commentsFor(OWNER, NAME, 65).at(-1)!, /confidence 0\.78 is below 0\.85/);
+});
+
 test("a PR waiting for CI frees its build slot, and a restarted runner picks the wait up and merges", async () => {
   const { github, pipeline, store, config, builder, repo, clock } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
