@@ -147,3 +147,11 @@ test("the header shows the load governor's mode, limit and reason", () => {
   assert.match(head({ mode: "overloaded", limit: 0, ceiling: 4, paused: true, why: "memory pressure critical" }), /builds paused: memory pressure critical/);
   assert.doesNotMatch(formatQueue(queueSnapshot(inputs([])), { width: 140 }).split("\n")[0], /builds/);
 });
+
+test("a heartbeat read from the watchdog names the runner it came from", () => {
+  const snap = inputs([]);
+  snap.heartbeat = { ...snap.heartbeat!, runner: "mini" };
+  const view = queueSnapshot(snap);
+  assert.equal(view.runner.from, "mini");
+  assert.match(formatQueue(view, { width: 120, color: false }), /alive \(heartbeat 30s ago from mini\)/);
+});

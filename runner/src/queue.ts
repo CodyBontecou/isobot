@@ -58,6 +58,8 @@ export interface QueueSnapshot {
     pausedUntil: string | null;
     /** The load governor's last decision on this Mac (governor.ts), when it's on. */
     governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
+    /** Whose heartbeat this is when it isn't this Mac's runner's (ops.ts shownHeartbeat). */
+    from?: string;
   };
   /** Every section is in priority order (byPriority): most severe first, then the oldest issue. */
   building: QueueJob[];
@@ -129,6 +131,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       paused: input.paused,
       pausedUntil: input.pausedUntil,
       ...(heartbeat?.governor ? { governor: heartbeat.governor } : {}),
+      ...(heartbeat?.runner ? { from: heartbeat.runner } : {}),
     },
     building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
     queued: byPriority([
@@ -238,9 +241,10 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
 
   const r = snap.runner;
   // Narrow, the header keeps the facts and drops the words around them, so it fits a phone.
+  const from = r.from ? (narrow ? ` @${r.from}` : ` from ${r.from}`) : "";
   const health = r.heartbeatAgeSeconds === null ? style.color(31, narrow ? "no heartbeat" : "no heartbeat (not running?)", color)
-    : r.alive ? style.color(32, `alive`, color) + style.dim(narrow ? ` ${r.heartbeatAgeSeconds}s` : ` (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color)
-    : style.color(31, narrow ? `STALE ${r.heartbeatAgeSeconds}s` : `STALE (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color);
+    : r.alive ? style.color(32, `alive`, color) + style.dim(narrow ? ` ${r.heartbeatAgeSeconds}s${from}` : ` (heartbeat ${r.heartbeatAgeSeconds}s ago${from})`, color)
+    : style.color(31, narrow ? `STALE ${r.heartbeatAgeSeconds}s${from}` : `STALE (heartbeat ${r.heartbeatAgeSeconds}s ago${from})`, color);
   const g = r.governor;
   // The load governor: how many builds this Mac allows now and why ("away · 3/4 builds").
   const load = g ? (g.paused ? style.color(31, narrow ? "builds paused" : `builds paused: ${g.why}`, color)

@@ -71,7 +71,7 @@ import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
-import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
+import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
 import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxed, sandboxProfile } from "./sandbox.js";
@@ -1731,6 +1731,17 @@ async function doctor(rt: Runtime): Promise<boolean> {
   return ok;
 }
 
+/** The watchdog's status (who leads, its last healthy ping), when ISOBOT_HEARTBEAT_URL points at one; else null. */
+function watchdogStatus(heartbeatUrl: string | undefined): (() => ReturnType<ReturnType<typeof httpCoordinator>["status"]>) | null {
+  if (!heartbeatUrl) return null;
+  try {
+    const coordinator = httpCoordinator(heartbeatUrl);
+    return () => coordinator.status();
+  } catch {
+    return null; // a plain dead-man's switch (healthchecks.io…) has no status to read
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -1881,10 +1892,10 @@ async function main(): Promise<void> {
       return;
     }
     case "status": {
-      const beat = readHeartbeat(rt.env.home);
+      const beat = await shownHeartbeat(readHeartbeat(rt.env.home), rt.config.pollSeconds * 3000, watchdogStatus(rt.env.heartbeatUrl));
       const age = heartbeatAge(beat);
       console.log(age === null ? "runner: no heartbeat (not running?)"
-        : `runner: ${age < rt.config.pollSeconds * 3000 ? "alive" : "STALE"} (heartbeat ${Math.round(age / 1000)}s ago)` +
+        : `runner: ${age < rt.config.pollSeconds * 3000 ? "alive" : "STALE"} (heartbeat ${Math.round(age / 1000)}s ago${beat!.runner ? ` from ${beat!.runner}` : ""})` +
           `${beat!.activeJobs.length ? `, building ${beat!.activeJobs.join(", ")}` : ""}${beat!.queued ? `, ${beat!.queued} queued` : ""}` +
           `${beat!.manuallyPaused ? ", PAUSED" : ""}${rt.store.pausedUntil() ? `, usage-limit pause until ${rt.store.pausedUntil()}` : ""}`);
       // Every runner's jobs (history.ts); another Mac's are marked @runner.
@@ -1899,6 +1910,13 @@ async function main(): Promise<void> {
       const args = process.argv.slice(3);
       const origins = OriginCache.in(rt.env.home, rt.config.labels.hotfix);
       const lookup = (job: { owner: string; repo: string; number: number }) => rt.github.issue(job.owner, job.repo, job.number);
+      // A Mac whose own runner is off (the MacBook) shows the leader's heartbeat from the watchdog, read at most every 20 s.
+      const watchdog = watchdogStatus(rt.env.heartbeatUrl);
+      let remote: { at: number; status: Promise<Awaited<ReturnType<NonNullable<typeof watchdog>>>> } | null = null;
+      const cachedWatchdog = watchdog && (() => {
+        if (!remote || Date.now() - remote.at > 20_000) remote = { at: Date.now(), status: watchdog() };
+        return remote.status;
+      });
       const shown = () => {
         const failedSince = new Date(Date.now() - FAILED_WINDOW_MS).toISOString();
         return rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed")
@@ -1912,7 +1930,7 @@ async function main(): Promise<void> {
         await origins.fill(jobs, lookup);
         origins.save();
         return queueSnapshot({
-          now, heartbeat: readHeartbeat(rt.env.home), aliveMs: rt.config.pollSeconds * 3000,
+          now, heartbeat: await shownHeartbeat(readHeartbeat(rt.env.home), rt.config.pollSeconds * 3000, cachedWatchdog, now.getTime()), aliveMs: rt.config.pollSeconds * 3000,
           paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
           followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), pursuitLine: job => job.kind === "issue" && canMergeAlone(rt.config, job) ? pursuitLine(rt.store, job) : null, facts: id => origins.facts(id),
         });
