@@ -124,7 +124,7 @@ export interface JobDevices {
 export interface Builder {
   /** `media` is the job's $ISOBOT_MEDIA folder for screenshots and recordings of visible changes. */
   /** `sessionId` names the new session up front, so a runner restart can resume it (see Pipeline.recover). */
-  implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun>;
+  implement(input: ImplementInput): Promise<AgentRun>;
   /**
    * Continues `sessionId`, or starts a session named `newSessionId` when there is none (or it's gone).
    * `resumed`: the runner restarted mid-run; carry on instead of addressing `feedback`.
@@ -213,6 +213,17 @@ export interface SecurityReview {
   findings: SecurityReviewFinding[];
 }
 
+/** `history`: the job's earlier attempts (jobHistory.ts), for a session that starts without them. */
+export interface ImplementInput {
+  cwd: string;
+  task: string;
+  devices?: JobDevices;
+  media?: string;
+  sessionId?: string;
+  timeoutMinutes?: number;
+  history?: string;
+}
+
 export interface ReviseInput {
   cwd: string;
   sessionId: string | null;
@@ -222,6 +233,11 @@ export interface ReviseInput {
   devices?: JobDevices;
   media?: string;
   resumed?: boolean;
+  /**
+   * The job's earlier attempts (jobHistory.ts). Only a session that starts fresh gets it: a resumed one already
+   * remembers its own rounds.
+   */
+  history?: string;
   /** Overrides builder.timeoutMinutes for this run (content jobs get their own limit). */
   timeoutMinutes?: number;
 }
@@ -647,15 +663,22 @@ interface CliResult {
   structured_output?: unknown;
 }
 
-export function revisePrompt(input: Pick<ReviseInput, "sessionId" | "task" | "feedback" | "resumed">): string {
+/** A first build's prompt: the task, and the job's earlier attempts when there were some (a rebuild after a failure). */
+export function implementPrompt(input: Pick<ImplementInput, "task" | "history">): string {
+  return input.history ? `${input.task}\n\n${input.history}` : input.task;
+}
+
+export function revisePrompt(input: Pick<ReviseInput, "sessionId" | "task" | "feedback" | "resumed" | "history">): string {
+  // A fresh session doesn't remember earlier rounds: it gets the job's record of them (jobHistory.ts).
+  const task = input.history ? `${input.task}\n\n${input.history}` : input.task;
   if (input.resumed) {
     return input.sessionId ? RESUME_PROMPT
-      : `${input.task}\n\n## Interrupted\nA previous attempt was cut off by a runner restart; its work so far is committed on this branch. ` +
+      : `${task}\n\n## Interrupted\nA previous attempt was cut off by a runner restart; its work so far is committed on this branch. ` +
         "Check it, finish the task, commit, and summarise the whole change.";
   }
   return input.sessionId
     ? `${input.feedback}\n\nFix these problems, commit, and summarise what you changed.`
-    : `${input.task}\n\n## Previous attempt feedback\n${input.feedback}\n\nThe branch already contains a previous attempt. Fix these problems, commit, and summarise.`;
+    : `${task}\n\n## Previous attempt feedback\n${input.feedback}\n\nThe branch already contains a previous attempt. Fix these problems, commit, and summarise.`;
 }
 
 export class ClaudeCodeBuilder implements Builder {
@@ -727,11 +750,11 @@ export class ClaudeCodeBuilder implements Builder {
     return { args: ["--permission-mode", "bypassPermissions", "--append-system-prompt", `${BUILDER_RULES}\n${tool.rules}`, "--mcp-config", mcpConfig], close: tool.close, pauses: tool.pauses };
   }
 
-  async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun> {
+  async implement(input: ImplementInput): Promise<AgentRun> {
     const timeoutMs = (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000;
     const session = await this.builderArgs(input.cwd, input.devices, input.media, timeoutMs);
     try {
-      const result = await this.call(input.cwd, input.task, [
+      const result = await this.call(input.cwd, implementPrompt(input), [
         ...session.args,
         ...(input.sessionId ? ["--session-id", input.sessionId] : []),
       ], timeoutMs, mediaEnv(input.media), undefined, session.pauses);

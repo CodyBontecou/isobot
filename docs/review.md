@@ -36,6 +36,11 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    things in code that was there from the start. `builder.maxReviewRounds` is 3. The last of three or more rounds asks
    the builder to step back and reconsider the approach rather than patch again. A stalled confidence also stops
    the rounds, as before.
+
+   Rounds carry across builds of the same job: a rebuild (after a restart, another runner taking the job over, a
+   pursuit round or a retry) starts from the job's last review, so its first reviewer checks what was raised instead
+   of judging from scratch, and the stalled-confidence stop counts the earlier builds' reviews too (`jobHistory.ts`;
+   the final review after CI isn't a round). The `maxReviewRounds` budget is still per build.
 5. **Security pass.** On a change the review would let merge, in a repository that can merge without you, a
    separate agent looks for holes the change adds (`prSecurity.ts`). With `review.security: "auto"` it runs when the
    change touches server, worker, webhook, auth, storage or manifest files, or adds lines that handle requests,

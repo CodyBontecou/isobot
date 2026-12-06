@@ -2427,3 +2427,46 @@ test("releases run beside the cycle: followUp doesn't wait for a deploy, and one
   assert.deepEqual(pipeline.releasing, []);
   assert.equal(t.checkCalls.filter(c => c[0] === "deploy").length, 2, "each merge deployed once");
 });
+
+// Job history (jobHistory.ts): each build starts from the earlier ones instead of from scratch.
+
+test("a rebuild gives the builder the job's earlier attempts and the reviewer its last review", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "pr" }; });
+  const id = `${REPO}#61`;
+  // An earlier build on another runner, cut off by a restart: its events are all this one knows of it.
+  t.store.event(id, "implemented", "Added the audio card.", { type: "builder", v: 1, round: "implement", ok: true });
+  t.store.event(id, "device_tests", "0 of 2 passed\naudio-card: step 2 timed out", { type: "device_tests", v: 1, passed: 0, failed: [".argent/e2e/audio-card.yaml", ".argent/e2e/rail.yaml"], refused: [] });
+  t.store.event(id, "device_tests", "0 of 2 passed", { type: "device_tests", v: 1, passed: 0, failed: [".argent/e2e/audio-card.yaml", ".argent/e2e/rail.yaml"], refused: [] });
+  t.store.event(id, "review", "request_changes 0.4 medium: the card never renders", { type: "review", v: 1, round: 1, verdict: "request_changes", confidence: 0.4, risk: "medium", concerns: ["The audio card never renders in preview"], blockers: [] });
+  t.store.event(id, "interrupted", "nothing to keep; starts over");
+  t.github.add(OWNER, NAME, 61, "Audio player", ["isobot:ready"]);
+  await cycle(t.pipeline);
+  assert.equal(t.builder.implementCalls, 1);
+  assert.match(t.builder.histories[0], /## Earlier attempts on this job/);
+  assert.match(t.builder.histories[0], /failed in all 2 runs: audio-card\.yaml, rail\.yaml/);
+  assert.match(t.builder.histories[0], /The audio card never renders in preview/);
+  assert.deepEqual(t.builder.reviewPrevious[0], { confidence: 0.4, concerns: ["The audio card never renders in preview"], blockers: [], response: "" });
+});
+
+test("a job's first build gets no history and a fresh review", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "pr" }; });
+  t.github.add(OWNER, NAME, 62, "New thing", ["isobot:ready"]);
+  await cycle(t.pipeline);
+  assert.deepEqual(t.builder.histories, [""]);
+  assert.equal(t.builder.reviewPrevious[0], undefined);
+});
+
+test("a stalled score stops review rounds across builds, not only within one", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "merge" }; });
+  const id = `${REPO}#63`;
+  // Two earlier builds each got one approving review below the merge bar, then a restart cut them off.
+  for (const confidence of [0.7, 0.71]) {
+    t.store.event(id, "review", `approve ${confidence} low: almost`, { type: "review", v: 1, round: 1, verdict: "approve", confidence, risk: "low", concerns: ["edge case"], blockers: [] });
+    t.store.event(id, "interrupted", "nothing to keep; starts over");
+  }
+  t.github.add(OWNER, NAME, 63, "Polish", ["isobot:ready"]);
+  t.builder.reviews.push({ verdict: "approve", confidence: 0.71, risk: "low", summary: "Still almost.", concerns: ["edge case"] });
+  await cycle(t.pipeline);
+  assert.deepEqual(t.builder.reviseFeedback, [], "0.70 → 0.71 → 0.71 stopped improving: no fourth try at the same doubt");
+  assert.equal(t.builder.reviewInputs.length, 1);
+});

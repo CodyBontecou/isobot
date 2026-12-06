@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   BUILDER_RULES, CONTENT_REVIEW_RULES, mediaEnv, openShellTool, parseReview, parseTriage, parseVerdicts, RELEASE_NOTES_RULES, RELEASE_NOTES_SCHEMA,
-  releaseNotesPrompt, REVIEW_RULES, REVIEW_SCHEMA, reviewPrompt, revisePrompt, securityPrompt, TRIAGE_RULES, TRIAGE_SCHEMA, triagePrompt,
+  releaseNotesPrompt, REVIEW_RULES, REVIEW_SCHEMA, reviewPrompt, revisePrompt, implementPrompt, securityPrompt, TRIAGE_RULES, TRIAGE_SCHEMA, triagePrompt,
   VERIFY_RULES, VERIFY_SCHEMA, verifyPrompt,
-  type AgentRun, type Builder, type ConcernVerdict, type ExecFn, type JobDevices, type McpServer, type ReviewInput, type ReviseInput,
+  type AgentRun, type Builder, type ConcernVerdict, type ExecFn, type JobDevices, type McpServer, type ImplementInput, type ReviewInput, type ReviseInput,
   type SecurityReview, type SecurityReviewInput, type SessionTools, type ShellToolFactory, type TriageInput, type VerifyInput,
 } from "./builder.js";
 import type { RunnerConfig } from "./config.js";
@@ -233,13 +233,13 @@ export class CodexBuilder implements Builder {
     return { ok, sessionId: result.threadId, summary: result.text.trim(), turns: result.items, ...(ok ? {} : { error: `Codex finished with an error: ${result.error}` }) };
   }
 
-  async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun> {
+  async implement(input: ImplementInput): Promise<AgentRun> {
     const timeoutMs = (input.timeoutMinutes ?? this.config.timeoutMinutes) * 60_000;
     const session = await this.session(input.cwd, input.devices, input.media, timeoutMs);
     try {
       // Codex names its own sessions, so `sessionId` (named up front for Claude) is replaced by the thread id.
       return this.agentRun(await this.call({
-        cwd: input.cwd, prompt: input.task, rules: session.rules, access: "build", timeoutMs, persist: true,
+        cwd: input.cwd, prompt: implementPrompt(input), rules: session.rules, access: "build", timeoutMs, persist: true,
         mcp: session.mcp, env: mediaEnv(input.media), pauses: session.pauses,
       }));
     } finally {
