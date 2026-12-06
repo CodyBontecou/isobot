@@ -1,6 +1,6 @@
 import type { Issue } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
-import type { HistoryJob, Job, Store } from "./store.js";
+import { pendingWork, type HistoryJob, type Job, type Store } from "./store.js";
 
 /**
  * Auto-retry: failed jobs don't sit until someone types `retry`. While nothing is queued on any runner, the leader
@@ -96,8 +96,8 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
   const { store, github } = deps;
   const result: AutoRetryResult = { retried: [], closed: [], skipped: [] };
   const leading = deps.leading ?? true;
-  // Only idle capacity: anything queued or waiting on any runner goes first.
-  const idle = store.historyInState("queued", "blocked").length === 0;
+  // Only idle capacity: work queued on any runner that could start goes first (pendingWork).
+  const idle = pendingWork(store).length === 0;
   const recent = (job: Job) => now.getTime() - Date.parse(job.updatedAt) < MAX_AGE_MS;
   // Each job's newest copy across runners: a failure another Mac has since retried or built isn't one any more.
   const candidates: HistoryJob[] = store.historyInState("failed", "stopped").filter(recent)

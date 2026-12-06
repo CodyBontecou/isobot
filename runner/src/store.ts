@@ -87,6 +87,16 @@ export interface PeerHistoryRow extends HistoryRow {
 /** A job as any runner last saw it: `runner` is the peer it came from, or null for this Mac's own. */
 export type HistoryJob = Job & { runner: string | null };
 
+/**
+ * Queued work that idle-only duties (auto-retry, PR pursuit) should step aside for. A blocked job waits on its
+ * dependencies, and a queued one whose repository already builds waits on that repository (cloud builds run one per
+ * repository): neither would start sooner, so neither keeps every other repository's retries and pursuits waiting.
+ */
+export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }): HistoryJob[] {
+  const building = new Set(store.historyInState("building").map(job => `${job.owner}/${job.repo}`.toLowerCase()));
+  return store.historyInState("queued").filter(job => !building.has(`${job.owner}/${job.repo}`.toLowerCase()));
+}
+
 /** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */
 export function latestPerJob(jobs: HistoryJob[]): HistoryJob[] {
   const best = new Map<string, HistoryJob>();

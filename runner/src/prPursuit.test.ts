@@ -123,11 +123,22 @@ test("someone else's PR is never closed: a close goes to the owner", async () =>
 test("only while idle, only the leader, a few per pass, and repos that can't merge alone are skipped", async () => {
   const { deps, store } = setup();
   for (let n = 10; n < 10 + PURSUIT_PER_PASS + 2; n++) held(store, n, "the reviewer requested changes");
-  const t = after(store.get("o/r#10")!.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  // From the last job written: on a slow machine the held jobs' timestamps differ by a few ms (flaked on CI).
+  const t = after(store.get(`o/r#${10 + PURSUIT_PER_PASS + 1}`)!.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
   assert.deepEqual((await pursuePrs({ ...deps, leading: false }, t)).continued, []);
   assert.deepEqual((await pursuePrs({ ...deps, canMerge: () => false }, t)).continued, []);
   store.enqueue("o", "r", 99, "Queued work");
   assert.deepEqual((await pursuePrs(deps, t)).continued, [], "queued work goes first");
   store.update("o/r#99", { state: "merged" });
   assert.equal((await pursuePrs(deps, t)).continued.length, PURSUIT_PER_PASS);
+});
+
+test("a job queued behind its repository's build doesn't hold pursuit back", async () => {
+  const { deps, store } = setup();
+  const job = held(store, 20, "the reviewer requested changes");
+  const t = after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  store.enqueue("o", "busy", 1, "Building");
+  store.update("o/busy#1", { state: "building" });
+  store.enqueue("o", "busy", 2, "Waits for the repository's build");
+  assert.deepEqual((await pursuePrs(deps, t)).continued, ["o/r#20"]);
 });
