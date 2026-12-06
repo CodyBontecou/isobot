@@ -805,15 +805,19 @@ export class Pipeline {
     const { store } = this.deps;
     for (const job of store.inState("building")) {
       let checkpoint: Checkpoint | null = null;
+      let lost = "";
       try {
         checkpoint = await this.salvage(job);
       } catch (error) {
+        lost = (error as Error).message.split("\n")[0].slice(0, 300);
         console.warn(`[recover] ${job.id}: couldn't keep its work: ${(error as Error).message}`);
       }
       store.setCursor(checkpointKey(job.id), checkpoint ? JSON.stringify(checkpoint) : "");
       store.setCursor(progressKey(job.id), "");
       store.update(job.id, { state: "queued" });
-      store.event(job.id, "interrupted", checkpoint ? `kept ${checkpoint.sha.slice(0, 12)} (${checkpoint.stage})` : "nothing to keep; starts over");
+      // Why work was lost goes in the timeline: a Container's log is gone after its restart.
+      store.event(job.id, "interrupted", checkpoint ? `kept ${checkpoint.sha.slice(0, 12)} (${checkpoint.stage})`
+        : lost ? `couldn't keep its work (${lost}); starts over` : "nothing to keep; starts over");
     }
   }
 
