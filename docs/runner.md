@@ -1181,7 +1181,9 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
 
 **Credits.** Each research run reports the OpenSEO balance before and after. Research stops for the
 day at `maxCreditsPerDay` (default 1500), and stops entirely below `minCreditsRemaining`
-(default 300), with one ⏸ message a day saying so. Builders can't use OpenSEO at all (the builder
+(default 300), with one ⏸ message a day saying so. Only research updates the stored balance, so
+while paused for a low balance the runner asks OpenSEO for the live one (a `whoami` run, free, at
+most once an hour). Once credits are topped up the pause lifts on its own, with a ▶ message. Builders can't use OpenSEO at all (the builder
 settings deny `mcp__plugin_openseo_openseo`); only the research, publish and report runs may, with
 a fixed list of tools. None of them can delete anything or change OpenSEO schedules and trackers.
 
