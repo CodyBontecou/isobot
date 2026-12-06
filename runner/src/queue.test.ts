@@ -155,3 +155,13 @@ test("a heartbeat read from the watchdog names the runner it came from", () => {
   assert.equal(view.runner.from, "mini");
   assert.match(formatQueue(view, { width: 120, color: false }), /alive \(heartbeat 30s ago from mini\)/);
 });
+
+test("this Mac's pause file isn't shown beside another runner's heartbeat", () => {
+  const local = queueSnapshot(inputs([], { paused: true }));
+  assert.equal(local.runner.paused, true);
+  const snap = inputs([], { paused: true });
+  snap.heartbeat = { ...snap.heartbeat!, runner: "mini" };
+  const view = queueSnapshot(snap);
+  assert.equal(view.runner.paused, false);
+  assert.doesNotMatch(formatQueue(view, { width: 120, color: false }), /PAUSED/);
+});

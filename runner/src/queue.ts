@@ -128,7 +128,10 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
     runner: {
       alive: age !== null && age * 1000 < input.aliveMs,
       heartbeatAgeSeconds: age,
-      paused: input.paused,
+      // This Mac's pause file belongs to its own runner. When the heartbeat is another runner's (the leader's, from
+      // the watchdog: this Mac's runner is off), that pause isn't isobot's: a paused runner hands the lead on, so the
+      // one that pings isn't paused.
+      paused: input.paused && !heartbeat?.runner,
       pausedUntil: input.pausedUntil,
       ...(heartbeat?.governor ? { governor: heartbeat.governor } : {}),
       ...(heartbeat?.runner ? { from: heartbeat.runner } : {}),
