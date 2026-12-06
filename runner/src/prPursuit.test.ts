@@ -123,7 +123,8 @@ test("someone else's PR is never closed: a close goes to the owner", async () =>
 test("only while idle, only the leader, a few per pass, and repos that can't merge alone are skipped", async () => {
   const { deps, store } = setup();
   for (let n = 10; n < 10 + PURSUIT_PER_PASS + 2; n++) held(store, n, "the reviewer requested changes");
-  const t = after(store.get("o/r#10")!.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  // From the last job written: on a slow machine the held jobs' timestamps differ by a few ms (flaked on CI).
+  const t = after(store.get(`o/r#${10 + PURSUIT_PER_PASS + 1}`)!.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
   assert.deepEqual((await pursuePrs({ ...deps, leading: false }, t)).continued, []);
   assert.deepEqual((await pursuePrs({ ...deps, canMerge: () => false }, t)).continued, []);
   store.enqueue("o", "r", 99, "Queued work");
