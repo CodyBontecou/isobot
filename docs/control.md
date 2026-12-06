@@ -138,4 +138,7 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
 - The container doesn't self-update (`selfUpdate` is off for the control role): a merge reaches it through the
   deploy workflow.
 - Its disk is gone after a restart. The store comes back from the mirror; bare clones and work folders are
-  rebuilt as jobs need them, and cloud builds that were running resume in their own sandboxes.
+  rebuilt as jobs need them, and cloud builds that were running resume in their own sandboxes: the restarted
+  runner clones the repository (or fetches the commit the workspace started from) before it takes each sandbox's
+  work in, so a deploy mid-build costs the build a few minutes, not its progress. If work is lost anyway, the job's
+  `interrupted` event in `inspect` or the queue says why (the Container's log doesn't survive the restart).

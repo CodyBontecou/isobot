@@ -1344,6 +1344,23 @@ test("an interrupted build with no workspace left (a reboot cleared it) starts o
   assert.equal(t.store.get(`${REPO}#52`)!.state, "pr_open");
 });
 
+test("work a restart couldn't keep says why in the timeline, and the build starts over", async () => {
+  const t = setup();
+  t.github.add(OWNER, NAME, 53, "Thing", ["isobot:ready"]);
+  const implement = t.builder.implement.bind(t.builder);
+  t.builder.implement = async () => { t.pipeline.beginShutdown(); throw new Error("exited 143"); };
+  await cycle(t.pipeline);
+  t.builder.implement = implement;
+  t.repo.leftBehind.add("isobot/53-thing");
+  t.repo.capture = async () => { throw new Error("spawn git ENOENT\nat onErrorNT"); };
+  const next = restarted(t);
+  await next.recover();
+  const event = t.store.historyEvents(`${REPO}#53`, 10).find(e => e.kind === "interrupted");
+  assert.equal(event?.detail, "couldn't keep its work (spawn git ENOENT); starts over");
+  await Promise.all(next.startQueued());
+  assert.equal(t.builder.implementCalls, 1, "built from scratch");
+});
+
 // Follow-ups: CI is checked from SQLite between cycles instead of inside the build.
 
 // The final review: with CI required, a clean approval's score is judged again once CI has passed on the commit.

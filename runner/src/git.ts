@@ -122,6 +122,22 @@ export class Repo {
     });
   }
 
+  /**
+   * Makes sure the bare clone exists and has `sha`: cloned (every branch) if this disk has none yet, and the one
+   * commit fetched from GitHub if it's missing. A runner on a fresh disk (the control Container after a restart)
+   * needs it before it can take in a bundle a cloud sandbox made on top of that commit (CloudRepo.capture).
+   */
+  ensureCommit(sha: string): Promise<void> {
+    return this.exclusive(async () => {
+      if (!existsSync(path.join(this.barePath, "HEAD"))) {
+        mkdirSync(path.dirname(this.barePath), { recursive: true });
+        await this.git(["clone", "--bare", "--quiet", this.remote, this.barePath], path.dirname(this.barePath), true);
+      }
+      const has = await run("git", [...SAFE, "cat-file", "-e", `${sha}^{commit}`], { cwd: this.barePath, env: workerEnv() });
+      if (has.code !== 0) await this.git(["fetch", "--quiet", "--no-tags", "origin", sha], this.barePath, true);
+    });
+  }
+
   /** Fetches one commit from GitHub into the bare clone (e.g. the base a relay snapshot assumes). */
   fetchCommit(sha: string): Promise<void> {
     return this.exclusive(async () => {

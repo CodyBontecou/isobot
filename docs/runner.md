@@ -725,7 +725,9 @@ the hour resets and carries on by itself.
   (a PR waiting for CI just keeps waiting: see [Follow-ups](#follow-ups)).
   Captures it already made are kept. A deliberate stop (SIGTERM) doesn't use up one of
   the job's attempts. If the workspace is gone (a reboot cleared it) or the session is,
-  the build starts over from the task and the saved commit, or from scratch. So you can
+  the build starts over from the task and the saved commit, or from scratch. A cloud build's work lives in its
+  sandbox, which outlives the runner: a runner on a fresh disk (the control Container after a deploy) clones the
+  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. So you can
   restart the runner to deploy a change without draining the queue first.
 - **Restarts and side effects**: merges and release steps go in an effect ledger
   (`effects` in `runner.sqlite`), recorded before a step runs and after it finishes.

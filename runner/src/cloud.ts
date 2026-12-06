@@ -269,6 +269,8 @@ export interface LocalClone {
   sync(defaultBranch: string): Promise<string>;
   bundle(sha: string, ref: string, defaultBranch: string): Promise<Buffer | null>;
   fetchBundle(file: string, ref: string, branch: string): Promise<string>;
+  /** Clones if this disk has no clone yet, and fetches `sha` if the clone lacks it. */
+  ensureCommit(sha: string): Promise<void>;
   ahead(baseSha: string, sha: string): Promise<number>;
   diffStat(baseSha: string, sha: string): Promise<DiffStat>;
   diff(baseSha: string, sha: string): Promise<string>;
@@ -427,6 +429,9 @@ export class CloudRepo implements RepoOps {
     const name = sandboxFor(dir);
     const base = (await this.api.readFile(name, baseFile(name)))?.toString("utf8").trim();
     if (!base) throw new Error("the build sandbox lost track of where its workspace started");
+    // After a restart on a fresh disk (the control Container) the runner has no clone yet, or one without the
+    // commit the workspace started from (a PR head): get it first, or the bundle has nothing to land on.
+    await this.local.ensureCommit(base);
     const head = (await this.git(name, ["rev-parse", "HEAD"], dir)).stdout.trim();
     // Nothing new (or history rewound to an ancestor): the runner already has that commit.
     if ((await this.git(name, ["merge-base", "--is-ancestor", head, base], dir, true)).code === 0) return head;

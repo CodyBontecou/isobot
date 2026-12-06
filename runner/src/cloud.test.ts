@@ -132,6 +132,34 @@ test("a commit GitHub doesn't have (kept after a restart) is sent to a fresh san
   assert.equal(await cloud.ahead(main, done), 2);
 });
 
+test("a restarted runner on a fresh disk (control after a deploy) still takes over a build its sandbox kept", async () => {
+  const { root, origin, sandbox, cloud } = fixture();
+  // A revision: the workspace starts from the PR's head, a branch GitHub has but main doesn't contain.
+  const seed = path.join(root, "pr");
+  git(root, "clone", "--quiet", origin, seed);
+  git(seed, "checkout", "--quiet", "-b", "isobot/9-player");
+  writeFileSync(path.join(seed, "player.md"), "v1\n");
+  git(seed, "add", ".");
+  git(seed, "commit", "--quiet", "-m", "PR head");
+  git(seed, "push", "--quiet", "origin", "isobot/9-player");
+  const branch = "isobot/9-player";
+  await cloud.sync("main");
+  const head = await cloud.fetchBranch(branch);
+  const dir = await cloud.createWorkspace(branch, head);
+  writeFileSync(path.join(sandbox.map(dir), "player.md"), "v2\n");
+
+  // The runner restarts with an empty home: no bare clone yet, the sandbox still up with the builder's work.
+  const fresh = new Repo(path.join(root, "home-after-restart"), "codybontecou", "site", "token", origin);
+  const restarted = new CloudRepo(fresh, sandbox, instant);
+  assert.equal(await restarted.hasWorkspace(branch), true);
+  await restarted.interrupt(branch);
+  await restarted.commitPending(dir, "WIP: interrupted by a runner restart");
+  const sha = await restarted.capture(dir, branch);
+  assert.equal(sha, git(sandbox.map(dir), "rev-parse", "HEAD"));
+  assert.equal(git(fresh.barePath, "rev-parse", `refs/isobot/${branch}`), sha, "the work is in the new clone");
+  assert.equal(await restarted.ahead(head, sha), 1);
+});
+
 test("a sandbox that's still up at the right commit is kept with its dependencies; at another commit it starts clean", async () => {
   const { sandbox, cloud } = fixture();
   const main = await cloud.sync("main");
