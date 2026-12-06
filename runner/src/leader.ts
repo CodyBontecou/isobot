@@ -56,6 +56,8 @@ export interface Coordinator {
 export interface LeaseView { holder: string; epoch: number; until: number; yieldTo: string | null }
 
 export interface CoordinatorStatus {
+  /** When the leader last sent a healthy heartbeat (ms), or null. */
+  lastPing?: number | null;
   lease: LeaseView | null;
   /** Each lane's lease (older watchdogs send only `lease`, which is `main`). */
   leases?: Partial<Record<Lane, LeaseView | null>>;
