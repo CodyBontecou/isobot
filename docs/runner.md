@@ -1149,8 +1149,10 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
    - protected paths are CI, deploy and secret configuration, agent instructions and package manifests,
      not the app's list (whose `**/*premium*` and the like match ordinary post slugs);
    - `requireCi` is `content.requireCi` (default off), and there are no release or ship steps, except
-     on a site with `"deploy": { "release": true }` (ugc.community), whose only deploy is the repo's own
-     `release.onMerge`: its content jobs run those commands after the merge;
+     on a site with `"deploy": { "release": true }`, whose only deploy is the repo's own
+     `release.onMerge`: its content jobs run those commands after the merge. Such a release runs on
+     the runner that built the job, so it needs that runner's deploy credentials: a site built in the
+     control container deploys from its own CI instead (ugc.community moved to `deploy.yml` for this);
    - the builder and reviewer get the content standard: claims about the app checked against its
      source, primary sources for other products, no duplicate pages, links both ways, the site's
      conventions (`content.notes`), and a `Published URLs:` line at the end of the summary. What
