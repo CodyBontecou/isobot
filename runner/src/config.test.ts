@@ -8,10 +8,18 @@ test("the shipped config is valid and lets every app repo merge behind its check
   assert.ok(repos.length >= 7);
   for (const { owner, repo } of repos) {
     const policy = policyFor(config, `${owner}/${repo}`);
+    assert.ok(policy.checks.length > 0);
+    // Tether has no tests and no GitHub CI: the runner's build checks are its only gate, so it merges only the
+    // owner's own work and never anyone else's.
+    if (`${owner}/${repo}` === "isolated-tech/tether") {
+      assert.equal(policy.autonomy, "pr");
+      assert.equal(policy.ownerAutonomy, "merge");
+      assert.equal(policy.requireCi, false);
+      continue;
+    }
     // isobot itself merges only the owner's own work (isobot:auto added by the owner); anything else waits for them.
     assert.equal(policy.autonomy, repo === "isobot" ? "pr" : "merge");
     if (repo === "isobot") assert.equal(policy.ownerAutonomy, "merge");
-    assert.ok(policy.checks.length > 0);
     assert.ok(policy.requireCi);
   }
   assert.equal(config.discordCategories["gitsync.md"], "codybontecou/GitSync.md");
