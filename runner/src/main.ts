@@ -69,7 +69,7 @@ import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleIte
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
-import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
+import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv, jobReviewCloudflareEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxed, sandboxProfile } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
@@ -477,8 +477,10 @@ function runtime(): Runtime {
   });
   const jobReview = new JobReview({
     config, store, github, repo: repoFor,
-    // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv).
-    sh: (command, cwd, timeoutMs) => sh(command, { cwd, env: workerEnv(), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
+    // The board's own commands. On a Mac they use its Wrangler login (HOME passes through workerEnv). The control
+    // container has no login: there ISOBOT_JOB_REVIEW_CLOUDFLARE_API_TOKEN/_ACCOUNT_ID (runner.env) become Wrangler's
+    // CLOUDFLARE_API_TOKEN/CLOUDFLARE_ACCOUNT_ID, for these commands only.
+    sh: (command, cwd, timeoutMs) => sh(command, { cwd, env: workerEnv(jobReviewCloudflareEnv()), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });

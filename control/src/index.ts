@@ -23,6 +23,8 @@ interface Env {
   CONTROL_API_TOKEN: string;
   RUNNER_ENV: string;
   RUNNER_FILES?: string;
+  /** Optional extra runner.env lines, appended to RUNNER_ENV: add a secret without rewriting the whole env. */
+  RUNNER_ENV_EXTRA?: string;
   INSTANCE_TYPE?: string;
 }
 
@@ -163,7 +165,11 @@ export class ControlRunner extends DurableObject<Env> {
       instance: (this.env.INSTANCE_TYPE ?? "standard-2") as ContainerStartupOptions["instance"],
       // The runner talks to GitHub, Discord, the Workers, IMAP (not HTTP) and the model APIs itself.
       enableInternet: true,
-      env: { RUNNER_ENV: this.env.RUNNER_ENV, ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}) },
+      env: {
+        RUNNER_ENV: this.env.RUNNER_ENV,
+        ...(this.env.RUNNER_ENV_EXTRA ? { RUNNER_ENV_EXTRA: this.env.RUNNER_ENV_EXTRA } : {}),
+        ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}),
+      },
       labels: { app: "isobot", role: "control" },
     });
     await this.container.setInactivityTimeout(INACTIVITY_MS);

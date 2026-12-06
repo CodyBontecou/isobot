@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PauseClock, run } from "./proc.js";
+import { PauseClock, jobReviewCloudflareEnv, run, workerEnv } from "./proc.js";
 
 test("a pause clock adds up pauses, counts overlapping ones once and stops at its cap", () => {
   let now = 0;
@@ -32,4 +32,15 @@ test("time spent paused doesn't count against a run's timeout", async () => {
   assert.equal(kept.code, 0);
   const killed = await run("/bin/sh", ["-c", "sleep 2"], { cwd: "/", timeoutMs: 1_200 });
   assert.equal(killed.timedOut, true);
+});
+
+test("the job review's Cloudflare credentials reach its commands as Wrangler's, and nothing else's", () => {
+  const base = { PATH: "/bin", HOME: "/h", ISOBOT_JOB_REVIEW_CLOUDFLARE_API_TOKEN: "tok", ISOBOT_JOB_REVIEW_CLOUDFLARE_ACCOUNT_ID: "acc" };
+  const env = workerEnv(jobReviewCloudflareEnv(base), base);
+  assert.equal(env.CLOUDFLARE_API_TOKEN, "tok");
+  assert.equal(env.CLOUDFLARE_ACCOUNT_ID, "acc");
+  assert.equal(env.ISOBOT_JOB_REVIEW_CLOUDFLARE_API_TOKEN, undefined);
+  assert.equal(workerEnv({}, base).CLOUDFLARE_API_TOKEN, undefined);
+  // A Mac without them keeps using its Wrangler login: no empty CLOUDFLARE_API_TOKEN.
+  assert.equal("CLOUDFLARE_API_TOKEN" in workerEnv(jobReviewCloudflareEnv({ PATH: "/bin" }), { PATH: "/bin" }), false);
 });

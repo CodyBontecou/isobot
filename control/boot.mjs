@@ -2,6 +2,8 @@
 // Worker's secrets, then runs the runner as the `control` role and passes stop signals on to it.
 //
 // RUNNER_ENV: the text of a runner.env (the same keys as a Mac's).
+// RUNNER_ENV_EXTRA: optional runner.env lines appended to it, so one secret can be added (`wrangler secret put
+//   RUNNER_ENV_EXTRA`) without rewriting RUNNER_ENV.
 // RUNNER_FILES: optional JSON {"<path relative to $HOME>": "<base64>"}, for files such as
 //   .config/isobot/play-isobot-aso.json (the Google service account).
 import { spawn } from "node:child_process";
@@ -21,6 +23,11 @@ const LOG_LINES = 2000;
  */
 export const DROP_CAPS = ["setpriv", "--inh-caps=-all", "--ambient-caps=-all"];
 const state = process.env.ISOBOT_HOME ?? path.join(home, "state");
+
+/** The runner.env text: RUNNER_ENV, then RUNNER_ENV_EXTRA's lines (a later key wins in process.loadEnvFile). */
+export function runnerEnvText(base, extra) {
+  return [base ?? "", extra ?? ""].filter(Boolean).join("\n") + "\n";
+}
 
 export function filesFrom(json, base) {
   if (!json) return [];
@@ -64,7 +71,7 @@ async function main() {
   // Secrets reach the runner through its env file, not this process's environment, so its children
   // (builders, checks) inherit none of them: the runner hands each one only what it needs.
   const envFile = path.join(state, "runner.env");
-  writeFileSync(envFile, `${process.env.RUNNER_ENV ?? ""}\n`, { mode: 0o600 });
+  writeFileSync(envFile, runnerEnvText(process.env.RUNNER_ENV, process.env.RUNNER_ENV_EXTRA), { mode: 0o600 });
   chmodSync(envFile, 0o600);
   for (const { target, content } of filesFrom(process.env.RUNNER_FILES, home)) {
     mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
@@ -72,6 +79,7 @@ async function main() {
   }
   const env = { ...process.env };
   delete env.RUNNER_ENV;
+  delete env.RUNNER_ENV_EXTRA;
   delete env.RUNNER_FILES;
   // Fixed for this container; runner.env can't make it a Mac.
   Object.assign(env, { ISOBOT_RUNNER_ROLE: "control", ISOBOT_RUNNER_ID: env.ISOBOT_RUNNER_ID || "control", ISOBOT_STORE_MIRROR: "1" });

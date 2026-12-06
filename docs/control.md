@@ -58,11 +58,14 @@ Since 2026-12-05 every duty that doesn't need a Mac is in `cloudDuties`, except 
 | `chat`, `board` | Discord bot token, chat channel, board URL/token; chat's App Store tools need `asc` |
 | `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` (in the image) with `.asc/config.json` + `.asc/keys/AuthKey.p8` as files and `ASC_BYPASS_KEYCHAIN=1`; `ASC_VENDOR_NUMBER`; the Google key |
 | `artifacts` | the Claude OAuth token |
+| `job-review` | A Cloudflare API token (D1 Edit and Workers Scripts Edit: `pnpm jobs:review --remote` reaches D1 through a preview Worker) and the account id, as `ISOBOT_JOB_REVIEW_CLOUDFLARE_API_TOKEN` and `ISOBOT_JOB_REVIEW_CLOUDFLARE_ACCOUNT_ID`. Only the board's own commands get them, as Wrangler's `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID`. Without them every run fails with `user auth missing api token non interactive` (2026-12-05) |
 | `tree` | Pi URL/token. Its claim markers are store cursors (`tree:intake:*`), so they come back with the store mirror |
 | `content` | **stays on a Mac for now**: its research and publish steps use the OpenSEO MCP, which logs in only by OAuth through Claude Code's keychain (no API key) |
 
 `.config/isobot` is on the agents' deny list (`defaultDenyPaths`), like `.asc`, so builders and agents can't read
 these key files.
+
+To add a key without rewriting `RUNNER_ENV`, put it in the optional `RUNNER_ENV_EXTRA` secret (`npx wrangler secret put RUNNER_ENV_EXTRA` in `control/`, one `KEY=value` per line): `boot.mjs` appends its lines to the runner.env.
 
 The base `RUNNER_ENV`: `ISOBOT_GITHUB_TOKEN`, `ISOBOT_HEARTBEAT_URL` (the watchdog, for the lease and the store
 mirror), `CLAUDE_CODE_OAUTH_TOKEN`, `ISOBOT_DISCORD_BOT_TOKEN` and `ISOBOT_DISCORD_CHANNEL_ID` (job cards and
