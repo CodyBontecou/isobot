@@ -23,6 +23,8 @@ export type EventData =
   | { type: "pr"; v: 1; number: number; files: number; lines: number }
   | { type: "ci"; v: 1; state: string; waitedMinutes: number }
   | { type: "gate"; v: 1; merge: boolean; reasons: string[] }
+  // The build went badly wrong and stopped spending rounds; the PR went to the owner (alarm.ts).
+  | { type: "alarm"; v: 1; cause: "environment" | "approach"; reason: string }
   | { type: "blocked"; v: 1; on: string[] }
   // Content the gates refused, closed instead of left for the owner (Pipeline.drop).
   | { type: "dropped"; v: 1; reasons: string[] }
@@ -57,6 +59,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "pr": return `PR #${data.number} (${data.files} files, ${data.lines} lines)`;
     case "ci": return `CI ${data.state} after ${data.waitedMinutes} min`;
     case "gate": return data.merge ? "gate: merge" : `gate: left to you (${data.reasons.join("; ")})`;
+    case "alarm": return `🚨 stopped (${data.cause}): ${firstLine(data.reason)}`;
     case "blocked": return `waiting on ${data.on.join(", ")}`;
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";

@@ -698,7 +698,8 @@ the hour resets and carries on by itself.
     comment saying why, until a note of yours sends it back to work.
 
   After the last round, `continue` isn't on offer: it closes or comes to you. Gate reasons only you can clear (a
-  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns) are never
+  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
+  [alarm](review.md)) are never
   pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
