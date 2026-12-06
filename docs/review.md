@@ -6,7 +6,7 @@ merge without you when the repository allows it, and rarely come back.
 
 Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `policy.ts` (the gate),
 `prSecurity.ts` (security pass), `outcomes.ts` (bad merges, the breaker), `reviewEval.ts` (the eval),
-`reviewMetrics.ts` (the board's Review view).
+`reviewMetrics.ts` (the board's Review view), `tripwires.ts` (changes that came from outside).
 
 ## One build
 
@@ -60,6 +60,46 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    Every PR in such a repository gets one: one more reviewer call, after CI and outside the build slot. It came from
    a dependency update that approved at 0.78 "until the CI e2e run passes", went to the owner, and sat there after
    CI passed.
+
+## Changes that came from outside
+
+isobot merges some work that started as someone else's words without you: a Discord message, an email, an App Store
+review or a stranger's GitHub issue that triage approved as small (`autoApprove`), and a stranger's issue that isobot
+replaced with its own proposal. Such a message can be written to steer the models. Triage has no tools and the
+builder only sees isobot's spec, but the spec is still model output, and the reviewer and the security pass are
+models too. So the gate adds two things that a crafted message can't talk its way past (`runner/src/tripwires.ts`):
+
+1. **Outside-change checks.** Fixed code reads the diff for what a harmful change needs, and nothing else decides
+   which of these it finds:
+   - a host the change adds (`https://…`, `wss://…`), except well-known ones (`www.w3.org`, store links…) and reserved
+     test domains;
+   - dependency files and lockfiles; entitlements, `Info.plist`, privacy manifests and Android manifests; CI, build
+     and deploy config (`.github/`, Fastlane, EAS, Wrangler, Vercel, `.env`…); files about sign-in, secrets or
+     purchases (by name: auth, oauth, token, keychain, purchase, paywall, storekit, billing, subscription…);
+   - added code that makes network calls, reads secrets or the keychain, runs code (`eval`, `child_process`,
+     `evaluateJavaScript`…), asks for a permission, changes Xcode signing or capabilities, or carries an encoded blob.
+
+   Line checks count what the change adds on net, so moving code around trips nothing. Tests, docs, translations and
+   store listings don't count. A false alarm only costs a second review.
+2. **A second reviewer** when a check trips: a model from another family (`outside.reviewModel`, on OpenRouter with
+   `OPENROUTER_API_KEY`). It gets the diff, the checks that tripped and isobot's spec, **never the outsider's
+   message**, and is told to clear the change only if every flagged part is needed for the spec and harmless. It is
+   asked once per commit; the answer is in the job's timeline and the job thread.
+   - It clears it: the change merges as usual.
+   - It doesn't: the PR goes to you with its concerns. PR pursuit leaves it to you.
+   - It can't be reached: the merge waits an hour and asks again; after 6 failures it goes to you.
+   - No key, or a diff too large for it: the PR goes to you.
+
+A per-repository cap keeps a flood of crafted messages from stacking changes: at most `outside.mergesPerDay`
+outside-originated changes (3) merge on their own in 24 hours. The rest wait for the window, then merge without you.
+
+What counts as outside: triage's Discord, email, App Store and GitHub sources (even though isobot opens those issues
+on your account), issues labelled `from-discord-dm`, and any issue whose author isn't you or in `trustedAuthors`.
+Your own issues, Vox.md notes, Scrawl, chat, crash and security findings, the trains and isobot's follow-ups aren't.
+
+Releases already keep outside changes from reaching everyone at once: only you or the crash audit's live-app crashes
+add `isobot:hotfix`, so they ship with the daily TestFlight train and the weekly App Store release (48 hours of beta,
+then a 7-day phased release), and `onShip` still waits for your `isobot:ship`.
 
 ## Device checks
 
@@ -151,6 +191,13 @@ The runner-wide `review` block in `runner/config/isobot.json`; every field has a
 | `evalEveryDays` | 7 | 0: only when the rules change or on demand |
 | `evalMaxCases` | 16 | |
 | `evalCleanCases` | 8 | |
+
+The `outside` block (changes that came from outside):
+
+| Field | Default | |
+| --- | --- | --- |
+| `reviewModel` | `openai/gpt-6.2-sol` | The second reviewer's OpenRouter model; pick another family than the builder's |
+| `mergesPerDay` | 3 | Outside-originated merges per repository in 24 hours; 0: they all go to you |
 
 ## Writing a REVIEW.md
 

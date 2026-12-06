@@ -32,6 +32,9 @@ export type EventData =
   | { type: "devices_revived"; v: 1; devices: string[] }
   // GitHub refused a merge for a race (a required check not reported yet, a base that just moved); isobot waits for CI and tries again (Pipeline.retryRefusedMerge).
   | { type: "merge_retry"; v: 1; pr: number; attempt: number; reason: string }
+  // An outside-originated change tripped the outside-change checks; a second reviewer from another model family judged it (tripwires.ts).
+  | { type: "second_opinion"; v: 1; approve: boolean; model: string; summary: string; concerns: string[]; cost: number | null; tripwires: number }
+  | { type: "second_opinion_failed"; v: 1; attempt: number; reason: string }
   | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string };
 
 export type EventType = EventData["type"];
@@ -55,6 +58,8 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "blocked": return `waiting on ${data.on.join(", ")}`;
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";
+    case "second_opinion": return `Second reviewer (${data.model}) ${data.approve ? "cleared" : "didn't clear"} the outside-change checks (${data.tripwires} found): ${firstLine(data.summary)}`;
+    case "second_opinion_failed": return `Second reviewer unavailable, try ${data.attempt} (${firstLine(data.reason)})`;
     case "merge_retry": return `GitHub refused merging PR #${data.pr} for now (${firstLine(data.reason)}); retry ${data.attempt}`;
     case "devices_revived": return `devices booted again: ${data.devices.join("; ")}`;
     case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
