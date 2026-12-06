@@ -482,8 +482,10 @@ function runtime(): Runtime {
   });
   const jobReview = new JobReview({
     config, store, github, repo: repoFor,
-    // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv).
-    sh: (command, cwd, timeoutMs) => sh(command, { cwd, env: workerEnv(), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
+    // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv), plus the
+    // board's `env` names from the runner's environment (the container's Cloudflare token, where there's no login).
+    sh: (command, cwd, timeoutMs, names) =>
+      sh(command, { cwd, env: workerEnv(Object.fromEntries(names.map(k => [k, process.env[k]]))), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });

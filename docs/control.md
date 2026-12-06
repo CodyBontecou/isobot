@@ -73,6 +73,10 @@ A secret can't be read back, so adding a key to `RUNNER_ENV` means retyping all 
 `RUNNER_ENV_EXTRA` secret instead; its lines go after `RUNNER_ENV`'s (later lines win):
 `printf 'OPENROUTER_API_KEY=…\n' | npx wrangler secret put RUNNER_ENV_EXTRA`, then `POST /restart/<token>`. The
 container has `OPENROUTER_API_KEY` this way (the decision model and the second reviewer for outside changes).
+It also has `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` this way (a D1-only token), for ugc-community's job
+review: the container has no Wrangler login, and a board's `jobReview.env` names are the only runner variables its
+commands see past the scrubbed environment. `RUNNER_ENV_EXTRA` is one secret, so `secret put` replaces all of it:
+write every key it should hold each time.
 
 The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
 runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),
