@@ -41,3 +41,8 @@ export function started(state: RunnerState, now: number, reason: string): Runner
     recentStarts: [...state.recentStarts.filter(at => now - at < CRASH_WINDOW_MS), now],
   };
 }
+
+/** The container's runner.env: RUNNER_ENV, then RUNNER_ENV_EXTRA (keys added on their own) when set. Later lines win. */
+export function runnerEnv(env: { RUNNER_ENV: string; RUNNER_ENV_EXTRA?: string }): string {
+  return [env.RUNNER_ENV, env.RUNNER_ENV_EXTRA].filter(part => part?.trim()).join("\n");
+}
