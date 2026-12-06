@@ -142,6 +142,32 @@ test("task actions queue for the runner until it reports back", () => {
   assert.deepEqual(store.board(new Date(now.getTime() + 3 * 86_400_000)).actions, []);
 });
 
+test("open in Claude Code goes only to the Mac runner's poll, and doesn't replace a waiting approval", () => {
+  const store = new BoardStore(sql());
+  const repos = [{ name: "Owner/App" }];
+  store.ingest(snapshot({ repos }), now);
+  const approve = store.queueAction({ kind: "approve", repo: "owner/app", number: 3, by: "me" }, now);
+  const claude = store.queueAction({ kind: "claude", repo: "owner/app", number: 3, by: "me" }, now);
+  assert.deepEqual(store.ingest(snapshot({ repos }), now).actions.map(a => a.id), [approve.id], "a push's answer never carries it");
+  assert.deepEqual(store.pendingActions(now).map(a => a.id), [approve.id]);
+  assert.deepEqual(store.pendingActions(now, "mac").map(a => a.kind), ["claude"]);
+  const again = store.queueAction({ kind: "claude", repo: "owner/app", number: 3, by: "me" }, now);
+  assert.deepEqual(store.pendingActions(now, "mac").map(a => a.id), [again.id], "a second click replaces the first");
+  assert.equal(store.board(now).actions.some(a => a.id === claude.id), false);
+
+  assert.deepEqual(store.reportActions({ results: [{ id: again.id, ok: true, text: "opened in Claude Code" }] }, now), { ok: true, updated: 1 });
+  assert.deepEqual(store.pendingActions(now, "mac"), []);
+  assert.equal(store.board(now).actions.find(a => a.id === again.id)?.result, "opened in Claude Code");
+  assert.throws(() => store.reportActions({ results: "x" }, now), BadSnapshot);
+
+  // Nobody took it: given up after a few minutes, while a regular click still waits.
+  const late = store.queueAction({ kind: "claude", repo: "owner/app", number: 4, by: "me" }, now);
+  const later = new Date(now.getTime() + 4 * 60_000);
+  assert.deepEqual(store.pendingActions(later, "mac"), []);
+  assert.match(store.board(later).actions.find(a => a.id === late.id)?.result ?? "", /No Mac runner/);
+  assert.deepEqual(store.pendingActions(later).map(a => a.id), [approve.id]);
+});
+
 test("a snapshot with malformed action results is refused", () => {
   const store = new BoardStore(sql());
   assert.throws(() => store.ingest(snapshot({ actionResults: "nope" }), now), BadSnapshot);

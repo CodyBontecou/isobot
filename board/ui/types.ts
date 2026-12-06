@@ -88,7 +88,8 @@ export interface Board {
   actions?: BoardAction[];
 }
 
-export type ActionKind = 'approve' | 'stop' | 'retry' | 'dismiss';
+/** `claude` opens the task in Claude Code in a Rex tab on the owner's Mac; the Mac runner takes it, not the board leader. */
+export type ActionKind = 'approve' | 'stop' | 'retry' | 'dismiss' | 'claude';
 
 export interface BoardAction {
   id: string;

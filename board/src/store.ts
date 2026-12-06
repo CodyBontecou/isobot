@@ -38,8 +38,17 @@ export interface BoardActionRow extends QueuedAction {
   doneAt: string | null;
 }
 
-export const ACTION_KINDS = ["approve", "stop", "retry", "dismiss"] as const;
+export const ACTION_KINDS = ["approve", "stop", "retry", "dismiss", "claude"] as const;
 export type ActionKind = typeof ACTION_KINDS[number];
+/**
+ * Actions only a Mac can do: "claude" opens the job in Claude Code in a Rex tab on the owner's Mac
+ * (runner/src/claudeTab.ts). They're handed out only to `GET /api/ingest/actions?for=mac`, which the Mac runner
+ * leading the handoff duty polls, never with a push's answer: the leader that pushes may be the control container.
+ */
+export const MAC_ACTION_KINDS: readonly ActionKind[] = ["claude"];
+export type ActionLane = "runner" | "mac";
+/** Opening a tab long after the click would surprise you, so a Mac action is given up sooner. */
+const MAC_ACTION_EXPIRE_MS = 3 * 60_000;
 /** A click the runner hasn't answered in this long is given up (it may still be applied if the runner comes back). */
 const ACTION_EXPIRE_MS = 15 * 60_000;
 /** Finished actions stay this long, so the task shows how its last click went. */
@@ -95,17 +104,19 @@ export class BoardStore {
     if (!repo) throw new BadAction("not one of the runner's repositories");
     const number = input.number as number;
     this.expireActions(now);
-    this.sql.exec("DELETE FROM actions WHERE repo = ? AND number = ? AND state = 'pending'", repo, number);
+    // A click replaces a waiting one of the same lane only: opening Claude Code doesn't withdraw an approval.
+    const mac = MAC_ACTION_KINDS.includes(kind);
+    this.sql.exec(`DELETE FROM actions WHERE repo = ? AND number = ? AND state = 'pending' AND kind ${mac ? "IN" : "NOT IN"} (${macKinds()})`, repo, number);
     const id = crypto.randomUUID();
     const at = now.toISOString();
     this.sql.exec("INSERT INTO actions (id, at, kind, repo, number, by, state) VALUES (?, ?, ?, ?, ?, ?, 'pending')", id, at, kind, repo, number, input.by);
     return { id, at, kind, repo, number, by: input.by, state: "pending", result: null, doneAt: null };
   }
 
-  /** What the runner should apply now, oldest first. */
-  pendingActions(now = new Date()): QueuedAction[] {
+  /** What the runner (or, for the "mac" lane, the Mac runner) should apply now, oldest first. */
+  pendingActions(now = new Date(), lane: ActionLane = "runner"): QueuedAction[] {
     this.expireActions(now);
-    return this.sql.exec("SELECT id, kind, repo, number, by FROM actions WHERE state = 'pending' ORDER BY at LIMIT 20").toArray()
+    return this.sql.exec(`SELECT id, kind, repo, number, by FROM actions WHERE state = 'pending' AND kind ${lane === "mac" ? "IN" : "NOT IN"} (${macKinds()}) ORDER BY at LIMIT 20`).toArray()
       .map(row => ({ id: String(row.id), kind: String(row.kind) as ActionKind, repo: String(row.repo), number: Number(row.number), by: String(row.by) }));
   }
 
@@ -119,7 +130,27 @@ export class BoardStore {
     }));
   }
 
+  /** Results the Mac runner reports for its actions (`POST /api/ingest/actions`); the rest come with a push. */
+  reportActions(raw: unknown, now = new Date()): { ok: true; updated: number } {
+    const results = (raw as { results?: unknown })?.results;
+    if (!Array.isArray(results) || results.length > 50) throw new BadSnapshot("results must be a list of at most 50");
+    return { ok: true, updated: this.applyResults(results, now) };
+  }
+
+  private applyResults(results: { id: unknown; ok: unknown; text?: unknown }[], now: Date): number {
+    let updated = 0;
+    for (const r of results) {
+      if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.ok !== "boolean") continue;
+      this.sql.exec("UPDATE actions SET state = ?, result = ?, done_at = ? WHERE id = ?",
+        r.ok ? "done" : "failed", typeof r.text === "string" ? r.text.slice(0, ACTION_RESULT_LIMIT) : null, now.toISOString(), r.id);
+      updated++;
+    }
+    return updated;
+  }
+
   private expireActions(now: Date): void {
+    this.sql.exec(`UPDATE actions SET state = 'failed', result = 'No Mac runner picked it up; is the Mac on and its runner running?', done_at = ? WHERE state = 'pending' AND kind IN (${macKinds()}) AND at < ?`,
+      now.toISOString(), new Date(now.getTime() - MAC_ACTION_EXPIRE_MS).toISOString());
     this.sql.exec("UPDATE actions SET state = 'failed', result = 'The runner didn''t pick it up; is it running?', done_at = ? WHERE state = 'pending' AND at < ?",
       now.toISOString(), new Date(now.getTime() - ACTION_EXPIRE_MS).toISOString());
     this.sql.exec("DELETE FROM actions WHERE state != 'pending' AND done_at < ?", new Date(now.getTime() - ACTION_KEEP_MS).toISOString());
@@ -177,11 +208,7 @@ export class BoardStore {
       this.sql.exec(`INSERT INTO metrics (id, at, data) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at, data = excluded.data`,
         metrics.at, JSON.stringify(metrics));
     }
-    for (const r of snapshot.actionResults ?? []) {
-      if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.ok !== "boolean") continue;
-      this.sql.exec("UPDATE actions SET state = ?, result = ?, done_at = ? WHERE id = ?",
-        r.ok ? "done" : "failed", typeof r.text === "string" ? r.text.slice(0, ACTION_RESULT_LIMIT) : null, now.toISOString(), r.id);
-    }
+    this.applyResults(snapshot.actionResults ?? [], now);
     const cutoff = new Date(now.getTime() - KEEP_EVENTS_DAYS * 86_400_000).toISOString();
     this.sql.exec("DELETE FROM events WHERE at < ?", cutoff);
     return { ok: true, lastEventId: last, actions: this.pendingActions(now) };
@@ -362,4 +389,9 @@ function checkArtifacts(raw: unknown): ArtifactList {
     };
   });
   return { v: 1, at: new Date(Date.parse(body.at as string)).toISOString(), artifacts };
+}
+
+/** The Mac-only kinds as an SQL list (constants, so quoting them inline is safe). */
+function macKinds(): string {
+  return MAC_ACTION_KINDS.map(k => `'${k}'`).join(", ");
 }

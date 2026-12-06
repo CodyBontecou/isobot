@@ -63,6 +63,7 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
+import { MacActions } from "./macActions.js";
 import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
@@ -636,25 +637,33 @@ function claudeProjects(): string {
 /** A job's Claude Code conversations (claudeTab.ts conversations), with session files looked up on this Mac. */
 function jobConversations(rt: Runtime, jobId: string, find: (id: string) => SessionInfo | null = id => sessionInfo(id, claudeProjects())): Conversation[] {
   const job = rt.store.historyJob(jobId);
-  if (!job) return [];
-  return conversations(job, rt.store.historyEventRecords(jobId), find, new Date());
+  // An issue isobot hasn't built has no builder, but conversations you opened on it still count.
+  return conversations(job ?? { sessionId: null, runner: null }, rt.store.historyEventRecords(jobId), find, new Date());
 }
 
 /**
- * Opens one of a job's conversations in a new Rex tab with Claude Code (claudeTab.ts). `which`: a conversation's key
- * (builder, new, or one of your session ids), or "best" (bestConversation). `ref` is an event to put first in a new
- * one. Logs a claude_session event so the conversation shows in the job's list and can be resumed. Returns a line.
+ * Opens one of a job's conversations (or an issue isobot hasn't built) in a new Rex tab with Claude Code (claudeTab.ts).
+ * `which`: a conversation's key (builder, new, or one of your session ids), or "best" (bestConversation). `ref` is an
+ * event to put first in a new one; `session` is the Rex session (by id or label) for callers outside a Rex terminal.
+ * Logs a claude_session event so the conversation shows in the job's list and can be resumed. Returns a line.
  */
-async function openJobInClaude(rt: Runtime, jobId: string, which = "best", ref: string | null = null, options: { print?: boolean; session?: string } = {}): Promise<string> {
-  const job = rt.store.historyJob(jobId);
-  if (!job) throw new Error(`${jobId} isn't a job this runner knows`);
+async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: string; number: number },
+  options: { which?: string; ref?: string | null; print?: boolean; session?: string; focus?: boolean; via?: string } = {}): Promise<string> {
+  const jobId = Store.jobId(issueRef.owner, issueRef.repo, issueRef.number);
+  const which = options.which ?? "best";
+  const found = rt.store.historyJob(jobId);
   const list = jobConversations(rt, jobId);
   const picked = which === "best" ? bestConversation(list) : list.find(c => c.key === which);
   if (!picked) throw new Error(`${jobId} has no conversation ${which}`);
   const choice = choiceFor(picked);
   if (!choice) throw new Error(`that conversation isn't on this Mac (${picked.text.split(" · ").at(-1)})`);
-  const issue = choice.kind === "resume" ? { error: "not read for a resume" }
-    : await rt.github.issue(job.owner, job.repo, job.number).catch(error => ({ error: (error as Error).message.split("\n")[0] }));
+  const issue = choice.kind === "resume" && found ? { error: "not read for a resume" }
+    : await rt.github.issue(issueRef.owner, issueRef.repo, issueRef.number).catch(error => ({ error: (error as Error).message.split("\n")[0] }));
+  if (!found && "error" in issue && choice.kind !== "resume") throw new Error(`${issueRef.owner}/${issueRef.repo}#${issueRef.number}: ${issue.error}`);
+  const job = found ?? {
+    id: jobId, owner: issueRef.owner, repo: issueRef.repo, number: issueRef.number, title: "error" in issue ? "" : issue.title, state: null,
+    branch: null, prNumber: null, sessionId: null, attempts: 0, lastError: null, revising: false, runner: null,
+  };
   const workspace = job.branch ? rt.repoFor(job.owner, job.repo).workspacePath(job.branch) : null;
   const dev = path.join(homedir(), "dev");
   const checkout = [job.repo, job.repo.toLowerCase()].map(r => path.join(dev, r)).find(dir => existsSync(path.join(dir, ".git"))) ?? null;
@@ -662,7 +671,7 @@ async function openJobInClaude(rt: Runtime, jobId: string, which = "best", ref: 
     job: { ...job, ref: `${job.owner}/${job.repo}#${job.number}` },
     issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
     prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
-    issue, events: rt.store.historyEventRecords(job.id), focus: ref,
+    issue, events: rt.store.historyEventRecords(jobId), focus: options.ref ?? null,
     followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
     describe: e => describeEvent(e.kind, e.detail, e.data),
     // A peer's builder session lives on that Mac.
@@ -672,9 +681,9 @@ async function openJobInClaude(rt: Runtime, jobId: string, which = "best", ref: 
     choice, newSessionId: randomUUID(),
   });
   if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
-  await openRexTab(tab, { session: options.session });
+  await openRexTab(tab, { session: options.session, focus: options.focus });
   if (tab.sessionId) {
-    rt.store.event(job.id, "opened_in_claude", tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
+    rt.store.event(jobId, "opened_in_claude", options.via ? `from ${options.via}: ${tab.summary}` : tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
   }
   return tab.summary;
 }
@@ -850,6 +859,7 @@ async function loop(rt: Runtime): Promise<void> {
   let boardChat: BoardChat | null = null;
   let handoff: Handoff | null = null;
   let stopBoardActions: (() => void) | null = null;
+  let stopMacActions: (() => void) | null = null;
   // Each service runs while this runner leads its duty's lane; `fresh` restarts the ones it keeps, so after a
   // takeover the chat reads the state the last leader left rather than what it held before.
   const startLeaderServices = async (fresh = false) => {
@@ -862,10 +872,14 @@ async function loop(rt: Runtime): Promise<void> {
       boardChat?.stop();
       chat = boardChat = null;
     }
-    if (leads("handoff")) handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
-    else {
+    if (leads("handoff")) {
+      handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
+      stopMacActions ??= startMacActions(rt);
+    } else {
       handoff?.stop();
+      stopMacActions?.();
       handoff = null;
+      stopMacActions = null;
     }
     if (leads("board")) stopBoardActions ??= board?.start() ?? null;
     else {
@@ -878,7 +892,8 @@ async function loop(rt: Runtime): Promise<void> {
     boardChat?.stop();
     handoff?.stop();
     stopBoardActions?.();
-    chat = boardChat = handoff = stopBoardActions = null;
+    stopMacActions?.();
+    chat = boardChat = handoff = stopBoardActions = stopMacActions = null;
   };
   process.once("exit", stopLeaderServices);
   const startedAt = new Date().toISOString();
@@ -1396,6 +1411,19 @@ function onPath(bin: string): string | null {
 }
 
 /** Polls for 💻 on isobot's messages and opens the conversation in the owner's Herdr. */
+/** The board's Mac-only actions ("Open in Claude Code"), polled by the runner leading the handoff duty (macActions.ts). */
+function startMacActions(rt: Runtime): (() => void) | null {
+  if (rt.env.role === "builder" || rt.env.role === "control" || !rt.env.board) return null;
+  const session = rt.config.handoff?.rexSession ?? "isobot";
+  const actions = new MacActions({
+    url: rt.env.board.url, token: rt.env.board.token,
+    repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
+    claude: (issue, by) => openJobInClaude(rt, issue, { session, via: `the board${by ? ` by @${by}` : ""}` }),
+  });
+  console.log(`[mac-actions] the board's "Open in Claude Code" opens tabs in Rex session "${session}"`);
+  return actions.start();
+}
+
 async function startHandoff(rt: Runtime): Promise<Handoff | null> {
   if (!rt.handoff || !rt.env.discordBot) return null;
   const discord = new DiscordApi(rt.env.discordBot.token);
@@ -1917,7 +1945,10 @@ async function main(): Promise<void> {
         return info;
       };
       return runQueueTui({
-        onClaude: (job, conversation, focus) => openJobInClaude(rt, job.id, conversation, focus),
+        onClaude: (job, conversation, focus) => {
+          const [owner, repo] = job.repo.split("/");
+          return openJobInClaude(rt, { owner, repo, number: job.number }, { which: conversation, ref: focus });
+        },
         ...(owner ? { requests: { read: () => owner.open(), approve: id => owner.approve(id), deny: id => owner.deny(id) } } : {}),
         snapshot: async () => {
           const snap = await snapshot();
@@ -2138,7 +2169,7 @@ async function main(): Promise<void> {
         return;
       }
       const which = args.includes("--new") ? "new" : args.includes("--builder") ? "builder" : value("--resume") ?? "best";
-      console.log(await openJobInClaude(rt, jobId, which, null, { print: args.includes("--print"), session: value("--session") }));
+      console.log(await openJobInClaude(rt, ref, { which, print: args.includes("--print"), session: value("--session") }));
       return;
     }
     case "inspect": {

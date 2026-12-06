@@ -104,8 +104,8 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 An open job in the queue lists its Claude Code conversations under **claude**, and ⏎ or a click on one opens it in a new
 Rex tab; `o` opens the first and `n` a new one from anywhere in the job (on a timeline line, that event goes first). The
-same from a shell: `runner claude <repo#n> [--new | --builder | --resume <session id>] [--list]`, and **Open it in Claude
-Code** in *Manage a Job…* ([claudeTab.ts](../runner/src/claudeTab.ts)). The list, in the order `o` picks:
+same from a shell: `runner claude <repo#n> [--new | --builder | --resume <session id>] [--list]`, **Open it in Claude
+Code** in *Manage a Job…*, and **Claude** on the board ([board.md](board.md#open-in-claude-code)) ([claudeTab.ts](../runner/src/claudeTab.ts)). The list, in the order `o` picks:
 
 - **Yours**, newest first: every conversation opened from here is logged on the job's timeline as a `claude_session`
   event with its session id, so you can come back to it. It's resumed as it is (`claude --resume`), in the directory it
@@ -115,7 +115,7 @@ Code** in *Manage a Job…* ([claudeTab.ts](../runner/src/claudeTab.ts)). The li
   own stays as it was, with a first message that catches it up on everything recorded after it and says it's no longer
   the unattended builder. A cloud or MacBook build's session isn't here: it opens as a new one instead.
 - **A new conversation**, given the issue, PR, branch, last error, what it waits on and the whole timeline (the newest
-  ~40 KB).
+  ~40 KB). An issue isobot hasn't built (a proposed task on the board) gets the issue alone.
 
 Forks and new ones get their own session id up front (`--session-id`), which is what makes them resumable. The context is
 framed as data (it quotes the issue's author, reviewers and tools); Claude is asked to say where the job stands, and for
