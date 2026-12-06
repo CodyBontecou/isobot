@@ -69,6 +69,11 @@ mirror), `CLAUDE_CODE_OAUTH_TOKEN`, `ISOBOT_DISCORD_BOT_TOKEN` and `ISOBOT_DISCO
 handover messages), and for builds `ISOBOT_SANDBOX_URL` and `ISOBOT_SANDBOX_TOKEN`. `boot.mjs` fixes the role
 (`control`), the runner id (`control` unless set) and `ISOBOT_STORE_MIRROR=1`.
 
+A secret can't be read back, so adding a key to `RUNNER_ENV` means retyping all of it. Put single keys in the optional
+`RUNNER_ENV_EXTRA` secret instead; its lines go after `RUNNER_ENV`'s (later lines win):
+`printf 'OPENROUTER_API_KEY=…\n' | npx wrangler secret put RUNNER_ENV_EXTRA`, then `POST /restart/<token>`. The
+container has `OPENROUTER_API_KEY` this way (the decision model and the second reviewer for outside changes).
+
 The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
 runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),
 as on a Mac: the doctor checks bubblewrap at every start and its report is the first thing in the log.

@@ -16,15 +16,21 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { decideStart, PLANNED_STOP, type RunnerState, started } from "./lifecycle.js";
+import { decideStart, PLANNED_STOP, runnerEnv, type RunnerState, started } from "./lifecycle.js";
 
 interface Env {
   CONTROL: DurableObjectNamespace<ControlRunner>;
   CONTROL_API_TOKEN: string;
   RUNNER_ENV: string;
   RUNNER_FILES?: string;
+  /**
+   * Optional lines appended to RUNNER_ENV. A secret can't be read back, so adding one key to RUNNER_ENV means
+   * retyping all of it; this takes a key on its own (`wrangler secret put RUNNER_ENV_EXTRA`). Later lines win.
+   */
+  RUNNER_ENV_EXTRA?: string;
   INSTANCE_TYPE?: string;
 }
+
 
 /** Long, because the cron keeps it up; the timeout only matters if the cron stops. */
 const INACTIVITY_MS = 15 * 60_000;
@@ -163,7 +169,7 @@ export class ControlRunner extends DurableObject<Env> {
       instance: (this.env.INSTANCE_TYPE ?? "standard-2") as ContainerStartupOptions["instance"],
       // The runner talks to GitHub, Discord, the Workers, IMAP (not HTTP) and the model APIs itself.
       enableInternet: true,
-      env: { RUNNER_ENV: this.env.RUNNER_ENV, ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}) },
+      env: { RUNNER_ENV: runnerEnv(this.env), ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}) },
       labels: { app: "isobot", role: "control" },
     });
     await this.container.setInactivityTimeout(INACTIVITY_MS);
