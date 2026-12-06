@@ -439,6 +439,11 @@ export interface ContentLimits {
   minCreditsRemaining?: number;
   /** Local weekday (0 = Sunday) for each site's weekly search report; null for none. Default 1 (Monday). */
   reportWeekday?: number | null;
+  /**
+   * Local weekday for each site's weekly AI visibility audit; null for none. Default 1 (Monday). It reads the
+   * answers OpenSEO's own weekly schedule collected (set per project in OpenSEO, Sundays), so keep it after that.
+   */
+  aiVisibilityWeekday?: number | null;
   /** Local hours research may start, [from, to). Default [6, 22]. */
   hours?: [number, number];
 }
@@ -1210,6 +1215,7 @@ export function validateConfig(config: RunnerConfig): void {
     positive(c.maxCreditsPerDay, "maxCreditsPerDay");
     if (c.minCreditsRemaining !== undefined && !(Number.isInteger(c.minCreditsRemaining) && c.minCreditsRemaining >= 0)) fail("content.minCreditsRemaining must be 0 or more");
     if (c.reportWeekday !== undefined && c.reportWeekday !== null && !(Number.isInteger(c.reportWeekday) && c.reportWeekday >= 0 && c.reportWeekday <= 6)) fail("content.reportWeekday must be 0-6 or null");
+    if (c.aiVisibilityWeekday !== undefined && c.aiVisibilityWeekday !== null && !(Number.isInteger(c.aiVisibilityWeekday) && c.aiVisibilityWeekday >= 0 && c.aiVisibilityWeekday <= 6)) fail("content.aiVisibilityWeekday must be 0-6 or null");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && c.hours[0] < c.hours[1])) {
       fail("content.hours must be [from, to) local hours with from < to");
     }

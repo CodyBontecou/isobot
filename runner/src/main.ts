@@ -918,6 +918,10 @@ async function loop(rt: Runtime): Promise<void> {
         `${sites.map(s => s.repo).join(", ")}; research ${from}:00–${to}:00`));
       if (weekday !== null) items.push({ id: "content-report", name: "Search report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, from).toISOString(), running: false, detail: "Search Console report per site" });
+      const aiWeekday = limits?.aiVisibilityWeekday === undefined ? 1 : limits.aiVisibilityWeekday;
+      if (aiWeekday !== null) items.push({ id: "content-ai", name: "AI visibility audit", cadence: `weekly, ${WEEKDAYS[aiWeekday]}`,
+        lastAt: null, nextAt: nextWeeklyAt(now, aiWeekday, from).toISOString(), running: false,
+        detail: "ChatGPT, Gemini, AI Mode answers per site (OpenSEO collects them Sundays)" });
     }
     const apps = asoApps(rt.config);
     if (apps.length) {
@@ -1811,7 +1815,7 @@ const HELP = `isobot runner
   cloud-smoke <repo> [--checks] [--codex]
                       One real build in a Cloudflare build sandbox: clone, Claude Code (or Codex), optionally the
                       site's content checks, and the commit back into a throwaway clone. Never pushes
-  content <repo> research [--dry-run] | report
+  content <repo> research [--dry-run] | report | ai
                       Run a site's content research now (files an issue; --dry-run prints the brief instead)
                       or its weekly search report
   aso <repo | package> snapshot | report | research [--dry-run]
@@ -2266,12 +2270,13 @@ async function main(): Promise<void> {
     case "content": {
       const [target, what, flag] = process.argv.slice(3);
       const site = contentRepos(rt.config).find(s => target && [s.repo, `${s.owner}/${s.repo}`, s.content.site].some(n => n.toLowerCase() === target.toLowerCase()));
-      if (!site || !["research", "report"].includes(what)) {
-        console.error(`Usage: content <${contentRepos(rt.config).map(s => s.repo).join(" | ") || "repo"}> research [--dry-run] | report`);
+      if (!site || !["research", "report", "ai"].includes(what)) {
+        console.error(`Usage: content <${contentRepos(rt.config).map(s => s.repo).join(" | ") || "repo"}> research [--dry-run] | report | ai`);
         process.exitCode = 2;
         return;
       }
       if (what === "report") console.log(await rt.content.report(site, true) ?? "(no report)");
+      else if (what === "ai") console.log(JSON.stringify(await rt.content.aiVisibility(site, true), null, 2));
       else console.log(JSON.stringify(await rt.content.maybeResearch(site, true, flag === "--dry-run"), null, 2));
       return;
     }
