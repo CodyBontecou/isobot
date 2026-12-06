@@ -97,8 +97,32 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 | Action | Does |
 | --- | --- |
 | `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. ↑/↓ (or j/k, the wheel) select a job; Enter, Space or a click/tap opens its details under it (state, origin, runner, age, attempts, issue and PR links, the error, what it waits for, the issue's first lines, its recent timeline). The issue and an event's text are read as markdown: bold, italic and code show as styles, links show their text (a GitHub issue or PR as `repo#12`) and open on a tap, and a table becomes one line per row, its first cell in bold and each other cell after its column's name, so it fits a phone; again closes them, Esc closes all, ←/→ close or open the selected one. The timeline's lines open the same way, in place: ↓ walks into an open job's events, and Enter, Space, a click or → unfolds everything kept about that event under its line: its exact time (local and UTC), how long after the previous event and before the next, the runner that wrote it and its event id, its typed data field by field (a review's verdict, confidence, risk and every concern, blocker and nit; a gate's reasons; a CI wait) and its whole text, not cut to one line. Enter, a click or ← folds it away again (← once more closes the job). ↑/↓ read through an event taller than the screen before moving on. The timeline shows the last 6 events; its *… N earlier* line opens the job's whole history the same way. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops. What changed between reads is kept until you've looked: a **✦ What changed** list on top (a job new to the queue, one that moved, e.g. *queued → building → failed*, got a PR or left the queue, and the runner pausing, resuming or going quiet), newest first, and a ✦ on each changed job's row; a tap on a change opens its job. The tab's status line names the newest unseen change, so the sidebar says what moved. The tab asks for focus reports: coming to it marks the changes seen, leaving it clears the seen ones (in a terminal without focus reports, a key or tap marks them seen and they go 10 min later); `c` clears them at once |
-| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
+| `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), open it in Claude Code, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
+
+#### Claude Code conversations about a job
+
+An open job in the queue lists its Claude Code conversations under **claude**, and ⏎ or a click on one opens it in a new
+Rex tab; `o` opens the first and `n` a new one from anywhere in the job (on a timeline line, that event goes first). The
+same from a shell: `runner claude <repo#n> [--new | --builder | --resume <session id>] [--list]`, and **Open it in Claude
+Code** in *Manage a Job…* ([claudeTab.ts](../runner/src/claudeTab.ts)). The list, in the order `o` picks:
+
+- **Yours**, newest first: every conversation opened from here is logged on the job's timeline as a `claude_session`
+  event with its session id, so you can come back to it. It's resumed as it is (`claude --resume`), in the directory it
+  ran in, and if the runner recorded anything since it was last written (a review, CI, PR pursuit's decision) that goes
+  in as the first message. One opened on the other Mac shows as *not on this Mac*.
+- **isobot's builder**: when this Mac has its session (`~/.claude/projects/*/<id>.jsonl`), it's forked, so the builder's
+  own stays as it was, with a first message that catches it up on everything recorded after it and says it's no longer
+  the unattended builder. A cloud or MacBook build's session isn't here: it opens as a new one instead.
+- **A new conversation**, given the issue, PR, branch, last error, what it waits on and the whole timeline (the newest
+  ~40 KB).
+
+Forks and new ones get their own session id up front (`--session-id`), which is what makes them resumable. The context is
+framed as data (it quotes the issue's author, reviewers and tools); Claude is asked to say where the job stands, and for
+a PR that's still open, why it didn't merge on its own (review blockers, the gate's reasons, CI, PR pursuit) and what
+would get it merged, then wait, and not to push, comment or relabel unless you ask. The tab opens in the job's workspace
+when it's on disk and nothing is building in it, else `~/dev/<repo>`, else `~/dev`; it runs through your login shell with
+your own Claude sign-in and none of the runner's tokens. `--print` shows the command and prompt instead of opening it.
 
 Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox`, `app store`, `scrawl`, `tree` and
 `chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `site audit`, `seo`, `content`,

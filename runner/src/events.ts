@@ -35,6 +35,8 @@ export type EventData =
   // An outside-originated change tripped the outside-change checks; a second reviewer from another model family judged it (tripwires.ts).
   | { type: "second_opinion"; v: 1; approve: boolean; model: string; summary: string; concerns: string[]; cost: number | null; tripwires: number }
   | { type: "second_opinion_failed"; v: 1; attempt: number; reason: string }
+  /** The owner opened a Claude Code conversation about the job from the queue (claudeTab.ts); `sessionId` resumes it. */
+  | { type: "claude_session"; v: 1; sessionId: string; mode: "fork" | "new" | "resume"; cwd: string }
   | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string };
 
 export type EventType = EventData["type"];
@@ -62,6 +64,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "second_opinion_failed": return `Second reviewer unavailable, try ${data.attempt} (${firstLine(data.reason)})`;
     case "merge_retry": return `GitHub refused merging PR #${data.pr} for now (${firstLine(data.reason)}); retry ${data.attempt}`;
     case "devices_revived": return `devices booted again: ${data.devices.join("; ")}`;
+    case "claude_session": return `${data.mode === "resume" ? "you resumed your Claude Code conversation" : data.mode === "fork" ? "you opened the builder's session (forked) in Claude Code" : "you opened a new Claude Code conversation"} in ${data.cwd}`;
     case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
   }
 }

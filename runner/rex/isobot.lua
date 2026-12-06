@@ -9,7 +9,7 @@
 --
 -- Actions (command palette, `rex do <name>`, or a key):
 --   isobot_queue    isobot: Queue            Opens the "isobot queue" tab (`runner queue --watch`), or shows it if it's open
---   isobot_manage   isobot: Manage a Job…    Pick a job (each shows where it came from), then: open the issue or PR, follow its timeline, build it again,
+--   isobot_manage   isobot: Manage a Job…    Pick a job (each shows where it came from), then: open the issue or PR, open it in Claude Code, follow its timeline, build it again,
 --                                            stop it, dismiss it, or send isobot a note about it
 --   isobot_pause    isobot: Pause or Resume  Stops or restarts new work (running builds finish), like `runner pause`
 --
@@ -178,6 +178,7 @@ local function job_actions(job)
   if job.prUrl then
     a[#a + 1] = { id = "pr", title = "Open PR #" .. tostring(job.prNumber) .. " on GitHub", icon = "branch" }
   end
+  a[#a + 1] = { id = "claude", title = "Open it in Claude Code", subtitle = "A new tab: the builder's session forked, or a new one given the job", icon = "terminal" }
   a[#a + 1] = { id = "timeline", title = "Follow its timeline in a tab", subtitle = "runner inspect --follow", icon = "terminal" }
   a[#a + 1] = { id = "say", title = "Send isobot a note about it…", subtitle = "Like replying in its Discord thread", icon = "person" }
   if job.section == "failed" then
@@ -197,6 +198,12 @@ local function act(ctx, job, action)
   if action == "issue" then open_url(ctx, job.issueUrl) return "opened " .. short(job) end
   if action == "pr" then open_url(ctx, job.prUrl) return "opened PR #" .. tostring(job.prNumber) end
   if action == "timeline" then follow_timeline(ctx, job) return nil end
+  -- rex.exec runs outside any terminal, so the runner is told which session to open the tab in.
+  if action == "claude" then
+    local argv = { "claude", job.ref }
+    if ctx.session_id then argv[#argv + 1] = "--session" argv[#argv + 1] = ctx.session_id end
+    return runner(argv, 60)
+  end
   if action == "say" then
     local text = rex.ui.input{ title = "Note to isobot about " .. short(job), placeholder = "What should it do?", confirm = "Send" }
     if text == nil or text:match("^%s*$") then return nil end

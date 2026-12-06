@@ -11,7 +11,9 @@ import { cut, NARROW, programStatus, queueLines, visibleWidth, type QueueJob, ty
  * gaps, runner, its typed data, its whole text) unfolds under its line, in the queue, and folds away again. ↑/↓ read
  * through an open event taller than the screen before moving on. It re-reads the queue every few seconds; keys redraw
  * at once from the last read. What changed between reads (queueChanges.ts) is listed on top and its rows marked ✦ until
- * you've looked and moved on. The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
+ * you've looked and moved on. An open job lists its Claude Code conversations (claudeTab.ts: yours, isobot's builder, a
+ * new one); ⏎ or a click on one opens it in a new Rex tab, `o` opens the first and `n` a new one from anywhere in the job.
+ * The pieces below are pure so they can be tested; runQueueTui wires them to the terminal.
  */
 
 export interface TuiState {
@@ -38,6 +40,9 @@ export type Detail = string | { text: string; ref?: string; lines?: number };
 export function eventKey(jobId: string, ref: string): string {
   return `${jobId}\n${ref}`;
 }
+
+/** Refs of a job's conversation lines: CLAUDE_REF + the conversation's key (claudeTab.ts Conversation). They run, not open. */
+export const CLAUDE_REF = "@claude:";
 
 /** The ref of the "… N earlier" line: opening it shows the job's whole timeline instead of its recent events. */
 export const MORE_EVENTS = "@more";
@@ -90,6 +95,8 @@ export interface RenderOptions {
   requests?: RequestBlock;
   /** What changed since the owner last looked (queueChanges.ts), listed above the jobs; each row opens its job. */
   changes?: QueueChange[];
+  /** A line on what just happened (e.g. a Claude Code tab opened), shown in place of the footer. */
+  status?: string;
 }
 
 /** The requests block: what's open, and what's happening to each (sharing…, or why it failed). */
@@ -291,7 +298,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const more = body.length > room ? `  ${scroll + 1}–${Math.min(body.length, scroll + room)} of ${body.length} lines` : "";
   lines.push("");
   const footer = width < NARROW ? options.shortFooter ?? options.footer : options.footer;
-  lines.push(cut(dim(`${footer ?? ""}${more}`, color), width));
+  lines.push(options.status ? cut(options.status, width) : cut(dim(`${footer ?? ""}${more}`, color), width));
   return { lines, hits, items, hidden, state: { ...state, selected, expanded, scroll } };
 }
 
@@ -393,7 +400,7 @@ function dim(text: string, on: boolean): string {
 // ── Input ────────────────────────────────────────────────────────────────────
 
 export type Input =
-  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "approve" | "deny" | "clear" | "other" }
+  | { type: "key"; key: "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "toggle" | "collapse" | "back" | "quit" | "refresh" | "approve" | "deny" | "clear" | "claude" | "claudeNew" | "other" }
   | { type: "click"; row: number; column: number }
   /** The terminal's focus reports (mode 1004): the owner came to the tab or left it. */
   | { type: "focus"; in: boolean }
@@ -449,14 +456,21 @@ export function parseInput(data: string): Input[] {
     else if (c === "a") key("approve");
     else if (c === "d") key("deny");
     else if (c === "c") key("clear");
+    else if (c === "o") key("claude");
+    else if (c === "n") key("claudeNew");
     else key("other");
     i++;
   }
   return out;
 }
 
-/** `clear`: drop the "what changed" list. `request`: Approve or Deny was pressed on a file request (requestLines). */
-export type Effect = "quit" | "refresh" | "clear" | { request: string; action: "approve" | "deny" } | null;
+/**
+ * `clear`: drop the "what changed" list. `request`: Approve or Deny was pressed on a file request (requestLines).
+ * `claude`: open a job's conversation in Claude Code: a conversation's key, or "best" (bestConversation); `focus` is
+ * the event that was selected, to put first.
+ */
+export type Effect = "quit" | "refresh" | "clear" | { request: string; action: "approve" | "deny" }
+  | { claude: string; conversation: string; focus: string | null } | null;
 
 /** The last screen's map, which apply reads for clicks, movement and reading through a tall open event. */
 export interface Layout {
@@ -518,6 +532,19 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
     return { state, effect: id ? { request: id, action: input.key } : null };
   }
   if (input.type === "click" && hit?.startsWith("req:")) return { state: { ...state, selected: hit }, effect: null };
+  // A conversation line runs: it opens a tab rather than unfolding.
+  const conversation = (key: string | null) => key && refOf(key)?.startsWith(CLAUDE_REF) ? refOf(key)!.slice(CLAUDE_REF.length) : null;
+  if (input.type === "click" && conversation(hit)) return { state: { ...state, selected: hit }, effect: { claude: jobOf(hit!), conversation: conversation(hit)!, focus: null } };
+  if (input.type === "key" && input.key === "toggle" && conversation(state.selected)) {
+    return { state, effect: { claude: jobOf(state.selected!), conversation: conversation(state.selected)!, focus: null } };
+  }
+  if (input.type === "key" && (input.key === "claude" || input.key === "claudeNew")) {
+    if (!state.selected || state.selected.startsWith("req:")) return { state, effect: null };
+    const ref = refOf(state.selected);
+    const focus = ref && !ref.startsWith("@") ? ref : null;
+    const which = input.key === "claudeNew" ? "new" : conversation(state.selected) ?? "best";
+    return { state, effect: { claude: jobOf(state.selected), conversation: which, focus } };
+  }
   if (input.type === "click") return { state: open(hit), effect: null };
   if (input.type === "wheel") return { state: step(input.delta, 3), effect: null };
   switch (input.key) {
@@ -544,6 +571,8 @@ export interface TuiOptions {
   inspect?: (job: QueueJob, ref: string, width: number) => InspectView | null;
   /** Called when a job is expanded, e.g. to fetch its issue; `redraw` shows what it found. */
   onExpand?: (job: QueueJob, redraw: () => void) => void;
+  /** Opens a job's conversation in Claude Code (Effect `claude`); resolves to a line for the status, rejects with why not. */
+  onClaude?: (job: QueueJob, conversation: string, focus: string | null) => Promise<string>;
   seconds: number;
   /** File requests (owner.ts): read with each refresh, answered from the buttons. Without it, none show. */
   requests?: {
@@ -583,8 +612,23 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
   // terminal that sends none, and then a key or tap is what says they looked.
   let changes: QueueChange[] = [];
   let focused: boolean | null = null;
-  const footer = `${options.requests ? "a/d or click: approve/deny a file request · " : ""}c: clear changes · ↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
-  const shortFooter = `${options.requests ? "tap: open/close, approve/deny" : "tap: open/close"} · c clears ✦ · q quits`;
+  const footer = `${options.requests ? "a/d or click: approve/deny a file request · " : ""}${options.onClaude ? "o: open in Claude Code · n: new Claude chat · " : ""}c: clear changes · ↑↓ select · ⏎ or click: open/close a job or a timeline line · ←→ close/open · esc: close all · q quits · every ${options.seconds}s · palette: "isobot: Manage a Job…"`;
+  const shortFooter = `${options.requests ? "tap: open/close, approve/deny" : "tap: open/close"}${options.onClaude ? " · o Claude" : ""} · c clears ✦ · q quits`;
+  // A line on the last Claude Code open, shown in place of the footer for a while.
+  let status: string | undefined;
+  let statusTimer: NodeJS.Timeout | undefined;
+  const say = (line: string) => {
+    status = line;
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => { status = undefined; draw(); }, 12_000);
+    draw();
+  };
+  const openClaude = (jobId: string, conversation: string, focus: string | null) => {
+    const job = snap && jobsInOrder(snap).find(j => j.id === jobId);
+    if (!job || !options.onClaude) return;
+    say(`opening ${job.id.replace(/^[^/]+\//, "")} in Claude Code…`);
+    options.onClaude(job, conversation, focus).then(say, e => say(`couldn't open it: ${(e as Error).message.split("\n")[0]}`));
+  };
 
   const draw = () => {
     const width = out.columns ?? 120;
@@ -593,7 +637,7 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
       out.write(`\x1b[H\x1b[2J${error ? `couldn't read the queue: ${error}` : "reading the queue…"}`);
       return;
     }
-    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, shortFooter, requests: options.requests ? block : undefined, changes });
+    const screen = render(snap, state, { width, height, color: true, details: options.details, inspect: options.inspect, footer, shortFooter, requests: options.requests ? block : undefined, changes, status });
     state = screen.state;
     layout = layoutOf(screen, Math.max(1, height - 3));
     // Overwrite in place (no clear), so a redraw doesn't flicker.
@@ -676,7 +720,8 @@ export async function runQueueTui(options: TuiOptions): Promise<void> {
           if (result.effect === "quit") return quit();
           if (result.effect === "refresh") void refresh();
           if (result.effect === "clear") changes = [];
-          if (result.effect && typeof result.effect === "object") answer(result.effect.request, result.effect.action);
+          if (result.effect && typeof result.effect === "object" && "claude" in result.effect) openClaude(result.effect.claude, result.effect.conversation, result.effect.focus);
+          else if (result.effect && typeof result.effect === "object") answer(result.effect.request, result.effect.action);
           for (const id of state.expanded) {
             if (!before.has(id)) {
               const job = jobs.find(j => j.id === id);
@@ -713,6 +758,8 @@ export interface DetailInputs {
   /** The job's full last error, if any. */
   lastError: string | null;
   attempts: number;
+  /** The job's Claude Code conversations (claudeTab.ts conversations), each a line that opens it; none: no list. */
+  conversations?: { key: string; text: string }[];
   color?: boolean;
 }
 
@@ -744,6 +791,10 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
     errorLines.forEach((l, i) => lines.push(`${label(i ? "      " : "error ")} ${l}`));
   }
   for (const f of d.followUps) lines.push(`${label("next  ")} ${f}`);
+  if (d.conversations?.length) {
+    lines.push(label("claude  (⏎ or click: open in a new tab · o: the first · n: a new one)"));
+    for (const c of d.conversations) lines.push({ text: `  ⌁ ${c.text}`, ref: `${CLAUDE_REF}${c.key}`, lines: 1 });
+  }
   if (d.issue === "loading") lines.push(label("reading the issue…"));
   else if (Array.isArray(d.issue)) {
     if (d.issue.length) lines.push(label("about"));
