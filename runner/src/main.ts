@@ -754,6 +754,8 @@ function canMergeAlone(config: RunnerConfig, job: { owner: string; repo: string 
   const policy = policyFor(config, `${job.owner}/${job.repo}`);
   return policy.autonomy === "merge" || policy.ownerAutonomy === "merge";
 }
+/** How often the leader looks for PRs a runner that's away left behind (pipeline.adoptAwayPrs()). */
+const ADOPT_AWAY_EVERY_MS = 30 * 60_000;
 /** How often the leader looks for held PRs to pursue while idle (prPursuit.ts); each job waits its own gap. */
 const PURSUIT_EVERY_MS = 15 * 60_000;
 /** How often the pricing train looks: reactions, outcomes, decisions (it reads store prices every 6 hours itself). */
@@ -833,6 +835,10 @@ async function loop(rt: Runtime): Promise<void> {
   let lastAutoRetry = 0;
   let pursuitRunning = false;
   let lastPursuit = 0;
+  let adoptAwayRunning = false;
+  let lastAdoptAway = 0;
+  // Who was seen when, for adoptAwayPrs: only with a watchdog to ask.
+  const awayStatus = watchdogStatus(rt.env.heartbeatUrl);
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
   let lastSearchConsole = 0;
@@ -1313,6 +1319,16 @@ async function loop(rt: Runtime): Promise<void> {
             for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
           }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
             .finally(() => { autoRetryRunning = false; });
+        }
+        // PRs an away runner left (its Mac off for half a day): the leader brings them up to date or takes them over.
+        if (leads("pr-pursuit") && awayStatus && !adoptAwayRunning && Date.now() - lastAdoptAway > ADOPT_AWAY_EVERY_MS) {
+          lastAdoptAway = Date.now();
+          adoptAwayRunning = true;
+          void awayStatus().then(status => rt.pipeline.adoptAwayPrs(Object.fromEntries(Object.entries(status.runners).map(([id, seen]) => [id, seen.at]))))
+            .then(result => {
+              if (result.adopted.length || result.reconciled.length) console.log(`[adopt-away] took over ${result.adopted.join(", ") || "none"}; brought up to date ${result.reconciled.join(", ") || "none"}`);
+            }).catch(error => console.warn(`[adopt-away] failed: ${(error as Error).message}`))
+            .finally(() => { adoptAwayRunning = false; });
         }
         // Held PRs go back to work or close; nothing waits on the owner that a judge can settle (prPursuit.ts).
         if (leads("pr-pursuit") && !pursuitRunning && !rt.store.pausedUntil() && Date.now() - lastPursuit > PURSUIT_EVERY_MS) {
