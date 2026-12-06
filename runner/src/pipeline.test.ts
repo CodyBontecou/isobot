@@ -1874,7 +1874,7 @@ test("the leader marks an away runner's merged PR merged, and leaves its release
   const { github, pipeline, store, clock } = setup();
   github.add(OWNER, NAME, 110, "Guide", []);
   github.addPull(OWNER, NAME, 310, "Guide", "isobot/110-guide");
-  await github.merge(OWNER, NAME, 310, "head-310", "Guide");
+  await github.merge(OWNER, NAME, 310);
   peerPrJob(store, clock, "MacBook-Pro", 110, 310, "pr_open", "content");
   const result = await pipeline.adoptAwayPrs({ "MacBook-Pro": clock.t - 3 * 24 * 3_600_000 });
   assert.deepEqual(result, { adopted: [], reconciled: ["codybontecou/time.md#110"] });
