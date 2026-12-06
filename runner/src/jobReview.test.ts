@@ -28,16 +28,18 @@ const decision = (id: string, action: AgentDecision["action"], confidence: numbe
 
 const LIMITS = { minConfidence: 0.8, featuredMinConfidence: 0.9 };
 
-function setup(opts: { rows: QueueRow[]; output: unknown | ((prompt: string) => unknown); refuse?: string[]; queueExit?: number }) {
+function setup(opts: { rows: QueueRow[]; output: unknown | ((prompt: string) => unknown); refuse?: string[]; queueExit?: number; env?: string[] }) {
   const config = testConfig();
   config.jobReview = {};
   for (const policy of Object.values(config.repos)) delete policy.jobReview;
   config.repos[REPO].jobReview = {
     site: "ugc.community", setup: ["pnpm install --frozen-lockfile"], sync: "pnpm jobs:sync --remote",
     queue: "pnpm jobs:review queue --remote", apply: "pnpm jobs:review apply --remote --keep-going --file", rules: "docs/job-board.md",
+    ...(opts.env ? { env: opts.env } : {}),
   };
   const store = new Store(":memory:");
   const commands: string[] = [];
+  const envs: string[][] = [];
   const applied: unknown[][] = [];
   const prompts: { prompt: string; allowedTools: string[]; system: string }[] = [];
   const posted: string[] = [];
@@ -50,8 +52,9 @@ function setup(opts: { rows: QueueRow[]; output: unknown | ((prompt: string) => 
       checkoutAt: async () => { dir = join(process.env.TMPDIR ?? "/tmp", `job-review-test-${Date.now()}-${Math.random()}`); return dir; },
       removeWorkspace: async () => { rmSync(dir, { recursive: true, force: true }); },
     }),
-    sh: async (command, cwd) => {
+    sh: async (command, cwd, _timeoutMs, env) => {
       commands.push(command);
+      envs.push(env);
       if (command.includes("queue")) return ok(`warning: noise\n${JSON.stringify({ jobs: opts.rows, campaigns: [], limit: 100 })}`, opts.queueExit ?? 0);
       if (command.includes("apply")) {
         const file = command.split(" ").pop()!;
@@ -66,7 +69,7 @@ function setup(opts: { rows: QueueRow[]; output: unknown | ((prompt: string) => 
     notify: async text => { posted.push(text); },
     now: () => NOW,
   });
-  return { review, config, store, commands, applied, prompts, posted };
+  return { review, config, store, commands, envs, applied, prompts, posted };
 }
 
 test("lastJson skips Wrangler notices; applyResults reads per-decision lines", () => {
@@ -203,4 +206,17 @@ test("config validation rejects a bad jobReview", () => {
   config.jobReview = {};
   config.repos[REPO].jobReview = { site: "https://ugc.community", queue: "q", apply: "a" };
   assert.throws(() => validateConfig(config), /bare host/);
+});
+
+test("a board's env names reach every one of its commands, and are validated", async () => {
+  const { review, commands, envs } = setup({ rows: [row("d1")], output: { summary: "s", decisions: [decision("d1", "publish", 0.95)] }, env: ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"] });
+  await review.tick();
+  assert.ok(commands.some(c => c.includes("apply")), "the apply command ran");
+  for (const env of envs) assert.deepEqual(env, ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]);
+  const none = setup({ rows: [row("d1")], output: { summary: "s", decisions: [] } });
+  await none.review.tick();
+  for (const env of none.envs) assert.deepEqual(env, [], "no env block passes nothing extra");
+  const config = testConfig();
+  config.repos[REPO].jobReview = { site: "ugc.community", queue: "q", apply: "a", env: ["cloudflare token"] };
+  assert.throws(() => validateConfig(config), /jobReview\.env/);
 });

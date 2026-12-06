@@ -313,6 +313,13 @@ export interface JobReviewConfig {
   rules?: string;
   /** What the agent should know about this board. */
   notes?: string;
+  /**
+   * Names of runner environment variables passed to this board's commands, which otherwise get the scrubbed
+   * environment. For credentials the board's tools read from the environment, e.g. `CLOUDFLARE_API_TOKEN` and
+   * `CLOUDFLARE_ACCOUNT_ID` for Wrangler where there is no Wrangler login (the control container). A name that
+   * isn't set on this runner is left out, so a Mac's own login still applies.
+   */
+  env?: string[];
 }
 
 export interface JobReviewLimits {
@@ -1133,6 +1140,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (typeof j.queue !== "string" || !j.queue.trim()) fail(`${name}: jobReview.queue must be the command that prints the review queue`);
     if (typeof j.apply !== "string" || !j.apply.trim()) fail(`${name}: jobReview.apply must be the command that applies a decisions file`);
     if (j.setup !== undefined && !(Array.isArray(j.setup) && j.setup.every(c => typeof c === "string" && c.trim()))) fail(`${name}: jobReview.setup must be a list of commands`);
+    if (j.env !== undefined && !(Array.isArray(j.env) && j.env.every(k => typeof k === "string" && /^[A-Z][A-Z0-9_]*$/.test(k)))) fail(`${name}: jobReview.env must be a list of environment variable names`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;

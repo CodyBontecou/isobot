@@ -213,8 +213,11 @@ export interface JobReviewDeps {
   store: Store;
   github: Pick<GitHubApi, "defaultBranch">;
   repo(owner: string, repo: string): { sync(branch: string): Promise<string>; checkoutAt(sha: string, name: string): Promise<string>; removeWorkspace(name: string): Promise<void> };
-  /** Runs a command line in the checkout with the runner's scrubbed environment (the Mac's own Wrangler login). */
-  sh(command: string, cwd: string, timeoutMs: number): Promise<RunResult>;
+  /**
+   * Runs a command line in the checkout with the runner's scrubbed environment (the Mac's own Wrangler login),
+   * plus the runner's values of the board's `env` names.
+   */
+  sh(command: string, cwd: string, timeoutMs: number, env: string[]): Promise<RunResult>;
   agent(input: AgentJsonInput): Promise<{ output: unknown }>;
   notify(text: string): Promise<unknown>;
   now?(): Date;
@@ -333,7 +336,7 @@ export class JobReview {
     const dir = await git.checkoutAt(sha, ws);
     const warnings: string[] = [];
     const run = async (command: string, what: string) => {
-      const r = await this.deps.sh(command, dir, COMMAND_TIMEOUT_MS);
+      const r = await this.deps.sh(command, dir, COMMAND_TIMEOUT_MS, review.env ?? []);
       if (r.code !== 0) throw new Error(`${what} (\`${command}\`) ${r.timedOut ? "timed out" : `exited ${r.code}`}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
       return r.stdout;
     };
@@ -379,7 +382,7 @@ export class JobReview {
           const applyFile = `${WORK_DIR}/decisions-${n}.json`;
           writeFileSync(join(dir, applyFile), JSON.stringify(go.map(d => toRepoDecision(d, byId.get(d.id)!, checkedAt)), null, 1));
           // The apply command exits non-zero when it refused any decision; the per-decision lines say which.
-          const r = await this.deps.sh(`${review.apply} ${applyFile}`, dir, COMMAND_TIMEOUT_MS);
+          const r = await this.deps.sh(`${review.apply} ${applyFile}`, dir, COMMAND_TIMEOUT_MS, review.env ?? []);
           const results = applyResults(r.stdout);
           if (!results.size && r.code !== 0) throw new Error(`apply exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(-300)}`);
           for (const d of go) {
