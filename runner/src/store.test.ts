@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Store } from "./store.js";
+import { pendingWork, Store } from "./store.js";
 
 test("enqueue is idempotent while active and re-queues after a finish", () => {
   const store = new Store(":memory:");
@@ -66,4 +66,16 @@ test("the effect ledger records started, done and requested effects", () => {
   assert.equal(store.effect("release:a/b#1:merge:abc")!.status, "requested");
   store.setEffectStatus("release:a/b#1:merge:abc", "interrupted");
   assert.equal(store.effect("release:a/b#1:merge:abc")!.status, "interrupted");
+});
+
+test("pending work: queued jobs that could start, not ones behind their repository's build or blocked on others", () => {
+  const store = new Store(":memory:");
+  store.enqueue("o", "Busy", 1, "Building");
+  store.update("o/busy#1", { state: "building" });
+  store.enqueue("o", "busy", 2, "Waits for the repository's build");
+  store.enqueue("o", "dep", 3, "Waits on a dependency");
+  store.update("o/dep#3", { state: "blocked" });
+  assert.deepEqual(pendingWork(store), []);
+  store.enqueue("o", "free", 4, "Could start");
+  assert.deepEqual(pendingWork(store).map(job => job.id), ["o/free#4"]);
 });

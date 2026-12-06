@@ -676,16 +676,18 @@ the hour resets and carries on by itself.
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
 - **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
-  retried automatically: while nothing is queued, the leader rebuilds it 1 h, 6 h and 24 h after each failure
+  retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
-  (`runner/src/autoRetry.ts`, at most two per 15-minute pass). It covers every runner's failed jobs (see
+  (`runner/src/autoRetry.ts`, at most two per 15-minute pass). A job queued behind another build of its repository
+  (cloud builds run one per repository) or blocked on its dependencies doesn't count as queued here, or in PR pursuit
+  below: it wouldn't start any sooner (`pendingWork` in `runner/src/store.ts`). It covers every runner's failed jobs (see
   [shared history](#sharing-the-lead-auto)). `status` shows when each failed job retries next, or that its retries
   are used up. Each runner marks its own failed or stopped jobs closed once their issue or PR was closed on GitHub.
   Stopped jobs with an open issue are never retried: stopping is your call. With `OPENROUTER_API_KEY` set, each
   retry also records the [decision model](#decision-model)'s guess at how it will go; that changes nothing.
 - **A PR the gate left to you** (a score under the bar, a final-review blocker, open review or security concerns,
   failed checks, a merge GitHub refused) doesn't sit there either: PR pursuit (`runner/src/prPursuit.ts`, duty
-  `pr-pursuit`) picks it up while nothing is queued, at most two per 15-minute pass, 0.5 h, 2 h, 6 h, 12 h, 24 h and
+  `pr-pursuit`) picks it up while nothing is queued that could start, at most two per 15-minute pass, 0.5 h, 2 h, 6 h, 12 h, 24 h and
   24 h after the job last changed (six rounds). A judge reads the issue, the gate's reasons and the job's history and
   decides:
   - **continue**: its instructions go on the issue as a note, so the runner revises the PR (main merged in, the

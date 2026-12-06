@@ -131,3 +131,13 @@ test("only while idle, only the leader, a few per pass, and repos that can't mer
   store.update("o/r#99", { state: "merged" });
   assert.equal((await pursuePrs(deps, t)).continued.length, PURSUIT_PER_PASS);
 });
+
+test("a job queued behind its repository's build doesn't hold pursuit back", async () => {
+  const { deps, store } = setup();
+  const job = held(store, 20, "the reviewer requested changes");
+  const t = after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  store.enqueue("o", "busy", 1, "Building");
+  store.update("o/busy#1", { state: "building" });
+  store.enqueue("o", "busy", 2, "Waits for the repository's build");
+  assert.deepEqual((await pursuePrs(deps, t)).continued, ["o/r#20"]);
+});

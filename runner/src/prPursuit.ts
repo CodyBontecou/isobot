@@ -2,7 +2,7 @@ import { ALARM_GATE_PREFIX } from "./alarm.js";
 import type { AgentJsonInput } from "./builder.js";
 import type { Issue } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
-import type { HistoryJob, Job, Store } from "./store.js";
+import { pendingWork, type HistoryJob, type Job, type Store } from "./store.js";
 
 /**
  * PR pursuit: a PR isobot left to the owner doesn't sit there. While nothing is queued on any runner, the leader
@@ -221,8 +221,8 @@ export async function pursuePrs(deps: PursuitDeps, now = new Date()): Promise<Pu
   const { store, github } = deps;
   const result: PursuitResult = { continued: [], closed: [], owner: [], skipped: [] };
   if (!(deps.leading ?? true)) return result;
-  // Only idle capacity: anything queued or waiting on any runner goes first.
-  if (store.historyInState("queued", "blocked").length > 0) return result;
+  // Only idle capacity: work queued on any runner that could start goes first (pendingWork).
+  if (pendingWork(store).length > 0) return result;
   const candidates: HistoryJob[] = store.historyInState("pr_open")
     .filter(job => job.prNumber !== null && job.kind === "issue" && deps.canMerge(job))
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));

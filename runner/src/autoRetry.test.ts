@@ -55,6 +55,18 @@ test("nothing is retried while work is queued", async () => {
   assert.deepEqual(rebuilt, []);
 });
 
+test("a job queued behind its repository's build, or blocked on others, doesn't hold retries back", async () => {
+  const { store, deps, rebuilt } = setup();
+  const job = failed(store, 3, "boom");
+  store.enqueue("o", "busy", 1, "Building");
+  store.update("o/busy#1", { state: "building" });
+  store.enqueue("o", "busy", 2, "Waits for the repository's build");
+  store.enqueue("o", "other", 3, "Waits on a dependency");
+  store.update("o/other#3", { state: "blocked" });
+  await autoRetry(deps, new Date(Date.parse(job.updatedAt) + 2 * HOUR));
+  assert.deepEqual(rebuilt, [3]);
+});
+
 test("failed and stopped jobs whose issue closed are marked closed; open stopped jobs are left alone", async () => {
   const { store, deps, rebuilt } = setup({ 5: "closed", 6: "closed" });
   failed(store, 5, "boom");
