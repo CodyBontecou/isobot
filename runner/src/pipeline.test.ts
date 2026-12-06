@@ -1862,6 +1862,72 @@ test("takeover continues the PR on the branch the other runner recorded, even af
   assert.equal(job.branch, "isobot/93-old-title");
 });
 
+// PRs a runner that's away left behind (adoptAwayPrs).
+
+function peerPrJob(store: Store, clock: { t: number }, runner: string, number: number, prNumber: number, state = "pr_open", kind = "issue") {
+  const at = new Date(clock.t - 3 * 24 * 3_600_000).toISOString();
+  store.applyPeerHistory([{ runner, kind: "job", key: `codybontecou/time.md#${number}`, value:
+    JSON.stringify({ id: `codybontecou/time.md#${number}`, owner: OWNER, repo: NAME, number, title: "Guide", state, kind, branch: `isobot/${number}-guide`, prNumber, attempts: 1, lastError: "Required status check \"CI\" is queued.", revising: false, notBefore: null, sessionId: null, updatedAt: at, createdAt: at }) } as never]);
+}
+
+test("the leader marks an away runner's merged PR merged, and leaves its release to that runner", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 110, "Guide", []);
+  github.addPull(OWNER, NAME, 310, "Guide", "isobot/110-guide");
+  await github.merge(OWNER, NAME, 310, "head-310", "Guide");
+  peerPrJob(store, clock, "MacBook-Pro", 110, 310, "pr_open", "content");
+  const result = await pipeline.adoptAwayPrs({ "MacBook-Pro": clock.t - 3 * 24 * 3_600_000 });
+  assert.deepEqual(result, { adopted: [], reconciled: ["codybontecou/time.md#110"] });
+  assert.equal(store.historyJob("codybontecou/time.md#110")!.state, "merged");
+  assert.equal(store.historyInState("pr_open").length, 0, "no longer waiting in the queue");
+  assert.equal(store.cursor("content:published:codybontecou/time.md#110"), "left to MacBook-Pro");
+  assert.equal(github.commentsFor(OWNER, NAME, 110).length, 0, "nothing posted");
+});
+
+test("the leader takes over an away runner's open PR, so notes left meanwhile reach it", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 111, "Change", []);
+  github.addPull(OWNER, NAME, 311, "Change", "isobot/111-guide");
+  await github.comment(OWNER, NAME, 111, "🔍 isobot opened the PR and is leaving the merge to you");
+  github.addComment(OWNER, NAME, 111, "Please also update the README");
+  peerPrJob(store, clock, "MacBook-Pro", 111, 311, "awaiting_ci");
+  const result = await pipeline.adoptAwayPrs({});
+  assert.deepEqual(result.adopted, ["codybontecou/time.md#111"]);
+  const job = store.get("codybontecou/time.md#111")!;
+  assert.equal(job.state, "pr_open");
+  assert.equal(job.prNumber, 311);
+  assert.match(github.commentsFor(OWNER, NAME, 111).at(-1)!, /runner `MacBook-Pro` hasn't been seen for \d+ h, so `runner` follows PR #311 now/);
+  await pipeline.followUp();
+  assert.equal(store.get("codybontecou/time.md#111")!.state, "queued", "the note sends it back to work");
+});
+
+test("a runner that's around and a stopped issue are left alone", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 112, "Present", []);
+  github.addPull(OWNER, NAME, 312, "Present", "isobot/112-guide");
+  peerPrJob(store, clock, "mini", 112, 312);
+  github.add(OWNER, NAME, 113, "Stopped", ["isobot:stop"]);
+  github.addPull(OWNER, NAME, 313, "Stopped", "isobot/113-guide");
+  peerPrJob(store, clock, "MacBook-Pro", 113, 313);
+  const result = await pipeline.adoptAwayPrs({ mini: clock.t - 60_000, "MacBook-Pro": clock.t - 3 * 24 * 3_600_000 });
+  assert.deepEqual(result, { adopted: [], reconciled: [] });
+  assert.equal(store.get("codybontecou/time.md#112"), null);
+  assert.equal(store.get("codybontecou/time.md#113"), null);
+});
+
+test("back after being away, a runner drops the PR job the leader took over", async () => {
+  const { github, pipeline, store } = setup();
+  github.add(OWNER, NAME, 114, "Change", []);
+  github.addPull(OWNER, NAME, 314, "Change", "isobot/114-change");
+  const job = store.enqueue(OWNER, NAME, 114, "Change")!;
+  store.update(job.id, { state: "pr_open", prNumber: 314 });
+  store.applyPeerHistory([{ runner: "control", kind: "event", key: "9001", value:
+    JSON.stringify({ jobId: job.id, at: new Date(Date.now() + 1000).toISOString(), kind: "claim", detail: "took over from runner" }) } as never]);
+  await pipeline.followUp();
+  assert.equal(store.get(job.id), null);
+  assert.ok(store.eventsSince(0, { jobId: job.id }).some(e => e.kind === "claim" && /taken over by control/.test(e.detail ?? "")));
+});
+
 // Typed events.
 
 test("a build records typed events for checks, review, PR, CI and the gate", async () => {

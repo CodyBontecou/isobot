@@ -16,7 +16,7 @@ import { siteAuditTask } from "./siteAudit.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, type Alarm } from "./alarm.js";
-import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
+import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { jobHistoryBrief, seedReview } from "./jobHistory.js";
 import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
@@ -176,6 +176,11 @@ const FOLLOW_UP_MAX_ERRORS = 5;
  * (adoptLapsed()); a self-update restart is back well within it.
  */
 export const LEASE_MS = 15 * 60_000;
+/**
+ * A runner unseen this long is away (its Mac is off, not just asleep for the night): the leader follows up the PRs it
+ * left (adoptAwayPrs()). Its building jobs are taken over much sooner, by their lapsed claims (adoptLapsed()).
+ */
+export const AWAY_MS = 12 * 3_600_000;
 const LEASE_RENEW_MS = 10 * 60_000;
 /** Job states in which this runner holds the issue's claim. */
 const HELD_STATES = ["queued", "blocked", "building", "awaiting_ci"];
@@ -661,6 +666,58 @@ export class Pipeline {
       }
     }
     return adopted;
+  }
+
+  /**
+   * PRs another runner opened and then left behind when its Mac went away for longer than AWAY_MS. Only the runner
+   * that owns a job follows its PR up (followUp()), so without this they wait in the queue until that Mac is back,
+   * even after they merged. `lastSeen` is each runner's last heartbeat (ms; the watchdog's status), and a runner
+   * missing from it counts as away. The PR decides:
+   * - merged or closed: the shared history says so, from this runner's copy. What the merge still has to do (its
+   *   release, the content publish) stays with the other runner, which does it when it's back.
+   * - still open: this runner takes the job over (`pr_open`, with a claim comment), so your notes on it, PR pursuit
+   *   and the PR sweep reach it again. A job that was waiting for CI waits for you or for pursuit here: its CI
+   *   wait lived on the other Mac. The other runner drops its copy when it's back (followUp(), renewEach()).
+   */
+  async adoptAwayPrs(lastSeen: Record<string, number>): Promise<{ adopted: string[]; reconciled: string[] }> {
+    const { github, store } = this.deps;
+    const result = { adopted: [] as string[], reconciled: [] as string[] };
+    const now = this.now().getTime();
+    const away = (runner: string) => now - (lastSeen[runner] ?? 0) > AWAY_MS;
+    for (const job of store.historyInState("pr_open", "awaiting_ci")) {
+      if (job.runner === null || job.runner === this.runnerId || job.prNumber === null || !away(job.runner)) continue;
+      if (now - Date.parse(job.updatedAt) < AWAY_MS) continue;
+      try {
+        const pr = await github.pull(job.owner, job.repo, job.prNumber);
+        if (pr.merged || pr.state === "closed") {
+          const state = pr.merged ? "merged" : "closed";
+          store.adoptPeerJob(job, state);
+          // The publish is that runner's, with the release (see above).
+          if (job.kind === "content") store.setCursor(`content:published:${job.id}`, `left to ${job.runner}`);
+          store.event(job.id, "reconciled", `${job.runner} has been away; PR #${job.prNumber} was ${state} on GitHub`);
+          result.reconciled.push(job.id);
+          continue;
+        }
+        const issue = await github.issue(job.owner, job.repo, job.number);
+        if ([this.labels.stop, this.labels.cleanup].some(label => hasLabel(issue, label))) continue;
+        const comments = await github.issueComments(job.owner, job.repo, job.number);
+        const hours = Math.round((now - (lastSeen[job.runner] ?? Date.parse(job.updatedAt))) / 3_600_000);
+        const local = store.adoptPeerJob(job, "pr_open");
+        const text = `♻️ isobot's runner \`${job.runner}\` hasn't been seen for ${hours} h, so \`${this.runnerId}\` follows PR #${job.prNumber} now: ` +
+          `your notes on it reach isobot again. Add the \`${this.labels.stop}\` label at any time to stop.`;
+        if (!(await this.claim(local, maxCommentId(comments), text))) continue;
+        store.event(job.id, "claim", `took over from ${job.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "adopted", holder: job.runner });
+        // Notes you left while that runner was away are fresh here: read from its last comment on.
+        const read = String(comments.filter(c => c.body.includes(RUNNER_MARKER)).at(-1)?.id ?? maxCommentId(comments));
+        if (store.cursor(`notes-since:${job.id}`) === null) store.setCursor(`notes-since:${job.id}`, read);
+        store.setCursor(`notes-read:${job.id}`, read);
+        store.setCursor(`notes-warned:${job.id}`, read);
+        result.adopted.push(job.id);
+      } catch (error) {
+        console.warn(`[adopt-away] ${job.id}: ${(error as Error).message}`);
+      }
+    }
+    return result;
   }
 
   /**
@@ -1964,6 +2021,15 @@ export class Pipeline {
     for (const job of store.inState("pr_open")) {
       try {
         if (!job.prNumber) continue;
+        // Back after being away: the leader may have taken this PR over meanwhile (adoptAwayPrs()).
+        const taker = store.takenOverBy(job.id, this.runnerId, job.updatedAt);
+        if (taker) {
+          store.event(job.id, "claim", `taken over by ${taker}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "superseded", holder: taker });
+          store.forget(job.id);
+          store.setCursor(leaseKey(job.id), "");
+          console.warn(`[follow-up] ${job.id}: runner ${taker} took its PR over while this one was away; dropping it here`);
+          continue;
+        }
         const pr: PullRequest = await github.pull(job.owner, job.repo, job.prNumber);
         if (pr.merged && pr.mergeCommitSha) {
           await github.removeLabel(job.owner, job.repo, job.number, this.labels.review);

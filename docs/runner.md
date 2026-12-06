@@ -556,9 +556,22 @@ A Mac that never boots a platform (`ISOBOT_DEVICES_ANDROID=0`, say) leaves work 
 it to the other runners: the issue keeps its approval untouched, and isn't taken over from a lapsed claim either.
 With no runner that has the devices, it waits approved.
 
-PRs waiting for you (`isobot:review`) stay with the runner that built them: a note asking for changes is
-applied, and a merge or close recorded, once that Mac is back. What you merge meanwhile still ships with the
-next train (above). `release.onMerge` and `isobot:ship` steps likewise run on the Mac that built the job.
+PRs waiting for you (`isobot:review`) stay with the runner that built them while it's off for a while (a night,
+say): a note asking for changes is applied, and a merge or close recorded, once that Mac is back. What you merge
+meanwhile still ships with the next train (above). `release.onMerge` and `isobot:ship` steps likewise run on the
+Mac that built the job.
+
+Once a runner hasn't been seen for 12 hours (the watchdog's last-seen time; one missing from it counts as away),
+the runner leading PR pursuit checks every PR that runner left open or waiting for CI, every 30 minutes
+(`adoptAwayPrs`):
+
+- **Merged or closed on GitHub:** its row in the shared history says so, and it leaves the queue's *Waiting*
+  list. Nothing else happens there: the merge's `release.onMerge` steps and the content publish wait for the
+  runner that built it, which does them when it's back, as before.
+- **Still open:** the leader takes the job over, with a ♻️ comment on the issue. From then on your notes on it
+  (also the ones you left while the other Mac was away), PR pursuit and the PR sweep reach it on the leader.
+  A job that was waiting for CI waits for you or for pursuit there: its CI wait was on the other Mac. When
+  that Mac is back, it sees the takeover in the shared history and drops its copy.
 
 <a id="leader"></a>
 ### Sharing the lead (`auto`)

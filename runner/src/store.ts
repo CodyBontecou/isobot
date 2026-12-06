@@ -769,6 +769,28 @@ export class Store {
     else this.db.prepare("DELETE FROM followups WHERE job_id = ?").run(jobId);
   }
 
+  /**
+   * Makes another runner's copy of a job this runner's own (Pipeline.adoptAwayPrs), in `state`, updated now so it's
+   * the latest copy in the shared history. Replaces any older copy of its own.
+   */
+  adoptPeerJob(job: Job, state: JobState): Job {
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO jobs (id, owner, repo, number, title, state, branch, pr_number, session_id, attempts, last_error, not_before, revising, kind, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state, branch = excluded.branch, pr_number = excluded.pr_number,
+        session_id = NULL, attempts = excluded.attempts, last_error = excluded.last_error, not_before = NULL, revising = 0, kind = excluded.kind,
+        created_at = excluded.created_at, updated_at = excluded.updated_at`)
+      .run(job.id, job.owner, job.repo, job.number, job.title, state, job.branch, job.prNumber, job.attempts, job.lastError, job.kind, job.createdAt, now);
+    return this.get(job.id)!;
+  }
+
+  /** Whether another runner took this job over from `runnerId` (its "took over from" claim event) at or after `sinceIso`. */
+  takenOverBy(jobId: string, runnerId: string, sinceIso: string): string | null {
+    const row = this.db.prepare("SELECT runner FROM peer_events WHERE job_id = ? AND kind = 'claim' AND detail = ? AND at >= ? ORDER BY at DESC LIMIT 1")
+      .get(jobId, `took over from ${runnerId}`, sinceIso) as { runner: string } | undefined;
+    return row?.runner ?? null;
+  }
+
   /** Forgets a job that was never really ours (another runner won the claim). */
   forget(id: string): void {
     this.db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
