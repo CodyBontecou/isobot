@@ -346,8 +346,11 @@ export class FakeBuilder implements Builder {
 
   /** The timeoutMinutes override each implement/revise call got (undefined: builder.timeoutMinutes). */
   timeouts: (number | undefined)[] = [];
-  async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun> {
+  /** The history brief each implement/revise call got ("" for none), in call order. */
+  histories: string[] = [];
+  async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number; history?: string }): Promise<AgentRun> {
     this.implementCalls++;
+    this.histories.push(input.history ?? "");
     this.timeouts.push(input.timeoutMinutes);
     this.implementSessions.push(input.sessionId);
     this.during?.();
@@ -360,8 +363,9 @@ export class FakeBuilder implements Builder {
   reviseResumed: boolean[] = [];
   /** Runs before implement/revise return, e.g. to simulate a shutdown mid-run. */
   during?: () => void;
-  async revise(input: { feedback: string; sessionId: string | null; devices?: JobDevices; resumed?: boolean; timeoutMinutes?: number }): Promise<AgentRun> {
+  async revise(input: { feedback: string; sessionId: string | null; devices?: JobDevices; resumed?: boolean; timeoutMinutes?: number; history?: string }): Promise<AgentRun> {
     this.during?.();
+    this.histories.push(input.history ?? "");
     this.timeouts.push(input.timeoutMinutes);
     this.reviseResumed.push(Boolean(input.resumed));
     this.deviceEnvs.push(input.devices?.env);

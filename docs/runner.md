@@ -727,6 +727,13 @@ the hour resets and carries on by itself.
   the job's attempts. If the workspace is gone (a reboot cleared it) or the session is,
   the build starts over from the task and the saved commit, or from scratch. So you can
   restart the runner to deploy a change without draining the queue first.
+- **Job history**: a builder session that starts without its earlier conversation (a first build after a failure, a
+  revision whose session is gone, e.g. a recycled cloud sandbox, or a build another runner took over) gets a brief of
+  the job's earlier attempts, read from its events on every runner (`jobHistory.ts`): tests and checks that failed
+  again and again (with the device tests' failure output), the last review's open concerns and the confidence trend,
+  earlier concerns to recheck, restarts that threw work away, the last gate, pursuit verdict and failure, and what the
+  builder last said it did (as a claim). It's capped at 5,000 characters, cut from the least useful end. A session
+  that resumes doesn't get it again: it remembers its own rounds.
 - **Restarts and side effects**: merges and release steps go in an effect ledger
   (`effects` in `runner.sqlite`), recorded before a step runs and after it finishes.
   - A build whose PR is already merged (isobot merged it just before a restart, or you

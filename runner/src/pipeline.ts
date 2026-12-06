@@ -17,6 +17,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
+import { jobHistoryBrief, seedReview } from "./jobHistory.js";
 import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
 import { describeTripwires, outsideOrigin, recentMerges, type SecondOpinion, type SecondOpinionAsk } from "./tripwires.js";
@@ -976,6 +977,10 @@ export class Pipeline {
       // The reviewer judges a landed PR's whole change against what its author wrote, not just isobot's fixes.
       const baseTask = landing ? `${LAND_TASK}\n\n${source.task}` : source.task;
       let task = withNotes(baseTask, notes.all);
+      // Earlier builds of this job (other runners', and ones a restart threw away), read before this build adds its own
+      // events: a builder session that can't be resumed starts from them instead of from scratch (jobHistory.ts).
+      const history = jobHistoryBrief(store, job.id);
+      const seeded = seedReview(store, job.id);
       let run: AgentRun;
       let mainSummary = "";
       let baseSha: string;
@@ -1005,7 +1010,7 @@ export class Pipeline {
           this.setProgress(job.id, { stage: "verify", summary: resume.summary, main: mainSummary, media: mediaDir });
         } else if (resume.stage === "builder") {
           await this.feed(job, { phase: "implementing" }, "♻️ The runner restarted mid-build. The builder picks up where it left off.");
-          run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: "", devices, media: builderMedia, timeoutMinutes, resumed: true }));
+          run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: "", devices, media: builderMedia, timeoutMinutes, resumed: true }));
         } else {
           await this.deps.notifier.say(job, "♻️ The runner restarted mid-build. Checks and review run again on the builder's work so far.");
           run = { ok: true, sessionId: sessionId(), summary: resume.summary };
@@ -1037,7 +1042,7 @@ export class Pipeline {
           : landing ? LAND_FEEDBACK
           : "Re-read the task and the owner's follow-up notes, and make sure this branch satisfies all of them.";
         run = await builderStep(ids => builder.revise({
-          cwd: workspace!, ...ids, task, devices, media: builderMedia, timeoutMinutes,
+          cwd: workspace!, ...ids, history, task, devices, media: builderMedia, timeoutMinutes,
           feedback: conflicts.length ? `${conflictFeedback(conflicts, base)}\n\n${asked}` : asked,
         }), job.sessionId);
         store.event(job.id, "revised", run.summary, { type: "builder", v: 1, round: "revise PR", ok: run.ok });
@@ -1045,7 +1050,7 @@ export class Pipeline {
         baseSha = mainSha;
         workspace = await repo.createWorkspace(branch, baseSha);
         await this.feed(job, { phase: "implementing" });
-        run = await builderStep(ids => builder.implement({ cwd: workspace!, task, devices, media: builderMedia, timeoutMinutes, sessionId: ids.newSessionId }), null);
+        run = await builderStep(ids => builder.implement({ cwd: workspace!, task, history, devices, media: builderMedia, timeoutMinutes, sessionId: ids.newSessionId }), null);
         store.event(job.id, "implemented", run.summary, { type: "builder", v: 1, round: "implement", ok: run.ok });
       }
       const commit = async (message: string) => {
@@ -1100,8 +1105,10 @@ export class Pipeline {
       let reviewRounds = 0;
       let pathRounds = 0;
       // Each review sees the last one and the builder's answer, so rounds converge instead of starting over.
-      let previous: PreviousReview | undefined;
-      const confidences: number[] = [];
+      // A rebuild starts from the job's last review, so its first round checks what was raised instead of starting over and
+      // the stalled-confidence stop sees every earlier round, not only this build's (jobHistory.ts).
+      let previous: PreviousReview | undefined = seeded.previous;
+      const confidences: number[] = [...seeded.confidences];
       const limits = reviewLimits(this.deps.config);
       // The owner's REVIEW.md as on the base commit: the builder's branch can't rewrite its own review guidance.
       const guide = await this.reviewGuide(repo, baseSha);
@@ -1128,7 +1135,7 @@ export class Pipeline {
             noteRounds++;
             task = withNotes(baseTask, late.all);
             await this.feed(job, { phase: "revising", notes: this.noteCount(job, late.fresh.length) }, this.ackNotes(late.fresh));
-            run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: noteFeedback(late.fresh), devices, media: builderMedia, timeoutMinutes }));
+            run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: noteFeedback(late.fresh), devices, media: builderMedia, timeoutMinutes }));
             laterRounds.push({ label: "Owner note", summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
             sha = await commit(`Apply owner feedback for #${issue.number}`);
@@ -1139,7 +1146,7 @@ export class Pipeline {
         if (!checks.passed && fixRounds < this.deps.config.builder.maxFixRounds) {
           fixRounds++;
           await this.feed(job, { phase: "fixing", fixRounds });
-          run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: failureFeedback(checks), devices, media: builderMedia, timeoutMinutes }));
+          run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: failureFeedback(checks), devices, media: builderMedia, timeoutMinutes }));
           laterRounds.push({ label: `Check fix ${fixRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
           sha = await commit(`Fix checks for #${issue.number}`);
@@ -1152,7 +1159,7 @@ export class Pipeline {
           if (stray.protected.length || stray.outside.length) {
             pathRounds++;
             await this.feed(job, { phase: "fixing" }, `↩️ Taking back files content can't change: ${[...stray.protected, ...stray.outside].slice(0, 8).join(", ")}`);
-            run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: pathFeedback(stray, policy.allowedPaths ?? []), devices, media: builderMedia, timeoutMinutes }));
+            run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: pathFeedback(stray, policy.allowedPaths ?? []), devices, media: builderMedia, timeoutMinutes }));
             laterRounds.push({ label: `Path fix ${pathRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
             sha = await commit(`Keep #${issue.number} to the site's files`);
@@ -1210,7 +1217,7 @@ export class Pipeline {
           // The last round, after several: patching the same kinds of problem again rarely converges, a different approach might.
           const feedback = reviewFeedback(review, shortfalls, reviewRounds >= 3 && reviewRounds === this.deps.config.builder.maxReviewRounds, deviceRound);
           run = await builderStep(ids => builder.revise({
-            cwd: workspace!, ...ids, task, devices, media: builderMedia, timeoutMinutes,
+            cwd: workspace!, ...ids, history, task, devices, media: builderMedia, timeoutMinutes,
             feedback: deviceRound ? `${feedback}\n\n${deviceFeedback(deviceWork, deviceRuns, deviceOut)}` : feedback,
           }));
           laterRounds.push({ label: `Review round ${reviewRounds}`, summary: run.summary });
@@ -1225,7 +1232,7 @@ export class Pipeline {
           await this.feed(job, { phase: "addressing", reviewRounds },
             `📱 Checking on a test device instead of asking you: ${deviceWork.length} device check${deviceWork.length === 1 ? "" : "s"} go${deviceWork.length === 1 ? "es" : ""} back to the builder as e2e tests.`);
           run = await builderStep(ids => builder.revise({
-            cwd: workspace!, ...ids, task, devices, media: builderMedia, timeoutMinutes,
+            cwd: workspace!, ...ids, history, task, devices, media: builderMedia, timeoutMinutes,
             feedback: deviceFeedback(deviceWork, deviceRuns, deviceOut),
           }));
           laterRounds.push({ label: `Device round ${deviceRounds}`, summary: run.summary });
@@ -1257,7 +1264,7 @@ export class Pipeline {
             if (open.length && reviewRounds < this.deps.config.builder.maxReviewRounds) {
               reviewRounds++;
               await this.feed(job, { phase: "addressing", reviewRounds });
-              run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, task, feedback: securityFeedback(open.map(findingConcern)), devices, media: builderMedia, timeoutMinutes }));
+              run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: securityFeedback(open.map(findingConcern)), devices, media: builderMedia, timeoutMinutes }));
               laterRounds.push({ label: `Security round ${reviewRounds}`, summary: run.summary });
               this.builderEvent(job, laterRounds.at(-1)!.label, run);
               previous = { confidence: review.confidence, concerns: open.map(findingConcern), blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
@@ -1368,7 +1375,9 @@ export class Pipeline {
       }),
     });
     const passed = runs.filter(r => r.ok).length;
-    this.deps.store.event(job.id, "device_tests", `${passed} of ${runs.length} passed`, {
+    // The failures' output goes in the detail, so a later build (jobHistory.ts) can see how they failed.
+    const failures = runs.filter(r => !r.ok && !r.refused).map(r => `${path.basename(r.test, ".yaml")}: ${r.output.trim().split("\n").slice(-4).join(" | ").slice(0, 300)}`);
+    this.deps.store.event(job.id, "device_tests", [`${passed} of ${runs.length} passed`, ...failures].join("\n").slice(0, 2000), {
       type: "device_tests", v: 1, passed, failed: runs.filter(r => !r.ok && !r.refused).map(r => r.test), refused: runs.filter(r => r.refused).map(r => r.test),
     });
     if (runs.length) {
