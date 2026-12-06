@@ -41,6 +41,18 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    pursuit round or a retry) starts from the job's last review, so its first reviewer checks what was raised instead
    of judging from scratch, and the stalled-confidence stop counts the earlier builds' reviews too (`jobHistory.ts`;
    the final review after CI isn't a round). The `maxReviewRounds` budget is still per build.
+
+   **The alarm** (`alarm.ts`) stops a build that is going badly wrong rather than spending more rounds on it. It
+   reads the job's whole history on every runner, since a restart or a pursuit round starts a new build:
+   - the change's device tests had nothing passing in the last 2 runs: likely the test setup or the devices, not
+     just the change (*environment*);
+   - a review at confidence 0.30 or under, or confidence that fell on each of the last two reviews and is under
+     0.50 (*approach*). The final review after CI doesn't count.
+
+   It records an `alarm` event and posts one 🚨 notice saying what looks wrong and which of the two it looks like.
+   No more rounds: the PR is pushed and the gate keeps it for you ("something looks badly wrong: …"), a reason PR
+   pursuit leaves alone. A note from you sends it back to work, and evidence from before the alarm doesn't count
+   again. vox.md#385 (2026-12-06), 8 rounds with every device test failing and confidence ending at 0.20, is why.
 5. **Security pass.** On a change the review would let merge, in a repository that can merge without you, a
    separate agent looks for holes the change adds (`prSecurity.ts`). With `review.security: "auto"` it runs when the
    change touches server, worker, webhook, auth, storage or manifest files, or adds lines that handle requests,

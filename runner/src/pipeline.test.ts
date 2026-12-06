@@ -211,6 +211,63 @@ test("an approval whose confidence stalls stops before maxReviewRounds", async (
   assert.equal(github.merged.length, 0);
 });
 
+test("a collapsed review stops the rounds and hands the PR over with the alarm", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  builder.reviews = [{ verdict: "request_changes", confidence: 0.2, risk: "medium", summary: "Wrong approach", concerns: ["Doesn't play the audio"] }];
+  github.add(OWNER, NAME, 37, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 0, "no round after the alarm");
+  assert.equal(github.merged.length, 0);
+  assert.equal(store.get(`${REPO}#37`)!.state, "pr_open");
+  assert.match(github.commentsFor(OWNER, NAME, 37).at(-1)!, /something looks badly wrong: the reviewer's confidence fell to 0\.20/);
+  const alarm = store.eventsSince(0, { jobId: `${REPO}#37` }).flatMap(e => e.data?.type === "alarm" ? [e.data] : []);
+  assert.equal(alarm.length, 1);
+  assert.equal(alarm[0].cause, "approach");
+});
+
+test("confidence that keeps falling stops the rounds before maxReviewRounds", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 5;
+  });
+  const at = (confidence: number) => ({ verdict: "request_changes" as const, confidence, risk: "medium" as const, summary: "Worse", concerns: ["Edge case"] });
+  builder.reviews = [at(0.7), at(0.6), at(0.45), at(0.9)];
+  github.add(OWNER, NAME, 38, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 2, "the third review trips it");
+  assert.equal(github.merged.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 38).at(-1)!, /something looks badly wrong: the reviewer's confidence fell on each of the last two reviews \(0\.70 → 0\.60 → 0\.45\)/);
+});
+
+test("a dip in confidence that recovers isn't an alarm", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  builder.reviews = [{ verdict: "request_changes", confidence: 0.45, risk: "medium", summary: "Bug", concerns: ["Empty list crashes"] }];
+  github.add(OWNER, NAME, 39, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 1);
+  assert.deepEqual(github.merged, [100]);
+  assert.equal(store.eventsSince(0, { jobId: `${REPO}#39` }).filter(e => e.data?.type === "alarm").length, 0);
+});
+
+test("an earlier build's evidence counts: device tests failing across builds trip the alarm", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  // Two earlier builds (interrupted by restarts) ran the device tests with nothing passing.
+  for (let i = 0; i < 2; i++) {
+    store.event(`${REPO}#40`, "device_tests", "0 of 2 passed", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml", "b.yaml"], refused: [] });
+  }
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 40, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 40).at(-1)!, /something looks badly wrong: every device test failed in the last 2 runs/);
+});
+
 test("each review sees the previous round's concerns and the builder's answer", async () => {
   const { github, pipeline, builder } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };

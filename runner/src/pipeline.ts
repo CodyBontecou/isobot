@@ -15,6 +15,7 @@ import { securityTask } from "./security.js";
 import { siteAuditTask } from "./siteAudit.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
+import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, type Alarm } from "./alarm.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { jobHistoryBrief, seedReview } from "./jobHistory.js";
@@ -228,6 +229,8 @@ interface MergeContext {
   errors?: number;
   /** Set when the wait is a retry of a merge GitHub refused for a race (retryRefusedMerge), not the first CI wait. */
   mergeRetry?: boolean;
+  /** Why the build stopped going round (alarm.ts): the gate keeps the PR for the owner. */
+  alarm?: string;
   /** The commit the change started from, for the final review's diff. Follow-ups saved before it existed lack it. */
   baseSha?: string;
   /** `review` is the final review, made after GitHub CI passed (finalReview); a merge retry doesn't review again. */
@@ -1120,6 +1123,7 @@ export class Pipeline {
       let security: SecurityReview | null = null;
       let securitySha: string | null = null;
       const preExisting = new Set<string>();
+      let alarm: Alarm | null = null;
       // Device checks (deviceChecks.ts): the runner's own runs of the change's e2e tests, redone when the commit changes.
       let deviceRuns: DeviceRun[] = [];
       let deviceRunSha: string | null = null;
@@ -1200,6 +1204,14 @@ export class Pipeline {
           ...(incremental ? { incremental: true } : {}),
         });
         await this.deps.notifier.say(job, reviewLine(review));
+        // Going badly wrong (every device test failing, confidence collapsing, over every build of the job): stop
+        // spending rounds and hand it over (alarm.ts).
+        alarm = alarmFor(store.historyEventRecords(job.id, ALARM_EVENTS));
+        if (alarm) {
+          store.event(job.id, "alarm", alarm.reason, { type: "alarm", v: 1, cause: alarm.cause, reason: alarm.reason });
+          await this.deps.notifier.say(job, alarmNotice(alarm));
+          break;
+        }
         // A change request always goes back. An approval that misses the merge bar (confidence or risk)
         // goes back too when the repo could merge, so the builder works the doubts down instead of stopping short.
         const shortfalls = reviewShortfalls(review, policy);
@@ -1321,6 +1333,7 @@ export class Pipeline {
       const context: MergeContext = {
         sha, prNumber: pr.number, prUrl: pr.url, title: issue.title, diff, checks, review, security: reviewed,
         fingerprint: source.fingerprint, trusted: source.trusted, author: source.author, baseSha,
+        ...(alarm ? { alarm: alarm.reason } : {}),
       };
       // With CI required, this review isn't the last word: the final review after CI decides on confidence and risk.
       const gate = await this.gate(job, policy, context, policy.requireCi);
@@ -1474,6 +1487,7 @@ export class Pipeline {
     if (!context.trusted) decision.reasons.push(`the issue was written by @${context.author}, who isn't trusted to merge without you`);
     if ((await this.taskFor(current)).fingerprint !== context.fingerprint) decision.reasons.push("the issue text changed while isobot was building");
     if (current.state === "closed") decision.reasons.push("the issue was closed");
+    if (context.alarm) decision.reasons.push(`${ALARM_GATE_PREFIX}: ${context.alarm}`);
     if ((await this.readNotes(job)).fresh.length) decision.reasons.push("you sent a note isobot hasn't applied yet; it will revise the PR with it next");
     // Sibling turns are alternatives built on the same parent, so which one lands is the owner's call, whatever the repo's autonomy.
     if (parseTreeMarker(current.body) || this.treeRef(job.id)) decision.reasons.push("Prompt Tree turns stay open as PRs: sibling turns are alternatives, so you choose which one to merge");
