@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { agentSettings, builderSettings, ciSection, ClaudeCodeBuilder, CONTENT_REVIEW_RULES, defaultDenyPaths, parseResult, parseReview, parseTriage, previousReview, RESUME_PROMPT, revisePrompt } from "./builder.js";
+import { agentSettings, builderSettings, ciSection, ClaudeCodeBuilder, CONTENT_REVIEW_RULES, defaultDenyPaths, openIssueSet, parseResult, parseReview, parseTriage, previousReview, RESUME_PROMPT, revisePrompt } from "./builder.js";
 import { testConfig } from "./testing.js";
 
 test("parses the CLI's JSON result, including after stray diagnostics", () => {
@@ -71,6 +71,13 @@ test("triage scope defaults to major unless the model says small", () => {
     digest: "",
   }, new Set(["a", "b", "c"]), new Set(["o/r"]));
   assert.deepEqual(result.decisions.map(d => d.scope), ["small", "major", "major"]);
+});
+
+test("a duplicate counts only for an open issue the prompt listed", () => {
+  const dup = (id: string, n: number) => ({ id, action: "duplicate", repo: "o/r", kind: "bug", scope: "major", title: "", spec: "", confidence: 1, reason: "", duplicateOf: n });
+  const result = parseTriage({ decisions: [dup("a", 1), dup("b", 4), dup("c", 9)], digest: "" },
+    new Set(["a", "b", "c"]), new Set(["o/r"]), openIssueSet([{ repo: "o/r", number: 1, title: "x" }]));
+  assert.deepEqual(result.decisions.map(d => [d.action, d.duplicateOf]), [["duplicate", 1], ["ignore", null], ["ignore", null]]);
 });
 
 test("builder sessions are named up front, and resuming keeps the name", async () => {
