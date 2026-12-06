@@ -1,3 +1,4 @@
+import type { ReportersSettings } from "./reporters.js";
 import type { I18nLimits } from "./i18n.js";
 import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
@@ -696,6 +697,11 @@ export interface RunnerConfig {
   searchConsole?: SearchConsoleConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
+  /**
+   * Reporter updates (reporters.ts): people whose feedback became an issue hear back once its fix is live in a
+   * store, after a hold in the staff channel. Off without this block.
+   */
+  reporters?: ReportersSettings;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
@@ -1186,6 +1192,15 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.betas) {
     const m = config.betas.everyMinutes;
     if (m !== undefined && !(Number.isInteger(m) && m >= 5 && m <= 1440)) fail("betas.everyMinutes must be a whole number from 5 to 1440");
+  }
+  if (config.reporters) {
+    const r = config.reporters;
+    if (r.everyMinutes !== undefined && !(Number.isInteger(r.everyMinutes) && r.everyMinutes >= 5 && r.everyMinutes <= 1440)) fail("reporters.everyMinutes must be a whole number from 5 to 1440");
+    if (r.holdMinutes !== undefined && !(Number.isInteger(r.holdMinutes) && r.holdMinutes >= 0 && r.holdMinutes <= 1440)) fail("reporters.holdMinutes must be a whole number from 0 to 1440");
+    for (const [source, on] of Object.entries(r.sources ?? {})) {
+      if (!["discord", "email", "appstore", "github"].includes(source)) fail(`reporters.sources.${source}: the sources are discord, email, appstore and github`);
+      if (typeof on !== "boolean") fail(`reporters.sources.${source} must be true or false`);
+    }
   }
   if (config.handoff) {
     const h = config.handoff;

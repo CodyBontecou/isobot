@@ -2,6 +2,7 @@ import { configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, t
 import type { GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
+import { recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
 import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
 
@@ -404,6 +405,12 @@ export class ProductionRelease {
     }
     for (const job of pending.jobs) {
       await github.comment(owner, repo, job.number, `🚀 In App Review for the App Store in ${pending.version} (#${pending.issue})${rollout}.`).catch(() => undefined);
+    }
+    if (this.deps.config.reporters) {
+      recordRelease(store, owner, repo, pending.jobs.map(job => job.number), {
+        store: "appstore", version: pending.version, app: train.launch?.name ?? train.scheme,
+        url: train.launch?.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`, appId: train.appId, platform, gradual: phased,
+      }, this.now());
     }
     const preview = train.launch && productionSettings(train).announce ? `\n\nThe launch post goes out when it's live:\n\n${quote(launchMessage(train.launch.name ?? train.scheme, pending.version, pending.notes, train.launch.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`))}` : "";
     const expedite = pending.fast ? `\n\nTo ask Apple for an expedited review: ${EXPEDITE_URL}` : "";

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  BUILDER_RULES, CONTENT_REVIEW_RULES, mediaEnv, openShellTool, parseReview, parseTriage, parseVerdicts, RELEASE_NOTES_RULES, RELEASE_NOTES_SCHEMA,
+  BUILDER_RULES, CONTENT_REVIEW_RULES, mediaEnv, openIssueSet, openShellTool, parseReview, parseTriage, parseVerdicts, RELEASE_NOTES_RULES, RELEASE_NOTES_SCHEMA,
   releaseNotesPrompt, REVIEW_RULES, REVIEW_SCHEMA, reviewPrompt, revisePrompt, implementPrompt, securityPrompt, TRIAGE_RULES, TRIAGE_SCHEMA, triagePrompt,
   VERIFY_RULES, VERIFY_SCHEMA, verifyPrompt,
   type AgentRun, type Builder, type ConcernVerdict, type ExecFn, type JobDevices, type McpServer, type ImplementInput, type ReviewInput, type ReviseInput,
@@ -295,7 +295,7 @@ export class CodexBuilder implements Builder {
     const result = await this.inEmptyDir(cwd => this.call({
       cwd, prompt: triagePrompt(input), rules: TRIAGE_RULES, access: "none", timeoutMs: 20 * 60_000, schema: TRIAGE_SCHEMA,
     }));
-    return parseTriage(result.structured, new Set(input.items.map(item => item.id)), new Set(input.repos.map(r => r.toLowerCase())));
+    return parseTriage(result.structured, new Set(input.items.map(item => item.id)), new Set(input.repos.map(r => r.toLowerCase())), openIssueSet(input.openIssues));
   }
 
   async releaseNotes(input: ReleaseNotesInput): Promise<ReleaseNotes> {

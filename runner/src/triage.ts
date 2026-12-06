@@ -1,11 +1,12 @@
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
-import type { Builder, TriageDecision, TriageItem } from "./builder.js";
+import type { Builder, OpenIssueRef, TriageDecision, TriageItem } from "./builder.js";
 import { configuredRepos, type AppStoreConfig, type ImapAccount, type RunnerConfig } from "./config.js";
 import type { GitHubApi } from "./github.js";
 import { CONTROLS, PROPOSAL_CONTROLS, type Notifier } from "./notify.js";
 import type { Decisions } from "./decisions.js";
 import type { Store } from "./store.js";
+import { addReporters, reporterFor } from "./reporters.js";
 
 /** New inbound items since the last pass, plus the cursor moves to apply once triage succeeds. */
 export interface Collected {
@@ -308,7 +309,7 @@ export class AppStoreSource implements Source {
         const rating = Number(entry["im:rating"]?.label);
         const meta = [`${rating}/5 stars`, entry["im:version"]?.label && `version ${entry["im:version"].label}`, country.toUpperCase(), entry.updated?.label].filter(Boolean).join(", ");
         items.push({
-          id, source: "appstore", repo, rating,
+          id, source: "appstore", repo, rating, review: { appId: app, title: entry.title?.label ?? "" },
           url: `https://apps.apple.com/${country}/app/id${app}?see-all=reviews`,
           author: entry.author?.name?.label ?? "App Store reviewer",
           text: `[App Store review, ${meta}]\n\n${entry.title?.label ?? ""}\n\n${(entry.content?.label ?? "").slice(0, REVIEW_CHARS)}`,
@@ -351,7 +352,7 @@ export interface TriageReport {
   digest: string;
 }
 
-interface Proposal { title: string; url: string; approved: boolean }
+interface Proposal { title: string; url: string; approved: boolean; number: number }
 
 /** One triage pass: collect → decide (model) → propose (GitHub issues awaiting the owner's approval) → digest. */
 export async function triage(deps: TriageDeps): Promise<TriageReport> {
@@ -380,6 +381,7 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     if (await deps.github.isPublic(owner, repo).catch(() => true)) publicRepos.push(name);
   }
   const byId = new Map(items.map(item => [item.id, item]));
+  const openIssues = deps.config.reporters ? await openIssueRefs(deps, repos) : [];
   // Shadow only: Jev answers about each item in the background while Claude triages; nothing here waits for it.
   try {
     deps.decisions?.triageShadow(items, repos);
@@ -390,11 +392,12 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
   const digests: string[] = [];
   const labels = deps.config.labels;
   let budget = deps.config.maxProposalsPerTriage;
+  const duplicates: string[] = [];
 
   // If a chunk fails, cursors stay put and the next pass retries; `seen` marks keep finished items from repeating.
   for (let start = 0; start < items.length; start += TRIAGE_CHUNK) {
     const chunk = items.slice(start, start + TRIAGE_CHUNK);
-    const result = await deps.builder.triage({ items: chunk, repos, publicRepos, maxProposals: Math.max(budget, 0), hints: deps.config.vox?.hints });
+    const result = await deps.builder.triage({ items: chunk, repos, publicRepos, maxProposals: Math.max(budget, 0), hints: deps.config.vox?.hints, ...(openIssues.length ? { openIssues } : {}) });
     if (result.digest) digests.push(result.digest);
     try {
       deps.decisions?.recordTriage(chunk, result.decisions);
@@ -414,10 +417,28 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
       if (item.repo && item.repo.toLowerCase() !== decision.repo?.toLowerCase()) decision.repo = item.repo;
       try {
         const isPublic = publicRepos.some(r => r.toLowerCase() === decision.repo!.toLowerCase());
-        proposals.push(await propose(deps, decision, item, isPublic));
+        const proposal = await propose(deps, decision, item, isPublic);
+        proposals.push(proposal);
         budget--;
+        if (deps.config.reporters) record(deps, decision, proposal.number, [item, ...(decision.alsoFrom ?? []).map(id => byId.get(id)).filter((i): i is TriageItem => Boolean(i))]);
       } catch (error) {
         console.warn(`[triage] proposal for ${decision.id} failed: ${(error as Error).message}`);
+      }
+    }
+    for (const decision of result.decisions.filter(d => d.action === "duplicate")) {
+      const item = byId.get(decision.id)!;
+      // An item from a known repository stays there; a duplicate elsewhere is just ignored.
+      if (!deps.config.reporters || (item.repo && item.repo.toLowerCase() !== decision.repo?.toLowerCase())) continue;
+      try {
+        const [owner, repo] = decision.repo!.split("/");
+        const added = record(deps, decision, decision.duplicateOf!, [item]);
+        if (item.source !== "vox" && item.source !== "github") {
+          await deps.github.comment(owner, repo, decision.duplicateOf!, `➕ Reported again (${item.source === "appstore" ? "an App Store review" : item.source === "email" ? "an email" : "a Discord message"}).` +
+            (added ? " They hear back when it's out." : ""));
+        }
+        duplicates.push(`• ➕ ${decision.repo}#${decision.duplicateOf} reported again (${item.source})`);
+      } catch (error) {
+        console.warn(`[triage] duplicate ${decision.id} → #${decision.duplicateOf}: ${(error as Error).message}`);
       }
     }
     for (const item of chunk) deps.store.markSeen("triage", item.id);
@@ -436,6 +457,7 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
   const lines = [
     `🗂 **isobot triage**: ${items.length} new item${items.length === 1 ? "" : "s"}, ${proposals.length} proposal${proposals.length === 1 ? "" : "s"}.`,
     ...proposals.map(p => `• ${p.approved ? "🏗 " : ""}${p.title} <${p.url}>`),
+    ...duplicates,
     ...(lowReviews.length ? [`⚠️ ${lowReviews.length} App Store review${lowReviews.length === 1 ? "" : "s"} at 2 stars or fewer:`] : []),
     ...lowReviews.map(r => `• ${"★".repeat(r.rating ?? 0)} ${r.repo}: ${r.text.split("\n\n")[1]?.slice(0, 80) || "(no title)"} <${r.url}>`),
     ...(proposals.some(p => p.approved) ? [`🏗 = rated small and queued to build, merge and ship; add \`${labels.stop}\` to cancel one.`] : []),
@@ -482,7 +504,7 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
     const number = Number(item.id.split("#")[1]);
     await deps.github.comment(owner, repo, number, `## isobot proposal\n\n${decision.spec}${footer}`);
     await deps.github.addLabels(owner, repo, number, approved ? [labels.ready, labels.auto] : [labels.proposed]);
-    return { title: decision.title, url: item.url!, approved };
+    return { title: decision.title, url: item.url!, approved, number };
   }
   // Public repos never get who said it; email links and senders never leave the runner.
   const who = isPublic ? "" : ` from ${item.author}`;
@@ -492,7 +514,35 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
     : `\n\n**Source:** ${item.source} message${who}${link}`;
   const issue = await deps.github.createIssue(owner, repo, decision.title, `${decision.spec}${source}${footer}`,
     [...(approved ? [labels.ready, labels.auto] : [labels.proposed]), ...(kindLabel ? [kindLabel] : [])]);
-  return { title: decision.title, url: issue.url, approved };
+  return { title: decision.title, url: issue.url, approved, number: issue.number };
+}
+
+/** Records who reported `number` (reporters.ts), so they hear back once it's out. Returns how many were new. */
+function record(deps: TriageDeps, decision: TriageDecision, number: number, items: TriageItem[]): number {
+  const [owner, repo] = decision.repo!.split("/");
+  const reporters = items.map(item => reporterFor(item, owner)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  try {
+    return addReporters(deps.store, owner, repo, number, { title: decision.title, kind: decision.kind }, reporters);
+  } catch (error) {
+    console.warn(`[triage] couldn't record reporters of ${decision.repo}#${number}: ${(error as Error).message}`);
+    return 0;
+  }
+}
+
+/** The newest open issues per repository, for triage to match repeat reports to. Release and ship issues aren't. */
+async function openIssueRefs(deps: TriageDeps, repos: string[], perRepo = 60): Promise<OpenIssueRef[]> {
+  const refs: OpenIssueRef[] = [];
+  for (const name of repos) {
+    const [owner, repo] = name.split("/");
+    try {
+      const issues = await deps.github.openIssues(owner, repo);
+      refs.push(...issues.filter(issue => !issue.body.startsWith("## isobot ")).slice(0, perRepo)
+        .map(issue => ({ repo: name, number: issue.number, title: issue.title.slice(0, 160) })));
+    } catch (error) {
+      console.warn(`[triage] open issues of ${name}: ${(error as Error).message}`);
+    }
+  }
+  return refs;
 }
 
 /** The distinct GitHub issues a message links, as the bridge counts them. */

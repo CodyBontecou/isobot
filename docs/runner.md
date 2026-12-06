@@ -1384,6 +1384,12 @@ See [Search Console](search-console.md).
 With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
 builds and Google Play testing-track releases alike, in the launch post's format. See [Beta posts](beta-posts.md).
 
+## Reporter updates
+
+With `"reporters": {}`, the people whose feedback triage turned into an issue (Discord messages, emails, App Store
+reviews, GitHub issues) hear back once the version carrying it is live, after a 🛑 hold in the staff channel. Nothing
+is sent when feedback comes in or when it merges. See [Reporter updates](reporters.md).
+
 ## Pricing train
 
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
