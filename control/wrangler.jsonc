@@ -15,6 +15,8 @@
     // CONTROL_API_TOKEN guards /status and /restart. RUNNER_ENV is the container's runner.env (the same keys as a
     // Mac's, see runner/runner.env.example); RUNNER_FILES (optional) is JSON {"<path under $HOME>": "<base64>"}
     // for key files such as the Google service account (docs/control.md).
+    // RUNNER_ENV_EXTRA (optional) holds more runner.env lines, appended to RUNNER_ENV, e.g. the job review's
+    // ISOBOT_JOB_REVIEW_CLOUDFLARE_API_TOKEN and ISOBOT_JOB_REVIEW_CLOUDFLARE_ACCOUNT_ID.
     "required": ["CONTROL_API_TOKEN", "RUNNER_ENV"]
   },
   // Every minute: start the runner if it isn't running (a crash, an eviction, a new deploy).
