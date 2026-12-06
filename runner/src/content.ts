@@ -112,6 +112,7 @@ export function parseSearchTotals(value: unknown): SearchTotals | null {
   // CTR comes back as a fraction or a percentage depending on the tool; keep a fraction.
   return { clicks, impressions, ctr: ctr > 1 ? ctr / 100 : ctr, position };
 }
+const BALANCE_SCHEMA = { type: "object", properties: { creditsRemaining: { type: "number" } }, required: ["creditsRemaining"] };
 const PUBLISH_SCHEMA = {
   type: "object",
   properties: { indexNow: { type: "string", enum: ["submitted", "skipped", "failed"] }, logged: { type: "boolean" }, note: { type: "string" } },
@@ -139,6 +140,10 @@ function reportRules(site: string, projectId: string): string {
 Use only free tools: get_project_context, Search Console performance (compare the last 7 days with the 7 before; then the last 28 days), URL inspection for the pages listed in the prompt, and existing site audits.
 Put the digest in "digest", and copy Search Console's site totals for the last 7 days and the 7 before into "last7" and "previous7" exactly as the tool returned them (clicks, impressions, CTR as a fraction, average position); use null for a period the tool didn't return. Never estimate them.
 The digest is Discord Markdown, under 1800 characters: clicks and impressions with the change, the top movers, how the pages published this week are doing (indexed or not, first impressions), how many pieces were dropped and the most common reason, striking-distance queries worth a refresh, and anything broken (pages dropped from the index, audit errors). No preamble. Estimates are not results: say what the data shows and nothing more.`;
+}
+
+function balanceRules(site: string, projectId: string): string {
+  return `You check the OpenSEO credit balance for ${site} (project ${projectId}). Call whoami once, and return its creditsRemaining. Call no other tool.`;
 }
 
 function publishRules(site: string, projectId: string, submit: boolean): string {
@@ -248,13 +253,40 @@ export class ContentTrain {
   }
 
   /** Credits spent today, and whether research may run (budget and balance). */
-  private budget(): { ok: boolean; reason?: string } {
+  private budget(): { ok: boolean; reason?: string; lowBalance?: boolean } {
     const { store } = this.deps;
     const spent = Number(store.cursor(`content:credits:${localDay(this.now())}`) ?? 0);
     if (spent >= this.limits.maxCreditsPerDay) return { ok: false, reason: `spent ${spent} of today's ${this.limits.maxCreditsPerDay} OpenSEO credits` };
     const balance = store.cursor("content:credits:balance");
-    if (balance !== null && Number(balance) < this.limits.minCreditsRemaining) return { ok: false, reason: `OpenSEO balance ${balance} is below ${this.limits.minCreditsRemaining}` };
+    if (balance !== null && Number(balance) < this.limits.minCreditsRemaining) return { ok: false, lowBalance: true, reason: `OpenSEO balance ${balance} is below ${this.limits.minCreditsRemaining}` };
     return { ok: true };
+  }
+
+  /**
+   * Paused for a low stored balance, and only research updates it, so a top-up would never be noticed.
+   * Ask OpenSEO for the live balance (whoami costs nothing), at most once an hour. Returns the balance when it's back above the floor.
+   */
+  private async recheckBalance(site: Site): Promise<number | null> {
+    const { store } = this.deps;
+    const now = this.now();
+    const checkedKey = "content:credits:checked";
+    const checked = Date.parse(store.cursor(checkedKey) ?? "");
+    if (Number.isFinite(checked) && now.getTime() - checked < 3_600_000) return null;
+    store.setCursor(checkedKey, now.toISOString());
+    let balance: number | null = null;
+    try {
+      const { output } = await this.deps.agent({
+        cwd: process.cwd(), system: balanceRules(site.content.site, site.content.openseoProjectId), schema: BALANCE_SCHEMA,
+        prompt: "Call whoami and report creditsRemaining.", tools: "", allowedTools: [`mcp__plugin_openseo_openseo__whoami`], timeoutMs: 5 * 60_000,
+      });
+      const value = (output as { creditsRemaining?: unknown } | null)?.creditsRemaining;
+      balance = typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+    } catch (error) {
+      console.warn(`[content] ${site.content.site}: balance check failed: ${(error as Error).message}`);
+    }
+    if (balance === null) return null;
+    store.setCursor("content:credits:balance", String(balance));
+    return balance >= this.limits.minCreditsRemaining ? balance : null;
   }
 
   /** `dryRun`: research and return the brief, but file nothing and record nothing (for trying prompts). */
@@ -268,7 +300,14 @@ export class ContentTrain {
     if (!force && !due) return null;
     // Claude's usage limit pauses builds; research would only hit the same wall.
     if (store.pausedUntil()) return null;
-    const budget = this.budget();
+    let budget = this.budget();
+    if (!budget.ok && budget.lowBalance) {
+      const live = await this.recheckBalance(site);
+      if (live !== null) {
+        budget = this.budget();
+        if (budget.ok && !dryRun) await this.deps.notifier.discord(`▶ Content research resumed: OpenSEO balance ${live}`);
+      } else budget = this.budget();
+    }
     if (!budget.ok) {
       // Once a day is enough to hear that research stopped.
       const alertKey = `content:alert:${localDay(now)}`;
