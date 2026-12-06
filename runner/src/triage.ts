@@ -381,7 +381,7 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     if (await deps.github.isPublic(owner, repo).catch(() => true)) publicRepos.push(name);
   }
   const byId = new Map(items.map(item => [item.id, item]));
-  const openIssues = deps.config.reporters ? await openIssueRefs(deps, repos) : [];
+  const openIssues = deps.config.reporters ? await openIssueRefs(deps, repos, new Set(items.map(i => i.id))) : [];
   // Shadow only: Jev answers about each item in the background while Claude triages; nothing here waits for it.
   try {
     deps.decisions?.triageShadow(items, repos);
@@ -529,14 +529,14 @@ function record(deps: TriageDeps, decision: TriageDecision, number: number, item
   }
 }
 
-/** The newest open issues per repository, for triage to match repeat reports to. Release and ship issues aren't. */
-async function openIssueRefs(deps: TriageDeps, repos: string[], perRepo = 60): Promise<OpenIssueRef[]> {
+/** The newest open issues per repository, for triage to match repeat reports to. Release and ship issues aren't, nor are the GitHub issues in this batch (an item can't duplicate itself). */
+async function openIssueRefs(deps: TriageDeps, repos: string[], batch: Set<string>, perRepo = 60): Promise<OpenIssueRef[]> {
   const refs: OpenIssueRef[] = [];
   for (const name of repos) {
     const [owner, repo] = name.split("/");
     try {
       const issues = await deps.github.openIssues(owner, repo);
-      refs.push(...issues.filter(issue => !issue.body.startsWith("## isobot ")).slice(0, perRepo)
+      refs.push(...issues.filter(issue => !issue.body.startsWith("## isobot ") && !batch.has(`github:${name}#${issue.number}`.toLowerCase())).slice(0, perRepo)
         .map(issue => ({ repo: name, number: issue.number, title: issue.title.slice(0, 160) })));
     } catch (error) {
       console.warn(`[triage] open issues of ${name}: ${(error as Error).message}`);
