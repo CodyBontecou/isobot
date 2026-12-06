@@ -34,7 +34,7 @@ const JUDGE_TIMEOUT_MS = 10 * 60_000;
 
 /** Gate reasons no revision can clear: the owner's call by policy. Jobs held by one are left alone. */
 const OWNER_ONLY = [
-  /\(human merges\)/, /stop label/, /isn't marked as yours/, /isn't trusted to merge/, /Prompt Tree/, /touches protected paths/,
+  /\(human merges\)/, /stop label/, /isn't marked as yours/, /isn't trusted to merge/, /Prompt Tree/, /touches protected paths/, /outside-change checks/, /outside-originated changes don't merge/,
   /the issue was closed/, /you sent a note isobot hasn't applied/,
 ];
 /** Gate reasons that pass by themselves: try again later without a round. */

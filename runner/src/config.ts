@@ -681,6 +681,8 @@ export interface RunnerConfig {
   jobReview?: JobReviewLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
   review?: ReviewConfig;
+  /** Changes that came from outside (tripwires.ts, docs/review.md): the second reviewer and the daily cap. On with defaults. */
+  outside?: OutsideConfig;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
   playRollout?: PlayRolloutLimits;
   /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps. Off without this block. */
@@ -774,6 +776,19 @@ export interface ReviewConfig {
   evalMaxCases?: number;
   /** Clean merges (watched to the end, nothing went wrong) kept as cases, so the eval also counts false alarms. */
   evalCleanCases?: number;
+}
+
+export interface OutsideConfig {
+  /** The second reviewer's OpenRouter model, from another family than the builder's. */
+  reviewModel?: string;
+  /** Outside-originated changes isobot merges on its own per repository in 24 hours; more wait for the window. 0: none merge on their own. */
+  mergesPerDay?: number;
+}
+
+export const OUTSIDE_DEFAULTS: Required<OutsideConfig> = { reviewModel: "openai/gpt-6.2-sol", mergesPerDay: 3 };
+
+export function outsideLimits(config: Pick<RunnerConfig, "outside">): Required<OutsideConfig> {
+  return { ...OUTSIDE_DEFAULTS, ...config.outside };
 }
 
 export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
@@ -1122,6 +1137,11 @@ export function validateConfig(config: RunnerConfig): void {
     if (!s) continue;
     if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
     if (!Array.isArray(s.paths) || !s.paths.length) fail(`${name}: siteAudit.paths must list where the site's source lives`);
+  }
+  if (config.outside) {
+    const o = config.outside;
+    if (o.reviewModel !== undefined && !(typeof o.reviewModel === "string" && /^[\w.-]+\/[\w.:-]+$/.test(o.reviewModel))) fail("outside.reviewModel must be an OpenRouter model id, e.g. openai/gpt-6.2-sol");
+    if (o.mergesPerDay !== undefined && !(Number.isInteger(o.mergesPerDay) && o.mergesPerDay >= 0 && o.mergesPerDay <= 50)) fail("outside.mergesPerDay must be 0-50");
   }
   if (config.review) {
     const r = config.review;

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { removeDerivedData } from "./cleanup.js";
 import { skipMarkers } from "./policy.js";
+import { tripwires, type Tripwire } from "./tripwires.js";
 import { run, workerEnv, type RunResult } from "./proc.js";
 
 export interface DiffStat {
@@ -11,6 +12,8 @@ export interface DiffStat {
   changedLines: number;
   /** Test-disabling markers the change adds on net (see policy.ts skipMarkers). */
   skipMarkers?: { path: string; marker: string }[];
+  /** What the outside-change checks found (tripwires.ts); absent in contexts saved before they existed. */
+  tripwires?: Tripwire[];
 }
 
 /** Binary changes can't be counted in lines; weigh them heavily so they can't slip under size limits. */
@@ -253,6 +256,7 @@ export class Repo {
       files,
       changedLines: files.reduce((sum, f) => sum + (f.binary ? BINARY_FILE_WEIGHT : f.added + f.removed), 0),
       skipMarkers: skipMarkers(patch.stdout),
+      tripwires: tripwires(patch.stdout),
     };
   }
 

@@ -39,7 +39,7 @@ import { RelayAgent, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -55,6 +55,7 @@ import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRe
 import { PURSUIT_DELAYS_MS, pursuePrs, pursuitLine } from "./prPursuit.js";
 import { Decisions, decisionReport, formatDecisionReport, lastBuildSummary, severityRater } from "./decisions.js";
 import { jevDecider } from "./jev.js";
+import { openRouterSecondOpinion } from "./tripwires.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
 import { mirrorDoctorLine, restoreStoreOnStart, startStoreMirror, storeMirrorCommand, STORE_MIRROR_FLUSH_MS } from "./storeMirror.js";
 import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
@@ -332,6 +333,8 @@ function runtime(): Runtime {
       const relay = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
       return { lateGrants: () => relay.lateGrants(), consumeGrant: (id: string) => relay.consumeGrant(id) };
     })() : {}),
+    // Outside-originated changes that trip the outside-change checks (tripwires.ts); without a key they go to the owner.
+    secondOpinion: openRouterSecondOpinion(env.openrouterKey, outsideLimits(config).reviewModel) ?? undefined,
     // searchConsole is set up below; merges only happen once the runner runs.
     onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
@@ -1575,6 +1578,9 @@ async function doctor(rt: Runtime): Promise<boolean> {
   console.log(rt.decisions
     ? "ℹ️  Jev (OPENROUTER_API_KEY): rates severities it is sure of and shadows triage and auto-retry; `decisions` reports agreement."
     : "ℹ️  Jev is off (no OPENROUTER_API_KEY in runner.env): Haiku rates every severity, as before.");
+  console.log(rt.env.openrouterKey
+    ? `ℹ️  Outside-originated changes that trip the outside-change checks get a second review from ${outsideLimits(rt.config).reviewModel}; up to ${outsideLimits(rt.config).mergesPerDay} merge on their own per repository a day.`
+    : "⚠️  No OPENROUTER_API_KEY: outside-originated changes that trip the outside-change checks go to you instead of a second reviewer.");
   if (process.env.ANTHROPIC_API_KEY) console.log("ℹ️  ANTHROPIC_API_KEY is set in the runner's environment; builders never receive it, so they use the subscription login.");
   for (const { owner, repo } of configuredRepos(rt.config)) {
     try {

@@ -3,13 +3,13 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
-import { isReleaseIssue } from "./dashboard.js";
+import { isReleaseIssue, itemSource } from "./dashboard.js";
 import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
-import { configuredRepos, contentPolicy, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
+import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { siteAuditTask } from "./siteAudit.js";
@@ -19,6 +19,7 @@ import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, withNot
 import type { CardUpdate, Notifier } from "./notify.js";
 import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
+import { describeTripwires, outsideOrigin, recentMerges, type SecondOpinion, type SecondOpinionAsk } from "./tripwires.js";
 import { sandboxName } from "./cloud.js";
 import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
@@ -90,6 +91,11 @@ export interface PipelineDeps {
   builderFor?(job: Job, remote: boolean): Builder;
   /** Prompt Tree nodes (tree.ts): progress and results of issues with a tree marker go back to their node. */
   trees?: TreeJobObserver;
+  /**
+   * The second reviewer for outside-originated changes that trip the outside-change checks (tripwires.ts): another
+   * model family, on OpenRouter. Unset (no OPENROUTER_API_KEY): such changes go to the owner.
+   */
+  secondOpinion?: SecondOpinionAsk;
   /** Told of each merge into a default branch, before its release (searchConsole.ts). Must not throw. */
   onMerged?(owner: string, repo: string): void;
   /** How many local builds may run right now with `local` running (governor.ts); unset: config.maxConcurrentJobs. Cloud builds don't count. */
@@ -228,6 +234,13 @@ interface MergeContext {
 }
 
 const leaseKey = (id: string) => `lease:${id}`;
+/** The second reviewer's answer for a job's commit (tripwires.ts), so a re-run gate doesn't ask again. */
+const secondOpinionKey = (id: string, sha: string) => `second-opinion:${id}:${sha}`;
+/** ISO times of a repository's outside-originated merges, for the daily cap. */
+const outsideMergesKey = (owner: string, repo: string) => `outside-merges:${owner}/${repo}`.toLowerCase();
+/** How long a gate waits before asking a second reviewer that failed again, and how many failures before the owner decides. */
+const SECOND_OPINION_RETRY_MS = 60 * 60_000;
+const MAX_SECOND_OPINION_FAILURES = 6;
 /** Set while a job is handed off to a runner that builds (handOffQueued). */
 const handOffKey = (id: string) => `handoff:${id}`;
 const progressKey = (id: string) => `progress:${id}`;
@@ -1454,10 +1467,73 @@ export class Pipeline {
     // The final review decides which blockers CI settled; one it keeps is still the owner's to decide.
     const kept = context.audited ? context.review.blockers ?? [] : [];
     if (kept.length) decision.reasons.push(`the final review, after CI, left ${kept.length === 1 ? "a question" : `${kept.length} questions`} for you`);
+    // Outside-originated work: checked last, only when nothing else holds it, so the second reviewer is asked once.
+    const outside = outsideOrigin(current, itemSource(current.body, current.labels.map(l => l.toLowerCase())).kind, await this.isTrusted(current.author));
+    let defer: GateDecision["defer"];
+    if (outside && decision.reasons.length === 0 && effective.autonomy === "merge") {
+      const verdict = await this.outsideCheck(job, policy, context, current, outside);
+      if (verdict.hold) decision.reasons.push(verdict.hold);
+      else if (verdict.defer) defer = verdict.defer;
+    }
     const ownerHold = decision.reasons.length > before || hasLabel(current, this.labels.stop) || (!owner && policy.autonomy !== "merge");
     // Handed over before CI for another reason: the owner still hears what the review fell short on.
     if (reviewAfterCi && decision.reasons.length && scoreOnly(context.review)) decision.reasons.push(...reviewShortfalls(context.review, effective));
-    return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold };
+    if (defer && decision.reasons.length === 0) return { merge: false, reasons: [defer.why], ownerHold: false, defer, ...(outside ? { outside } : {}) };
+    return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold, ...(outside ? { outside } : {}) };
+  }
+
+  /**
+   * An outside-originated change that would merge on its own (tripwires.ts). When the diff trips a check, a second
+   * reviewer from another model family must clear it from the diff and isobot's spec; past that, a per-repository
+   * daily cap. `hold` goes to the owner; `defer` tries again later without them.
+   */
+  private async outsideCheck(job: Job, policy: RepoPolicy, context: MergeContext, issue: Issue, origin: string): Promise<{ hold?: string; defer?: { until: string; why: string } }> {
+    const { store } = this.deps;
+    const limits = outsideLimits(this.deps.config);
+    const now = this.now();
+    let wires = context.diff.tripwires;
+    if (!wires && context.baseSha) wires = (await this.executor(job, policy).repo.diffStat(context.baseSha, context.sha)).tripwires;
+    if (!wires) return { hold: `it came from ${origin}, and the outside-change checks couldn't read this change` };
+    if (wires.length) {
+      const listed = describeTripwires(wires, 6).join("; ");
+      const ask = this.deps.secondOpinion;
+      if (!ask) return { hold: `it came from ${origin} and trips the outside-change checks (${listed}), and no second reviewer is set up (OPENROUTER_API_KEY)` };
+      const key = secondOpinionKey(job.id, context.sha);
+      let opinion = (() => { try { return JSON.parse(store.cursor(key) ?? "null") as SecondOpinion | null; } catch { return null; } })();
+      if (!opinion) {
+        if (!context.baseSha) return { hold: `it came from ${origin} and trips the outside-change checks (${listed}), and the second reviewer can't see where the change started` };
+        const ex = this.executor(job, policy);
+        const diff = await ex.repo.diff(context.baseSha, context.sha);
+        if (/\n… diff truncated \(/.test(diff)) return { hold: `it came from ${origin}, trips the outside-change checks (${listed}) and is too large for the second reviewer` };
+        try {
+          opinion = await ask({ repo: `${job.owner}/${job.repo}`, task: (await this.taskFor(issue)).task, diff, tripwires: wires, origin });
+        } catch (error) {
+          const failures = store.events(job.id, 500).filter(e => e.kind === "second_opinion_failed").length + 1;
+          const message = (error as Error).message.slice(0, 300);
+          store.event(job.id, "second_opinion_failed", message, { type: "second_opinion_failed", v: 1, attempt: failures, reason: message });
+          if (failures >= MAX_SECOND_OPINION_FAILURES) return { hold: `it came from ${origin} and trips the outside-change checks (${listed}), and the second reviewer failed ${failures} times (${message})` };
+          return { defer: { until: new Date(now.getTime() + SECOND_OPINION_RETRY_MS).toISOString(), why: `waiting to ask the second reviewer again (${message})` } };
+        }
+        store.setCursor(key, JSON.stringify(opinion));
+        store.event(job.id, "second_opinion", opinion.approve ? "approve" : "hold", {
+          type: "second_opinion", v: 1, approve: opinion.approve, model: opinion.model, summary: opinion.summary, concerns: opinion.concerns, cost: opinion.cost ?? null, tripwires: wires.length,
+        });
+        await this.deps.notifier.say(job, opinion.approve
+          ? `🛡️ This came from ${origin} and touched: ${listed}. A second reviewer (${opinion.model}) cleared it: ${opinion.summary}`
+          : `🛡️ This came from ${origin} and touched: ${listed}. A second reviewer (${opinion.model}) didn't clear it: ${opinion.summary}${opinion.concerns.length ? `\n${opinion.concerns.map(c => `- ${c}`).join("\n")}` : ""}`);
+      }
+      if (!opinion.approve) {
+        const why = opinion.concerns.length ? opinion.concerns.slice(0, 3).join("; ") : opinion.summary || "no reason given";
+        return { hold: `it came from ${origin} and trips the outside-change checks (${listed}); the second reviewer (${opinion.model}) didn't clear it: ${why}` };
+      }
+    }
+    if (limits.mergesPerDay === 0) return { hold: `it came from ${origin}, and outside-originated changes don't merge on their own (outside.mergesPerDay is 0)` };
+    const merges = recentMerges(store.cursor(outsideMergesKey(job.owner, job.repo)), now);
+    if (merges.length >= limits.mergesPerDay) {
+      const until = new Date(Date.parse(merges[merges.length - limits.mergesPerDay]) + 24 * 3600_000 + 60_000).toISOString();
+      return { defer: { until, why: `${limits.mergesPerDay} outside-originated changes already merged in ${job.owner}/${job.repo} in the last 24 hours; this one merges after ${until.slice(11, 16)} UTC` } };
+    }
+    return {};
   }
 
   /** Merges the reviewed commit when the gate allows, then releases; otherwise leaves the PR to the owner. */
@@ -1467,6 +1543,13 @@ export class Pipeline {
     store.event(job.id, "gate", gate.merge ? "merge" : gate.reasons.join("; "), { type: "gate", v: 1, merge: gate.merge, reasons: gate.reasons });
     await github.removeLabel(job.owner, job.repo, job.number, this.labels.building);
 
+    if (gate.defer) {
+      // Not the owner's: the gate runs again when the wait is over (a merge retry, so CI isn't waited for again).
+      store.update(job.id, { state: "awaiting_ci" });
+      store.schedule(job.id, "ci", new Date(gate.defer.until), { ...context, errors: 0, mergeRetry: true }, this.now());
+      await this.feed(job, { phase: "ci", detail: gate.defer.why }, `⏳ Not merging yet: ${gate.defer.why}.`);
+      return;
+    }
     if (!gate.merge && job.kind === "content" && policy.autonomy === "merge" && !gate.ownerHold) return this.drop(job, context, gate);
     if (!gate.merge) {
       await github.addLabels(job.owner, job.repo, job.number, [this.labels.review]);
@@ -1487,6 +1570,23 @@ export class Pipeline {
     if (current.merged && current.mergeCommitSha) return this.adoptMerge(job, current, policy);
 
     if (!(await this.stillOurs(job))) return;
+    // The daily cap on outside-originated merges, counted and reserved with no await between, so two merges
+    // concluding at once can't both take the last place. A merge that doesn't happen gives it back.
+    const capKey = outsideMergesKey(job.owner, job.repo);
+    let reserved: string | null = null;
+    if (gate.outside) {
+      const cap = outsideLimits(this.deps.config).mergesPerDay;
+      const merges = recentMerges(store.cursor(capKey), this.now());
+      if (merges.length >= cap) {
+        const until = new Date(Date.parse(merges[merges.length - cap] ?? this.now().toISOString()) + 24 * 3600_000 + 60_000).toISOString();
+        return this.conclude(job, policy, context, { ...gate, merge: false, defer: { until, why: `${cap} outside-originated changes already merged in ${job.owner}/${job.repo} in the last 24 hours; this one merges after ${until.slice(11, 16)} UTC` } });
+      }
+      reserved = this.now().toISOString();
+      store.setCursor(capKey, JSON.stringify([...merges, reserved]));
+    }
+    const release = () => {
+      if (reserved) store.setCursor(capKey, JSON.stringify(recentMerges(store.cursor(capKey), this.now()).filter(t => t !== reserved)));
+    };
     let mergeSha: string;
     try {
       // `sha` pins the merge to the reviewed commit; GitHub refuses if the branch moved.
@@ -1495,6 +1595,7 @@ export class Pipeline {
     } catch (error) {
       // Stopping: whether GitHub merged is unknown; the next start checks the PR (build() and here).
       if (this.shuttingDown) throw error;
+      release();
       // Usually a conflict with a newer main: merge main in and build again; past that, hand it to the owner.
       if (await this.conflictsWithMain(job, context).catch(() => false)) return;
       if (await this.retryRefusedMerge(job, context, error as Error).catch(() => false)) return;

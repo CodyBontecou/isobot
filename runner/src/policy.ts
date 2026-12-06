@@ -35,9 +35,13 @@ export interface GateDecision {
   reasons: string[];
   /** Some reason is the owner's doing (stop label, a note, an edit, a closed issue): theirs to settle, never dropped. */
   ownerHold?: boolean;
+  /** Not now, but not the owner's either (tripwires.ts): the gate runs again at `until` (ISO). */
+  defer?: { until: string; why: string };
+  /** Where an outside-originated change came from (tripwires.ts outsideOrigin); its merge counts toward the daily cap. */
+  outside?: string;
 }
 
-const TEST_FILE = /(^|\/)(tests?|__tests__|spec|[^/]*Tests?)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.swift$|Test\.kt$/;
+export const TEST_FILE = /(^|\/)(tests?|__tests__|spec|[^/]*Tests?)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.swift$|Test\.kt$/;
 
 /** Why the review alone keeps a change out of main. The builder gets another round for each of these. */
 export function reviewShortfalls(review: Review, policy: Pick<RepoPolicy, "minReviewConfidence">): string[] {

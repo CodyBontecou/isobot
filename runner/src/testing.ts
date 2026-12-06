@@ -289,7 +289,7 @@ export class FakeRepo implements RepoOps {
   calls: string[] = [];
   changes = true;
   commits = 0;
-  diff_: DiffStat = { files: [{ path: "src/feature.ts", added: 20, removed: 3, binary: false }], changedLines: 23 };
+  diff_: DiffStat = { files: [{ path: "src/feature.ts", added: 20, removed: 3, binary: false }], changedLines: 23, tripwires: [] };
 
   async sync(): Promise<string> { this.calls.push("sync"); return "base"; }
   async createWorkspace(branch: string): Promise<string> { this.calls.push(`workspace ${branch}`); return `/tmp/wt/${branch}`; }
