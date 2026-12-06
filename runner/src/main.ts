@@ -63,6 +63,7 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { describeEvent } from "./events.js";
+import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
 import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
@@ -625,6 +626,57 @@ function asoClient(config: RunnerConfig, home: string): AsoClient {
       return value;
     },
   };
+}
+
+/** Claude Code's projects directory, where every session on this Mac is kept. */
+function claudeProjects(): string {
+  return path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects");
+}
+
+/** A job's Claude Code conversations (claudeTab.ts conversations), with session files looked up on this Mac. */
+function jobConversations(rt: Runtime, jobId: string, find: (id: string) => SessionInfo | null = id => sessionInfo(id, claudeProjects())): Conversation[] {
+  const job = rt.store.historyJob(jobId);
+  if (!job) return [];
+  return conversations(job, rt.store.historyEventRecords(jobId), find, new Date());
+}
+
+/**
+ * Opens one of a job's conversations in a new Rex tab with Claude Code (claudeTab.ts). `which`: a conversation's key
+ * (builder, new, or one of your session ids), or "best" (bestConversation). `ref` is an event to put first in a new
+ * one. Logs a claude_session event so the conversation shows in the job's list and can be resumed. Returns a line.
+ */
+async function openJobInClaude(rt: Runtime, jobId: string, which = "best", ref: string | null = null, options: { print?: boolean; session?: string } = {}): Promise<string> {
+  const job = rt.store.historyJob(jobId);
+  if (!job) throw new Error(`${jobId} isn't a job this runner knows`);
+  const list = jobConversations(rt, jobId);
+  const picked = which === "best" ? bestConversation(list) : list.find(c => c.key === which);
+  if (!picked) throw new Error(`${jobId} has no conversation ${which}`);
+  const choice = choiceFor(picked);
+  if (!choice) throw new Error(`that conversation isn't on this Mac (${picked.text.split(" · ").at(-1)})`);
+  const issue = choice.kind === "resume" ? { error: "not read for a resume" }
+    : await rt.github.issue(job.owner, job.repo, job.number).catch(error => ({ error: (error as Error).message.split("\n")[0] }));
+  const workspace = job.branch ? rt.repoFor(job.owner, job.repo).workspacePath(job.branch) : null;
+  const dev = path.join(homedir(), "dev");
+  const checkout = [job.repo, job.repo.toLowerCase()].map(r => path.join(dev, r)).find(dir => existsSync(path.join(dir, ".git"))) ?? null;
+  const tab = claudeTab({
+    job: { ...job, ref: `${job.owner}/${job.repo}#${job.number}` },
+    issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
+    prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
+    issue, events: rt.store.historyEventRecords(job.id), focus: ref,
+    followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
+    describe: e => describeEvent(e.kind, e.detail, e.data),
+    // A peer's builder session lives on that Mac.
+    sessionFile: job.runner ? null : sessionInfo(job.sessionId, claudeProjects())?.file ?? null,
+    workspace: workspace && existsSync(path.join(workspace, ".git")) ? workspace : null,
+    checkout, fallbackCwd: existsSync(dev) ? dev : homedir(), now: new Date(),
+    choice, newSessionId: randomUUID(),
+  });
+  if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
+  await openRexTab(tab, { session: options.session });
+  if (tab.sessionId) {
+    rt.store.event(job.id, "opened_in_claude", tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
+  }
+  return tab.summary;
 }
 
 /** `owner/repo#12`, or `repo#12` for a configured repository. */
@@ -1688,6 +1740,9 @@ const HELP = `isobot runner
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
+  claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>]
+                      Open a job in Claude Code in a new Rex tab: your last conversation about it, else isobot's
+                      builder session forked, else a new one given the issue and the whole timeline. --list shows them
   verify <repo#n>...  Re-check open PRs left for you: device checks become e2e tests the runner runs on test devices
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
   inspect [repo#n] [--follow] [--json]
@@ -1852,7 +1907,17 @@ async function main(): Promise<void> {
       const issues = new Map<string, string[] | "loading" | { error: string }>();
       // File requests from cloud builders (owner grants, docs/owner-helper.md): answered here, in the owner's account.
       const owner = ownerGrantsFromEnv();
+      // Session files are looked up at most every few seconds per job: details are drawn on every key.
+      const sessionCache = new Map<string, { at: number; info: SessionInfo | null }>();
+      const cachedSession = (id: string) => {
+        const hit = sessionCache.get(id);
+        if (hit && Date.now() - hit.at < 5000) return hit.info;
+        const info = sessionInfo(id, claudeProjects());
+        sessionCache.set(id, { at: Date.now(), info });
+        return info;
+      };
       return runQueueTui({
+        onClaude: (job, conversation, focus) => openJobInClaude(rt, job.id, conversation, focus),
         ...(owner ? { requests: { read: () => owner.open(), approve: id => owner.approve(id), deny: id => owner.deny(id) } } : {}),
         snapshot: async () => {
           const snap = await snapshot();
@@ -1883,6 +1948,7 @@ async function main(): Promise<void> {
             issue: issues.get(job.id) ?? "loading",
             lastError: local?.lastError ?? null,
             attempts: local?.attempts ?? 0,
+            conversations: jobConversations(rt, job.id, cachedSession),
           });
         },
         inspect: (job, ref, width) => eventInspector(job, rt.store.historyEventRecords(job.id), ref, {
@@ -2053,6 +2119,26 @@ async function main(): Promise<void> {
       }
       console.log(result.message);
       if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    case "claude": {
+      const args = process.argv.slice(3);
+      const valued = ["--session", "--resume"];
+      const target = args.find((a, i) => !a.startsWith("--") && !valued.includes(args[i - 1]));
+      const ref = target ? resolveIssue(rt.config, target) : null;
+      if (!ref) {
+        console.error("Usage: claude <owner/repo#n | repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>]");
+        process.exitCode = 2;
+        return;
+      }
+      const jobId = Store.jobId(ref.owner, ref.repo, ref.number);
+      const value = (flag: string) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+      if (args.includes("--list")) {
+        for (const c of jobConversations(rt, jobId)) console.log(`${c.key.padEnd(36)}  ${c.text}`);
+        return;
+      }
+      const which = args.includes("--new") ? "new" : args.includes("--builder") ? "builder" : value("--resume") ?? "best";
+      console.log(await openJobInClaude(rt, jobId, which, null, { print: args.includes("--print"), session: value("--session") }));
       return;
     }
     case "inspect": {
