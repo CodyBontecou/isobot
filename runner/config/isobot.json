@@ -676,7 +676,7 @@
         "pnpm run test:agent-content && pnpm run test:public-api && pnpm run test:performance && pnpm run test:analytics && pnpm run test:job-board && pnpm run test:creator-database",
         "pnpm build"
       ],
-      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1, a public static Worker (wrangler.public.jsonc) and an Inngest worker on Fly. Uses pnpm 11 (installed globally on the runner Mac). GitHub Actions runs CI on every PR (.github/workflows/ci.yml: lint, unit tests, build) and deploys both Cloudflare Workers on every push to main (.github/workflows/deploy.yml: pnpm run deploy, i.e. OpenNext and public Worker deploy plus live smoke checks). Database migrations and the Fly Inngest worker are not deployed on merge: say in the PR when a change needs either. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons.",
+      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1 and a public static Worker (wrangler.public.jsonc). Uses pnpm 11 (installed globally on the runner Mac). GitHub Actions runs CI on every PR (.github/workflows/ci.yml: lint, unit tests, build) and deploys both Cloudflare Workers on every push to main (.github/workflows/deploy.yml: pnpm run deploy, i.e. OpenNext and public Worker deploy plus live smoke checks). The Deploy workflow applies pending D1 migrations (migrations/job-board, migrations/creator-database) before the new code goes out, so a migration must also work with the code still live: add tables and columns, drop or rename only once nothing uses them. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons.",
       "jobReview": {
         "site": "ugc.community",
         "setup": ["pnpm install --frozen-lockfile"],
