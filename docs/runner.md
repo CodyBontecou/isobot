@@ -415,7 +415,7 @@ doesn't sleep inside the build for those. It saves a follow-up in `runner.sqlite
 check, when) and checks the ones that are due on every cycle. So:
 
 - **A PR waiting for CI holds no build slot.** The job shows as `awaiting_ci`; the next job
-  starts. CI is checked every 30 seconds. "No CI" is final after 5 minutes, and after 90
+  starts. CI is checked every 10 seconds, on its own clock rather than once per pass of the loop, so a PR merges within seconds of its CI passing. "No CI" is final after 5 minutes, and after 90
   minutes of pending the PR is left to you. When CI passes, a final review sees its results
   ([Review](review.md), step 7), the gates run again on the issue as it is then, and isobot
   merges (and releases) or hands the PR to you.
