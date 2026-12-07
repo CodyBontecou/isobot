@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { generateKeyPairSync } from "node:crypto";
 import { applyLiveConfig, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
@@ -39,6 +40,20 @@ test("per-repo policy extends protected paths and overrides release", () => {
   assert.ok(policy.protectedPaths.includes("**/REVIEW.md"));
   assert.ok(policy.protectedPaths.includes("db/**"));
   assert.deepEqual(policy.release.onMerge, ["make deploy"]);
+});
+
+test("a GitHub App takes the token's place, and ownerLogin must be a GitHub login", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString().trim().replace(/\n/g, "\\n");
+  const env = loadEnvironment({ ISOBOT_GITHUB_APP_ID: "42", ISOBOT_GITHUB_APP_PRIVATE_KEY: pem, ISOBOT_GITHUB_TOKEN: "ghp_unused" });
+  assert.equal(env.githubApp?.appId, "42");
+  assert.equal(env.githubToken, undefined);
+  assert.throws(() => loadEnvironment({ ISOBOT_GITHUB_APP_ID: "42" }), /exactly one of/);
+  assert.throws(() => loadEnvironment({}), /or a GitHub App/);
+  const config: RunnerConfig = loadConfig();
+  assert.equal(config.ownerLogin, "CodyBontecou");
+  config.ownerLogin = "not a login";
+  assert.throws(() => validateConfig(config), /ownerLogin must be a GitHub user login/);
 });
 
 test("merge autonomy without checks is rejected", () => {

@@ -55,6 +55,100 @@ runner/launchd/install.sh    # run forever under launchd
 The first triage pass of each source only records where to start, so isobot
 doesn't propose your whole backlog.
 
+## GitHub identity
+
+The runner reaches GitHub (the API, and git fetch and push from its own clones) with one of three credentials.
+Builders and checks never get any of them.
+
+| Credential | Acts as | Scope |
+| --- | --- | --- |
+| `gh auth token` / a classic token in `ISOBOT_GITHUB_TOKEN` (until now) | your account | everything your account can do, in every repository and org you can reach |
+| A fine-grained personal access token in `ISOBOT_GITHUB_TOKEN` | your account | only the repositories and permissions you pick, with an expiry |
+| A GitHub App (`ISOBOT_GITHUB_APP_*`), recommended | `<app-slug>[bot]` | only the repositories it is installed on, with the permissions below; tokens last an hour |
+
+With your own account, every isobot PR is authored and merged as you, so GitHub can't require a code owner's review
+on them (you can't approve your own PR, and admins are enforced). That's why the merge gate keeps sensitive paths
+for you itself ([review.md](review.md)). With an App, isobot's PRs come from the App, so CODEOWNERS with "Require
+review from Code Owners" on `main` can hold the same paths on GitHub's side too.
+
+### Who counts as you
+
+`ownerLogin` in `runner/config/isobot.json` names your GitHub login. isobot treats two logins as your side: you, and
+the account it writes as (the App's bot, or the token's user when that isn't you). Either one's `isobot:ready`,
+`isobot:auto`, `isobot:land`, `isobot:cleanup` or train approval counts, either one's issues are trusted to merge,
+and either one's claim (lease) comments and proposals are isobot's own. With your own token both are you, as
+before. Anyone else, another bot included, still counts as an outsider (`trustedAuthors` adds more people).
+Without `ownerLogin`, you are whoever the token belongs to; with an App, `ownerLogin` is required.
+`npm run runner -- doctor` prints which identity the runner writes as and who it takes to be you.
+
+### A GitHub App (recommended)
+
+Permissions (Repository permissions; nothing at the account or organization level):
+
+| Permission | Access | Why |
+| --- | --- | --- |
+| Metadata | read | required by GitHub |
+| Contents | read and write | clone, fetch, push branches and tags, commit files (changelog, i18n), merge PRs, compare |
+| Pull requests | read and write | open, update, merge and read PRs and their files |
+| Issues | read and write | issues, labels (and creating them), comments, label events |
+| Checks | read | GitHub CI on the reviewed commit |
+| Commit statuses | read | the same, for status-based CI |
+| Actions | read and write | the Play train dispatches its release workflow and reads runs and artifacts; read only if no repository has a Play train |
+| Deployments | read | content publishing waits for a production deployment (`content.deploy.environment`) |
+| Secret scanning alerts | read | the nightly security audit |
+| Workflows | write, optional | only to push changes to `.github/workflows/*` (they still never merge without you); without it such a push is refused and the job fails |
+| Administration, Secrets, Environments, Members, everything else | none | |
+
+Set it up:
+
+1. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**. Name it (e.g. `isobot-codybontecou`;
+   the bot is `<slug>[bot]`), any homepage URL, **Webhook: off**, the permissions above, "Only on this account".
+   Create it and note the **App ID**.
+2. **Generate a private key**; GitHub downloads a `.pem`. On each Mac:
+   `install -m 600 ~/Downloads/<name>.pem ~/.config/isobot/github-app.pem` (builders and agents can't read
+   `~/.config/isobot`), then delete the download.
+3. **Install App** on your account, choosing **Only select repositories**: every repository in `repos` of
+   `runner/config/isobot.json`. Install it on each other owner too (e.g. the `isolated-tech` organization for tether).
+   The runner looks each installation up by owner; `ISOBOT_GITHUB_APP_INSTALLATIONS=codybontecou=123,isolated-tech=456`
+   skips the lookup.
+4. Set `ownerLogin` in `runner/config/isobot.json` (it is `CodyBontecou`).
+5. In `runner.env`, add the App and leave the token as a fallback you can switch back to by deleting the App lines:
+
+   ```sh
+   ISOBOT_GITHUB_APP_ID=123456
+   ISOBOT_GITHUB_APP_PRIVATE_KEY_FILE=.config/isobot/github-app.pem   # under your home folder; or an absolute path
+   # or the key inline, newlines as \n: ISOBOT_GITHUB_APP_PRIVATE_KEY=-----BEGIN RSA PRIVATE KEY-----\n…
+   ```
+
+   The App wins over `ISOBOT_GITHUB_TOKEN` when both are set.
+6. The control container: put the key in `RUNNER_FILES` as `.config/isobot/github-app.pem` and the two lines in
+   `RUNNER_ENV_EXTRA` ([control.md](control.md#what-a-duty-needs-in-the-container)).
+7. Switch while nothing is building (`npm run runner -- pause`, wait for the queue to empty, restart, `resume`): a
+   build claimed by the old identity renews its claim comment, which the new one may not be allowed to edit.
+   Open PRs, proposals and claims written by your account keep counting as isobot's.
+8. Then, if you want GitHub to hold sensitive paths too: add `.github/CODEOWNERS` (`* @CodyBontecou` or just the
+   sensitive globs) and turn on "Require review from Code Owners" in each repository's `main` ruleset. Keep the App
+   out of any bypass list.
+
+Tokens: the runner signs a JWT with the key, asks for each owner's installation token and renews it with 10 minutes
+left (`runner/src/githubApp.ts`). Git pushes from the runner's clones use the current token.
+
+### A fine-grained token (until there's an App)
+
+Better than an OAuth or classic token while you set up the App: GitHub → Settings → Developer settings →
+Personal access tokens → **Fine-grained tokens** → Generate. Resource owner: your account (a second token for the
+`isolated-tech` organization's repositories only if one token can't cover both; the runner takes one token, so prefer
+the App when repositories span owners). **Only select repositories**: those in `repos`. Repository permissions as
+for the App above (Contents, Pull requests, Issues read and write; Checks, Commit statuses, Deployments, Secret
+scanning alerts read; Actions read and write only for a Play train; Workflows only if isobot should push workflow
+changes). Expiry: 90 days, with a reminder to rotate. Put it in `ISOBOT_GITHUB_TOKEN`. It still acts as you, so
+`ownerLogin` changes nothing and CODEOWNERS still can't hold your own PRs.
+
+Other GitHub tokens isobot holds, outside the runner: the Discord bridge's and the Pi Worker's `GITHUB_TOKEN` (issue
+and comment sync, as you: relayed notes must come from you or `trustedAuthors`), and the build sandbox Worker's
+`GITHUB_TOKEN`, which only fetches the job's repository (pushes from a sandbox are refused), so a fine-grained
+token with Contents **read** on the configured repositories is enough there.
+
 ## Operating it
 
 | Command (`node runner/dist/main.js …` or `npm run runner -- …`) | Does |

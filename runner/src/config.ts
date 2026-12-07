@@ -13,6 +13,7 @@ import { cloudDutyErrors } from "./duties.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
+import { appCredentials, type GitHubAppCredentials } from "./githubApp.js";
 
 /**
  * Autonomy ladder for one repository. Policy lives in the isobot repo, never in
@@ -670,7 +671,12 @@ export interface RunnerConfig {
     settings: Record<string, unknown>;
   };
   labels: Labels;
-  /** GitHub logins (besides the token's owner) whose issues may merge without a human. */
+  /**
+   * The owner's GitHub login: whose approvals, notes and issues count as the owner's. Required with GitHub App
+   * authentication; without it, the login of ISOBOT_GITHUB_TOKEN's account.
+   */
+  ownerLogin?: string;
+  /** GitHub logins (besides the owner and isobot's own account) whose issues may merge without a human. */
   trustedAuthors?: string[];
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
@@ -861,7 +867,10 @@ export function runnerRole(value: string | undefined): RunnerRole {
 
 export interface Environment {
   home: string;
-  githubToken: string;
+  /** ISOBOT_GITHUB_TOKEN: a personal token. Unset when isobot authenticates as a GitHub App (`githubApp`). */
+  githubToken?: string;
+  /** ISOBOT_GITHUB_APP_*: isobot's own GitHub App (githubApp.ts). Takes the place of the token when set. */
+  githubApp?: GitHubAppCredentials;
   /** OPENROUTER_API_KEY: the decision model (decisions.ts). Without it nothing asks Jev. Never passed to builders. */
   openrouterKey?: string;
   piUrl?: string;
@@ -990,6 +999,7 @@ function validateSearchConsole(config: RunnerConfig, fail: (message: string) => 
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
+  if (config.ownerLogin !== undefined && !(typeof config.ownerLogin === "string" && /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(config.ownerLogin))) fail("ownerLogin must be a GitHub user login");
   if (!(config.triageMinutes >= 1)) fail("triageMinutes must be at least 1");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
@@ -1576,8 +1586,11 @@ export function cloudRepos(config: RunnerConfig): string[] {
 }
 
 export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environment {
-  const githubToken = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
-  if (!githubToken) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required");
+  // A GitHub App wins over a token; one of the two is required.
+  // A relative key file (or ~/…) is under the home folder: the same line works on a Mac and in the control container.
+  const githubApp = appCredentials(env, file => readFileSync(path.resolve(homedir(), file.replace(/^~\//, "")), "utf8")) ?? undefined;
+  const githubToken = githubApp ? undefined : env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
+  if (!githubApp && !githubToken) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN), or a GitHub App (ISOBOT_GITHUB_APP_ID and its private key), is required");
   const piUrl = env.ISOBOT_PI_URL;
   if (piUrl && !/^https:\/\//.test(piUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(`${piUrl}/`)) {
     throw new Error("ISOBOT_PI_URL must use HTTPS");
@@ -1597,6 +1610,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   return {
     home,
     githubToken,
+    ...(githubApp ? { githubApp } : {}),
     openrouterKey: env.OPENROUTER_API_KEY?.trim() || undefined,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,

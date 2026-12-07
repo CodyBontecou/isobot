@@ -585,6 +585,7 @@ function tailFile(file: string, bytes: number): string {
 /** Token shapes that must never reach Discord, even if something logged one. */
 export function redact(text: string): string {
   return text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[redacted]")
     .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, "[redacted]")
     .replace(/\bsk-[A-Za-z0-9_-]{20,}/g, "[redacted]")
     .replace(/\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}/g, "[redacted]")

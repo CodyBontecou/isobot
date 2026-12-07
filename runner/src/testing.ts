@@ -82,6 +82,8 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> { return this.login; }
+  /** Set to model isobot writing as an account other than the owner (a GitHub App's bot). */
+  selfLogins?: () => Promise<string[]>;
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
     const issue = this.issues.get(`${owner}/${repo}#${number}`);
     if (!issue?.labels.includes(label)) return null;

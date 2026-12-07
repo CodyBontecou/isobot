@@ -1,5 +1,5 @@
 import { configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, type TrainConfig } from "./config.js";
-import type { GitHubApi } from "./github.js";
+import { isSelf, type GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
 import type { Store } from "./store.js";
@@ -214,7 +214,7 @@ export class ProductionRelease {
     if (!store.cursor(trainKey(owner, repo, "production-confirmed"))) {
       const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
         ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return null;
+      if (!(await isSelf(github, by))) return null;
     } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMs(train, pending)) {
       return null;
     }

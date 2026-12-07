@@ -3,7 +3,7 @@ import path from "node:path";
 import { changelogDate, planChangelog } from "./changelog.js";
 import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from "./config.js";
 import { CRASH_MARKER } from "./crashes.js";
-import type { GitHubApi } from "./github.js";
+import { isSelf, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
 import { strayPaths } from "./policy.js";
 import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
@@ -483,7 +483,7 @@ export class ReleaseTrain {
     if (firstTrain) {
       const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
         ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) {
+      if (!(await isSelf(github, by))) {
         await this.remind(owner, repo, pending);
         return null;
       }
@@ -787,7 +787,7 @@ export class ReleaseTrain {
     // Checked on GitHub right before merging: who opened it, and every file it changes.
     if (!this.deps.pullAuthor || !this.deps.pullFiles) return land("this runner can't check its author and files");
     const author = await this.deps.pullAuthor(owner, repo, entry.number);
-    if (author.toLowerCase() !== (await github.viewer()).toLowerCase()) return land(`it was opened by @${author}, not the runner`);
+    if (!(await isSelf(github, author))) return land(`it was opened by @${author}, not the runner`);
     const files = await this.deps.pullFiles(owner, repo, entry.number);
     if (files.length !== 1 || files[0] !== train.changelog) {
       return land(`it changes ${files.length === 1 ? `\`${files[0]}\`` : `${files.length} files`}, not only \`${train.changelog}\``);
