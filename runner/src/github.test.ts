@@ -44,3 +44,29 @@ test("a failed name lookup counts as unsent, so even a write may be sent again",
   assert.ok(!isDnsFailure(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })));
   assert.ok(!isDnsFailure(Object.assign(new Error("Server Error"), { status: 502 })));
 });
+
+test("a repo transferred to another owner keeps finding and landing its own PRs under the old name", async () => {
+  const { GitHub } = await import("./github.js");
+  // codybontecou/app moved to isolated-tech/app: GitHub redirects the old path, but a PR list filtered by
+  // head=<old owner>:<branch> matches nothing and the head repo reports the new full name.
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  const lists: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/repos/codybontecou/app") return json({ owner: { login: "isolated-tech" }, private: false, default_branch: "main" });
+    if (url.pathname === "/repos/codybontecou/app/pulls") {
+      lists.push(url.searchParams.get("head") ?? "");
+      return json(url.searchParams.get("head") === "isolated-tech:isobot/fix" ? [{ number: 7 }] : []);
+    }
+    const head = url.pathname.endsWith("/8") ? { id: 99, full_name: "someone/app" } : { id: 1, full_name: "isolated-tech/app" };
+    return json({ number: Number(url.pathname.split("/").pop()), state: "open", merged: false, html_url: "u", merge_commit_sha: null,
+      head: { sha: "h", ref: "isobot/fix", repo: head }, base: { repo: { id: 1, full_name: "isolated-tech/app" } } });
+  }) as typeof fetch;
+  const gh = new GitHub("t", async () => {}, fetchImpl);
+
+  const found = await gh.findPull("codybontecou", "app", "isobot/fix");
+  assert.equal(found?.number, 7);
+  assert.deepEqual(lists, ["isolated-tech:isobot/fix"], "the head filter uses the repo's current owner");
+  assert.equal(found?.headRepo, "codybontecou/app", "a branch in the same repo (same id) is not taken for a fork");
+  assert.equal((await gh.pull("codybontecou", "app", 8)).headRepo, "someone/app", "a real fork keeps its own name");
+});

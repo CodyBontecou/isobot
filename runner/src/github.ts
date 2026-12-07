@@ -171,6 +171,8 @@ export class GitHub implements GitHubApi {
   private octokit: Octokit;
   private branches = new Map<string, string>();
   private visibility = new Map<string, boolean>();
+  /** Current owner per configured repo, refreshed every 30 minutes so a transfer is noticed without a restart. */
+  private owners = new Map<string, { login: string; at: number }>();
 
   /**
    * Conditional requests: the last response to each GET, by URL and Accept header, with its ETag. Most of the runner's
@@ -298,6 +300,16 @@ export class GitHub implements GitHubApi {
     }));
   }
 
+  /** The repo's owner as GitHub has it now: differs from `owner` after a transfer, which GitHub redirects. */
+  async currentOwner(owner: string, repo: string): Promise<string> {
+    const key = `${owner}/${repo}`.toLowerCase();
+    const cached = this.owners.get(key);
+    if (cached && Date.now() - cached.at < 30 * 60_000) return cached.login;
+    const { data } = await this.octokit.repos.get({ owner, repo });
+    this.owners.set(key, { login: data.owner.login, at: Date.now() });
+    return data.owner.login;
+  }
+
   async isPublic(owner: string, repo: string): Promise<boolean> {
     const key = `${owner}/${repo}`.toLowerCase();
     if (!this.visibility.has(key)) {
@@ -401,7 +413,10 @@ export class GitHub implements GitHubApi {
   }
 
   async findPull(owner: string, repo: string, branch: string): Promise<PullRequest | null> {
-    const { data } = await this.octokit.pulls.list({ owner, repo, head: `${owner}:${branch}`, state: "all", per_page: 5 });
+    // The head filter needs the repo's current owner: after a transfer (codybontecou -> isolated-tech) the old
+    // path still redirects, but `head=<old owner>:<branch>` matches nothing.
+    const current = await this.currentOwner(owner, repo);
+    const { data } = await this.octokit.pulls.list({ owner, repo, head: `${current}:${branch}`, state: "all", per_page: 5 });
     const latest = data.sort((a, b) => b.number - a.number)[0];
     return latest ? this.pull(owner, repo, latest.number) : null;
   }
@@ -411,7 +426,9 @@ export class GitHub implements GitHubApi {
     return {
       number: data.number, url: data.html_url, state: data.state as "open" | "closed", merged: data.merged,
       headSha: data.head.sha, mergeCommitSha: data.merged ? data.merge_commit_sha : null, mergeable: data.mergeable, mergeableState: data.mergeable_state,
-      headRef: data.head.ref, headRepo: data.head.repo?.full_name ?? null,
+      // A branch in this same repo is reported under the name isobot uses for it, so a repo that moved to
+      // another owner (same id) doesn't read as a fork.
+      headRef: data.head.ref, headRepo: data.head.repo && data.head.repo.id === data.base.repo.id ? `${owner}/${repo}` : data.head.repo?.full_name ?? null,
     };
   }
 
