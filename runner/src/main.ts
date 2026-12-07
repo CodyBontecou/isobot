@@ -12,6 +12,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { NightlyE2e } from "./nightlyE2e.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
@@ -138,6 +139,8 @@ interface Runtime {
   i18n: I18nTrain;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** The nightly e2e regression run (nightlyE2e.ts); off unless a repository sets e2eNightly.enabled. */
+  nightlyE2e: NightlyE2e;
   /** The job board review (jobReview.ts); off without config.jobReview. */
   jobReview: JobReview;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
@@ -480,6 +483,11 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const nightlyE2e = new NightlyE2e({
+    config, store, github, repo: repoFor, devices, checks,
+    notify: text => notifier.discord(text),
+    stopping: () => shuttingDown,
+  });
   const jobReview = new JobReview({
     config, store, github, repo: repoFor,
     // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv), plus the
@@ -598,7 +606,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, nightlyE2e, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -739,6 +747,8 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the nightly e2e run looks; inside a repository's window it runs that repository's night (one at a time). */
+const NIGHTLY_E2E_EVERY_MS = 5 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
 const JOB_REVIEW_LOOK_MS = 10 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
@@ -816,6 +826,8 @@ async function loop(rt: Runtime): Promise<void> {
   let i18nRunning = false;
   let lastSiteAudit = 0;
   let siteAuditRunning = false;
+  let lastNightlyE2e = 0;
+  let nightlyE2eRunning = false;
   let lastJobReview = 0;
   let jobReviewRunning = false;
   let lastOutcomes = 0;
@@ -948,6 +960,13 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    for (const repo of rt.nightlyE2e.repos()) {
+      const settings = rt.nightlyE2e.settings(repo);
+      const last = rt.nightlyE2e.snapshot(repo);
+      items.push({ id: `e2e-nightly:${repo}`, name: `Nightly e2e · ${repo.split("/")[1]}`, cadence: `nightly at ${String(settings.hour).padStart(2, "0")}:00`,
+        lastAt: last?.at ?? null, nextAt: nextDailyAt(now, settings.hour).toISOString(), running: nightlyE2eRunning,
+        detail: `.argent/e2e on main (${settings.platforms.join(", ")}), background devices${last ? `; last night ${last.status}` : ""}` });
+    }
     if (rt.jobReview.enabled()) {
       const repos = rt.jobReview.repos();
       const runs = repos.map(r => rt.jobReview.snapshot(r)?.at).filter((v): v is string => !!v).map(Date.parse);
@@ -1047,7 +1066,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !nightlyE2eRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1242,6 +1261,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
+        }
+        if (leads("e2e-nightly") && !nightlyE2eRunning && Date.now() - lastNightlyE2e > NIGHTLY_E2E_EVERY_MS && rt.nightlyE2e.enabled()) {
+          lastNightlyE2e = Date.now();
+          nightlyE2eRunning = true;
+          // Beside the cycle, one repository at a time (it holds devices for up to its maxMinutes); failures are reported, not thrown.
+          void rt.nightlyE2e.tick().then(report => { if (report) console.log(`[e2e-nightly] ${report.repo}: ${report.status}`); })
+            .catch(error => console.warn(`[e2e-nightly] failed: ${(error as Error).message}`))
+            .finally(() => { nightlyE2eRunning = false; });
         }
         if (leads("job-review") && !jobReviewRunning && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
           lastJobReview = Date.now();
@@ -1863,6 +1890,7 @@ const HELP = `isobot runner
                       Audit the next repository not audited today, or the one named, now (sync), print the
                       check-in's security section (checkin, the default), or print a finding's private details (show)
   site-audit [sync [owner/repo] | checkin]
+  e2e-nightly [run <owner/repo> | status]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
   job-review [sync [owner/repo] | checkin]
@@ -2409,6 +2437,26 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "e2e-nightly": {
+      const [what = "status", arg] = process.argv.slice(3);
+      if (!rt.nightlyE2e.enabled()) {
+        console.error("The nightly e2e run is off: add \"e2eNightly\": { \"enabled\": true, \"setup\": { … } } to a repository with devices.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "run") {
+        // Runs the night now (outside its window), on the same background devices; files or closes the issue too.
+        const report = await rt.nightlyE2e.tick(true, arg);
+        console.log(report ? JSON.stringify(report, null, 1) : "Nothing ran.");
+        if (report?.status === "failing") process.exitCode = 1;
+        return;
+      }
+      for (const repo of rt.nightlyE2e.repos()) {
+        const last = rt.nightlyE2e.snapshot(repo);
+        console.log(`${repo}: ${last ? `${last.night} ${last.status} (${last.runs.filter(r => r.ok).length}/${last.runs.filter(r => !r.refused).length} passed)${last.issue ? ` ${last.issue}` : ""}` : "not run yet"}`);
+      }
       return;
     }
     case "job-review": {

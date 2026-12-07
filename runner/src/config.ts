@@ -63,6 +63,11 @@ export interface RepoPolicy {
    * see them as $ISOBOT_IOS_SIMULATOR and $ANDROID_SERIAL; the builder can also drive them with argent.
    */
   devices?: DeviceSpec;
+  /**
+   * The nightly e2e regression run (nightlyE2e.ts): the whole `.argent/e2e` suite on main, once a night, on the
+   * runner's background-class devices. Off unless `enabled` is true.
+   */
+  e2eNightly?: NightlyE2eConfig;
   /** The app's marketing site: daily SEO research turns into content issues that build and merge (content.ts). */
   content?: ContentConfig;
   /** App Store search tracking and listing proposals for the app, from the local ASO Tracker (aso.ts). */
@@ -213,6 +218,28 @@ export interface PricingAppConfig {
   siteIssues?: boolean;
   /** What to protect or aim for (read by the decision run). */
   notes?: string;
+}
+
+/** One repository's nightly e2e regression run (nightlyE2e.ts, docs/review.md "Nightly e2e"). */
+export interface NightlyE2eConfig {
+  /** Off unless true. */
+  enabled?: boolean;
+  /** Platforms to run, each needing the repository's `devices` entry. Default: every platform `devices` has. */
+  platforms?: ("ios" | "android")[];
+  /** Local hour the night's run starts (it may start up to 4 hours later, after another repository's). Default 3. */
+  hour?: number;
+  /** Per test. Default 10. */
+  testTimeoutMinutes?: number;
+  /** The whole run, setup included; tests not reached by then are listed as not run. Default 180. */
+  maxMinutes?: number;
+  /** How long to wait for a device slot before the platform sits the night out. Default 30. */
+  deviceWaitMinutes?: number;
+  /**
+   * Commands that build the app from main and install it on the device, per platform, run in the checkout under the
+   * check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL` set. A fresh device has no app, so without them
+   * every test fails at its launch step.
+   */
+  setup?: Partial<Record<"ios" | "android", string[]>>;
 }
 
 /** Runner-wide settings for the pricing train (pricing.ts). */
@@ -1146,6 +1173,29 @@ export function validateConfig(config: RunnerConfig): void {
     if (typeof j.apply !== "string" || !j.apply.trim()) fail(`${name}: jobReview.apply must be the command that applies a decisions file`);
     if (j.setup !== undefined && !(Array.isArray(j.setup) && j.setup.every(c => typeof c === "string" && c.trim()))) fail(`${name}: jobReview.setup must be a list of commands`);
     if (j.env !== undefined && !(Array.isArray(j.env) && j.env.every(k => typeof k === "string" && /^[A-Z][A-Z0-9_]*$/.test(k)))) fail(`${name}: jobReview.env must be a list of environment variable names`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const n = policy.e2eNightly;
+    if (!n) continue;
+    const whole = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
+    const platforms = ["ios", "android"] as const;
+    if (n.enabled !== undefined && typeof n.enabled !== "boolean") fail(`${name}: e2eNightly.enabled must be true or false`);
+    if (n.platforms !== undefined && !(Array.isArray(n.platforms) && n.platforms.length && n.platforms.every(p => platforms.includes(p)))) fail(`${name}: e2eNightly.platforms must list ios and/or android`);
+    for (const p of n.platforms ?? platforms.filter(p => policy.devices?.[p])) {
+      if (!policy.devices?.[p]) fail(`${name}: e2eNightly runs ${p} but the repository's devices have no ${p}`);
+    }
+    if (n.enabled && !platforms.some(p => policy.devices?.[p])) fail(`${name}: e2eNightly needs the repository's devices`);
+    if (!whole(n.hour, 0, 23)) fail(`${name}: e2eNightly.hour must be 0-23`);
+    if (!whole(n.testTimeoutMinutes, 1, 60)) fail(`${name}: e2eNightly.testTimeoutMinutes must be 1-60`);
+    if (!whole(n.maxMinutes, 10, 600)) fail(`${name}: e2eNightly.maxMinutes must be 10-600`);
+    if (!whole(n.deviceWaitMinutes, 0, 240)) fail(`${name}: e2eNightly.deviceWaitMinutes must be 0-240`);
+    if (n.setup !== undefined) {
+      if (typeof n.setup !== "object" || n.setup === null || Array.isArray(n.setup)) fail(`${name}: e2eNightly.setup must map ios/android to lists of commands`);
+      for (const [p, commands] of Object.entries(n.setup)) {
+        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.setup: unknown platform ${p}`);
+        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.setup.${p} must be a list of commands`);
+      }
+    }
   }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;

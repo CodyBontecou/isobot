@@ -652,7 +652,8 @@ The leader's duties are split into two **lanes**, each its own lease in the watc
   control container, or with it down, the Macs lead both lanes and nothing changes from before lanes.
 - **Moving a duty** is a config change that applies without a restart: add its name to `cloudDuties`, merge, and
   the lane that leads it changes on the next pass. Remove it to move it back. The loader refuses the duties that
-  need a Mac: `trains` (xcodebuild archives and signing), `aso` (the ASO Tracker app), `scrawl` and `handoff`.
+  need a Mac: `trains` (xcodebuild archives and signing), `aso` (the ASO Tracker app), `scrawl`, `handoff` and
+  `e2e-nightly` (simulators and emulators).
 - **Shared state.** Both lanes write the same shared copy in the watchdog; a push is taken while the runner still
   holds any lane it names. The duties of different lanes write different cursors, so while two runners lead, each
   reads the other's writes every 20 seconds (`/shared?exclude=<itself>`) and has them when it takes that lane over.
@@ -1551,6 +1552,10 @@ avdmanager create avd -n isobot-api35 -k "system-images;android-35;google_apis;a
 
 `npm run runner -- checks <repo>` boots all of the repository's devices (through the same budget),
 so try a new device check there before a job depends on it.
+
+The [nightly e2e run](review.md#nightly-e2e) uses the same leases, budget and devicepool background class for a
+repository's whole `.argent/e2e` suite on `main`, once a night, when its `e2eNightly.enabled` is set. A night that
+gets no device slot in `deviceWaitMinutes` is skipped, not forced.
 
 ## Screenshots and recordings
 
