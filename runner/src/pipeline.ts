@@ -162,8 +162,11 @@ const MAX_MERGE_RETRIES = 5;
 const CI_WAIT_MS = 90 * 60_000;
 /** How long a new PR may go without any CI reporting before "no CI" is final. */
 const CI_GRACE_MS = 5 * 60_000;
-/** How often a PR waiting for CI, or a job waiting on another issue, is checked. */
-const CI_POLL_MS = 30_000;
+/**
+ * How often a PR waiting for CI is checked. The CI follow-up runs on its own timer (ciFollowUps(), main.ts), not only
+ * once per pass of the loop, so a PR merges within seconds of its CI passing.
+ */
+const CI_POLL_MS = 10_000;
 const BLOCKED_POLL_MS = 2 * 60_000;
 /** A follow-up that keeps erroring is retried this often, and gives up (fails the job) after this many tries. */
 const FOLLOW_UP_RETRY_MS = 5 * 60_000;
@@ -274,6 +277,8 @@ export class Pipeline {
   /** Where each running build runs (startQueued). */
   private lanes = new Map<string, Lane>();
   private renewing = false;
+  /** followUp() or ciFollowUps() is running: one at a time, so a PR is never merged or handed over twice. */
+  private followingUp = false;
   /** Repos whose work this runner skips for want of devices, logged once each. */
   private toldMissing = new Set<string>();
   /** Follow-up work running beside the cycle (a merge and release after CI), by job id. */
@@ -2012,8 +2017,33 @@ export class Pipeline {
     }
   }
 
+  /**
+   * The due CI (and blocked) follow-ups alone, between passes of the loop (main.ts runs it every few seconds). Skips
+   * when nothing waits for CI, and when followUp() is running, which runs them itself.
+   */
+  async ciFollowUps(): Promise<void> {
+    if (this.followingUp || !this.deps.store.inState("awaiting_ci").length) return;
+    this.followingUp = true;
+    try {
+      await this.runFollowUps();
+    } finally {
+      this.followingUp = false;
+    }
+  }
+
   /** Follows PRs that wait for a human: merged → release; closed → done; stop label → stopped. */
   async followUp(): Promise<void> {
+    // ciFollowUps() is mid-pass: wait for it rather than skip, so the loop's own follow-up always runs.
+    while (this.followingUp) await new Promise(resolve => setTimeout(resolve, 200));
+    this.followingUp = true;
+    try {
+      await this.followUpPass();
+    } finally {
+      this.followingUp = false;
+    }
+  }
+
+  private async followUpPass(): Promise<void> {
     const { github, store } = this.deps;
     // Leases first: a Mac back from sleep learns which of its jobs another runner took over before it acts on them.
     await this.renewLeases();
