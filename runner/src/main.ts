@@ -1088,6 +1088,9 @@ async function loop(rt: Runtime): Promise<void> {
   // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
   // another runner take over a job this one is still working on.
   setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
+  // A PR waiting for CI is checked on its own clock too, so it merges seconds after CI passes, not at the next pass of
+  // the loop (pollSeconds). Does nothing while no PR waits for CI.
+  setInterval(() => void rt.pipeline.ciFollowUps().catch(error => console.warn(`[follow-up] ${(error as Error).message}`)), 5_000).unref();
   // Every runner shares its job history with the others through the watchdog (history.ts), on its own clock.
   if (rt.env.heartbeatUrl) {
     const history = new HistorySync({ client: httpHistory(rt.env.heartbeatUrl), store: rt.store, runnerId: rt.env.runnerId });
