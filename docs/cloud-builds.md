@@ -101,7 +101,10 @@ must be running.
    clone, Claude Code, the site's content checks, and the commit back into a throwaway clone.
    It never pushes.
 
-`INSTANCE_TYPE` in `sandbox/wrangler.jsonc` sets the Container size (default `standard-2`).
+`INSTANCE_TYPE` in `sandbox/wrangler.jsonc` sets the Container size (default `standard-4`: 4 vCPU, 12 GiB).
+Checks are CPU-bound: on `standard-2`'s single vCPU, ugc.community's install, lint, tests and `cf:build` took about
+8 minutes. Cloudflare bills Container CPU by use, so the same work costs about the same on more vCPUs; memory and
+disk are billed by size for as long as the Container runs.
 
 ## Files on the owner's Mac
 
