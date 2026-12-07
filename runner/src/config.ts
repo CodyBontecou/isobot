@@ -629,7 +629,8 @@ export interface RunnerConfig {
   cloudDuties?: string[];
   maxConcurrentJobs: number;
   /**
-   * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one per repository at a time. They run
+   * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one content and one issue job per
+   * repository at a time. They run
    * in their own Containers, so they don't take maxConcurrentJobs or the governor's slots. A cost backstop. Default 8.
    */
   maxCloudJobs?: number;

@@ -89,12 +89,14 @@ export type HistoryJob = Job & { runner: string | null };
 
 /**
  * Queued work that idle-only duties (auto-retry, PR pursuit) should step aside for. A blocked job waits on its
- * dependencies, and a queued one whose repository already builds waits on that repository (cloud builds run one per
- * repository): neither would start sooner, so neither keeps every other repository's retries and pursuits waiting.
+ * dependencies, and a queued one whose repository already builds a job of its kind waits on that build (cloud builds
+ * run one content and one issue job per repository): neither would start sooner, so neither keeps every other
+ * repository's retries and pursuits waiting.
  */
 export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }): HistoryJob[] {
-  const building = new Set(store.historyInState("building").map(job => `${job.owner}/${job.repo}`.toLowerCase()));
-  return store.historyInState("queued").filter(job => !building.has(`${job.owner}/${job.repo}`.toLowerCase()));
+  const lane = (job: HistoryJob) => `${job.owner}/${job.repo} ${job.kind === "content" ? "content" : "issue"}`.toLowerCase();
+  const building = new Set(store.historyInState("building").map(lane));
+  return store.historyInState("queued").filter(job => !building.has(lane(job)));
 }
 
 /** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */

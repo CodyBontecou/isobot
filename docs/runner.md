@@ -178,7 +178,8 @@ ceiling as before. The queue view's header shows the mode, e.g. `away · 3/4 bui
 Cloud builds (`executor: "cloudflare"`, [cloud-builds.md](cloud-builds.md)) sit outside all of this. They run in
 their own Container and use next to nothing on the Mac, so they don't take its slots, the governor's limit or
 `content.maxConcurrentJobs`: a queued cloud job starts right away, even while you're gaming or the Mac is strained.
-Two limits remain: one build per repository at a time (two posts to one site would edit the same shared files), and
+Two limits remain: one content build and one issue build per repository at a time (two posts to one site would edit
+the same shared files, while a fix shouldn't wait out a post that can take two hours), and
 `maxCloudJobs` (default 8) across all repositories, as a cost backstop.
 
 ### Priority order
@@ -692,7 +693,7 @@ the hour resets and carries on by itself.
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
   (`runner/src/autoRetry.ts`, at most two per 15-minute pass). A job queued behind another build of its repository
-  (cloud builds run one per repository) or blocked on its dependencies doesn't count as queued here, or in PR pursuit
+  (cloud builds run one content and one issue job per repository) or blocked on its dependencies doesn't count as queued here, or in PR pursuit
   below: it wouldn't start any sooner (`pendingWork` in `runner/src/store.ts`). It covers every runner's failed jobs (see
   [shared history](#sharing-the-lead-auto)). `status` shows when each failed job retries next, or that its retries
   are used up. Each runner marks its own failed or stopped jobs closed once their issue or PR was closed on GitHub.

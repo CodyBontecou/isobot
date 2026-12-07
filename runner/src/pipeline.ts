@@ -806,8 +806,9 @@ export class Pipeline {
    * Starts queued jobs up to the concurrency limits. Local builds share this Mac's slots (the governor's, or
    * config.maxConcurrentJobs), with content work capped at content.maxConcurrentJobs. Cloud builds (`executor:
    * "cloudflare"`) run in their own Container and use next to nothing here, so they don't take the Mac's slots: they
-   * start whenever they're queued, one at a time per repository (two posts to one site would edit the same shared
-   * files), up to config.maxCloudJobs in all as a cost backstop. Returns the promises for the jobs it started.
+   * start whenever they're queued, one content job and one issue job at a time per repository (two posts to one site
+   * would edit the same shared files, but a fix shouldn't wait out a post that may take two hours), up to
+   * config.maxCloudJobs in all as a cost backstop. Returns the promises for the jobs it started.
    */
   startQueued(): Promise<void>[] {
     const started: Promise<void>[] = [];
@@ -818,16 +819,18 @@ export class Pipeline {
     let local = lanes.filter(lane => !lane.cloud).length;
     let localContent = lanes.filter(lane => !lane.cloud && lane.content).length;
     let cloud = lanes.filter(lane => lane.cloud).length;
-    const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(lane => lane.repo));
+    // One cloud lane per repository and kind: content posts queue behind each other, fixes behind each other.
+    const cloudKey = (lane: Lane) => `${lane.repo} ${lane.content ? "content" : "issue"}`;
+    const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(cloudKey));
     const slots = this.deps.slots ? this.deps.slots(local) : this.deps.config.maxConcurrentJobs;
     const runnable = this.deps.store.runnable();
     for (const job of this.deps.startOrder ? this.deps.startOrder(runnable) : runnable) {
       if (this.running.has(job.id)) continue;
       const lane = this.laneOf(job);
       if (lane.cloud) {
-        if (cloud >= cloudLimit || cloudRepos.has(lane.repo)) continue;
+        if (cloud >= cloudLimit || cloudRepos.has(cloudKey(lane))) continue;
         cloud++;
-        cloudRepos.add(lane.repo);
+        cloudRepos.add(cloudKey(lane));
       } else {
         if (local >= slots) continue;
         // Content work takes its own few slots, so a day of posts never holds up app builds.
