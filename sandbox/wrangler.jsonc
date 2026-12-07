@@ -7,8 +7,10 @@
   // Files resolves Linux errno names through node:os; the API compares tokens with node:crypto.
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
-    // lite, standard-1 … standard-4. Site builds and Claude Code fit in standard-2.
-    "INSTANCE_TYPE": "standard-2",
+    // lite, standard-1 … standard-4. standard-4 (4 vCPU, 12 GiB): checks are CPU-bound, and on standard-2's single
+    // vCPU ugc.community's took ~8 min (tests 166 s, cf:build 208 s). CPU is billed by use, so the same work costs
+    // about the same on more vCPUs; memory and disk are billed by size while a Container runs.
+    "INSTANCE_TYPE": "standard-4",
     // This Worker's host: sandboxes reach the Mac relay here, through Outbound (docs/cloud-builds.md).
     "RELAY_HOST": "isobot-sandbox.costream.workers.dev",
     // Model requests made with API keys go through this AI Gateway (create it once: docs/cloud-builds.md).
