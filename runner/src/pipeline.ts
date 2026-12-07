@@ -168,6 +168,11 @@ const CI_GRACE_MS = 5 * 60_000;
  */
 const CI_POLL_MS = 10_000;
 const BLOCKED_POLL_MS = 2 * 60_000;
+/**
+ * A review before CI that approved at this confidence or higher, with no blockers, is final once CI passes: no
+ * second review (about 45 s of a model call) before the merge. Owner's decision, 2026-12-07.
+ */
+const FINAL_REVIEW_SKIP_CONFIDENCE = 0.9;
 /** A follow-up that keeps erroring is retried this often, and gives up (fails the job) after this many tries. */
 const FOLLOW_UP_RETRY_MS = 5 * 60_000;
 /** How long after a job finishes a reply on it ("retry", or a note) is still answered. */
@@ -1783,8 +1788,13 @@ export class Pipeline {
     // The merge and release run beside the cycle, like a build, so a long release doesn't hold up claiming.
     const work = (async () => {
       try {
-        // CI passed on the reviewed commit: the final review sees its results and its confidence decides the merge.
-        const judged = outcome === "success" && policy.requireCi && !context.audited && context.baseSha
+        // CI passed on the reviewed commit: the final review sees its results and its confidence decides the merge,
+        // unless the review before CI was already confident enough (FINAL_REVIEW_SKIP_CONFIDENCE).
+        const confident = isConfidentApproval(context.review);
+        if (outcome === "success" && policy.requireCi && !context.audited && confident) {
+          store.event(job.id, "review", `final review skipped: approved at ${context.review.confidence} before CI, and CI passed`);
+        }
+        const judged = outcome === "success" && policy.requireCi && !context.audited && context.baseSha && !confident
           ? await this.finalReview(job, policy, context) : context;
         // Labels and issue text can change during a long CI run; judge again right before merging.
         const gate = outcome === "success" ? await this.gate(job, policy, judged)
@@ -2716,4 +2726,9 @@ export function lateGrantFeedback(paths: string[]): string {
     "Call `mcp__isobot__request_files` again with exactly the same path: it's approved, so the copy arrives at once in `_granted/<id>/`.",
     "Then finish the part of the task you couldn't do without it, run the checks, and say in your summary what changed now that you have it.",
   ].join("\n");
+}
+
+/** A review before CI that needs no second look once CI passes: approved, no blockers, FINAL_REVIEW_SKIP_CONFIDENCE or higher. */
+export function isConfidentApproval(review: { verdict: string; confidence: number; blockers?: unknown[] }): boolean {
+  return review.verdict === "approve" && !(review.blockers?.length) && review.confidence >= FINAL_REVIEW_SKIP_CONFIDENCE;
 }

@@ -74,9 +74,13 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
      by a reviewer that saw CI and dropped it. Failed or missing CI goes to you without a final review. A merge
      GitHub refused and retries doesn't review again.
 
-   Every PR in such a repository gets one: one more reviewer call, after CI and outside the build slot. It came from
-   a dependency update that approved at 0.78 "until the CI e2e run passes", went to the owner, and sat there after
-   CI passed.
+   - **An approval at 0.90 or higher with no blockers is final once CI passes** (`FINAL_REVIEW_SKIP_CONFIDENCE`):
+     no second reviewer, the gate runs on the earlier review, and the job's log says "final review skipped". It
+     saved ~45 s on a one-line fix that approved at 0.93 and again at 0.96 (owner's decision, 2026-12-07).
+
+   Every other PR in such a repository gets one: one more reviewer call, after CI and outside the build slot. It
+   came from a dependency update that approved at 0.78 "until the CI e2e run passes", went to the owner, and sat
+   there after CI passed.
 
 ## Changes that came from outside
 
