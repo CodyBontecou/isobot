@@ -105,12 +105,32 @@ export interface DeviceTestDeps {
   out: string;
   /** A test's text (default: from the workspace on disk). */
   read?(file: string): string | Promise<string>;
+  /**
+   * The repository's command that builds the change and installs it on the platform's job device
+   * (`devices.<platform>.install`). It runs once per platform, before that platform's first test, so the tests
+   * see the reviewed commit even when the device was replaced since the builder installed the app, or the
+   * builder had nothing to change and built nothing.
+   */
+  install?: Partial<Record<Platform, string>>;
 }
 
 /** Runs the change's e2e tests, each on its platform's job device, and reports every one (a failure doesn't stop the rest). */
 export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Promise<DeviceRun[]> {
   const read = (file: string) => readFileSync(file, "utf8");
   const runs: DeviceRun[] = [];
+  // Per platform: null once installed (or nothing to install), else why the install failed.
+  const installed = new Map<Platform, string | null>();
+  const install = async (platform: Platform): Promise<string | null> => {
+    if (!installed.has(platform)) {
+      const command = deps.install?.[platform]?.trim();
+      if (!command) installed.set(platform, null);
+      else {
+        const report = await deps.run(command, platform);
+        installed.set(platform, report.passed ? null : (report.results[0]?.output ?? "").trim().slice(-2500) || "it failed with no output");
+      }
+    }
+    return installed.get(platform)!;
+  };
   for (const test of tests.slice(0, MAX_DEVICE_TESTS)) {
     let text: string;
     try { text = await (deps.read ? deps.read(test) : read(path.join(deps.workspace, test))); } catch { continue; }
@@ -120,6 +140,11 @@ export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Pro
     if (!deps.platforms.includes(platform)) { runs.push(refuse(`this repository has no ${platform} job device`)); continue; }
     const unsafe = unsafeTest(text);
     if (unsafe) { runs.push(refuse(unsafe)); continue; }
+    const notInstalled = await install(platform);
+    if (notInstalled) {
+      runs.push({ test, platform, ok: false, output: `Not run: the runner couldn't build and install the app on the ${platform} job device (devices.${platform}.install):\n${notInstalled}` });
+      continue;
+    }
     const report = await deps.run(testCommand(test, platform, deps.out), platform);
     const result = report.results[0];
     runs.push({ test, platform, ok: report.passed, output: (result?.output ?? "").slice(-3000) });

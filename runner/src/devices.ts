@@ -25,15 +25,18 @@ export interface DeviceSpec {
    * A fresh simulator of this type, e.g. "iPhone 17". `runtime` defaults to the newest installed iOS.
    * `slimExcept`: simslim categories to keep running (default "search,store"); "" slims everything simslim can.
    * `checks`: whether the runner's checks need it booted. Default: a check mentions $ISOBOT_IOS_SIMULATOR.
+   * `install`: a command that builds the change and installs it on $ISOBOT_IOS_SIMULATOR; the runner runs it
+   * before the change's e2e tests (deviceChecks.ts), so they never depend on the builder having left the app there.
    */
-  ios?: { deviceType: string; runtime?: string; slimExcept?: string; checks?: boolean };
+  ios?: { deviceType: string; runtime?: string; slimExcept?: string; checks?: boolean; install?: string };
   /**
    * An existing AVD used as a template: each job gets its own copy of its configuration (same
    * system image and hardware, fresh data), deleted when the job ends. The template is never
    * booted or modified, so whatever else boots it can't get in a job's way.
    * `checks`: whether the runner's checks need it booted. Default: a check mentions $ANDROID_SERIAL.
+   * `install`: like iOS's, on $ANDROID_SERIAL.
    */
-  android?: { avd: string; checks?: boolean };
+  android?: { avd: string; checks?: boolean; install?: string };
 }
 
 export interface EnsureOptions {
@@ -133,6 +136,11 @@ export function freePort(inUse: Set<number>): number | null {
 /** The platforms a spec covers. */
 export function platformsOf(spec: DeviceSpec | undefined): Platform[] {
   return PLATFORMS.filter(p => spec?.[p]);
+}
+
+/** Each platform's `install` command, for the runner's own e2e run (deviceChecks.ts runDeviceTests). */
+export function deviceInstalls(spec: DeviceSpec | undefined): Partial<Record<Platform, string>> {
+  return Object.fromEntries(PLATFORMS.flatMap(p => spec?.[p]?.install?.trim() ? [[p, spec[p]!.install!.trim()]] : []));
 }
 
 /** Which of the spec's devices the runner's checks need booted (see DeviceSpec `checks`). */
@@ -298,9 +306,10 @@ export class DeviceBudget {
 export function localDevices(logDir: string, config: DeviceBudgetConfig = {}, home = homedir()): { devices: LocalDevices; budget: DeviceBudget; devicepool: string | null; simslim: string | null } {
   const devicepool = config.devicepool === false ? null : config.devicepool ?? findTool("devicepool", toolDirs(home));
   const simslim = config.slim === false ? null : findTool("simslim", toolDirs(home));
+  const argent = findTool("argent", toolDirs(home));
   const budget = new DeviceBudget({ ios: config.ios ?? 1, android: config.android ?? 1 }, devicepool ? new DevicepoolGate(devicepool) : undefined);
   const devices = new LocalDevices(logDir, defaultExec, process.env, undefined, {
-    budget, simslim, idleMinutes: config.idleMinutes, argentLog: path.join(home, ".argent", "mcp-calls.log"),
+    budget, simslim, argent, idleMinutes: config.idleMinutes, argentLog: path.join(home, ".argent", "mcp-calls.log"),
   });
   devices.setup = `at most ${budget.limits.ios} iOS simulator(s) and ${budget.limits.android} Android emulator(s) at once, released after ${config.idleMinutes ?? DEFAULT_IDLE_MINUTES} idle minutes; ` +
     `devicepool ${devicepool ?? "not found (runner limits only)"}; simslim ${simslim ?? "not found (stock simulators)"}`;
@@ -312,6 +321,12 @@ export interface LocalDevicesOptions {
   budget?: DeviceBudget;
   /** simslim's path; null or unset boots stock simulators. */
   simslim?: string | null;
+  /**
+   * argent's path. A new simulator gets argent's accessibility settings before its first boot (`boot-device
+   * --prepareOnly`); without them argent warns it "could not verify all pre-boot accessibility settings" and the
+   * e2e tests' element waits can miss what's on screen. Null or unset skips it.
+   */
+  argent?: string | null;
   idleMinutes?: number;
   /** argent's call log, so a device the builder drives with argent counts as in use. */
   argentLog?: string;
@@ -540,6 +555,15 @@ export class LocalDevices implements Devices {
     const udid = created.stdout.trim().split("\n").at(-1)!.trim();
     if (!/^[0-9A-F-]{36}$/i.test(udid)) throw new Error(`simctl create printed no UDID: ${created.stdout.slice(0, 200)}`);
     try {
+      if (this.options.argent) {
+        // Settings only take effect at boot, so this comes before it. A failure still boots (the tests then say so).
+        const prepared = await this.exec(this.options.argent, ["run", "boot-device", "--udid", udid, "--prepareOnly"], 120_000);
+        if (prepared.code !== 0 || prepared.timedOut) {
+          const why = (prepared.stderr || prepared.stdout).trim().slice(-300) || (prepared.timedOut ? "timed out" : `exit ${prepared.code}`);
+          console.warn(`[devices] argent couldn't prepare ${udid}'s accessibility settings: ${why}`);
+          say(`argent couldn't apply its accessibility settings to simulator ${udid}, so e2e tests may not see the screen: ${why}`);
+        }
+      }
       if (this.options.simslim) {
         const except = ios.slimExcept ?? DEFAULT_SLIM_EXCEPT;
         const slim = await this.exec(this.options.simslim, ["on", udid, ...(except ? ["--except", except] : [])], BOOT_TIMEOUT_MS);

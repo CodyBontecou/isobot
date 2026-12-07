@@ -1354,6 +1354,7 @@ export function validateConfig(config: RunnerConfig): void {
       if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
       for (const p of ["ios", "android"] as const) {
         if (d[p]?.checks !== undefined && typeof d[p]!.checks !== "boolean") fail(`${name}: devices.${p}.checks must be true or false`);
+        if (d[p]?.install !== undefined && (typeof d[p]!.install !== "string" || !d[p]!.install!.trim())) fail(`${name}: devices.${p}.install must be a non-empty command`);
       }
     }
     if (policy.content) {

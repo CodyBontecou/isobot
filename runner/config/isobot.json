@@ -250,11 +250,13 @@
       "devices": {
         "ios": {
           "deviceType": "iPhone 17",
-          "slimExcept": "search,store,health,icloud"
+          "slimExcept": "search,store,health,icloud",
+          "install": "make -C apps/apple prepare-healthmd-core-rust && xcodebuild build -project apps/apple/HealthMd.xcodeproj -scheme HealthMd -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35",
-          "checks": true
+          "checks": true,
+          "install": "cd apps/android && ./gradlew --console=plain --no-daemon -Phealthmd.ciAbi=arm64-v8a -Pkotlin.compiler.execution.strategy=in-process :app:installPlayE2e"
         }
       },
       "notes": "Monorepo: Apple app under apps/apple (HealthMd.xcodeproj, scheme HealthMd), Android under apps/android, Rust core and CLI. PR CI only runs scripts/ci/run.py; the runner's checks build the iOS app and its tests and run scripts/ci/android.sh (instrumented tests and the live Rust pairing test) on the job's emulator. Run that script yourself through the isobot shell before finishing, with devices: [\"android\"] (HEALTHMD_CI_ANDROID_ABI=arm64-v8a bash scripts/ci/android.sh). For Android behaviour changes, especially upgrades and background work, install the previous release and then your build on the job's emulator (adb install -r keeps data) and check it with argent. The full Apple CI runs at release.",
@@ -418,7 +420,8 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         }
       },
       "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a Cloudflare worker under worker/onboarding-analytics. The app has no test target, so the runner checks that it builds and runs the worker's tests and typecheck; GitHub CI (.github/workflows/ci.yml) runs the worker checks too. Check visible changes on the job's simulator with argent."
@@ -538,7 +541,8 @@
           "slimExcept": "search,store,siri,widgets"
         },
         "android": {
-          "avd": "isobot-api35"
+          "avd": "isobot-api35",
+          "install": "cd apps/android && ./gradlew --console=plain --no-daemon :app:installDebug"
         }
       },
       "notes": "SwiftUI iOS/Mac/Watch app plus an Android app under apps/android. The runner's checks run the app-hosted VoxboardTests on the job's simulator, as Apple CI does; GitHub Apple CI also runs the full suite on every PR. For Android changes, run the relevant tests through the isobot shell (./apps/android/gradlew -p apps/android …, connected tests on the job's emulator) and check the app there with argent.",

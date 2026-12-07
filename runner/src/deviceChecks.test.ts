@@ -108,6 +108,34 @@ test("runDeviceTests runs safe tests and refuses the rest without running them",
   assert.match(text, /❌ `\.argent\/e2e\/fails\.yaml`[\s\S]*export_preview not visible/);
 });
 
+test("runDeviceTests installs the app once per platform before its tests, and skips them when the install fails", async () => {
+  const files: Record<string, string> = {
+    ".argent/e2e/a.yaml": TEST,
+    ".argent/e2e/b.yaml": TEST,
+    ".argent/e2e/droid.yaml": TEST.replace("platform: ios", "platform: android"),
+  };
+  const ran: string[] = [];
+  const runs = await runDeviceTests(Object.keys(files), {
+    workspace: "/w", platforms: ["ios", "android"], out: "/tmp/o",
+    install: { ios: "make install-ios", android: "make install-android" },
+    read: file => files[file],
+    run: async (command, platform) => {
+      ran.push(`${platform}: ${command.split(" ").slice(0, 4).join(" ")}`);
+      const ok = command !== "make install-android";
+      return { configured: true, passed: ok, results: [{ command, ok, output: ok ? "passed" : "adb: device offline" }] };
+    },
+  });
+  assert.deepEqual(ran, [
+    "ios: make install-ios",
+    "ios: argent e2e run '.argent/e2e/a.yaml'",
+    "ios: argent e2e run '.argent/e2e/b.yaml'",
+    "android: make install-android",
+  ]);
+  assert.deepEqual(runs.map(r => [r.test, r.ok]), [[".argent/e2e/a.yaml", true], [".argent/e2e/b.yaml", true], [".argent/e2e/droid.yaml", false]]);
+  assert.match(runs[2].output, /couldn't build and install the app on the android job device[\s\S]*device offline/);
+  assert.equal(runs[2].refused, undefined, "a failed install counts as a failure, so the builder hears about it");
+});
+
 test("deviceFeedback asks for self-contained tests and passes on what failed", () => {
   const text = deviceFeedback(parseDeviceChecks([{ check: "Preview opens", platform: "ios", physical: false }]),
     [{ test: ".argent/e2e/x.yaml", platform: "ios", ok: false, output: "step 2 failed" }], "/tmp/o");

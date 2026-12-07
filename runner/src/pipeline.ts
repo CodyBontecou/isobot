@@ -5,7 +5,7 @@ import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue, itemSource } from "./dashboard.js";
 import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
-import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
+import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
@@ -1248,7 +1248,7 @@ export class Pipeline {
         if (devicePlatforms.length && deviceRunSha !== sha) {
           deviceRunSha = sha;
           const tests = changedTests((await repo.diffStat(baseSha, sha)).files);
-          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms }, tests, deviceOut) : [];
+          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms, install: deviceInstalls(policy.devices) }, tests, deviceOut) : [];
         }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
@@ -1442,11 +1442,11 @@ export class Pipeline {
    * sandbox with only that platform's device held. Failures are evidence for the reviewer, not a failed build.
    */
   private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease | null, repo: RepoOps,
-    at: { workspace: string; sha: string; platforms: Platform[] }, tests: string[], out: string): Promise<DeviceRun[]> {
+    at: { workspace: string; sha: string; platforms: Platform[]; install?: Partial<Record<Platform, string>> }, tests: string[], out: string): Promise<DeviceRun[]> {
     await this.feed(job, { phase: "checking" }, `📱 Running the change's device tests: ${tests.slice(0, MAX_DEVICE_TESTS).map(t => `\`${path.basename(t, ".yaml")}\``).join(", ")}`);
-    const { workspace, sha, platforms } = at;
+    const { workspace, sha, platforms, install } = at;
     const runs = await runDeviceTests(tests, {
-      workspace, platforms, out,
+      workspace, platforms, out, install,
       // A cloud build's workspace is in its sandbox: the test comes from the commit, and runs on a Mac through the
       // relay (its check sandbox, the job's relay devices: the ones the builder installed the app on).
       ...(ex.remote ? {
