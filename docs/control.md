@@ -78,6 +78,16 @@ review: the container has no Wrangler login, and a board's `jobReview.env` names
 commands see past the scrubbed environment. `RUNNER_ENV_EXTRA` is one secret, so `secret put` replaces all of it:
 write every key it should hold each time.
 
+Any secret named `RUNNER_ENV_<NAME>` works the same way (appended after `RUNNER_ENV`, in name order), and
+`RUNNER_FILES_<NAME>` secrets are merged into `RUNNER_FILES` (later names win a path; one that isn't a JSON object
+is skipped and logged). So a new group of keys gets its own secrets and nothing else is retyped. The GitHub App
+(isobot's own rate limit, see `runner/runner.env.example`) uses them:
+
+- `RUNNER_ENV_GITHUB_APP`: `ISOBOT_GITHUB_APP_DIR=/home/isobot/.config/isobot/github-apps/isobot` and
+  `ISOBOT_OWNER_LOGIN=CodyBontecou`.
+- `RUNNER_FILES_GITHUB_APP`: `app.json` and `private-key.pem` under `.config/isobot/github-apps/isobot/`
+  (`.config/isobot` is on the agents' deny list).
+
 The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
 runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),
 as on a Mac: the doctor checks bubblewrap at every start and its report is the first thing in the log.
