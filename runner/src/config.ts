@@ -621,6 +621,10 @@ export interface DeviceBudgetConfig {
 
 export interface RunnerConfig {
   pollSeconds: number;
+  /**
+   * Minutes between triage passes. A pass with nothing new only polls the sources (no Claude call), so a short
+   * interval mostly costs API polling; it decides how long a bug report waits before it becomes an issue.
+   */
   triageMinutes: number;
   /**
    * Leader duties the `cloud` lane leads (duties.ts, docs/runner.md#lanes): the control container while it's up,
@@ -986,7 +990,7 @@ function validateSearchConsole(config: RunnerConfig, fail: (message: string) => 
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
-  if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
+  if (!(config.triageMinutes >= 1)) fail("triageMinutes must be at least 1");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
   if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
