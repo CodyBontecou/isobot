@@ -202,6 +202,8 @@ local function act(ctx, job, action)
   if action == "claude" then
     local argv = { "claude", job.ref }
     if ctx.session_id then argv[#argv + 1] = "--session" argv[#argv + 1] = ctx.session_id end
+    -- and which app to take to the new tab (the one that ran the action).
+    if ctx.client_id then argv[#argv + 1] = "--client" argv[#argv + 1] = ctx.client_id end
     return runner(argv, 60)
   end
   if action == "say" then

@@ -367,8 +367,13 @@ export type RexExec = (args: string[]) => Promise<{ code: number | null; stdout:
  * Opens the tab in Rex (`rex window new`), in the session of the terminal it's run from (Rex's autotab files it by
  * directory). The command runs through the login shell, so `claude` and the owner's own sign-in are found as in any
  * tab; nothing from the runner's environment (its tokens) is passed on.
+ *
+ * Then the Rex app you opened it from goes to the new tab (`session.select`), so you land in the conversation: the
+ * `client` given (the palette action's), else the app in control of the terminal it's run from (the queue tab's
+ * block owner, the device you pressed `o` on). Without either (the board), no app is moved. A failed jump is
+ * ignored: the tab is open either way.
  */
-export async function openRexTab(tab: ClaudeTab, options: { rexBin?: string; claudeBin?: string; shell?: string; session?: string; focus?: boolean; exec?: RexExec } = {}): Promise<void> {
+export async function openRexTab(tab: ClaudeTab, options: { rexBin?: string; claudeBin?: string; shell?: string; session?: string; client?: string; focus?: boolean; exec?: RexExec } = {}): Promise<void> {
   // Only what the rex CLI needs to find its server and session; the runner's tokens stay behind.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|REX_.*)$/.test(k)));
   const exec: RexExec = options.exec ?? (args => run(options.rexBin ?? rexBin(), args, { cwd: tab.cwd, env, timeoutMs: 20_000 }));
@@ -376,8 +381,37 @@ export async function openRexTab(tab: ClaudeTab, options: { rexBin?: string; cla
   const session = options.session ? ["--session", options.session] : [];
   // Never start a Rex server of its own: on a Mac whose Rex is elsewhere (a thin client), nobody would see the tab.
   const focus = options.focus === false ? ["--focus=false"] : [];
-  const result = await exec(["--autostart=false", "window", "new", ...session, ...focus, tab.label, "--cwd", tab.cwd, "--shell", shell, "--", options.claudeBin ?? "claude", ...tab.args]);
+  const result = await exec(["--autostart=false", "window", "new", ...session, ...focus, "--json", tab.label, "--cwd", tab.cwd, "--shell", shell, "--", options.claudeBin ?? "claude", ...tab.args]);
   if (result.code !== 0) throw new Error(`rex window new failed: ${(result.stderr || result.stdout).trim().slice(0, 300) || `exit ${result.code}`}`);
+  if (options.focus === false) return;
+  await showInApp(result.stdout, options.client ?? null, exec).catch(() => undefined);
+}
+
+/** Moves the Rex app (`client`, else the owner of this terminal's block) to the window `rex window new --json` printed. */
+async function showInApp(created: string, client: string | null, exec: RexExec): Promise<void> {
+  const windowId = (parseJson(created) as { window_id?: string } | null)?.window_id;
+  if (!windowId) return;
+  let target = client;
+  const block = process.env.REX_BLOCK;
+  if (!target && block) {
+    const inspected = await exec(["--autostart=false", "block", "inspect", block, "--json"]);
+    const owner = (parseJson(inspected.stdout) as { block?: { owner?: string } } | null)?.block?.owner;
+    target = inspected.code === 0 && owner ? owner : null;
+  }
+  if (!target) return;
+  // session.select needs the window's session; `window new` doesn't print it.
+  const window = await exec(["--autostart=false", "window", "inspect", windowId, "--json"]);
+  const sessionId = (parseJson(window.stdout) as { session_id?: string } | null)?.session_id;
+  if (window.code !== 0 || !sessionId) return;
+  await exec(["--autostart=false", "-C", target, "do", "session.select", `session_id=${sessionId}`, `window_id=${windowId}`]);
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 /** The rex CLI: REX_BIN, else its usual install places (the queue tab and palette actions run with a short PATH). */
