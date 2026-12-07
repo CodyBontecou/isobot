@@ -343,6 +343,11 @@ export interface TriageDeps {
   sources: Source[];
   /** The decision model's shadow (decisions.ts): asked beside Claude, never acted on. Null or absent: off. */
   decisions?: Decisions | null;
+  /**
+   * Takes out the emails that reply on a job board clarification (matched by the listing reference, not the sender),
+   * proposes for the owner's approval what they ask for, and returns the items still to triage (jobReview.ts handleReplies).
+   */
+  jobReview?: { handleReplies(items: TriageItem[]): Promise<TriageItem[]> };
 }
 
 export interface TriageReport {
@@ -367,6 +372,17 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     }
   }
   const commitCursors = () => { for (const [key, value] of Object.entries(cursors)) deps.store.setCursor(key, value); };
+  if (deps.jobReview && items.length) {
+    try {
+      const rest = await deps.jobReview.handleReplies(items);
+      const kept = new Set(rest.map(i => i.id));
+      // A claimed reply is handled (or reported) there: it never reaches the general triage, and isn't read twice.
+      for (const item of items) if (!kept.has(item.id)) deps.store.markSeen("triage", item.id);
+      items.splice(0, items.length, ...rest);
+    } catch (error) {
+      console.warn(`[triage] job replies: ${(error as Error).message}`);
+    }
+  }
   if (items.length === 0) {
     commitCursors();
     return { items: 0, proposals: [], digest: "" };
