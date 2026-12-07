@@ -1,5 +1,6 @@
 import { homedir, tmpdir } from "node:os";
 import { realpathSync } from "node:fs";
+import path from "node:path";
 import { defaultBuildCaches, defaultDenyPaths } from "./builder.js";
 
 /**
@@ -50,4 +51,15 @@ export function sandboxProfile(paths: SandboxPaths, home = homedir()): string {
 /** argv that runs `commandLine` under the profile. */
 export function sandboxed(commandLine: string, profile: string): [string, string[]] {
   return ["/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", commandLine]];
+}
+
+/**
+ * Runner secrets and state that builders, checks and other agents must not read: the env file, the store, logs,
+ * and a GitHub App's private key (ISOBOT_GITHUB_APP_DIR), which can mint tokens for every account it is installed on.
+ */
+export function runnerSecretPaths(home: string, env: NodeJS.ProcessEnv, cwd: string): string[] {
+  const appDir = env.ISOBOT_GITHUB_APP_DIR?.trim();
+  return ["runner.env", "runner.sqlite", "runner.sqlite-wal", "runner.sqlite-shm", "logs", "runner.lock", "paused", "heartbeat.json", "webhooks"]
+    .map(entry => path.join(home, entry))
+    .concat(path.resolve(cwd, ".env.runner"), ...(appDir ? [path.resolve(appDir)] : []));
 }

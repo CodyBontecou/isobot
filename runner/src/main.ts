@@ -74,7 +74,7 @@ import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leade
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
 import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
-import { sandboxed, sandboxProfile } from "./sandbox.js";
+import { sandboxed, sandboxProfile, runnerSecretPaths } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
 import { hasDevices, localDevices, PLATFORMS, type DeviceBudget, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
@@ -218,8 +218,7 @@ function runtime(): Runtime {
   const store = new Store(path.join(env.home, "runner.sqlite"));
   const github = new GitHub(env.githubAuth);
   // Builders and checks may read the shared clones (workspaces borrow their objects) but not secrets or state.
-  const secrets = ["runner.env", "runner.sqlite", "runner.sqlite-wal", "runner.sqlite-shm", "logs", "runner.lock", "paused", "heartbeat.json", "webhooks"]
-    .map(entry => path.join(env.home, entry)).concat(path.resolve(process.cwd(), ".env.runner"));
+  const secrets = runnerSecretPaths(env.home, process.env, process.cwd());
   // Builders and checks also stay out of the staff chat's files (the owner's uploads and checkouts).
   const builderSecrets = [...secrets, path.join(env.home, "chat")];
   const shimDir = ensureShims(env.home);
