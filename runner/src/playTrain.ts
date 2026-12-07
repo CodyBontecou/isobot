@@ -1,6 +1,6 @@
 import { configuredRepos, policyFor, type PlayBumpConfig, type PlayTrainConfig, type RunnerConfig } from "./config.js";
 import type { GoogleJson } from "./crashes.js";
-import type { GitHubApi, WorkflowRun } from "./github.js";
+import { isOwnLogin, type GitHubApi, type WorkflowRun } from "./github.js";
 import { PUBLISHER_SCOPE } from "./google.js";
 import { cleanNotes, fallbackNotes, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
@@ -353,7 +353,7 @@ export class PlayTrain {
     pending = await this.refresh(owner, repo, train, pending);
     if (!store.cursor(playKey(owner, repo, "confirmed"))) {
       const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return;
+      if (!by || !(await isOwnLogin(github, by))) return;
     } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) {
       return;
     }
@@ -612,7 +612,7 @@ export class PlayTrain {
       }
       if (!store.cursor(playKey(owner, repo, "production-confirmed"))) {
         const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-        if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return;
+        if (!by || !(await isOwnLogin(github, by))) return;
       } else {
         const hold = pending.fast ? (train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES) * 60_000 : s.holdHours * 3_600_000;
         if (now.getTime() - Date.parse(pending.announcedAt) < hold) return;

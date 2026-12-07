@@ -216,7 +216,7 @@ function runtime(): Runtime {
   // Builders don't see the global git config (credential helpers); give them its identity only.
   setGitIdentity(process.env.ISOBOT_GIT_NAME ?? globalGit("user.name"), process.env.ISOBOT_GIT_EMAIL ?? globalGit("user.email"));
   const store = new Store(path.join(env.home, "runner.sqlite"));
-  const github = new GitHub(env.githubToken);
+  const github = new GitHub(env.githubAuth);
   // Builders and checks may read the shared clones (workspaces borrow their objects) but not secrets or state.
   const secrets = ["runner.env", "runner.sqlite", "runner.sqlite-wal", "runner.sqlite-shm", "logs", "runner.lock", "paused", "heartbeat.json", "webhooks"]
     .map(entry => path.join(env.home, entry)).concat(path.resolve(process.cwd(), ".env.runner"));
@@ -248,7 +248,7 @@ function runtime(): Runtime {
     sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
-  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
+  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubAuth);
   const relayAgent = env.relay ? new RelayAgent({
     url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, caps: relayCaps(devices), devices,
     repoFor: async fullName => {
@@ -1480,7 +1480,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
   return {
     config: rt.config, store: rt.store, github: rt.github, home: rt.env.home, chatDir, live,
     // Checkouts go under the chat's directory, the only place its Read tool can reach.
-    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubToken, undefined, path.join(chatDir, "checkouts")),
+    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubAuth, undefined, path.join(chatDir, "checkouts")),
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
@@ -1557,7 +1557,7 @@ async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<Boar
 /** `cloud-smoke`: every cloud-build step for real, against a throwaway clone and branch. Nothing is pushed. */
 async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean, engine: "claude" | "codex" = "claude"): Promise<boolean> {
   const home = mkdtempSync(path.join(tmpdir(), "isobot-cloud-smoke-"));
-  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubToken))!;
+  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubAuth))!;
   const repo = cloud.repo(owner, name);
   const branch = `isobot/smoke-${Date.now()}`;
   const step = (label: string) => console.log(`[cloud-smoke] ${new Date().toISOString().slice(11, 19)} ${label}`);
@@ -2237,7 +2237,7 @@ async function main(): Promise<void> {
       const chatEnv = process.env.ISOBOT_CHAT_USERS ? "ISOBOT_CHAT_USERS" : process.env.ISOBOT_ALLOWED_USERS ? "ISOBOT_ALLOWED_USERS" : null;
       const ids = (process.env.ISOBOT_CHAT_USERS || process.env.ISOBOT_ALLOWED_USERS || "").split(",").map(s => s.trim()).filter(Boolean);
       console.log(explainGrants({
-        config: rt.config, viewer: await rt.github.viewer(), runnerId: rt.env.runnerId,
+        config: rt.config, viewer: await rt.github.identities(), runnerId: rt.env.runnerId,
         chatUsers: { ids, source: chatEnv ?? "The Discord bot's owner (ISOBOT_CHAT_USERS and ISOBOT_ALLOWED_USERS are unset)" },
         repo: ref ? `${ref.owner}/${ref.repo}` : target,
       }));

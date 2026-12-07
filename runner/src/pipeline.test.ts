@@ -1695,6 +1695,37 @@ test("a lapsed lease (its runner died) or one written by someone else doesn't bl
   assert.equal(builder.implementCalls, 1);
 });
 
+// As a GitHub App the one account splits in two: the owner approves, the app's bot writes leases and proposals.
+
+test("as a GitHub App, the owner's approval starts a build and a stranger's still doesn't", async () => {
+  const { github, pipeline, builder } = setup();
+  github.login = "isolated-isobot[bot]";
+  github.ownerLogin = "owner";
+  github.add(OWNER, NAME, 63, "Change", ["isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#63:isobot:ready`, "owner");
+  github.add(OWNER, NAME, 64, "Sneaky", ["isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#64:isobot:ready`, "collaborator");
+  await cycle(pipeline);
+  assert.equal(builder.implementCalls, 1, "only the owner's approval builds");
+  assert.match(github.commentsFor(OWNER, NAME, 64)[0], /added by @collaborator/);
+});
+
+test("as a GitHub App, a live lease by the app's bot or by the owner's account (a runner on a token) holds the issue", async () => {
+  const { github, pipeline, builder, clock } = setup();
+  github.login = "isolated-isobot[bot]";
+  github.ownerLogin = "owner";
+  github.add(OWNER, NAME, 65, "Change", ["isobot:building", "isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#65:isobot:ready`, "owner");
+  github.addComment(OWNER, NAME, 65, leaseMarker("mini", new Date(clock.t + 30 * 60_000)), "isolated-isobot[bot]");
+  github.add(OWNER, NAME, 66, "Change", ["isobot:building", "isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#66:isobot:ready`, "owner");
+  github.addComment(OWNER, NAME, 66, leaseMarker("laptop", new Date(clock.t + 30 * 60_000)), "owner");
+  await cycle(pipeline);
+  assert.equal(builder.implementCalls, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 65).at(-1)!, /runner `mini` is already working on this/);
+  assert.match(github.commentsFor(OWNER, NAME, 66).at(-1)!, /runner `laptop` is already working on this/);
+});
+
 test("two runners claiming the same approval at once: the earlier claim wins and the other backs off", async () => {
   const { github, pipeline, store, builder, clock } = setup();
   github.add(OWNER, NAME, 62, "Change", ["isobot:ready"]);

@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
 import { cloudDutyErrors } from "./duties.js";
@@ -861,7 +862,8 @@ export function runnerRole(value: string | undefined): RunnerRole {
 
 export interface Environment {
   home: string;
-  githubToken: string;
+  /** ISOBOT_GITHUB_APP_DIR + ISOBOT_OWNER_LOGIN (a GitHub App), else ISOBOT_GITHUB_TOKEN: how the runner reaches GitHub. */
+  githubAuth: GitHubAuth;
   /** OPENROUTER_API_KEY: the decision model (decisions.ts). Without it nothing asks Jev. Never passed to builders. */
   openrouterKey?: string;
   piUrl?: string;
@@ -1576,9 +1578,25 @@ export function cloudRepos(config: RunnerConfig): string[] {
   });
 }
 
+/**
+ * A GitHub App (ISOBOT_GITHUB_APP_DIR: a folder with app.json and private-key.pem) acting for ISOBOT_OWNER_LOGIN,
+ * with its own rate limit; else the owner's own token (ISOBOT_GITHUB_TOKEN), as before.
+ */
+export function githubAuthFrom(env: NodeJS.ProcessEnv): GitHubAuth {
+  const appDir = env.ISOBOT_GITHUB_APP_DIR?.trim();
+  if (appDir) {
+    const owner = env.ISOBOT_OWNER_LOGIN?.trim();
+    if (!owner) throw new Error("ISOBOT_GITHUB_APP_DIR needs ISOBOT_OWNER_LOGIN: the GitHub account whose approvals isobot follows");
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner)) throw new Error(`ISOBOT_OWNER_LOGIN "${owner}" isn't a GitHub login`);
+    return loadGitHubApp(appDir, owner);
+  }
+  const token = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
+  if (!token) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required, or ISOBOT_GITHUB_APP_DIR with ISOBOT_OWNER_LOGIN");
+  return tokenAuth(token);
+}
+
 export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environment {
-  const githubToken = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
-  if (!githubToken) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required");
+  const githubAuth = githubAuthFrom(env);
   const piUrl = env.ISOBOT_PI_URL;
   if (piUrl && !/^https:\/\//.test(piUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(`${piUrl}/`)) {
     throw new Error("ISOBOT_PI_URL must use HTTPS");
@@ -1597,7 +1615,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
     home,
-    githubToken,
+    githubAuth,
     openrouterKey: env.OPENROUTER_API_KEY?.trim() || undefined,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,
