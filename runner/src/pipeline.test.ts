@@ -1449,6 +1449,20 @@ test("a clean approval below the bar waits for CI, and the final review with CI'
   assert.match(github.commentsFor(OWNER, NAME, 60).at(-1)!, /confidence 0\.92/);
 });
 
+test("an approval at 0.9 or higher before CI merges when CI passes, with no final review", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [{ verdict: "approve", confidence: 0.93, risk: "low", summary: "One-line class swap", concerns: [], blockers: [] }];
+  github.add(OWNER, NAME, 59, "Flat Contact Support button", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual(github.merged, [100], "merged once CI passed");
+  assert.equal(builder.reviewInputs.length, 1, "no second review after CI");
+  const skipped = store.eventsSince(0, { jobId: `${REPO}#59` }).filter(e => e.kind === "review" && /final review skipped/.test(e.detail ?? ""));
+  assert.equal(skipped.length, 1);
+});
+
 test("a final review that still falls short leaves the merge to the owner", async () => {
   const { github, pipeline, builder, store } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
