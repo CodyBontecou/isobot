@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { relayToolRules, type ExecFn, type McpServer } from "./builder.js";
+import { transcriptPath } from "./buildTimeline.js";
 import type { Platform } from "./devices.js";
 import { isTransient, TransientError } from "./errors.js";
 import type { DiffStat } from "./git.js";
@@ -166,6 +167,11 @@ export function sandboxName(owner: string, repo: string, branch: string): string
 export function remoteExec(api: SandboxApi, sleep?: (ms: number) => Promise<void>): ExecFn {
   return (command: string, args: string[], options: RunOptions) =>
     runRemote(api, sandboxFor(options.cwd), [command, ...args], { cwd: options.cwd, input: options.input, timeoutMs: options.timeoutMs, maxBytes: options.maxBytes, sleep });
+}
+
+/** A builder session's Claude Code transcript in its Container (HOME is /root there, sandbox/src/index.ts). */
+export function remoteTranscript(api: SandboxApi): (cwd: string, sessionId: string) => Promise<string | null> {
+  return async (cwd, sessionId) => (await api.readFile(sandboxFor(cwd), transcriptPath("/root", cwd, sessionId)))?.toString("utf8") ?? null;
 }
 
 /** Where the sandbox image keeps the relay's MCP server (sandbox/Dockerfile). */

@@ -184,14 +184,20 @@ export class RelayAgent {
     const config = await this.o.repoFor(task.repo);
     if (!config) return { exitCode: null, timedOut: false, output: "", error: `${task.repo} may not use the Mac relay on ${this.o.id}` };
     const job = this.job(task.job, task.repo, config.repo);
+    // One timed line per task in the runner log, so a slow cloud build shows what its Mac time went on.
+    const started = this.now();
+    const secs = (from: number, to: number) => `${Math.round((to - from) / 1000)}s`;
     if (task.input.kind === "device") {
       const lease = await this.lease(job, task.job, config.devices);
       if (!lease || !lease.platforms.includes(task.input.platform)) return { exitCode: null, timedOut: false, output: "", error: `this job has no ${task.input.platform} device` };
       const notes = await lease.ensure([task.input.platform], { maxWaitMs: BUILDER_WAIT_MS });
+      this.log(`${task.job}: ${new Date(started).toISOString()} device ${task.input.platform} ready in ${secs(started, this.now())}`);
       return { exitCode: 0, timedOut: false, output: lease.describe(), notes };
     }
     const { command, head, base } = task.input;
     const dir = await this.checkout(job, task.job, config.defaultBranch, head, base);
+    const checkedOut = this.now();
+    let devicesReady = checkedOut;
     const asked = task.input.platforms?.length ? task.input.platforms : impliedPlatforms(command);
     const lease = asked.length ? await this.lease(job, task.job, config.devices) : undefined;
     const platforms = asked.filter(p => lease?.platforms.includes(p));
@@ -201,12 +207,16 @@ export class RelayAgent {
     let result: RunResult;
     if (lease && platforms.length) {
       notes.push(...await lease.ensure(platforms, { maxWaitMs: BUILDER_WAIT_MS }));
+      devicesReady = this.now();
       const release = lease.hold(platforms);
       try { result = await go(); } finally { release(); }
     } else {
       result = await go();
     }
     job.last = this.now();
+    this.log(`${task.job}: ${new Date(started).toISOString()} ${secs(started, job.last)} (checkout ${secs(started, checkedOut)}, ` +
+      `devices ${secs(checkedOut, devicesReady)}, run ${secs(devicesReady, job.last)}) ` +
+      `${result.timedOut ? "timed out" : `exit ${result.code}`}: ${command.replace(/\s+/g, " ").slice(0, 120)}`);
     return { exitCode: result.code, timedOut: result.timedOut, output: tail(`${result.stdout}\n${result.stderr}`.trim(), OUTPUT_BYTES), notes };
   }
 

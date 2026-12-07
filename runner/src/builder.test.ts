@@ -159,3 +159,33 @@ test("the reviewer hears GitHub CI is coming before it, and gets its jobs and th
   assert.match(passed, /Its blockers:\n- Check sign-in/);
   assert.match(passed, /Decide each earlier blocker again/);
 });
+
+test("a timed-out builder says where the time went, from its session transcript", async () => {
+  const read: string[] = [];
+  const t = (m: number) => new Date(Date.now() - (60 - m) * 60_000).toISOString();
+  const transcript = [
+    JSON.stringify({ type: "assistant", timestamp: t(0), message: { content: [{ type: "tool_use", id: "x", name: "mcp__isobot__shell", input: { command: "./gradlew :app:installDebug" } }] } }),
+    JSON.stringify({ type: "user", timestamp: t(45), message: { content: [{ type: "tool_result", tool_use_id: "x", content: "ok" }] } }),
+  ].join("\n");
+  const builder = new ClaudeCodeBuilder(testConfig().builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
+    settings: {},
+    exec: async () => ({ code: null, stdout: "", stderr: "", timedOut: true }),
+    readTranscript: async (cwd, id) => { read.push(`${cwd} ${id}`); return transcript; },
+  });
+  await assert.rejects(builder.implement({ cwd: "/workspace/job", task: "Do it", sessionId: "sess-1" }), (error: Error) => {
+    const [first, ...rest] = error.message.split("\n");
+    assert.match(first, /^Claude Code timed out after \d+ minutes$/);
+    assert.match(rest.join("\n"), /45\.0 min: isobot shell: \.\/gradlew :app:installDebug/);
+    return true;
+  });
+  assert.deepEqual(read, ["/workspace/job sess-1"]);
+});
+
+test("a timeout without a readable transcript keeps the plain message", async () => {
+  const builder = new ClaudeCodeBuilder(testConfig().builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
+    settings: {},
+    exec: async () => ({ code: null, stdout: "", stderr: "", timedOut: true }),
+    readTranscript: async () => { throw new Error("gone"); },
+  });
+  await assert.rejects(builder.implement({ cwd: "/workspace/job", task: "Do it", sessionId: "sess-1" }), /^Error: Claude Code timed out after \d+ minutes$/);
+});

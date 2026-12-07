@@ -46,6 +46,7 @@ function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
   writeFileSync(baseFile, base);
   const bundles = new Map<string, Buffer>();
   const commands: string[] = [];
+  const logs: string[] = [];
   const agent = new RelayAgent({
     url: "wss://relay.invalid/relay/agent", token: "t", id: "mini", slots: 1, caps: ["xcode"], devices: options.devices,
     repoFor: async name => options.allowed === false || name !== "codybontecou/app" ? null
@@ -56,7 +57,7 @@ function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
       return bundle;
     },
     run: (cwd, command, env, timeoutMs) => { commands.push(command); return sh(command, { cwd, env: { ...process.env, ...env }, timeoutMs }); },
-    log: () => undefined,
+    log: line => { logs.push(line); },
   });
   // The sandbox Worker, as the Container sees it: snapshots stored, tasks run straight on the agent.
   const results = new Map<string, RelayResult>();
@@ -76,7 +77,7 @@ function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
     const id = route.split("/").at(-1)!;
     return Response.json({ state: "done", result: results.get(id) });
   }) as typeof fetch;
-  return { root, work, base, baseFile, agent, bundles, commands, fetcher };
+  return { root, work, base, baseFile, agent, bundles, commands, logs, fetcher };
 }
 
 test("a sandbox's workspace, uncommitted and untracked changes included, reaches the Mac checkout the command runs in", async () => {
@@ -104,6 +105,8 @@ test("a sandbox's workspace, uncommitted and untracked changes included, reaches
   assert.doesNotMatch(second.output, /New\.swift/);
   assert.match(second.output, /cached/);
   assert.equal(f.bundles.size, 2);
+  // Each command leaves one timed line in the runner log.
+  assert.match(f.logs.at(-1)!, /^job-1: \d{4}-\d\d-\d\dT[\d:.]+Z \d+s \(checkout \d+s, devices 0s, run \d+s\) exit 0: ls; cat build\/out$/);
 });
 
 test("a snapshot on a base newer than the Mac's clone fetches that base first", async () => {

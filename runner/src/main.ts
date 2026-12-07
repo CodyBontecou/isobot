@@ -34,7 +34,7 @@ import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
-import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec } from "./cloud.js";
+import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript } from "./cloud.js";
 import { RelayAgent, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
@@ -191,7 +191,7 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   };
   const sessionTools = relayTools(api, env.sandbox.url, relayPolicy);
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
-    exec: remoteExec(api), settings: { permissions: { deny } },
+    exec: remoteExec(api), settings: { permissions: { deny } }, readTranscript: remoteTranscript(api),
     // Repositories with `macRelay` reach Xcode and devices on a Mac through the relay (docs/cloud-builds.md).
     sessionTools,
   });
