@@ -52,6 +52,8 @@ export class FakeGitHub implements GitHubApi {
   merged: number[] = [];
   ci: CiState = "success";
   login = "owner";
+  /** Set to act as a GitHub App: `login` is then the app's bot and this the owner it works for. */
+  ownerLogin: string | undefined;
   /** Who added each label, by `owner/repo#n:label`; unset means the token owner. */
   labelers = new Map<string, string>();
   publicRepos = new Set<string>();
@@ -82,6 +84,7 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> { return this.login; }
+  async identities(): Promise<string[]> { return this.ownerLogin ? [this.ownerLogin, this.login] : [this.login]; }
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
     const issue = this.issues.get(`${owner}/${repo}#${number}`);
     if (!issue?.labels.includes(label)) return null;
