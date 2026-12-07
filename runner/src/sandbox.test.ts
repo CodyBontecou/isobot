@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { runChecks } from "./checks.js";
-import { sandboxProfile } from "./sandbox.js";
+import { runnerSecretPaths, sandboxProfile } from "./sandbox.js";
 import { canSandbox } from "./testing.js";
 
 const mac = canSandbox;
@@ -53,4 +53,30 @@ test("swift and xcodebuild work inside the check sandbox through the shims", { s
     sandboxProfile: sandboxProfile({ workspace, secrets: [] }), shimDir: ensureShims(home), timeoutMs: 5 * 60_000,
   });
   assert.ok(report.passed, report.results.map(r => `${r.command}: ${r.output.slice(-800)}`).join("\n"));
+});
+
+test("a GitHub App's key folder is a runner secret, so builders and checks can't read it", async () => {
+  const without = runnerSecretPaths("/h", {}, "/cwd");
+  assert.ok(without.includes("/h/runner.env") && without.includes("/cwd/.env.runner"));
+  const withApp = runnerSecretPaths("/h", { ISOBOT_GITHUB_APP_DIR: " /keys/isobot " }, "/cwd");
+  assert.deepEqual(withApp.slice(0, -1), without);
+  assert.equal(withApp.at(-1), "/keys/isobot");
+});
+
+test("sandboxed checks can't read the GitHub App's private key", { skip: !mac }, async () => {
+  const { mkdirSync, rmSync } = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(), "isobot-appkey-"));
+  const keys = path.join(root, "github-apps", "isobot");
+  const workspace = path.join(root, "ws");
+  mkdirSync(keys, { recursive: true });
+  mkdirSync(workspace);
+  const key = path.join(keys, "private-key.pem");
+  writeFileSync(key, "secret");
+  try {
+    const profile = sandboxProfile({ workspace, secrets: runnerSecretPaths(path.join(root, "home"), { ISOBOT_GITHUB_APP_DIR: keys }, workspace) });
+    const report = await runChecks(workspace, [`if cat "${key}" >/dev/null 2>&1; then exit 10; fi`], { sandboxProfile: profile, timeoutMs: 60_000 });
+    assert.equal(report.results[0].ok, true, report.results[0].output);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
