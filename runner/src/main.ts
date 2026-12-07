@@ -650,7 +650,7 @@ function jobConversations(rt: Runtime, jobId: string, find: (id: string) => Sess
  * Logs a claude_session event so the conversation shows in the job's list and can be resumed. Returns a line.
  */
 async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: string; number: number },
-  options: { which?: string; ref?: string | null; print?: boolean; session?: string; focus?: boolean; via?: string } = {}): Promise<string> {
+  options: { which?: string; ref?: string | null; print?: boolean; session?: string; client?: string; focus?: boolean; via?: string } = {}): Promise<string> {
   const jobId = Store.jobId(issueRef.owner, issueRef.repo, issueRef.number);
   const which = options.which ?? "best";
   const found = rt.store.historyJob(jobId);
@@ -683,7 +683,7 @@ async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: str
     choice, newSessionId: randomUUID(),
   });
   if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
-  await openRexTab(tab, { session: options.session, focus: options.focus });
+  await openRexTab(tab, { session: options.session, client: options.client, focus: options.focus });
   if (tab.sessionId) {
     rt.store.event(jobId, "opened_in_claude", options.via ? `from ${options.via}: ${tab.summary}` : tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
   }
@@ -1804,9 +1804,10 @@ const HELP = `isobot runner
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
-  claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>]
+  claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]
                       Open a job in Claude Code in a new Rex tab: your last conversation about it, else isobot's
-                      builder session forked, else a new one given the issue and the whole timeline. --list shows them
+                      builder session forked, else a new one given the issue and the whole timeline. --list shows them.
+                      The Rex app it's run from (--client, else the terminal's) goes to the new tab
   verify <repo#n>...  Re-check open PRs left for you: device checks become e2e tests the runner runs on test devices
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
   inspect [repo#n] [--follow] [--json]
@@ -2197,11 +2198,11 @@ async function main(): Promise<void> {
     }
     case "claude": {
       const args = process.argv.slice(3);
-      const valued = ["--session", "--resume"];
+      const valued = ["--session", "--client", "--resume"];
       const target = args.find((a, i) => !a.startsWith("--") && !valued.includes(args[i - 1]));
       const ref = target ? resolveIssue(rt.config, target) : null;
       if (!ref) {
-        console.error("Usage: claude <owner/repo#n | repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>]");
+        console.error("Usage: claude <owner/repo#n | repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]");
         process.exitCode = 2;
         return;
       }
@@ -2212,7 +2213,7 @@ async function main(): Promise<void> {
         return;
       }
       const which = args.includes("--new") ? "new" : args.includes("--builder") ? "builder" : value("--resume") ?? "best";
-      console.log(await openJobInClaude(rt, ref, { which, print: args.includes("--print"), session: value("--session") }));
+      console.log(await openJobInClaude(rt, ref, { which, print: args.includes("--print"), session: value("--session"), client: value("--client") }));
       return;
     }
     case "inspect": {
