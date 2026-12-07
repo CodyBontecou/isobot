@@ -689,6 +689,13 @@ the hour resets and carries on by itself.
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
+- **A builder that times out** returns no result, so the runner reads the session's Claude Code transcript
+  (`~/.claude/projects/...`, in the Container for cloud builds) and adds where the time went to the failure: time in
+  tools against time in the model, time per tool, the five longest steps and the step still running
+  (`runner/src/buildTimeline.ts`). `inspect <job>` shows it; the status line keeps only the first line. For cloud builds
+  that use the Mac relay, the mini's runner log also has one timed line per relay command:
+  `[relay] <job>: <start> 412s (checkout 3s, devices 95s, run 314s) exit 0: <command>`. Time a cloud builder waits
+  for a relay device counts against its limit.
 - **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
