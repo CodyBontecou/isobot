@@ -45,6 +45,23 @@ test("an iOS lease creates and boots a fresh simulator, and release deletes it",
   ]);
 });
 
+test("with argent, a new simulator gets argent's accessibility settings before it boots", async () => {
+  const calls: string[] = [];
+  const exec: Exec = async (command, args) => {
+    calls.push([command, ...args].join(" "));
+    return args[1] === "create" ? ok(`${UDID}\n`) : ok();
+  };
+  const lease = await new LocalDevices("/tmp/isobot-test-devices", exec, {}, undefined, { argent: "/opt/homebrew/bin/argent" })
+    .lease("o/r#4", { ios: { deviceType: "iPhone 17" } });
+  await lease.ensure(["ios"]);
+  assert.deepEqual(calls.slice(0, 3), [
+    ["xcrun", "simctl", "create", "isobot-o-r-4", "iPhone 17"].join(" "),
+    `/opt/homebrew/bin/argent run boot-device --udid ${UDID} --prepareOnly`,
+    `xcrun simctl bootstatus ${UDID} -b`,
+  ]);
+  await lease.release();
+});
+
 test("revive boots a fresh simulator when the job's one stopped, and updates the same env in place", async () => {
   const UDID2 = "99999999-2222-3333-4444-555555555555";
   const calls: string[] = [];

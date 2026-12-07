@@ -1508,7 +1508,20 @@ use that:
   `$ISOBOT_IOS_SIMULATOR` and `$ANDROID_SERIAL` (adb and Gradle read the latter; `$ANDROID_HOME`
   is always set). A device that won't boot retries the job later, keeping the builder's commit,
   rather than failing the issue. At startup the runner deletes any `isobot-*` simulators,
-  isobot-port emulators and `isobot-job-*` AVDs a crash left behind.
+  isobot-port emulators and `isobot-job-*` AVDs a crash left behind. When argent is installed,
+  each new simulator gets argent's accessibility settings before its first boot
+  (`argent run boot-device --prepareOnly`). Without them argent "could not verify all pre-boot
+  accessibility settings" and e2e element waits can miss what's on screen.
+- **Installing the app for the runner's e2e run.** `devices.<platform>.install` is a command that
+  builds the change and installs it on `$ISOBOT_IOS_SIMULATOR` or `$ANDROID_SERIAL`. The runner
+  runs it once per platform before it runs the change's e2e tests, so the results don't depend on
+  the builder having left the app installed. Without it, a device replaced after the builder's
+  install, or a revision that built nothing, fails every test at launch. A failed install fails
+  that platform's tests with the install's output, which goes back to the builder:
+
+  ```json
+  "ios": { "deviceType": "iPhone 17", "install": "xcodebuild build -project App.xcodeproj -scheme App -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot -quiet CODE_SIGNING_ALLOWED=NO && xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/isobot/Build/Products/Debug-iphonesimulator/App.app" }
+  ```
 
 ### On demand, slim and budgeted
 
