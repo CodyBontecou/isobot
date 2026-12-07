@@ -557,6 +557,33 @@ test("changes to CI workflows are pushed like any other change", async () => {
   assert.ok(repo.calls.some(c => c.startsWith("push")));
 });
 
+test("a change to sensitive paths is pushed but left to the owner, with the sensitive label on the issue and the PR", async () => {
+  const { github, pipeline, store, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  // A Dependabot-style pin bump: only a workflow file. Owner-written and otherwise clean, it still waits for the owner.
+  repo.diff_ = { files: [{ path: ".github/workflows/ci.yml", added: 1, removed: 1, binary: false }], changedLines: 2, tripwires: [] };
+  github.add(OWNER, NAME, 34, "Bump actions/checkout", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.equal(store.get("codybontecou/time.md#34")!.state, "pr_open");
+  assert.deepEqual(github.get(OWNER, NAME, 34).labels.sort(), ["isobot:review", "isobot:sensitive"]);
+  const pr = store.get("codybontecou/time.md#34")!.prNumber!;
+  assert.ok(github.get(OWNER, NAME, pr).labels.includes("isobot:sensitive"));
+  assert.match(github.commentsFor(OWNER, NAME, 34).at(-1)!, /touches sensitive paths \(CI, signing, release or deploy config\): \.github\/workflows\/ci\.yml/);
+});
+
+test("a repository can exempt a built-in sensitive glob, and then the change merges", async () => {
+  const { github, pipeline, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], sensitiveExempt: ["**/wrangler*.toml"] };
+  });
+  repo.diff_ = { files: [{ path: "worker/wrangler.toml", added: 1, removed: 0, binary: false }], changedLines: 1, tripwires: [] };
+  github.add(OWNER, NAME, 35, "Add a cron trigger", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 1);
+  assert.ok(!github.get(OWNER, NAME, 35).labels.includes("isobot:sensitive"));
+});
+
 test("claiming an issue removes isobot:failed only when the issue has it", async () => {
   const { github, pipeline } = setup();
   const removed: string[] = [];

@@ -73,6 +73,7 @@ export interface IssueComment {
 const LABEL_COLORS: Record<keyof Labels, string> = {
   proposed: "c5def5", ready: "0e8a16", building: "fbca04", review: "1d76db",
   failed: "b60205", ship: "5319e7", stop: "000000", auto: "0b7285", cleanup: "d4c5f9", content: "bfdadc", land: "0e8a16", hotfix: "d93f0b",
+  sensitive: "e99695",
 };
 
 export const LABEL_DESCRIPTIONS: Record<keyof Labels, string> = {
@@ -88,6 +89,7 @@ export const LABEL_DESCRIPTIONS: Record<keyof Labels, string> = {
   content: "Website content from isobot's SEO research: builds and merges under the site's content policy",
   land: "On a PR: isobot takes it over, updates it, fixes checks and CI, and merges under the usual gates",
   hotfix: "Urgent fix for the live app: ships in the release train's fast lane (no daily wait, no beta soak)",
+  sensitive: "Changes CI, signing, release or deploy config: isobot leaves the merge to its owner",
 };
 
 /** The subset of GitHub the runner needs; an interface so tests can fake it. */
@@ -649,8 +651,9 @@ export class GitHub implements GitHubApi {
     const existing = new Set((await this.octokit.paginate(this.octokit.issues.listLabelsForRepo, { owner, repo, per_page: 100 }))
       .map(label => label.name.toLowerCase()));
     for (const key of Object.keys(labels) as (keyof Labels)[]) {
-      if (existing.has(labels[key].toLowerCase())) continue;
-      await this.octokit.issues.createLabel({ owner, repo, name: labels[key], color: LABEL_COLORS[key], description: LABEL_DESCRIPTIONS[key] });
+      const name = labels[key];
+      if (!name || existing.has(name.toLowerCase())) continue;
+      await this.octokit.issues.createLabel({ owner, repo, name, color: LABEL_COLORS[key], description: LABEL_DESCRIPTIONS[key] });
     }
   }
 }

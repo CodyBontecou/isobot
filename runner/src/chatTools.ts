@@ -1,4 +1,5 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { sensitiveGlobs } from "./policy.js";
 import path from "node:path";
 import { configuredRepos, policyFor, type RunnerConfig } from "./config.js";
 import type { Repo } from "./git.js";
@@ -253,6 +254,7 @@ async function dispatch(name: string, args: Record<string, unknown>, deps: ChatT
       return json({
         autonomy: p.autonomy, ownerAutonomy: p.ownerAutonomy ?? p.autonomy, checks: p.checks, requireCi: p.requireCi,
         minReviewConfidence: p.minReviewConfidence, protectedPaths: p.protectedPaths,
+        sensitivePaths: sensitiveGlobs(p), sensitiveExempt: p.sensitiveExempt ?? [],
         release: p.release, train: p.train ?? null, devices: p.devices ?? null, notes: p.notes ?? null,
       });
     }

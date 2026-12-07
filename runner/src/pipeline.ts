@@ -1224,9 +1224,9 @@ export class Pipeline {
         // Content can't merge with files outside the site's paths, and no one will merge it by hand: the builder takes them back first.
         if (job.kind === "content" && pathRounds < MAX_PATH_ROUNDS) {
           const stray = strayPaths(policy, await repo.diffStat(baseSha, sha));
-          if (stray.protected.length || stray.outside.length) {
+          if (stray.protected.length || stray.sensitive.length || stray.outside.length) {
             pathRounds++;
-            await this.feed(job, { phase: "fixing" }, `↩️ Taking back files content can't change: ${[...stray.protected, ...stray.outside].slice(0, 8).join(", ")}`);
+            await this.feed(job, { phase: "fixing" }, `↩️ Taking back files content can't change: ${[...stray.protected, ...stray.sensitive, ...stray.outside].slice(0, 8).join(", ")}`);
             run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: pathFeedback(stray, policy.allowedPaths ?? []), devices, media: builderMedia, timeoutMinutes }));
             laterRounds.push({ label: `Path fix ${pathRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
@@ -1566,7 +1566,7 @@ export class Pipeline {
     // Handed over before CI for another reason: the owner still hears what the review fell short on.
     if (reviewAfterCi && decision.reasons.length && scoreOnly(context.review)) decision.reasons.push(...reviewShortfalls(context.review, effective));
     if (defer && decision.reasons.length === 0) return { merge: false, reasons: [defer.why], ownerHold: false, defer, ...(outside ? { outside } : {}) };
-    return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold, ...(outside ? { outside } : {}) };
+    return { merge: decision.reasons.length === 0, reasons: decision.reasons, ownerHold, ...(outside ? { outside } : {}), ...(decision.sensitive ? { sensitive: decision.sensitive } : {}) };
   }
 
   /**
@@ -1638,6 +1638,15 @@ export class Pipeline {
       return;
     }
     if (!gate.merge && job.kind === "content" && policy.autonomy === "merge" && !gate.ownerHold) return this.drop(job, context, gate);
+    // Only a change that still touches sensitive paths keeps the label; a revision that took them back drops it.
+    const sensitiveLabel = this.labels.sensitive ?? "isobot:sensitive";
+    if (gate.sensitive?.length) {
+      await github.addLabels(job.owner, job.repo, job.number, [sensitiveLabel]);
+      if (prNumber !== job.number) await github.addLabels(job.owner, job.repo, prNumber, [sensitiveLabel]).catch(() => undefined);
+    } else {
+      await github.removeLabel(job.owner, job.repo, job.number, sensitiveLabel).catch(() => undefined);
+      if (prNumber !== job.number) await github.removeLabel(job.owner, job.repo, prNumber, sensitiveLabel).catch(() => undefined);
+    }
     if (!gate.merge) {
       await github.addLabels(job.owner, job.repo, job.number, [this.labels.review]);
       store.update(job.id, { state: "pr_open" });
@@ -2553,11 +2562,12 @@ function conflictFeedback(conflicts: string[], base: string): string {
   ].join("\n\n");
 }
 
-function pathFeedback(stray: { protected: string[]; outside: string[] }, allowed: string[]): string {
+function pathFeedback(stray: { protected: string[]; sensitive: string[]; outside: string[] }, allowed: string[]): string {
   const list = (files: string[]) => files.slice(0, 20).map(f => `- ${f}`).join("\n");
   return [
     "This content can't publish: it changes files the content train may not touch.",
     ...(stray.protected.length ? [`Protected (CI, headers, workers, manifests, agent config):\n${list(stray.protected)}`] : []),
+    ...(stray.sensitive.length ? [`Sensitive (CI, signing, release or deploy config):\n${list(stray.sensitive)}`] : []),
     ...(stray.outside.length ? [`Outside the site's content paths:\n${list(stray.outside)}`] : []),
     `Content may only change:\n${allowed.map(g => `- ${g}`).join("\n")}`,
     "Put each of these files back as it was before your first commit on this branch (or delete it if you added it), " +

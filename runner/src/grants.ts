@@ -1,4 +1,5 @@
 import { configuredRepos, contentPolicy, policyFor, type RepoPolicy, type RunnerConfig } from "./config.js";
+import { SENSITIVE_PATHS } from "./policy.js";
 
 export interface GrantsInput {
   config: RunnerConfig;
@@ -51,6 +52,7 @@ export function explainGrants(input: GrantsInput): string {
     "  CI configuration (.github/workflows, …) is pushed like any other file; the runner's token needs the `workflow` scope.",
     "",
     `Protected paths (any change to these is left to you): ${config.defaults.protectedPaths.join(", ") || "(none)"}`,
+    `Sensitive paths (CI, signing, release and deploy config; left to you, labelled \`${labels.sensitive ?? "isobot:sensitive"}\`): ${SENSITIVE_PATHS.join(", ")}, and signing settings in build files`,
     "",
     "Per repository",
   );
@@ -74,6 +76,8 @@ function repoLines(policy: RepoPolicy, shipLabel: string, defaults: string[]): s
   return [
     `${autonomy}; a merge needs passing checks, review confidence ≥ ${policy.minReviewConfidence}, risk below high, no weakened tests${policy.requireCi ? ", green GitHub CI" : ""}${policy.checks.length ? "" : " (no checks configured, so it never merges)"}`,
     ...(extra.length ? [`also protected: ${extra.join(", ")}`] : []),
+    ...(policy.sensitivePaths?.length ? [`also sensitive: ${policy.sensitivePaths.join(", ")}`] : []),
+    ...(policy.sensitiveExempt?.length ? [`not sensitive here: ${policy.sensitiveExempt.join(", ")}`] : []),
     ...(policy.release.onMerge.length ? [`after merge runs: ${policy.release.onMerge.join("; ")}`] : []),
     ...(policy.release.onShip.length ? [`after \`${shipLabel}\` runs: ${policy.release.onShip.join("; ")}`] : []),
   ];
