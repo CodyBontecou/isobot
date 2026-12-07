@@ -104,6 +104,7 @@
     "land": "isobot:land",
     "hotfix": "isobot:hotfix"
   },
+  "ownerLogin": "CodyBontecou",
   "trustedAuthors": [],
   "discordCategories": {
     "time.md": "codybontecou/time.md",

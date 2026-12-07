@@ -3,6 +3,7 @@ import { closesIssue, itemSource, type BoardItem } from "./dashboard.js";
 import type { PullDetails } from "./chatTools.js";
 import type { Labels } from "./config.js";
 import { RUNNER_MARKER } from "./notes.js";
+import { requestOwner, type GitHubAppAuth } from "./githubApp.js";
 import type { SweepRepoData } from "./prSweep.js";
 
 export interface Issue {
@@ -95,8 +96,16 @@ export const LABEL_DESCRIPTIONS: Record<keyof Labels, string> = {
 export interface SecretAlert { number: number; type: string; url: string; publiclyLeaked: boolean; createdAt: string; locations: string[] }
 
 export interface GitHubApi {
-  /** Login of the token's owner: the identity isobot acts as, and a trusted author. */
+  /**
+   * The owner's login: whose labels, notes and issues count as theirs. `ownerLogin` in the config, else the token's
+   * account (with a personal token isobot acts as the owner, so the two are the same).
+   */
   viewer(): Promise<string>;
+  /**
+   * Every login that is the owner or isobot itself: the owner, and the account isobot writes as (a GitHub App's
+   * `<slug>[bot]`, or a machine user's token). Use isSelf()/selfLogins() below; absent means `[viewer()]`.
+   */
+  selfLogins?(): Promise<string[]>;
   defaultBranch(owner: string, repo: string): Promise<string>;
   issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]>;
   /** Numbers of the issues and PRs in the repository with a comment created or edited at or after `since` (ISO time). */
@@ -182,14 +191,27 @@ export class GitHub implements GitHubApi {
   /** Requests since the last hourly log line: sent, and answered 304 from the cache. */
   private counts = { sent: 0, notModified: 0, since: Date.now(), routes: new Map<string, number>() };
 
+  /** A GitHub App: each request gets its owner's installation token (githubApp.ts). Null with a personal token. */
+  private app: GitHubAppAuth | null;
+  private token: string;
+  /** `ownerLogin` from the config: required with an App, which has no user of its own. */
+  private ownerLogin: string | undefined;
+  private tokenLogin: Promise<string> | null = null;
+
   constructor(
-    private token: string,
+    auth: string | GitHubAppAuth,
     sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms)),
     /** For tests: the fetch Octokit uses. */
     fetchImpl?: typeof fetch,
+    options: { ownerLogin?: string } = {},
   ) {
+    this.app = typeof auth === "string" ? null : auth;
+    this.token = typeof auth === "string" ? auth : "";
+    this.ownerLogin = options.ownerLogin?.trim() || undefined;
+    if (this.app && !this.ownerLogin) throw new Error("GitHub App authentication needs ownerLogin in runner/config/isobot.json: the App can't tell who the owner is");
     this.octokit = new Octokit({
-      auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
+      ...(this.app ? {} : { auth: this.token }),
+      userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
       // Octokit logs every non-2xx answer as an error, 304s included: those are the cache working, not failures.
       log: { debug: () => {}, info: () => {}, warn: console.warn, error: (message: string, ...rest: unknown[]) => { if (!/ - 304 with id /.test(String(message))) console.error(message, ...rest); } },
     });
@@ -200,6 +222,8 @@ export class GitHub implements GitHubApi {
       const options = raw as unknown as HookOptions;
       const method = String(options.method ?? "GET").toUpperCase();
       const route = `${method} ${String(options.url ?? "")}`;
+      // An App's token is per installation: the one for the account the request is about, the owner's by default.
+      if (this.app) options.headers = { ...options.headers, authorization: `token ${await this.app.token(requestOwner(options) ?? this.ownerLogin!)}` };
       this.count(route);
       if (method !== "GET") return retrying(request, options) as never;
       const endpoint = this.octokit.request.endpoint.parse(options as never) as { url: string; headers: Record<string, string> };
@@ -308,8 +332,24 @@ export class GitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> {
-    const { data } = await this.octokit.users.getAuthenticated();
-    return data.login;
+    return this.ownerLogin ?? await this.writer();
+  }
+
+  async selfLogins(): Promise<string[]> {
+    const logins = [await this.viewer(), await this.writer()];
+    return logins.filter((login, i) => logins.findIndex(l => l.toLowerCase() === login.toLowerCase()) === i);
+  }
+
+  /** The account isobot's own writes come from: the App's bot, or the token's user. */
+  private writer(): Promise<string> {
+    this.tokenLogin ??= (this.app ? this.app.botLogin() : this.octokit.users.getAuthenticated().then(({ data }) => data.login))
+      .catch(error => { this.tokenLogin = null; throw error; });
+    return this.tokenLogin;
+  }
+
+  /** The Authorization header value for a request about `owner`'s repository, outside Octokit. */
+  private async authorization(owner: string): Promise<string> {
+    return this.app ? `token ${await this.app.token(owner)}` : `Bearer ${this.token}`;
   }
 
   async issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]> {
@@ -424,7 +464,7 @@ export class GitHub implements GitHubApi {
   async fileAt(owner: string, repo: string, ref: string, file: string): Promise<Buffer> {
     const route = `https://api.github.com/repos/${owner}/${repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
     const response = await fetch(route, {
-      headers: { Authorization: `Bearer ${this.token}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
+      headers: { Authorization: await this.authorization(owner), Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) {
@@ -727,4 +767,15 @@ export function isDnsFailure(error: unknown): boolean {
     if (typeof e.message === "string" && /\b(ENOTFOUND|EAI_AGAIN)\b|getaddrinfo/.test(e.message)) return true;
   }
   return false;
+}
+
+/** The owner and isobot's own account (GitHubApi.selfLogins), for fakes that only have viewer(). */
+export async function selfLogins(github: Pick<GitHubApi, "viewer" | "selfLogins">): Promise<string[]> {
+  return github.selfLogins ? await github.selfLogins() : [await github.viewer()];
+}
+
+/** Whether `login` is the owner or isobot itself: an approval, a label or a comment that counts as theirs. */
+export async function isSelf(github: Pick<GitHubApi, "viewer" | "selfLogins">, login: string | null | undefined): Promise<boolean> {
+  if (!login) return false;
+  return (await selfLogins(github)).some(self => self.toLowerCase() === login.toLowerCase());
 }

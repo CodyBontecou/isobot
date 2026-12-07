@@ -484,6 +484,29 @@ test("issues from untrusted authors build but never merge automatically", async 
   assert.match(github.commentsFor(OWNER, NAME, 22).at(-1)!, /written by @stranger/);
 });
 
+test("as a GitHub App, isobot's bot and the owner both count: its labels, leases and issues, and the owner's", async () => {
+  const { github, pipeline, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  // isobot writes (comments, labels, issues) as its App's bot; the owner is ownerLogin.
+  github.login = "isobot-app[bot]";
+  github.viewer = async () => "owner";
+  github.selfLogins = async () => ["owner", "isobot-app[bot]"];
+  // An issue isobot filed and approved itself (a follow-up, a Discord ✅ turned into a label): merges.
+  github.add(OWNER, NAME, 60, "Follow-up", ["isobot:ready"], "Do it", "isobot-app[bot]");
+  // The owner's own issue, approved by hand: merges.
+  github.add(OWNER, NAME, 61, "Owner's change", ["isobot:ready"], "Do it", "owner");
+  github.labelers.set(`${OWNER}/${NAME}#61:isobot:ready`, "owner");
+  // Another bot's approval doesn't count.
+  github.add(OWNER, NAME, 62, "Sneaky", ["isobot:ready"], "Do it", "owner");
+  github.labelers.set(`${OWNER}/${NAME}#62:isobot:ready`, "other-app[bot]");
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#60")!.state, "merged");
+  assert.equal(store.get("codybontecou/time.md#61")!.state, "merged");
+  assert.equal(store.get("codybontecou/time.md#62"), null);
+  assert.match(github.commentsFor(OWNER, NAME, 62)[0], /added by @other-app\[bot\]/);
+});
+
 test("an issue edited during the build blocks an automatic merge", async () => {
   const { github, pipeline, builder } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };

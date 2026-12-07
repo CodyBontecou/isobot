@@ -64,7 +64,9 @@ Since 2026-12-05 every duty that doesn't need a Mac is in `cloudDuties`, except 
 `.config/isobot` is on the agents' deny list (`defaultDenyPaths`), like `.asc`, so builders and agents can't read
 these key files.
 
-The base `RUNNER_ENV`: `ISOBOT_GITHUB_TOKEN`, `ISOBOT_HEARTBEAT_URL` (the watchdog, for the lease and the store
+The base `RUNNER_ENV`: `ISOBOT_GITHUB_TOKEN` (or a GitHub App: `ISOBOT_GITHUB_APP_ID` and
+`ISOBOT_GITHUB_APP_PRIVATE_KEY_FILE=.config/isobot/github-app.pem`, with the key in `RUNNER_FILES`; see
+[runner.md](runner.md#github-identity)), `ISOBOT_HEARTBEAT_URL` (the watchdog, for the lease and the store
 mirror), `CLAUDE_CODE_OAUTH_TOKEN`, `ISOBOT_DISCORD_BOT_TOKEN` and `ISOBOT_DISCORD_CHANNEL_ID` (job cards and
 handover messages), and for builds `ISOBOT_SANDBOX_URL` and `ISOBOT_SANDBOX_TOKEN`. `boot.mjs` fixes the role
 (`control`), the runner id (`control` unless set) and `ISOBOT_STORE_MIRROR=1`.

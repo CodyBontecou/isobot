@@ -14,7 +14,7 @@ import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { siteAuditTask } from "./siteAudit.js";
 import type { DiffStat } from "./git.js";
-import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
+import { selfLogins, type GitHubApi, type Issue, type IssueComment, type PullRequest } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, type Alarm } from "./alarm.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
@@ -288,7 +288,7 @@ export class Pipeline {
   private releaseChains = new Map<string, Promise<void>>();
   /** Set on SIGTERM/SIGINT: builds dying because their processes were killed are interruptions, not failures. */
   private shuttingDown = false;
-  private viewer?: string;
+  private selfList?: string[];
 
   constructor(private deps: PipelineDeps) {}
 
@@ -373,9 +373,9 @@ export class Pipeline {
           }
           // Another runner (say the mini, while this is the laptop) already holds the issue: leave it to that one.
           const before = await github.issueComments(owner, repo, issue.number);
-          const viewer = await this.viewerLogin();
+          const selves = await this.selves();
           const held = hasLabel(issue, this.labels.building)
-            ? liveLeases(before, viewer, this.now()).find(lease => lease.runner !== this.runnerId) : undefined;
+            ? liveLeases(before, selves, this.now()).find(lease => lease.runner !== this.runnerId) : undefined;
           if (held) {
             await github.removeLabel(owner, repo, issue.number, this.labels.ready);
             await github.comment(owner, repo, issue.number,
@@ -516,7 +516,7 @@ export class Pipeline {
     const commentId = await github.comment(job.owner, job.repo, job.number, `${text}\n\n${leaseMarker(this.runnerId, until)}`);
     store.setCursor(leaseKey(job.id), JSON.stringify({ commentId, until: until.toISOString(), text }));
     store.setCursor(handOffKey(job.id), "");
-    const contenders = liveLeases(await github.issueComments(job.owner, job.repo, job.number), await this.viewerLogin(), this.now())
+    const contenders = liveLeases(await github.issueComments(job.owner, job.repo, job.number), await this.selves(), this.now())
       .filter(lease => lease.id > baseline).sort((a, b) => a.id - b.id);
     const winner = contenders[0];
     if (winner && winner.runner !== this.runnerId) {
@@ -590,7 +590,7 @@ export class Pipeline {
       console.warn(`[lease] ${job.id}: couldn't check the claim: ${(error as Error).message}`);
       return true;
     }
-    const taker = allLeases(comments, await this.viewerLogin()).find(l => l.id > lease.commentId && l.runner !== this.runnerId);
+    const taker = allLeases(comments, await this.selves()).find(l => l.id > lease.commentId && l.runner !== this.runnerId);
     if (!taker) return true;
     if (forget) {
       store.event(job.id, "claim", `taken over by ${taker.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "superseded", holder: taker.runner });
@@ -611,7 +611,7 @@ export class Pipeline {
   async adoptLapsed(): Promise<Job[]> {
     const { github, store } = this.deps;
     const adopted: Job[] = [];
-    const viewer = await this.viewerLogin();
+    const selves = await this.selves();
     for (const { owner, repo } of configuredRepos(this.deps.config)) {
       let candidates: { issue: Issue; pull: boolean }[];
       try {
@@ -632,7 +632,7 @@ export class Pipeline {
           const local = store.get(storeId(owner, repo, issue.number));
           if (local && [...HELD_STATES, "pr_open", "awaiting_ship"].includes(local.state)) continue;
           const comments = await github.issueComments(owner, repo, issue.number);
-          const leases = allLeases(comments, viewer);
+          const leases = allLeases(comments, selves);
           const last = leases.at(-1);
           // No claim at all: not a runner's job (or one from before leases). A live one: its runner is on it.
           if (!last || leases.some(l => Date.parse(l.until) > this.now().getTime())) continue;
@@ -916,26 +916,25 @@ export class Pipeline {
   }
 
   /**
-   * Work the owner asked for: the auto label, added by the runner's own account. Only that account can
+   * Work the owner asked for: the auto label, added by the owner or by isobot's own account. Only those can
    * apply it meaningfully (the owner by hand, or the runner for the owner's Vox.md notes), so a
-   * collaborator or bot adding it changes nothing.
+   * collaborator or another bot adding it changes nothing.
    */
   async ownerOriginated(issue: Issue): Promise<boolean> {
     if (!hasLabel(issue, this.labels.auto)) return false;
     const by = await this.deps.github.labeledBy(issue.owner, issue.repo, issue.number, this.labels.auto);
-    return Boolean(by) && by!.toLowerCase() === (await this.viewerLogin()).toLowerCase();
+    return isOneOf(by, await this.selves());
   }
 
   private async isTrusted(login: string): Promise<boolean> {
-    const viewer = await this.viewerLogin();
-    return [viewer, ...(this.deps.config.trustedAuthors ?? [])].some(a => a.toLowerCase() === login.toLowerCase());
+    return isOneOf(login, await this.trustedLogins());
   }
 
   /** Builds the task text from the issue, preferring isobot's own vetted proposal over a reporter's raw text. */
   async taskFor(issue: Issue): Promise<TaskSource> {
-    const viewer = await this.viewerLogin();
+    const selves = await this.selves();
     const comments: IssueComment[] = await this.deps.github.issueComments(issue.owner, issue.repo, issue.number);
-    const proposal = comments.filter(c => c.author.toLowerCase() === viewer.toLowerCase() && c.body.includes(PROPOSAL_MARKER)).at(-1);
+    const proposal = comments.filter(c => isOneOf(c.author, selves) && c.body.includes(PROPOSAL_MARKER)).at(-1);
     const kind = this.kindOf(issue.owner, issue.repo, issue);
     const policy = this.policyOf(issue.owner, issue.repo, kind);
     let task = buildTask(proposal ? { ...issue, body: proposal.body } : issue, policy);
@@ -958,9 +957,13 @@ export class Pipeline {
     return { task, trusted: vetted || await this.isTrusted(issue.author), author: issue.author, fingerprint };
   }
 
-  private async viewerLogin(): Promise<string> {
-    this.viewer ??= await this.deps.github.viewer();
-    return this.viewer;
+  /**
+   * The owner and isobot's own account (github.ts selfLogins): the same login with a personal token, two with a
+   * GitHub App or a machine user. Labels, leases, proposals and notes from either count as the owner's side.
+   */
+  private async selves(): Promise<string[]> {
+    this.selfList ??= await selfLogins(this.deps.github);
+    return this.selfList;
   }
 
   async build(job: Job): Promise<void> {
@@ -1942,7 +1945,7 @@ export class Pipeline {
   }
 
   private async trustedLogins(): Promise<string[]> {
-    return [await this.viewerLogin(), ...(this.deps.config.trustedAuthors ?? [])];
+    return [...await this.selves(), ...(this.deps.config.trustedAuthors ?? [])];
   }
 
   /** Starts listening for owner notes on a newly claimed issue. Comments before the first claim are history. */
@@ -2602,22 +2605,22 @@ export function leaseMarker(runner: string, until: Date): string {
   return `<!-- isobot:lease runner=${runner} until=${until.toISOString()} -->`;
 }
 
-/** Every lease in the issue's comments, lapsed or not, oldest first. Only the runner's own account can write one that counts. */
-export function allLeases(comments: IssueComment[], viewer: string): { id: number; runner: string; until: string }[] {
+/** Every lease in the issue's comments, lapsed or not, oldest first. Only the owner's or isobot's account can write one that counts. */
+export function allLeases(comments: IssueComment[], selves: string | string[]): { id: number; runner: string; until: string }[] {
   const leases: { id: number; runner: string; until: string }[] = [];
   for (const comment of comments) {
-    if (comment.author.toLowerCase() !== viewer.toLowerCase()) continue;
+    if (!isOneOf(comment.author, selves)) continue;
     const match = /<!-- isobot:lease runner=([\w.-]+) until=([\dT:.\-Z]+) -->/.exec(comment.body);
     if (match) leases.push({ id: comment.id, runner: match[1], until: match[2] });
   }
   return leases.sort((a, b) => a.id - b.id);
 }
 
-/** Unexpired leases in the issue's comments. Only the runner's own account can write one that counts. */
-export function liveLeases(comments: IssueComment[], viewer: string, now: Date): { id: number; runner: string; until: string }[] {
+/** Unexpired leases in the issue's comments. Only the owner's or isobot's account can write one that counts. */
+export function liveLeases(comments: IssueComment[], selves: string | string[], now: Date): { id: number; runner: string; until: string }[] {
   const leases: { id: number; runner: string; until: string }[] = [];
   for (const comment of comments) {
-    if (comment.author.toLowerCase() !== viewer.toLowerCase()) continue;
+    if (!isOneOf(comment.author, selves)) continue;
     const match = /<!-- isobot:lease runner=([\w.-]+) until=([\dT:.\-Z]+) -->/.exec(comment.body);
     if (match && Date.parse(match[2]) > now.getTime()) leases.push({ id: comment.id, runner: match[1], until: match[2] });
   }
@@ -2686,4 +2689,10 @@ export function lateGrantFeedback(paths: string[]): string {
     "Call `mcp__isobot__request_files` again with exactly the same path: it's approved, so the copy arrives at once in `_granted/<id>/`.",
     "Then finish the part of the task you couldn't do without it, run the checks, and say in your summary what changed now that you have it.",
   ].join("\n");
+}
+
+/** Case-insensitive: GitHub logins compare without case. */
+function isOneOf(login: string | null | undefined, logins: string | string[]): boolean {
+  if (!login) return false;
+  return (Array.isArray(logins) ? logins : [logins]).some(l => l.toLowerCase() === login.toLowerCase());
 }

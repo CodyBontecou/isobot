@@ -2,8 +2,10 @@ import { configuredRepos, contentPolicy, policyFor, type RepoPolicy, type Runner
 
 export interface GrantsInput {
   config: RunnerConfig;
-  /** The runner's GitHub account (the token's owner). */
+  /** The owner's GitHub login (ownerLogin, else the token's account). */
   viewer: string;
+  /** The owner and isobot's own account (github.ts selfLogins); defaults to the owner alone. */
+  selves?: string[];
   /** Discord user ids allowed to chat and use 💻, and where that list came from. */
   chatUsers: { ids: string[]; source: string };
   runnerId: string;
@@ -18,7 +20,8 @@ export interface GrantsInput {
 export function explainGrants(input: GrantsInput): string {
   const { config, viewer } = input;
   const labels = config.labels;
-  const trusted = [viewer, ...(config.trustedAuthors ?? [])].map(login => `@${login}`);
+  const selves = input.selves?.length ? input.selves : [viewer];
+  const trusted = [...selves, ...(config.trustedAuthors ?? [])].map(login => `@${login}`);
   const lines: string[] = [
     `isobot grants (runner \`${input.runnerId}\`)`,
     "",
@@ -29,7 +32,7 @@ export function explainGrants(input: GrantsInput): string {
     "",
     "Merge without you",
     `  Only issues written by ${trusted.join(", ")}, or a stranger's issue rebuilt from isobot's own proposal that it auto-approved.`,
-    `  Owner autonomy applies only when \`${labels.auto}\` was added by @${viewer}.`,
+    `  Owner autonomy applies only when \`${labels.auto}\` was added by ${selves.map(login => `@${login}`).join(" or ")}.`,
     "",
     "Notes to a build",
     `  Issue comments by ${trusted.join(", ")}; Discord thread replies count when the bridge relays them as one of those accounts.`,
@@ -48,7 +51,7 @@ export function explainGrants(input: GrantsInput): string {
     "",
     "Builders and checks",
     "  Builders get no GitHub, Pi, email or API credentials and write only to their workspace; checks run sandboxed with no keychain.",
-    "  CI configuration (.github/workflows, …) is pushed like any other file; the runner's token needs the `workflow` scope.",
+    "  CI configuration (.github/workflows, …) is pushed like any other file; the runner's token needs the `workflow` scope (a GitHub App: Workflows write).",
     "",
     `Protected paths (any change to these is left to you): ${config.defaults.protectedPaths.join(", ") || "(none)"}`,
     "",

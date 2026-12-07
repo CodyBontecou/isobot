@@ -39,7 +39,8 @@ export class Repo {
     private home: string,
     readonly owner: string,
     readonly repo: string,
-    private token: string,
+    /** A token, or a function that gives a current one (a GitHub App's installation token is renewed hourly). */
+    private token: string | (() => Promise<string>),
     /** Overridable for tests (a local bare repository). */
     readonly remote = `https://github.com/${owner}/${repo}.git`,
     private workRoot = path.join(home, "work"),
@@ -47,17 +48,18 @@ export class Repo {
     this.barePath = path.join(home, "repos", owner, `${repo}.git`);
   }
 
-  private authArgs(): string[] {
-    const basic = Buffer.from(`x-access-token:${this.token}`).toString("base64");
+  private authArgs(token: string): string[] {
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
     return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
   }
 
   private async git(args: string[], cwd: string, auth = false, input?: string): Promise<RunResult> {
-    const result = await run("git", [...SAFE, ...(auth ? this.authArgs() : []), ...args], {
+    const token = auth ? (typeof this.token === "string" ? this.token : await this.token()) : "";
+    const result = await run("git", [...SAFE, ...(auth ? this.authArgs(token) : []), ...args], {
       cwd, env: workerEnv({ GIT_CONFIG_NOSYSTEM: "1" }), timeoutMs: 15 * 60_000, input,
     });
     if (result.code !== 0) {
-      const message = (result.stderr || result.stdout).replaceAll(this.token, "***").trim();
+      const message = (token ? (result.stderr || result.stdout).replaceAll(token, "***") : result.stderr || result.stdout).trim();
       throw new Error(`git ${args[0]} failed: ${message.slice(-1500)}`);
     }
     return result;

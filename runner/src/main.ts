@@ -42,6 +42,7 @@ import type { Builder } from "./builder.js";
 import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
+import { GitHubAppAuth } from "./githubApp.js";
 import { TERMINAL_MARKER } from "./notes.js";
 import { VERIFY_NOTE } from "./deviceChecks.js";
 import { Handoff, HandoffWatch } from "./handoff.js";
@@ -98,6 +99,8 @@ interface Runtime {
   env: Environment;
   store: Store;
   github: GitHub;
+  /** Git's credential for `owner`'s repositories: the token, or the GitHub App's current installation token. */
+  gitToken: (owner: string) => string | (() => Promise<string>);
   pipeline: Pipeline;
   /** The decision model's live severity and shadow answers (decisions.ts); null without OPENROUTER_API_KEY. */
   decisions: Decisions | null;
@@ -216,7 +219,10 @@ function runtime(): Runtime {
   // Builders don't see the global git config (credential helpers); give them its identity only.
   setGitIdentity(process.env.ISOBOT_GIT_NAME ?? globalGit("user.name"), process.env.ISOBOT_GIT_EMAIL ?? globalGit("user.email"));
   const store = new Store(path.join(env.home, "runner.sqlite"));
-  const github = new GitHub(env.githubToken);
+  // A GitHub App (its own identity, hourly tokens) when configured, else the personal token (docs/runner.md, "GitHub identity").
+  const app = env.githubApp ? new GitHubAppAuth(env.githubApp) : null;
+  const github = new GitHub(app ?? env.githubToken!, undefined, undefined, { ownerLogin: config.ownerLogin });
+  const gitToken = (owner: string) => app ? () => app.token(owner) : env.githubToken!;
   // Builders and checks may read the shared clones (workspaces borrow their objects) but not secrets or state.
   const secrets = ["runner.env", "runner.sqlite", "runner.sqlite-wal", "runner.sqlite-shm", "logs", "runner.lock", "paused", "heartbeat.json", "webhooks"]
     .map(entry => path.join(env.home, entry)).concat(path.resolve(process.cwd(), ".env.runner"));
@@ -248,7 +254,7 @@ function runtime(): Runtime {
     sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
-  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
+  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, gitToken(owner));
   const relayAgent = env.relay ? new RelayAgent({
     url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, caps: relayCaps(devices), devices,
     repoFor: async fullName => {
@@ -598,7 +604,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, gitToken, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1477,7 +1483,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
   return {
     config: rt.config, store: rt.store, github: rt.github, home: rt.env.home, chatDir, live,
     // Checkouts go under the chat's directory, the only place its Read tool can reach.
-    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubToken, undefined, path.join(chatDir, "checkouts")),
+    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.gitToken(owner), undefined, path.join(chatDir, "checkouts")),
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
@@ -1554,7 +1560,7 @@ async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<Boar
 /** `cloud-smoke`: every cloud-build step for real, against a throwaway clone and branch. Nothing is pushed. */
 async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean, engine: "claude" | "codex" = "claude"): Promise<boolean> {
   const home = mkdtempSync(path.join(tmpdir(), "isobot-cloud-smoke-"));
-  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubToken))!;
+  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.gitToken(o)))!;
   const repo = cloud.repo(owner, name);
   const branch = `isobot/smoke-${Date.now()}`;
   const step = (label: string) => console.log(`[cloud-smoke] ${new Date().toISOString().slice(11, 19)} ${label}`);
@@ -1684,6 +1690,14 @@ async function doctor(rt: Runtime): Promise<boolean> {
     ? `ℹ️  Outside-originated changes that trip the outside-change checks get a second review from ${outsideLimits(rt.config).reviewModel}; up to ${outsideLimits(rt.config).mergesPerDay} merge on their own per repository a day.`
     : "⚠️  No OPENROUTER_API_KEY: outside-originated changes that trip the outside-change checks go to you instead of a second reviewer.");
   if (process.env.ANTHROPIC_API_KEY) console.log("ℹ️  ANTHROPIC_API_KEY is set in the runner's environment; builders never receive it, so they use the subscription login.");
+  try {
+    const [owner, ...self] = await rt.github.selfLogins();
+    report(true, "GitHub identity", rt.env.githubApp
+      ? `GitHub App ${rt.env.githubApp.appId}: writes as @${self[0] ?? owner}; @${owner} (ownerLogin) is the owner`
+      : self.length ? `token of @${self[0]}; @${owner} (ownerLogin) is the owner` : `token of @${owner}, who is the owner`);
+  } catch (error) {
+    report(false, "GitHub identity", (error as Error).message);
+  }
   for (const { owner, repo } of configuredRepos(rt.config)) {
     try {
       const branch = await rt.github.defaultBranch(owner, repo);
@@ -2233,7 +2247,7 @@ async function main(): Promise<void> {
       const chatEnv = process.env.ISOBOT_CHAT_USERS ? "ISOBOT_CHAT_USERS" : process.env.ISOBOT_ALLOWED_USERS ? "ISOBOT_ALLOWED_USERS" : null;
       const ids = (process.env.ISOBOT_CHAT_USERS || process.env.ISOBOT_ALLOWED_USERS || "").split(",").map(s => s.trim()).filter(Boolean);
       console.log(explainGrants({
-        config: rt.config, viewer: await rt.github.viewer(), runnerId: rt.env.runnerId,
+        config: rt.config, viewer: await rt.github.viewer(), selves: await rt.github.selfLogins(), runnerId: rt.env.runnerId,
         chatUsers: { ids, source: chatEnv ?? "The Discord bot's owner (ISOBOT_CHAT_USERS and ISOBOT_ALLOWED_USERS are unset)" },
         repo: ref ? `${ref.owner}/${ref.repo}` : target,
       }));
