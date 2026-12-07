@@ -910,6 +910,10 @@ auto-retry run on the leader, so their rows are there. `npm run runner -- decisi
 
 ## Approval by scope
 
+Triage runs every `triageMinutes` (2): a pass collects what's new from each source and asks Claude only when
+something arrived, so a bug report becomes an issue within a couple of minutes, and a quiet pass costs only the
+sources' API polling.
+
 Triage rates every proposal `small` or `major`. Small means a bug fix or a contained feature that
 fits the app as it is; major means redesigns, new screens or flows, data-model changes, anything
 touching purchases, sign-in, privacy, permissions, tracking, new services or dependencies, and

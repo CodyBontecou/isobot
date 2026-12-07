@@ -1,6 +1,6 @@
 {
   "pollSeconds": 60,
-  "triageMinutes": 30,
+  "triageMinutes": 2,
   "maxConcurrentJobs": 3,
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
