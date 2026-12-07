@@ -1158,8 +1158,10 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
 1. **Research.** `perDay` times a day, spread evenly over `content.hours` (06:00–22:00 by default),
    a Claude run reads the site in a fresh checkout of main and the site's OpenSEO project: its
    context and research log, 28 days of Search Console data, and keyword, SERP and competitor
-   tools within `maxCreditsPerRun`. It picks one piece of work: a new post, guide or tutorial, a
-   small free browser tool, or a refresh of a page that already gets impressions. It skips when
+   tools within `maxCreditsPerRun`, and the gaps from the latest AI visibility audit (step 6). It picks
+   one piece of work: a new post, guide or tutorial, a small free browser tool, a comparison of
+   several apps (for "best X" and "X alternatives" questions), or a refresh of a page that already
+   gets impressions. It skips when
    nothing is worth doing, and holds back while three or more content issues are still open.
 2. **Issue.** The brief becomes an issue labelled `isobot:content`, `isobot:ready` and `isobot:auto`,
    and 📝 goes to the staff channel. The repos are public, so the brief has no Search Console numbers:
@@ -1180,7 +1182,10 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
      control container deploys from its own CI instead (ugc.community moved to `deploy.yml` for this);
    - the builder and reviewer get the content standard: claims about the app checked against its
      source, primary sources for other products, no duplicate pages, links both ways, the site's
-     conventions (`content.notes`), and a `Published URLs:` line at the end of the summary. What
+     conventions (`content.notes`), and a `Published URLs:` line at the end of the summary. For AI
+     answers: the answer in the first two sentences, the product's exact name (and former name)
+     every time, platforms and prices as plain facts, tables for comparable facts; comparisons name
+     every option fairly, with sourced facts, and say the site makes one of the apps. What
      can't be verified is left out instead of flagged. In cloud builds the builder screenshots its
      pages in headless Chromium at 390 and 1280 px and validates XML output with `xmllint`;
    - the reviewer judges it as an editor (`CONTENT_REVIEW_RULES` in builder.ts), with WebFetch and
@@ -1205,13 +1210,34 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
 5. **Weekly report.** On `content.reportWeekday` (Monday by default), each site's Search Console
    picture goes to the staff channel: clicks and impressions week over week, movers, how the week's
    pages are doing, refresh candidates and anything broken. It uses only free tools.
+6. **Weekly AI visibility audit.** Each site's OpenSEO project has an AI visibility tracker: 12
+   neutral questions people ask about its market, answered by ChatGPT, Gemini and Google AI Mode
+   every Sunday at 05:00 (America/Puerto_Rico) on OpenSEO's own schedule, about 72 credits a site
+   a week. The runner doesn't start checks or change trackers; set them in OpenSEO. On
+   `content.aiVisibilityWeekday` (Monday by default) a Claude run reads the newest scheduled run:
+   per engine, the answers that name the app and those that cite its site, the 28-day trend, the
+   gaps (questions where a competitor is named and the app isn't) and the pages AI cites instead.
+   While the day's budget allows it may spend up to about 30 credits on one ChatGPT fan-out
+   (`explore_prompt`) and a SERP. It saves an OpenSEO report, adds one line to the research log, and
+   posts 🤖 to the staff channel. Then:
+   - the counts are kept as `content:<repo>:ai:<day>` for the board's metrics;
+   - the gaps go to every research run until the next audit (`content:<repo>:ai:gaps`);
+   - plain category wording AI answers use ("health data export", an old name) goes to the ASO
+     train's next proposal for the same repo (`content:<repo>:ai:aso`), as a hint, not a measurement;
+   - off-site work only you can do (getting onto a list the answers cite, outreach to a cited author,
+     a directory submission, an honest community answer) comes to the staff channel as 🔗, with a
+     draft, once per task. It never becomes an issue or a build: the repos are public, and these
+     need you.
+   Perplexity isn't tracked weekly (its API answers cost far more: a 4-engine check of 12 questions was about 700 credits against 72 for the other three); run a one-off
+   4-engine check in OpenSEO each quarter. Run the audit now with
+   `npm run runner -- content <repo> ai`.
 
 **Credits.** Each research run reports the OpenSEO balance before and after. Research stops for the
 day at `maxCreditsPerDay` (default 1500), and stops entirely below `minCreditsRemaining`
 (default 300), with one ⏸ message a day saying so. Only research updates the stored balance, so
 while paused for a low balance the runner asks OpenSEO for the live one (a `whoami` run, free, at
 most once an hour). Once credits are topped up the pause lifts on its own, with a ▶ message. Builders can't use OpenSEO at all (the builder
-settings deny `mcp__plugin_openseo_openseo`); only the research, publish and report runs may, with
+settings deny `mcp__plugin_openseo_openseo`); only the research, publish, report and AI audit runs may, with
 a fixed list of tools. None of them can delete anything or change OpenSEO schedules and trackers.
 
 Run one now with `npm run runner -- content <repo> research` (files an issue; add `--dry-run` to print the brief and file nothing) or
@@ -1232,7 +1258,7 @@ to its issue. To build a dropped piece again, reopen its issue and comment `retr
 ```
 
 Runner-wide limits go under the top-level `content`: `maxConcurrentJobs`, `maxCreditsPerRun`,
-`maxCreditsPerDay`, `minCreditsRemaining`, `reportWeekday`, `hours`.
+`maxCreditsPerDay`, `minCreditsRemaining`, `reportWeekday`, `aiVisibilityWeekday`, `hours`.
 
 ## ASO train
 

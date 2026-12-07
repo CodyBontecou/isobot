@@ -605,6 +605,21 @@ export class AsoTrain {
   }
 
   /** What the last changes did to ranks, for the research prompt. */
+  /**
+   * How AI answers describe the app's category, from the content train's weekly AI visibility audit of the same
+   * repo's site (content.ts aiVisibility): wording worth weighing for the name and subtitle, never a competitor's name.
+   */
+  private aiHints(app: App): string {
+    const stored = this.deps.store.cursor(`content:${app.owner}/${app.repo}:ai:aso`.toLowerCase());
+    if (!stored) return "";
+    try {
+      const { day, hints } = JSON.parse(stored) as { day: string; hints: string };
+      return hints ? `How AI answers (ChatGPT, Gemini, Google AI Mode) describe this kind of app, from the ${day} AI visibility audit of the app's website. Weigh this wording for the name and subtitle where it also has App Store demand; it is not a measurement of App Store search:\n${String(hints).slice(0, 1000)}` : "";
+    } catch {
+      return "";
+    }
+  }
+
   private outcomes(app: App): string {
     if (isPlay(app)) return this.playOutcomes(app);
     const lines = this.history(app).slice(-3).map(e => {
@@ -967,6 +982,7 @@ export class AsoTrain {
       `Measured phrases (${cells.length} tracked in ${storefront}; up to 150 with the highest demand). phrase | rank | demand | difficulty | coverage:\n${table.join("\n") || "(none measured yet)"}`,
       previous ? `Your previous proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 4000)}` : "No previous proposal.",
       this.outcomes(app),
+      this.aiHints(app),
       ((line) => line ? `How the App Store listing converts, from Apple's analytics (impressions and product page views are App Store visits; page → download is first-time downloads per product page view; the promotional text, screenshots and subtitle are what a visitor reads):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
       "The app's repository (main branch) is the current directory, read-only.",
     ].filter(Boolean).join("\n\n");
