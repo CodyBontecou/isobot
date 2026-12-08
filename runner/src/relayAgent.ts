@@ -51,8 +51,11 @@ export interface RelayAgentOptions {
   id: string;
   /** Tasks at once. */
   slots: number;
-  /** What this Mac offers: xcode, ios, android. */
-  caps: string[];
+  /**
+   * What this Mac offers: xcode, ios, android. A function is asked again on every connect and every few minutes
+   * (CAPS_RECHECK_MS): when the answer changes, the agent reconnects to advertise it, and logs `why`.
+   */
+  caps: string[] | (() => RelayCaps);
   /** The repository's relay settings, or null when it may not use this Mac. */
   repoFor(fullName: string): Promise<{ repo: RelayRepo; defaultBranch: string; devices?: DeviceSpec } | null>;
   /** A snapshot bundle from the hub. */
@@ -78,11 +81,16 @@ export interface RelaySocket {
   onerror: ((event: unknown) => void) | null;
 }
 
+/** This Mac's capabilities, and why any platform it could otherwise offer is left out. */
+export interface RelayCaps { caps: string[]; why?: string }
+
 /** The snapshot ref the sandbox bundles (sandbox/relay/mcp.mjs). */
 const SNAPSHOT_REF = "refs/isobot/relay";
 const OUTPUT_BYTES = 12_000;
 const PING_MS = 30_000;
 const RECONNECT_MS = [1_000, 5_000, 15_000, 60_000];
+/** How often the agent checks whether what it offers changed (a template AVD deleted or restored). */
+export const CAPS_RECHECK_MS = 5 * 60_000;
 /** Jobs the hub hasn't ended after this long without a call are released here anyway. */
 const IDLE_JOB_MS = 4 * 60 * 60_000;
 
@@ -102,6 +110,8 @@ export class RelayAgent {
   private timers: NodeJS.Timeout[] = [];
   private log: (line: string) => void;
   private now: () => number;
+  /** What the open connection advertised (the hub routes by it). */
+  private advertised: string[] = [];
 
   constructor(private o: RelayAgentOptions) {
     // Timestamped, so a job's waits, boots and commands can be timed from the runner log.
@@ -113,6 +123,31 @@ export class RelayAgent {
     this.connect();
     this.timers.push(setInterval(() => { try { this.socket?.send("ping"); } catch { /* reconnects on close */ } }, PING_MS).unref());
     this.timers.push(setInterval(() => void this.releaseIdle(), 10 * 60_000).unref());
+    this.timers.push(setInterval(() => this.recheckCaps(), CAPS_RECHECK_MS).unref());
+  }
+
+  /** What this Mac offers right now. A failing check offers the last known set rather than nothing. */
+  private currentCaps(): RelayCaps {
+    if (Array.isArray(this.o.caps)) return { caps: this.o.caps };
+    try { return this.o.caps(); } catch (error) {
+      this.log(`checking this Mac's capabilities failed: ${(error as Error).message}`);
+      return { caps: this.advertised };
+    }
+  }
+
+  /**
+   * Reconnects when what this Mac offers changed since it connected, so the hub stops sending it work it can't do
+   * (and sends it again once it can). Running tasks survive: the new connection's hello names them (exposed for tests).
+   */
+  recheckCaps(): boolean {
+    if (!this.socket || this.stopped) return false;
+    const now = this.currentCaps();
+    if (now.caps.join(",") === this.advertised.join(",")) return false;
+    const dropped = this.advertised.filter(c => !now.caps.includes(c));
+    const added = now.caps.filter(c => !this.advertised.includes(c));
+    this.log(`capabilities changed (${[...dropped.map(c => `-${c}`), ...added.map(c => `+${c}`)].join(" ")})${now.why ? `: ${now.why}` : ""}; reconnecting to advertise them`);
+    this.socket.close();
+    return true;
   }
 
   async stop(): Promise<void> {
@@ -127,7 +162,10 @@ export class RelayAgent {
     if (this.stopped) return;
     const url = new URL(this.o.url);
     url.searchParams.set("id", this.o.id);
-    url.searchParams.set("caps", this.o.caps.join(","));
+    const { caps, why } = this.currentCaps();
+    this.advertised = caps;
+    if (why) this.log(why);
+    url.searchParams.set("caps", caps.join(","));
     url.searchParams.set("slots", String(this.o.slots));
     const socket = this.o.socket
       ? this.o.socket(url.href, this.o.token)
@@ -136,7 +174,7 @@ export class RelayAgent {
     this.socket = socket;
     socket.onopen = () => {
       this.failures = 0;
-      this.log(`connected as ${this.o.id} (${this.o.caps.join(", ") || "no capabilities"}, ${this.o.slots} at once)`);
+      this.log(`connected as ${this.o.id} (${caps.join(", ") || "no capabilities"}, ${this.o.slots} at once)`);
       socket.send(JSON.stringify({ t: "hello", running: [...this.running.keys()] }));
     };
     socket.onmessage = event => { if (typeof event.data === "string") this.receive(event.data); };
@@ -162,7 +200,11 @@ export class RelayAgent {
       const task = message.task;
       this.running.set(task.id, task.job);
       const work: Promise<void> = this.execute(task)
-        .catch((error: Error): RelayResult => ({ exitCode: null, timedOut: false, output: "", error: error.message.slice(0, 2000) }))
+        .catch((error: Error): RelayResult => {
+          // A device this Mac can't boot (a template AVD gone): stop offering it now rather than at the next check.
+          this.recheckCaps();
+          return { exitCode: null, timedOut: false, output: "", error: error.message.slice(0, 2000) };
+        })
         .then(result => this.reply(task.id, result))
         .finally(() => { this.running.delete(task.id); this.work.delete(work); });
       this.work.add(work);
@@ -278,9 +320,34 @@ const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
 /** A command for a log line: one line, at most 160 characters. */
 const oneLine = (command: string) => { const line = command.replace(/\s+/g, " ").trim(); return line.length > 160 ? `${line.slice(0, 159)}…` : line; };
 
-/** This Mac's relay capabilities: Xcode always (the runner needs it), and each platform its device budget allows. */
-export function relayCaps(devices: Devices | undefined): string[] {
+/** The template AVD every Mac is set up with (docs/runner.md, "Test devices and the isobot shell"). */
+export const DEFAULT_ANDROID_TEMPLATE = "isobot-api35";
+
+/** The template AVDs the repositories that use the relay name, or the default when none names one. */
+export function relayAndroidTemplates(policies: { macRelay?: boolean; devices?: DeviceSpec }[]): string[] {
+  const named = policies.flatMap(p => p.macRelay && p.devices?.android?.avd ? [p.devices.android.avd] : []);
+  return named.length ? [...new Set(named)] : [DEFAULT_ANDROID_TEMPLATE];
+}
+
+/**
+ * This Mac's relay capabilities: Xcode always (the runner needs it), and each platform its device budget allows.
+ * Android also needs every template AVD the relayed repositories name (`devices.android.avd`): a Mac without one
+ * would fail every Android device test with "the template AVD … doesn't exist", so it doesn't offer android and the
+ * hub sends that work to another Mac, or holds it until one can take it.
+ */
+export function relayCaps(devices: Devices | undefined, androidTemplates: string[] = []): RelayCaps {
   const caps = ["xcode"];
-  for (const platform of ["ios", "android"] as Platform[]) if (devices && (devices.boots?.(platform) ?? true)) caps.push(platform);
-  return caps;
+  let why: string | undefined;
+  for (const platform of ["ios", "android"] as Platform[]) {
+    if (!devices || !(devices.boots?.(platform) ?? true)) continue;
+    if (platform === "android" && devices.hasAvd) {
+      const missing = [...new Set(androidTemplates)].filter(name => !devices.hasAvd!(name));
+      if (missing.length) {
+        why = `not offering android: the template AVD${missing.length === 1 ? "" : "s"} ${missing.join(", ")} ${missing.length === 1 ? "doesn't" : "don't"} exist on this Mac (create ${missing.length === 1 ? "it" : "them"} with avdmanager; see docs/runner.md)`;
+        continue;
+      }
+    }
+    caps.push(platform);
+  }
+  return why ? { caps, why } : { caps };
 }

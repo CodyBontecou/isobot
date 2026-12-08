@@ -9,7 +9,7 @@ import { parseRelayCheck, relayChecks, relayTools, type SandboxApi } from "./clo
 import type { DeviceLease, DeviceSpec, Devices } from "./devices.js";
 import { Repo } from "./git.js";
 import { sh } from "./proc.js";
-import { RelayAgent, relayCaps, type RelayResult, type RelaySocket, type RelayTask } from "./relayAgent.js";
+import { RelayAgent, relayAndroidTemplates, relayCaps, type RelayResult, type RelaySocket, type RelayTask } from "./relayAgent.js";
 
 const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_CONFIG_NOSYSTEM: "1" };
 Object.assign(process.env, GIT_ENV);
@@ -152,8 +152,8 @@ test("device requests and device commands use one lease per job, held while a co
   assert.deepEqual(calls, ["ensure ios", "ensure ios", "hold ios", "release hold"]);
   await f.agent.end("job-1");
   assert.equal(calls.at(-1), "release");
-  assert.deepEqual(relayCaps(devices), ["xcode", "ios", "android"]);
-  assert.deepEqual(relayCaps({ ...devices, boots: p => p === "ios" }), ["xcode", "ios"]);
+  assert.deepEqual(relayCaps(devices).caps, ["xcode", "ios", "android"]);
+  assert.deepEqual(relayCaps({ ...devices, boots: p => p === "ios" }).caps, ["xcode", "ios"]);
 });
 
 test("once a job has devices, a command that names none still holds them and gets their ids", async () => {
@@ -204,6 +204,53 @@ test("over the socket: hello says what's running and tasks are answered", async 
   assert.equal(done.t, "done");
   assert.equal(done.id, "t1");
   assert.match(done.result.error, /may not use the Mac relay/);
+  await agent.stop();
+});
+
+test("relayCaps offers android only when every template AVD the repositories name exists here", () => {
+  const avds = new Set(["isobot-api35"]);
+  const devices = { lease: async () => { throw new Error("unused"); }, cleanupStale: async () => {}, hasAvd: (name: string) => avds.has(name) } as Devices;
+  assert.deepEqual(relayCaps(devices, ["isobot-api35"]), { caps: ["xcode", "ios", "android"] });
+  const missing = relayCaps(devices, ["isobot-api35", "pixel-tablet"]);
+  assert.deepEqual(missing.caps, ["xcode", "ios"]);
+  assert.match(missing.why!, /template AVD pixel-tablet doesn't exist on this Mac/);
+  avds.clear();
+  assert.deepEqual(relayCaps(devices, ["isobot-api35"]).caps, ["xcode", "ios"]);
+  assert.deepEqual(relayAndroidTemplates([{ macRelay: true, devices: { android: { avd: "a" } } }, { macRelay: false, devices: { android: { avd: "b" } } }, { macRelay: true }]), ["a"]);
+  assert.deepEqual(relayAndroidTemplates([]), ["isobot-api35"]);
+  // A Devices without the check (tests, older fakes) keeps offering android.
+  assert.deepEqual(relayCaps({ ...devices, hasAvd: undefined }, ["isobot-api35"]).caps, ["xcode", "ios", "android"]);
+});
+
+test("the agent advertises what it can do now: a template AVD going or coming back reconnects with new caps", async () => {
+  const urls: string[] = [];
+  const logs: string[] = [];
+  const sockets: RelaySocket[] = [];
+  let caps = { caps: ["xcode", "ios", "android"] } as { caps: string[]; why?: string };
+  const agent = new RelayAgent({
+    url: "wss://relay.invalid/relay/agent", token: "t", id: "MacBook-Pro", slots: 1, caps: () => caps,
+    repoFor: async () => null, download: async () => Buffer.alloc(0), run: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+    log: line => logs.push(line),
+    socket: url => {
+      urls.push(new URL(url).searchParams.get("caps")!);
+      const socket: RelaySocket = { send: () => undefined, close: () => socket.onclose?.(), onopen: null, onmessage: null, onclose: null, onerror: null };
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  agent.start();
+  sockets[0].onopen!();
+  assert.equal(agent.recheckCaps(), false, "nothing changed");
+  caps = { caps: ["xcode", "ios"], why: "not offering android: the template AVD isobot-api35 doesn't exist on this Mac" };
+  assert.equal(agent.recheckCaps(), true);
+  assert.ok(logs.some(l => /capabilities changed \(-android\): not offering android/.test(l)));
+  for (let i = 0; i < 200 && urls.length < 2; i++) await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(urls, ["xcode,ios,android", "xcode,ios"]);
+  sockets[1].onopen!();
+  assert.ok(logs.some(l => /connected as MacBook-Pro \(xcode, ios, 1 at once\)/.test(l)));
+  caps = { caps: ["xcode", "ios", "android"] };
+  assert.equal(agent.recheckCaps(), true);
+  assert.ok(logs.some(l => /capabilities changed \(\+android\)/.test(l)));
   await agent.stop();
 });
 

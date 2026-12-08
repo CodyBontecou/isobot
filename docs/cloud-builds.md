@@ -135,7 +135,10 @@ their commands run on a Mac that is connected to the relay:
   Mac don't come back: the builder edits in the Container and runs the command again.
 - **A job sticks to its Mac** while that Mac is connected, because its checkout and devices are there. Otherwise a
   task goes to the least busy Mac that has what it needs (`xcode`, `ios`, `android`; a Mac offers a platform its
-  device budget can boot). A task waits up to 30 minutes for one. A Mac that disconnects gets 2 minutes to come back
+  device budget can boot, and `android` only while every template AVD the `macRelay` repositories name in
+  `devices.android.avd`, or `isobot-api35` when none does, exists on it). The Mac checks again every 5 minutes and
+  after a task fails, and reconnects with what it offers when that changes, logging `[relay] capabilities changed
+  (-android): not offering android: the template AVD … doesn't exist on this Mac`. Its running tasks carry on. A task waits up to 30 minutes for one. A Mac that disconnects gets 2 minutes to come back
   and say what it's still running; after that its tasks are queued again (twice at most).
 - **No credentials cross.** The Container calls the Worker's own host; its outbound handler answers, naming the job
   from the Container it serves, so a sandbox can only submit and read its own tasks. Macs authenticate with

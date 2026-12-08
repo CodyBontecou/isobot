@@ -73,6 +73,8 @@ export interface Devices {
   lease(jobId: string, spec: DeviceSpec, options?: LeaseOptions): Promise<DeviceLease>;
   /** Whether this runner boots the platform at all (its deviceBudget isn't 0). Unset: it does. */
   boots?(platform: Platform): boolean;
+  /** Whether the template AVD `name` exists on this Mac (its config.ini). Unset: assumed to. */
+  hasAvd?(name: string): boolean;
   /** At startup, before any job runs: removes devices a crashed runner left behind. */
   cleanupStale(): Promise<void>;
 }
@@ -358,6 +360,10 @@ export class LocalDevices implements Devices {
     return !this.options.budget || this.options.budget.limits[platform] >= 1;
   }
 
+  hasAvd(name: string): boolean {
+    return existsSync(path.join(this.avdHome, `${name}.avd`, "config.ini"));
+  }
+
   private get adb(): string { return path.join(this.sdk, "platform-tools", "adb"); }
   private get emulator(): string { return path.join(this.sdk, "emulator", "emulator"); }
 
@@ -589,7 +595,11 @@ export class LocalDevices implements Devices {
   /** A job's own AVD: the template's config.ini (system image, hardware) and nothing else. */
   private createJobAvd(template: string, name: string): () => void {
     const config = path.join(this.avdHome, `${template}.avd`, "config.ini");
-    if (!existsSync(config)) throw new Error(`the template AVD ${template} doesn't exist (no ${config}); create it in Android Studio or with avdmanager`);
+    // The Mac's setup, not the change: the job waits and retries (the relay stops offering android meanwhile).
+    if (!existsSync(config)) {
+      throw new TransientError(`the template AVD ${template} doesn't exist on this Mac (no ${config}); create it in Android Studio or with avdmanager. ` +
+        `isobot retries in ${MISSING_AVD_RETRY_MS / 60_000} minutes`, MISSING_AVD_RETRY_MS);
+    }
     const dir = path.join(this.avdHome, `${name}.avd`);
     const remove = () => { rmSync(dir, { recursive: true, force: true }); rmSync(path.join(this.avdHome, `${name}.ini`), { force: true }); };
     remove();
@@ -673,6 +683,9 @@ export class LocalDevices implements Devices {
     return result;
   }
 }
+
+/** How long to wait before trying again when the template AVD is missing on this Mac. */
+export const MISSING_AVD_RETRY_MS = 30 * 60_000;
 
 /** How long to wait before trying again when someone else's emulator holds the AVD. */
 export const LOCKED_AVD_RETRY_MS = 15 * 60_000;
