@@ -18,6 +18,8 @@ export interface Issue {
   author: string;
   /** When it was opened (ISO), when GitHub said. */
   createdAt?: string;
+  /** True when this "issue" is a pull request (GitHub's issues API returns both). */
+  pullRequest?: boolean;
 }
 
 export interface PullRequest {
@@ -750,7 +752,7 @@ export function combineCi(runs: { status: string; conclusion: string | null }[],
 
 function toIssue(owner: string, repo: string, item: {
   number: number; title: string; body?: string | null; html_url: string; state: string;
-  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string;
+  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string; pull_request?: unknown;
 }): Issue {
   return {
     owner, repo, number: item.number, title: item.title, body: item.body ?? "", url: item.html_url,
@@ -758,6 +760,7 @@ function toIssue(owner: string, repo: string, item: {
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
     ...(item.created_at ? { createdAt: item.created_at } : {}),
+    ...(item.pull_request ? { pullRequest: true } : {}),
   };
 }
 

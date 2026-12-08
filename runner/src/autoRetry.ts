@@ -40,7 +40,7 @@ export interface AutoRetryDeps {
   };
   /** Whether this runner leads: only the leader retries; every runner closes its own resolved jobs. */
   leading?: boolean;
-  /** Pipeline.rebuild: adds the ready label after checking the issue is open and not stopped. */
+  /** Pipeline.rebuild: adds the ready label (the land label on a PR) after checking the issue is open and not stopped. */
   rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }>;
   /**
    * Called once per retry started, with its attempt number: the decision model's shadow guess (decisions.ts

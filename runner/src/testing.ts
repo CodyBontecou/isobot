@@ -126,7 +126,10 @@ export class FakeGitHub implements GitHubApi {
   async openIssues(owner: string, repo: string): Promise<Issue[]> {
     return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && i.state === "open");
   }
-  async issue(owner: string, repo: string, number: number): Promise<Issue> { return structuredClone(this.get(owner, repo, number)); }
+  async issue(owner: string, repo: string, number: number): Promise<Issue> {
+    const issue = structuredClone(this.get(owner, repo, number));
+    return this.prIssues.has(`${owner}/${repo}#${number}`) ? { ...issue, pullRequest: true } : issue;
+  }
   async addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void> {
     const issue = this.get(owner, repo, number);
     for (const label of labels) if (!issue.labels.includes(label)) issue.labels.push(label);
