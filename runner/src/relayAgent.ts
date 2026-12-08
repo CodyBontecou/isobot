@@ -104,7 +104,8 @@ export class RelayAgent {
   private now: () => number;
 
   constructor(private o: RelayAgentOptions) {
-    this.log = o.log ?? (line => console.log(`[relay] ${line}`));
+    // Timestamped, so a job's waits, boots and commands can be timed from the runner log.
+    this.log = o.log ?? (line => console.log(`[relay] ${new Date().toISOString()} ${line}`));
     this.now = o.now ?? Date.now;
   }
 
@@ -191,22 +192,26 @@ export class RelayAgent {
       return { exitCode: 0, timedOut: false, output: lease.describe(), notes };
     }
     const { command, head, base } = task.input;
+    const started = this.now();
     const dir = await this.checkout(job, task.job, config.defaultBranch, head, base);
     const asked = task.input.platforms?.length ? task.input.platforms : impliedPlatforms(command);
-    const lease = asked.length ? await this.lease(job, task.job, config.devices) : undefined;
+    // A command that names no device still runs under the job's lease once it has one, with its device ids:
+    // a Gradle or xcodebuild build that comes before an install names no device.
+    const lease = asked.length ? await this.lease(job, task.job, config.devices) : job.lease;
     const platforms = asked.filter(p => lease?.platforms.includes(p));
     const timeoutMs = task.input.timeoutMs ?? 20 * 60_000;
     const go = () => this.o.run(dir, command, { ...(this.o.env ?? {}), ...(lease?.env ?? {}) }, timeoutMs);
     const notes: string[] = [];
+    if (lease && platforms.length) notes.push(...await lease.ensure(platforms, { maxWaitMs: BUILDER_WAIT_MS }));
+    const ready = this.now();
+    // Every device the job has up is held for the whole command, not only the ones it names: idle release would
+    // otherwise shut an emulator down in the middle of the build that is about to install on it.
+    const release = lease?.hold(lease.platforms);
     let result: RunResult;
-    if (lease && platforms.length) {
-      notes.push(...await lease.ensure(platforms, { maxWaitMs: BUILDER_WAIT_MS }));
-      const release = lease.hold(platforms);
-      try { result = await go(); } finally { release(); }
-    } else {
-      result = await go();
-    }
+    try { result = await go(); } finally { release?.(); }
     job.last = this.now();
+    this.log(`${task.job}: task ${task.id} ${result.timedOut ? "timed out" : `exit ${result.code}`} after ${seconds(job.last - ready)}` +
+      `${ready - started >= 1000 ? ` (+${seconds(ready - started)} for the checkout and devices)` : ""}: ${oneLine(command)}`);
     return { exitCode: result.code, timedOut: result.timedOut, output: tail(`${result.stdout}\n${result.stderr}`.trim(), OUTPUT_BYTES), notes };
   }
 
@@ -268,6 +273,10 @@ export class RelayAgent {
     }
   }
 }
+
+const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
+/** A command for a log line: one line, at most 160 characters. */
+const oneLine = (command: string) => { const line = command.replace(/\s+/g, " ").trim(); return line.length > 160 ? `${line.slice(0, 159)}…` : line; };
 
 /** This Mac's relay capabilities: Xcode always (the runner needs it), and each platform its device budget allows. */
 export function relayCaps(devices: Devices | undefined): string[] {

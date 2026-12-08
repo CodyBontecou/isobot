@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseRelayCheck, relayChecks, relayTools, type SandboxApi } from "./cloud.js";
-import type { DeviceLease, Devices } from "./devices.js";
+import type { DeviceLease, DeviceSpec, Devices } from "./devices.js";
 import { Repo } from "./git.js";
 import { sh } from "./proc.js";
 import { RelayAgent, relayCaps, type RelayResult, type RelaySocket, type RelayTask } from "./relayAgent.js";
@@ -30,7 +30,7 @@ const mcpPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), ".
 const mcp = () => import(pathToFileURL(mcpPath).href) as Promise<McpModule>;
 
 /** "GitHub" with one commit, a sandbox workspace cloned from it (its base file too), and a Mac agent. */
-function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
+function fixture(options: { allowed?: boolean; devices?: Devices; spec?: DeviceSpec } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "isobot-relay-"));
   const origin = path.join(root, "origin.git");
   const work = path.join(root, "workspace");
@@ -49,7 +49,7 @@ function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
   const agent = new RelayAgent({
     url: "wss://relay.invalid/relay/agent", token: "t", id: "mini", slots: 1, caps: ["xcode"], devices: options.devices,
     repoFor: async name => options.allowed === false || name !== "codybontecou/app" ? null
-      : { repo: new Repo(path.join(root, "home"), "codybontecou", "app", "token", origin), defaultBranch: "main", devices: options.devices ? { ios: { deviceType: "iPhone 17" } } : undefined },
+      : { repo: new Repo(path.join(root, "home"), "codybontecou", "app", "token", origin), defaultBranch: "main", devices: options.devices ? options.spec ?? { ios: { deviceType: "iPhone 17" } } : undefined },
     download: async (job, head) => {
       const bundle = bundles.get(`${job}/${head}`);
       if (!bundle) throw new Error("no such bundle");
@@ -154,6 +154,31 @@ test("device requests and device commands use one lease per job, held while a co
   assert.equal(calls.at(-1), "release");
   assert.deepEqual(relayCaps(devices), ["xcode", "ios", "android"]);
   assert.deepEqual(relayCaps({ ...devices, boots: p => p === "ios" }), ["xcode", "ios"]);
+});
+
+test("once a job has devices, a command that names none still holds them and gets their ids", async () => {
+  const calls: string[] = [];
+  const lease: DeviceLease = {
+    env: { ANDROID_SERIAL: "emulator-5602" }, platforms: ["android"], describe: () => "Android emulator emulator-5602",
+    ensure: async platforms => { calls.push(`ensure ${platforms}`); return []; },
+    hold: platforms => { calls.push(`hold ${platforms}`); return () => calls.push("release hold"); },
+    use: async (_p, fn) => fn(), release: async () => {},
+  };
+  let leases = 0;
+  const devices: Devices = { lease: async () => { leases++; return lease; }, cleanupStale: async () => {} };
+  const f = fixture({ devices, spec: { android: { avd: "isobot-api35" } } });
+  const { Relay } = await mcp();
+  const relay = new Relay({ cwd: f.work, relayUrl: "https://relay.test", baseFile: f.baseFile, devices: ["android"] }, f.fetcher, async () => {});
+  // Before the job has a device, a plain build leases nothing.
+  await relay.shell({ command: "echo build" });
+  assert.equal(leases, 0);
+  await relay.device({ platform: "android" });
+  calls.length = 0;
+  // A Gradle build names no device, but the emulator it's about to install on must not count as idle meanwhile.
+  const build = await relay.shell({ command: "env | grep ^ANDROID_" });
+  assert.match(build.output, /=emulator-5602/);
+  assert.deepEqual(calls, ["hold android", "release hold"]);
+  assert.equal(leases, 1);
 });
 
 test("over the socket: hello says what's running and tasks are answered", async () => {
