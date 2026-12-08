@@ -167,6 +167,26 @@ export function formatDeviceRuns(runs: DeviceRun[]): string {
   ].join("\n\n");
 }
 
+/**
+ * One line on why a device test failed, for the timeline. A build's last lines are boilerplate (Gradle's "Run with
+ * --scan … BUILD FAILED in 12s"), so the cause is taken from where the tool states it: Gradle's "What went wrong"
+ * section, or the first `error:` line (xcodebuild, the compilers). Otherwise the output's last lines.
+ */
+export function failureSummary(output: string, max = 300): string {
+  const lines = output.trim().split("\n").map(l => l.trim());
+  const wrong = lines.findIndex(l => l === "* What went wrong:");
+  let picked: string[];
+  if (wrong >= 0) {
+    const end = lines.findIndex((l, i) => i > wrong && (l === "" || l.startsWith("* ")));
+    picked = lines.slice(wrong + 1, end < 0 ? undefined : end);
+  } else {
+    const error = lines.find(l => /(^|\s)error:/i.test(l));
+    picked = error ? [error] : lines.slice(-4);
+  }
+  const text = picked.filter(Boolean).join(" | ");
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
 /** For the builder: the checks to turn into tests, and what failed last time. */
 export function deviceFeedback(checks: DeviceCheck[], runs: DeviceRun[], out: string): string {
   const failed = runs.filter(r => !r.ok);

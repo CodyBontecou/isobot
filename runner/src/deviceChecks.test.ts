@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changedTests, deviceFeedback, deviceSection, formatDeviceRuns, parseDeviceChecks, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
+import { changedTests, deviceFeedback, deviceSection, failureSummary, formatDeviceRuns, parseDeviceChecks, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
 
 const TEST = `# Export: All Time previews
 version: 2
@@ -151,4 +151,27 @@ test("deviceSection lists the runner's runs and the checks left for the owner, w
   assert.match(text, /Device checks for you[\s\S]*Real history loads/);
   assert.match(text, /argent e2e run \.argent\/e2e\/x\.yaml --platform ios --device "\$\(myphone id\)"/);
   assert.equal(deviceSection([], []), "");
+});
+
+test("a failure's timeline line names the cause, not the build tool's closing boilerplate", () => {
+  const gradle = [
+    "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.15s",
+    "FAILURE: Build failed with an exception.",
+    "",
+    "* What went wrong:",
+    "Execution failed for task ':app:validateSigningPlayE2e'.",
+    "> java.io.IOException: Unable to create debug keystore in /Users/me/.android because it is not writable.",
+    "",
+    "* Try:",
+    "> Run with --stacktrace option to get the stack trace.",
+    "> Run with --scan to get full insights.",
+    "> Get more help at https://help.gradle.org.",
+    "",
+    "BUILD FAILED in 12s",
+  ].join("\n");
+  assert.equal(failureSummary(gradle),
+    "Execution failed for task ':app:validateSigningPlayE2e'. | > java.io.IOException: Unable to create debug keystore in /Users/me/.android because it is not writable.");
+  assert.equal(failureSummary("Compiling…\n/src/App.swift:3:1: error: cannot find 'Foo' in scope\n** BUILD FAILED **"), "/src/App.swift:3:1: error: cannot find 'Foo' in scope");
+  assert.equal(failureSummary("a\nb\nc\nd\ne"), "b | c | d | e");
+  assert.equal(failureSummary("x".repeat(400)).length, 300);
 });
