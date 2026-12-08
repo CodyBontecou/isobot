@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -32,6 +32,29 @@ test("sandboxed checks can work in the workspace but not read secrets, the keych
     const { rmSync } = await import("node:fs");
     rmSync(secretDir, { recursive: true, force: true });
     rmSync(path.join(homedir(), ".zshrc.isobot-sbx"), { force: true });
+  }
+});
+
+test("sandboxed checks can write ~/.android (Gradle's debug keystore lock) but not its AVDs or adb's keys", { skip: !mac }, async () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), "isobot-sbx-ws-"));
+  const home = mkdtempSync(path.join(homedir(), ".isobot-sbx-home-"));
+  const android = path.join(home, ".android");
+  mkdirSync(path.join(android, "avd"), { recursive: true });
+  writeFileSync(path.join(android, "adbkey"), "key\n");
+  const profile = sandboxProfile({ workspace, secrets: [] }, home);
+  try {
+    const report = await runChecks(workspace, [
+      `echo x > "${android}/debug.keystore.lock"`,
+      `if echo x > "${android}/avd/planted.ini" 2>/dev/null; then exit 10; fi`,
+      `if echo x > "${android}/adbkey" 2>/dev/null; then exit 11; fi`,
+      `if echo x > "${android}/adbkey.pub" 2>/dev/null; then exit 12; fi`,
+    ], { sandboxProfile: profile, timeoutMs: 60_000 });
+    assert.deepEqual(report.results.map(r => r.ok), [true, true, true, true], report.results.map(r => `${r.command}: ${r.output}`).join("\n"));
+    assert.ok(existsSync(path.join(android, "debug.keystore.lock")));
+    assert.ok(!existsSync(path.join(android, "avd", "planted.ini")));
+    assert.equal(readFileSync(path.join(android, "adbkey"), "utf8"), "key\n");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

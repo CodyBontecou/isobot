@@ -32,19 +32,34 @@ function real(p: string): string {
   try { return realpathSync(p); } catch { return p; }
 }
 
+/**
+ * The Android Gradle plugin locks (and on a new Mac creates) the debug keystore in ~/.android on every signed build,
+ * so `installDebug` fails within seconds ("Unable to create debug keystore … because it is not writable") when the
+ * folder is read-only. The folder is writable, apart from what a command must not change: the AVDs (the job
+ * devices' templates and copies) and adb's key pair.
+ */
+export function androidUserPaths(home = homedir()): { writable: string; protected: string[] } {
+  const dir = path.join(home, ".android");
+  return { writable: dir, protected: [path.join(dir, "avd"), path.join(dir, "adbkey"), path.join(dir, "adbkey.pub")] };
+}
+
 export function sandboxProfile(paths: SandboxPaths, home = homedir()): string {
   const denyRead = [...defaultDenyPaths(home), ...paths.secrets];
+  const android = androidUserPaths(home);
   const writable = [
     paths.workspace, tmpdir(), "/private/tmp", "/private/var/folders", "/dev",
-    ...defaultBuildCaches(home), ...(paths.allowWrite ?? []),
+    ...defaultBuildCaches(home), android.writable, ...(paths.allowWrite ?? []),
   ];
+  const subpaths = (list: string[]) => [...new Set(list.flatMap(p => [p, real(p)]))].map(p => `(subpath ${quote(p)})`).join(" ");
   return [
     "(version 1)",
     "(allow default)",
     `(deny mach-lookup ${KEYCHAIN_SERVICES.map(name => `(global-name ${quote(name)})`).join(" ")})`,
     `(deny file-read* ${denyRead.flatMap(p => [`(subpath ${quote(p)})`, `(subpath ${quote(real(p))})`]).join(" ")})`,
     "(deny file-write*)",
-    `(allow file-write* ${[...new Set(writable.flatMap(p => [p, real(p)]))].map(p => `(subpath ${quote(p)})`).join(" ")})`,
+    `(allow file-write* ${subpaths(writable)})`,
+    // Later rules win: these stay read-only inside the writable ~/.android.
+    `(deny file-write* ${subpaths(android.protected)})`,
   ].join("\n");
 }
 
