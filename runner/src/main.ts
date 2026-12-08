@@ -62,6 +62,7 @@ import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActi
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
+import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
 import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
@@ -1783,6 +1784,10 @@ const HELP = `isobot runner
                       or left to Haiku, its shadow triage answers against Claude's, and its auto-retry guesses against
                       how the retries went (docs/runner.md#decision-model)
   status              Show recent jobs
+  stores [--json | --watch [seconds]]
+                      App Store and Google Play money, downloads and subscriptions from the numbers the runner already
+                      keeps (no store calls). --watch is a full-screen view that re-reads every 300 s by default
+                      (Rex: "isobot: Store Numbers", runner/rex/isobot.lua)
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
                       lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
@@ -1933,6 +1938,28 @@ async function main(): Promise<void> {
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
       return;
+    }
+    case "stores": {
+      const args = process.argv.slice(3);
+      const read = () => storesSnapshot(buildMetrics(rt.config, rt.store));
+      if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));
+      const watch = args.indexOf("--watch");
+      if (watch === -1) {
+        const snap = read();
+        const color = Boolean(process.stdout.isTTY);
+        return console.log([header(snap, { period: 30, color }), "", ...storesLines(snap, { width: process.stdout.columns ?? 120, period: 30, color }).lines].join("\n"));
+      }
+      const seconds = Number(args[watch + 1] ?? 300);
+      if (!(seconds >= 5 && seconds <= 3600)) throw new Error("Usage: stores --watch [seconds, 5-3600]");
+      const board = `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/?view=growth`;
+      return runStoresTui({
+        read, seconds,
+        // In Rex, `rex open` opens it on the device whose app shows the tab; elsewhere, on this Mac.
+        open: async () => {
+          const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", board], { timeout: 15_000 }).status === 0 : false;
+          if (!viaRex) spawnSync("/usr/bin/open", [board], { timeout: 15_000 });
+        },
+      });
     }
     case "queue": {
       const args = process.argv.slice(3);
