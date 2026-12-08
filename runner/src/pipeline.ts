@@ -895,6 +895,11 @@ export class Pipeline {
     }
   }
 
+  /** The job's executor, or null when it can't be made (a cloud repository on a runner without a build sandbox). */
+  private executorOrNull(job: Job): Executor | null {
+    try { return this.executor(job); } catch { return null; }
+  }
+
   /** This Mac (deps.repo, builder, sandboxed checks), or a Cloudflare build sandbox when the policy says so. */
   private executor(job: Job, policy = this.policyOf(job.owner, job.repo, job.kind)): Executor {
     if (policy.executor === "cloudflare") {
@@ -910,12 +915,16 @@ export class Pipeline {
   }
 
   private async salvage(job: Job): Promise<Checkpoint | null> {
+    if (!job.branch) return null;
     const raw = this.deps.store.cursor(progressKey(job.id));
-    if (!raw || !job.branch) return null;
+    const repo = raw ? this.executor(job).repo : this.executorOrNull(job)?.repo;
+    // A restart leaves a cloud build's commands running in its sandbox. Stop them first, even when there's nothing to
+    // keep: a clone or checkout that finishes after this runner is gone races the next attempt's setup, and once left
+    // a workspace without its base file (vox.md#414, a control deploy 90 s into the build).
+    await repo?.interrupt?.(job.branch).catch(error => console.warn(`[recover] ${job.id}: couldn't stop its sandbox commands: ${(error as Error).message}`));
+    if (!raw || !repo) return null;
     const progress = JSON.parse(raw) as Progress;
-    const repo = this.executor(job).repo;
     if (!(await repo.hasWorkspace(job.branch))) return null;
-    await repo.interrupt?.(job.branch);
     const dir = repo.workspacePath(job.branch);
     await repo.commitPending(dir, "WIP: interrupted by a runner restart");
     return { ...progress, sha: await repo.capture(dir, job.branch) };
