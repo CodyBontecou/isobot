@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue, itemSource } from "./dashboard.js";
-import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
+import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, failureSummary, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { isTransient, TransientError, UsageLimitError } from "./errors.js";
@@ -1468,7 +1468,7 @@ export class Pipeline {
     });
     const passed = runs.filter(r => r.ok).length;
     // The failures' output goes in the detail, so a later build (jobHistory.ts) can see how they failed.
-    const failures = runs.filter(r => !r.ok && !r.refused).map(r => `${path.basename(r.test, ".yaml")}: ${r.output.trim().split("\n").slice(-4).join(" | ").slice(0, 300)}`);
+    const failures = runs.filter(r => !r.ok && !r.refused).map(r => `${path.basename(r.test, ".yaml")}: ${failureSummary(r.output)}`);
     this.deps.store.event(job.id, "device_tests", [`${passed} of ${runs.length} passed`, ...failures].join("\n").slice(0, 2000), {
       type: "device_tests", v: 1, passed, failed: runs.filter(r => !r.ok && !r.refused).map(r => r.test), refused: runs.filter(r => r.refused).map(r => r.test),
     });
