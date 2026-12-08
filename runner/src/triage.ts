@@ -1,5 +1,6 @@
 import { ImapFlow } from "imapflow";
-import { simpleParser } from "mailparser";
+import { convert as htmlToText } from "html-to-text";
+import { simpleParser, type ParsedMail } from "mailparser";
 import type { Builder, TriageDecision, TriageItem } from "./builder.js";
 import { configuredRepos, type AppStoreConfig, type ImapAccount, type RunnerConfig } from "./config.js";
 import type { GitHubApi } from "./github.js";
@@ -189,7 +190,7 @@ export class EmailSource implements Source {
           items.push({
             id, source: "email", repo: null, url: null,
             author: from ? `${from.name ?? ""} <${from.address ?? ""}>`.trim() : "unknown",
-            text: `Subject: ${parsed.subject ?? "(none)"}\n\n${(parsed.text ?? "").slice(0, 3000)}`,
+            text: `Subject: ${parsed.subject ?? "(none)"}\n\n${emailBody(parsed).slice(0, 3000)}`,
           });
         }
       }
@@ -199,6 +200,24 @@ export class EmailSource implements Source {
     }
     return { items, cursors };
   }
+}
+
+/**
+ * An email's readable text. Many clients (Apple Mail forwarding a receipt, for one) send only an HTML
+ * part, and mailparser leaves `text` empty for those: triage then saw a bare subject and ignored a
+ * real support request. Without a plain-text part the HTML is converted, links and images left out.
+ */
+export function emailBody(parsed: Pick<ParsedMail, "text" | "html">): string {
+  const text = parsed.text?.trim();
+  if (text) return text;
+  if (!parsed.html) return "";
+  return htmlToText(parsed.html, {
+    wordwrap: false,
+    selectors: [
+      { selector: "a", options: { ignoreHref: true } },
+      { selector: "img", format: "skip" },
+    ],
+  }).replace(/\n{3,}/g, "\n\n").trim();
 }
 
 interface VoxNote { sequence: number; id: string; mode: string; receivedAt?: string }

@@ -4,7 +4,8 @@ import { loadConfig, type RunnerConfig } from "./config.js";
 import type { TriageDecision, TriageItem } from "./builder.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
-import { AppStoreSource, autoApproves, DiscordSource, GitHubSource, triage, VoxSource } from "./triage.js";
+import { simpleParser } from "mailparser";
+import { AppStoreSource, autoApproves, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
 import { FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
 
 const channels = [
@@ -400,4 +401,33 @@ test("several proposals each get a message of their own to react on", async () =
   assert.equal(posts.length, 3);
   assert.match(posts[1], /🗳 \*\*First\*\* <https:\/\/github.com\/codybontecou\/time.md\/issues\/1>/);
   assert.deepEqual(reacted(discord), ["1001 ✅", "1001 🧹", "1004 ✅", "1004 🧹"]);
+});
+
+// The shape Apple Mail sends when forwarding a receipt: multipart/alternative holding only an HTML part
+// (with inline images), no text/plain. Triage once saw such a support request as an empty email.
+const HTML_ONLY_EMAIL = [
+  "From: Customer <customer@example.com>", "To: support@example.com", "Subject: App Feedback", "MIME-Version: 1.0",
+  'Content-Type: multipart/alternative; boundary="alt"', "",
+  "--alt", 'Content-Type: multipart/related; boundary="rel"', "",
+  "--rel", "Content-Type: text/html; charset=utf-8", "",
+  '<html><body><div>Hi,</div><div>I can&#8217;t restore my purchase.</div><img src="cid:logo"><div><a href="https://example.com/report">Report a Problem</a></div>',
+  "<table><tr><td>Unlimited</td><td>9,99 &euro;</td></tr></table><div>App: Example 1.0</div></body></html>",
+  "--rel", "Content-Type: image/png", "Content-ID: <logo>", "Content-Disposition: inline", "Content-Transfer-Encoding: base64", "",
+  "iVBORw0KGgo=", "--rel--", "--alt--", "",
+].join("\r\n");
+
+test("an HTML-only email reaches triage as text, without links or images", async () => {
+  const parsed = await simpleParser(Buffer.from(HTML_ONLY_EMAIL));
+  assert.ok(!parsed.text?.trim(), "mailparser gives no plain text for it");
+  const body = emailBody(parsed);
+  assert.match(body, /I can\u2019t restore my purchase\./);
+  assert.match(body, /Unlimited/);
+  assert.match(body, /App: Example 1\.0/);
+  assert.ok(!body.includes("https://"), "link targets are left out");
+  assert.ok(!body.includes("cid:"), "and images");
+});
+
+test("an email's plain-text part wins over its HTML", () => {
+  assert.equal(emailBody({ text: "  plain words \n", html: "<p>html words</p>" }), "plain words");
+  assert.equal(emailBody({ text: undefined, html: false }), "");
 });
