@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changedTests, deviceFeedback, deviceSection, failureSummary, formatDeviceRuns, parseDeviceChecks, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
+import { changedTests, deviceFeedback, deviceSection, failureSummary, formatDeviceRuns, parseDeviceChecks, physicalOnlyTest, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
 
 const TEST = `# Export: All Time previews
 version: 2
@@ -106,6 +106,22 @@ test("runDeviceTests runs safe tests and refuses the rest without running them",
   const text = formatDeviceRuns(runs);
   assert.match(text, /runner's, not the builder's/);
   assert.match(text, /❌ `\.argent\/e2e\/fails\.yaml`[\s\S]*export_preview not visible/);
+});
+
+test("runDeviceTests refuses physical-phone tests (ios-device-*) instead of failing them on a simulator", async () => {
+  assert.equal(physicalOnlyTest(".argent/e2e/ios-device-route-side-rail.yaml"), true);
+  assert.equal(physicalOnlyTest(".argent/e2e/qa/ios-device-x.yaml"), true);
+  assert.equal(physicalOnlyTest(".argent/e2e/ios-route-side-rail.yaml"), false);
+  const ran: string[] = [];
+  const runs = await runDeviceTests([".argent/e2e/ios-device-route-side-rail.yaml", ".argent/e2e/ios-route-side-rail.yaml"], {
+    workspace: "/w", platforms: ["ios"], out: "/tmp/o", install: { ios: "make install-ios" },
+    read: () => TEST,
+    run: async command => { ran.push(command.split(" ").slice(0, 4).join(" ")); return { configured: true, passed: true, results: [{ command, ok: true, output: "passed" }] }; },
+  });
+  assert.deepEqual(ran, ["make install-ios", "argent e2e run '.argent/e2e/ios-route-side-rail.yaml'"]);
+  assert.equal(runs[0].ok, false);
+  assert.match(runs[0].refused ?? "", /physical phone/);
+  assert.equal(runs[1].ok, true);
 });
 
 test("runDeviceTests installs the app once per platform before its tests, and skips them when the install fails", async () => {

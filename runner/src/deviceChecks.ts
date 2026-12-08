@@ -63,6 +63,18 @@ export function changedTests(files: { path: string }[]): string[] {
     .filter(p => TEST_PATH.test(p) && !p.endsWith("/suite.config.yaml") && !p.includes("/fixtures/"));
 }
 
+/**
+ * Tests written for a physical phone, which a job simulator can't run (vox.md keeps its on-phone QA as
+ * `.argent/e2e/ios-device-*.yaml`). argent's `requires:` only names a platform and a runtime kind, not a physical
+ * device, so the file name is the marker. They're refused (reported as not run), never counted as failures.
+ */
+export const PHYSICAL_TEST_PREFIXES = ["ios-device-"];
+
+export function physicalOnlyTest(test: string): boolean {
+  const name = path.basename(test);
+  return PHYSICAL_TEST_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
 /** A test's `requires: platform:` (one platform only); null when it names none, several, or another target. */
 export function testPlatform(text: string): Platform | null {
   const block = text.match(/^requires:\s*\n((?:[ \t]+.*\n?)+)/m)?.[1] ?? text.match(/^requires:\s*\{([^}]*)\}/m)?.[1] ?? "";
@@ -138,6 +150,7 @@ export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Pro
     const refuse = (why: string): DeviceRun => ({ test, platform: platform ?? "ios", ok: false, output: "", refused: why });
     if (!platform) { runs.push(refuse("its `requires:` block names neither ios nor android")); continue; }
     if (!deps.platforms.includes(platform)) { runs.push(refuse(`this repository has no ${platform} job device`)); continue; }
+    if (physicalOnlyTest(test)) { runs.push(refuse("it's for a physical phone (its name starts with ios-device-), and job devices are simulators")); continue; }
     const unsafe = unsafeTest(text);
     if (unsafe) { runs.push(refuse(unsafe)); continue; }
     const notInstalled = await install(platform);
