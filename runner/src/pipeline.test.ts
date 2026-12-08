@@ -268,6 +268,60 @@ test("an earlier build's evidence counts: device tests failing across builds tri
   assert.match(github.commentsFor(OWNER, NAME, 40).at(-1)!, /something looks badly wrong: every device test failed in the last 2 runs/);
 });
 
+test("device tests failing for environment reasons retry on fresh devices instead of going to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  const id = `${REPO}#41`;
+  // vox.md#415: a simulator argent couldn't restart, twice.
+  for (let i = 0; i < 2; i++) {
+    store.event(id, "device_tests", "0 of 1 passed\na: restart-app failed", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml"], refused: [], infra: ["a.yaml"] });
+  }
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 41, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  const job = store.get(id)!;
+  assert.equal(job.state, "queued", "back in the queue, not left to the owner");
+  assert.equal(job.attempts, 0, "the retry doesn't use up an attempt");
+  assert.ok(job.notBefore && job.notBefore > new Date().toISOString());
+  assert.equal(github.merged.length, 0);
+  assert.doesNotMatch(github.commentsFor(OWNER, NAME, 41).join("\n"), /something looks badly wrong/);
+  const alarms = store.eventsSince(0, { jobId: id }).flatMap(e => e.data?.type === "alarm" ? [e.data] : []);
+  assert.deepEqual(alarms.map(a => [a.cause, a.retry]), [["environment", 1]]);
+});
+
+test("environment retries are bounded: once they're used up the job goes to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  const id = `${REPO}#42`;
+  const infraRun = () => store.event(id, "device_tests", "0 of 1 passed", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml"], refused: [], infra: ["a.yaml"] });
+  infraRun(); infraRun();
+  for (let retry = 1; retry <= 2; retry++) {
+    store.event(id, "alarm", "earlier", { type: "alarm", v: 1, cause: "environment", reason: "earlier", retry });
+    if (retry === 1) infraRun();
+  }
+  infraRun();
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 42, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 42).at(-1)!, /something looks badly wrong: every device test failed in the run on fresh devices/);
+});
+
+test("device tests failing on the app itself still go to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  for (let i = 0; i < 2; i++) {
+    store.event(`${REPO}#43`, "device_tests", "0 of 1 passed\na: step 3 failed: export_preview not visible", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml"], refused: [], infra: [] });
+  }
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 43, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(github.commentsFor(OWNER, NAME, 43).at(-1)!, /something looks badly wrong: every device test failed in the last 2 runs/);
+});
+
 test("each review sees the previous round's concerns and the builder's answer", async () => {
   const { github, pipeline, builder } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };

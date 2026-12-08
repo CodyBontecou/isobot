@@ -35,7 +35,7 @@ import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.j
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
 import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec } from "./cloud.js";
-import { RelayAgent, relayCaps } from "./relayAgent.js";
+import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
@@ -249,7 +249,10 @@ function runtime(): Runtime {
   });
   const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubAuth);
   const relayAgent = env.relay ? new RelayAgent({
-    url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, caps: relayCaps(devices), devices,
+    url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, devices,
+    // Re-read on every connect and every few minutes: a template AVD deleted (or restored) on this Mac changes
+    // whether it can take Android work (relayAgent.ts relayCaps).
+    caps: () => relayCaps(devices, relayAndroidTemplates(configuredRepos(config).map(r => policyFor(config, `${r.owner}/${r.repo}`)))),
     repoFor: async fullName => {
       const policy = policyFor(config, fullName);
       if (!policy.macRelay || !configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === fullName.toLowerCase())) return null;

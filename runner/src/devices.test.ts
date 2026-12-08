@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ANDROID_PORTS, emulatorArgs, emulatorExitError, emulatorSerials, freePort, LocalDevices, LOCKED_AVD_RETRY_MS, LOW_DISK_RETRY_MS, simulatorName, simulatorState, staleSimulators, type Exec } from "./devices.js";
+import { ANDROID_PORTS, emulatorArgs, emulatorExitError, emulatorSerials, freePort, LocalDevices, LOCKED_AVD_RETRY_MS, LOW_DISK_RETRY_MS, MISSING_AVD_RETRY_MS, simulatorName, simulatorState, staleSimulators, type Exec } from "./devices.js";
 import { TransientError } from "./errors.js";
 import type { RunResult } from "./proc.js";
 
@@ -188,12 +188,16 @@ test("startup removes job AVDs a crashed runner left behind, and nothing else", 
   assert.deepEqual(readdirSync(android.avdHome).sort(), ["isobot-api35.avd", "isobot-api35.ini"]);
 });
 
-test("a missing template AVD is a clear, permanent error", async () => {
+test("a missing template AVD is the Mac's setup, not the job's: a clear error the job waits out", async () => {
   const android = fakeAndroid("exit 0");
   const exec: Exec = async () => ok("List of devices attached\n");
-  const lease = await new LocalDevices(path.join(android.sdk, "logs"), exec, android.env).lease("o/r#5", { android: { avd: "nope" } });
+  const devices = new LocalDevices(path.join(android.sdk, "logs"), exec, android.env);
+  assert.equal(devices.hasAvd("isobot-api35"), true);
+  assert.equal(devices.hasAvd("nope"), false);
+  const lease = await devices.lease("o/r#5", { android: { avd: "nope" } });
   await assert.rejects(lease.ensure(["android"]), (error: Error) => {
-    assert.ok(!(error instanceof TransientError));
+    assert.ok(error instanceof TransientError);
+    assert.equal(error.retryAfterMs, MISSING_AVD_RETRY_MS);
     assert.match(error.message, /template AVD nope doesn't exist/);
     return true;
   });

@@ -8,6 +8,12 @@ export class TransientError extends Error {
   }
 }
 
+/**
+ * The job's device tests failed for environment reasons (alarm.ts environmentRetry): it goes back to the queue for
+ * fresh devices, keeping the builder's commit, without using one of the job's attempts.
+ */
+export class EnvironmentRetryError extends TransientError {}
+
 /** Claude subscription usage limit: every build pauses until it resets. */
 export class UsageLimitError extends TransientError {}
 
