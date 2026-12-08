@@ -37,7 +37,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
 
 Add `isobot:stop` at any time to stop. A failed issue gets `isobot:failed` and
 a comment. To retry, reply `retry` (or "try again") in the job's Discord thread or on
-the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again.
+the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again. On a pull request isobot is landing (a job keyed by the PR itself), retry and auto-retry add `isobot:land`
+instead: discovery reads `isobot:ready` on issues only.
 
 ## Setup on a Mac
 

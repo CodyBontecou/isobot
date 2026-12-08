@@ -1042,6 +1042,25 @@ test("a retry while the job is still open, or with the stop label, changes nothi
   assert.deepEqual(github.get(OWNER, NAME, 46).labels, ["isobot:stop"]);
 });
 
+test("a retry of a job keyed by a PR adds the land label, which discovery claims (the ready label is read on issues only)", async () => {
+  const { github, pipeline, store } = setup();
+  github.addPull(OWNER, NAME, 60, "Fix the sync crash", "fix/sync-crash", ["isobot:failed"], "Guards the nil URL in sync.");
+  const retried = await pipeline.rebuild(OWNER, NAME, 60);
+  assert.equal(retried.ok, true);
+  assert.ok(github.get(OWNER, NAME, 60).labels.includes("isobot:land"));
+  assert.ok(!github.get(OWNER, NAME, 60).labels.includes("isobot:ready"));
+  await cycle(pipeline);
+  const job = store.get("codybontecou/time.md#60")!;
+  assert.ok(job, "the PR was claimed");
+  assert.equal(job.prNumber, 60);
+  assert.equal(job.branch, "fix/sync-crash");
+  assert.ok(!github.get(OWNER, NAME, 60).labels.includes("isobot:failed"));
+
+  github.add(OWNER, NAME, 61, "Add CSV export", []);
+  await pipeline.rebuild(OWNER, NAME, 61);
+  assert.deepEqual(github.get(OWNER, NAME, 61).labels, ["isobot:ready"]);
+});
+
 test("🧹 cleanup closes the issue as not planned, strips isobot's labels and purges local leftovers", async () => {
   const discord = new FakeDiscord();
   const { github, pipeline, store, repo } = setup(() => {}, [], discord);

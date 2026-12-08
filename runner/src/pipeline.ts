@@ -2166,8 +2166,10 @@ export class Pipeline {
 
   /**
    * Approves an issue to build again for the owner: a "retry" reply in the job's Discord thread or on the issue,
-   * or `runner retry`. It adds the ready label with the runner's own (trusted) token, so the usual claim follows
-   * on the next pass, with every note since the first approval going to the builder.
+   * `runner retry`, or auto-retry. It adds the ready label with the runner's own (trusted) token, so the usual claim
+   * follows on the next pass, with every note since the first approval going to the builder. A job keyed by a pull
+   * request (one isobot is landing) gets the land label instead: discovery reads the ready label on issues only, so
+   * on a PR it would sit there unclaimed.
    */
   async rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }> {
     const { github, store } = this.deps;
@@ -2178,7 +2180,7 @@ export class Pipeline {
     const issue = await github.issue(owner, repo, number);
     if (issue.state === "closed") return { ok: false, message: `${issue.url} is closed; reopen it to build it again.` };
     if (hasLabel(issue, this.labels.stop)) return { ok: false, message: `${issue.url} has \`${this.labels.stop}\`; remove it to build it again.` };
-    await github.addLabels(owner, repo, number, [this.labels.ready]);
+    await github.addLabels(owner, repo, number, [issue.pullRequest ? this.labels.land : this.labels.ready]);
     return { ok: true, message: `🔁 Building ${issue.url} again; isobot picks it up on its next pass.` };
   }
 
