@@ -7,7 +7,7 @@ import { isReleaseIssue, itemSource } from "./dashboard.js";
 import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, failureSummary, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
-import { isTransient, TransientError, UsageLimitError } from "./errors.js";
+import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
 import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
@@ -15,7 +15,7 @@ import { securityTask } from "./security.js";
 import { siteAuditTask } from "./siteAudit.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
-import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, type Alarm } from "./alarm.js";
+import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { jobHistoryBrief, seedReview } from "./jobHistory.js";
@@ -1281,7 +1281,15 @@ export class Pipeline {
         await this.deps.notifier.say(job, reviewLine(review));
         // Going badly wrong (every device test failing, confidence collapsing, over every build of the job): stop
         // spending rounds and hand it over (alarm.ts).
-        alarm = alarmFor(store.historyEventRecords(job.id, ALARM_EVENTS));
+        const jobEvents = store.historyEventRecords(job.id, ALARM_EVENTS);
+        alarm = alarmFor(jobEvents);
+        // Devices or the Mac broke, not the change: try again later on fresh devices (bounded) before the owner.
+        const envRetry = alarm ? environmentRetry(alarm, jobEvents) : null;
+        if (alarm && envRetry) {
+          store.event(job.id, "alarm", alarm.reason, { type: "alarm", v: 1, cause: alarm.cause, reason: alarm.reason, retry: envRetry.attempt });
+          await this.deps.notifier.say(job, retryNotice(alarm, envRetry));
+          throw new EnvironmentRetryError(`device tests failed for environment reasons; retry ${envRetry.attempt} on fresh devices`, envRetry.delayMs);
+        }
         if (alarm) {
           store.event(job.id, "alarm", alarm.reason, { type: "alarm", v: 1, cause: alarm.cause, reason: alarm.reason });
           await this.deps.notifier.say(job, alarmNotice(alarm));
@@ -1471,6 +1479,7 @@ export class Pipeline {
     const failures = runs.filter(r => !r.ok && !r.refused).map(r => `${path.basename(r.test, ".yaml")}: ${failureSummary(r.output)}`);
     this.deps.store.event(job.id, "device_tests", [`${passed} of ${runs.length} passed`, ...failures].join("\n").slice(0, 2000), {
       type: "device_tests", v: 1, passed, failed: runs.filter(r => !r.ok && !r.refused).map(r => r.test), refused: runs.filter(r => r.refused).map(r => r.test),
+      infra: runs.filter(r => !r.ok && !r.refused && infraFailure(r.output)).map(r => r.test),
     });
     if (runs.length) {
       await this.deps.notifier.say(job, `📱 Device tests: ${passed} of ${runs.length} passed\n${runs.map(r => `- ${r.refused ? "⛔" : r.ok ? "✅" : "❌"} ${path.basename(r.test, ".yaml")} (${r.platform})${r.refused ? `: not run, ${r.refused}` : ""}`).join("\n")}`);
@@ -2017,6 +2026,14 @@ export class Pipeline {
       store.requeue(job.id, until - Date.now(), error.message, false);
       await this.feed(job, { phase: "paused", detail: `Builds resume <t:${Math.floor(until / 1000)}:R>` });
       console.warn(`[build] ${job.id}: usage limit; builds paused until ${new Date(until).toISOString()}`);
+      return;
+    }
+    if (error instanceof EnvironmentRetryError) {
+      // Bounded by the alarm (ALARM_ENV_RETRIES), so it doesn't use up one of the job's attempts.
+      const delay = error.retryAfterMs ?? RETRY_DELAYS_MS[0];
+      store.requeue(job.id, delay, error.message, false);
+      await this.feed(job, { phase: "retrying", detail: `${error.message.slice(0, 200)}\nNext try <t:${Math.floor((Date.now() + delay) / 1000)}:R>` });
+      console.warn(`[build] ${job.id}: device environment, retrying on fresh devices in ${Math.round(delay / 60_000)} min`);
       return;
     }
     if (current.attempts >= MAX_ATTEMPTS) return this.fail(job, new Error(`still failing after ${MAX_ATTEMPTS} attempts: ${error.message}`));

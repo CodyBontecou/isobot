@@ -717,6 +717,11 @@ the hour resets and carries on by itself.
   repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
   [alarm](review.md)) are never
   pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
+- **Device tests failing on the environment** (a simulator argent couldn't restart, the relay, no Mac, an install
+  that never ran): when every device test failed and the failures carry those signatures, the [alarm](review.md)
+  doesn't hand the PR to you. The job retries on fresh devices 30 minutes and then 2 hours later, keeping the
+  builder's commit and its attempts, and goes to you only if the run on fresh devices still has nothing passing
+  after the second retry.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on
@@ -1507,7 +1512,9 @@ use that:
   own emulators (5554+) are never touched. Checks and the isobot shell see the devices as
   `$ISOBOT_IOS_SIMULATOR` and `$ANDROID_SERIAL` (adb and Gradle read the latter; `$ANDROID_HOME`
   is always set). A device that won't boot retries the job later, keeping the builder's commit,
-  rather than failing the issue. At startup the runner deletes any `isobot-*` simulators,
+  rather than failing the issue. A missing template AVD is the Mac's setup, not the change: the job retries in 30
+  minutes, and a Mac serving the [relay](cloud-builds.md#mac-relay) stops offering `android` until the template is
+  back, so the work goes to another Mac or waits. At startup the runner deletes any `isobot-*` simulators,
   isobot-port emulators and `isobot-job-*` AVDs a crash left behind. When argent is installed,
   each new simulator gets argent's accessibility settings before its first boot
   (`argent run boot-device --prepareOnly`). Without them argent "could not verify all pre-boot

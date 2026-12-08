@@ -49,7 +49,17 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    - a review at confidence 0.30 or under, or confidence that fell on each of the last two reviews and is under
      0.50 (*approach*). The final review after CI doesn't count.
 
-   It records an `alarm` event and posts one 🚨 notice saying what looks wrong and which of the two it looks like.
+   An *environment* alarm whose failing runs each carry an infra signature (`restart-app failed`, `relay: …`,
+   `waited … for a Mac`, `Not run: the runner couldn't build and install`, `could not verify all pre-boot
+   accessibility settings`, a missing template AVD, an emulator that didn't boot, no device slot; `INFRA_SIGNATURES`)
+   doesn't go to you at first. The job goes back to the queue for fresh devices, 30 minutes and then 2 hours later,
+   keeping the builder's commit and without using one of its attempts; the retry runs checks, device tests and the
+   review again, with no builder round. It posts one 🔁 line and records an `alarm` event with `retry`. After a retry
+   the first run on fresh devices is enough evidence: nothing passing again, on infra signatures, retries (2 retries at most), then the alarm
+   goes to you as below. Failures that read as the app (an element never showed up) go to you as before.
+   vox.md#415 (2026-12-08), a gate:merge PR handed over for one `restart-app failed`, is why.
+
+   Otherwise it records an `alarm` event and posts one 🚨 notice saying what looks wrong and which of the two it looks like.
    No more rounds: the PR is pushed and the gate keeps it for you ("something looks badly wrong: …"), a reason PR
    pursuit leaves alone. A note from you sends it back to work, and evidence from before the alarm doesn't count
    again. vox.md#385 (2026-12-06), 8 rounds with every device test failing and confidence ending at 0.20, is why.
@@ -145,7 +155,9 @@ simulator could have shown it (`runner/src/deviceChecks.ts`, `pipeline.ts`).
    installed the app on. Failure evidence stays in that Mac's checkout of the job (`.isobot-e2e`).
 4. **Refused tests.** Without `argent link`, argent's tool-server runs `script:` steps outside the sandbox, and
    `run:` fragments and `e2e-execute` reach other files. The runner refuses tests with any of these, or with a device
-   id, and says so; test names must be argent-safe (`[A-Za-z0-9_-]`). At most 6 tests run per review, 10 minutes each.
+   id, and says so; test names must be argent-safe (`[A-Za-z0-9_-]`). Tests for a physical phone, named
+   `ios-device-*.yaml` (argent's `requires:` can't say "physical device"), are refused too: job devices are
+   simulators. Refused tests are reported as not run, never as failures, so they don't count toward the alarm. At most 6 tests run per review, 10 minutes each.
 5. **What's left.** The PR lists the runner's runs and any device checks still open under **Device checks for you**,
    with the command that runs the change's iOS tests on your phone (`argent e2e run … --device "$(myphone id)"`).
    Physical devices are never used by the runner.
