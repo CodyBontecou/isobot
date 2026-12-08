@@ -337,7 +337,8 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project Sync.md.xcodeproj -scheme Sync.md -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35"
@@ -449,7 +450,8 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project IsoMe.xcodeproj -scheme IsoMe -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35"
@@ -538,7 +540,8 @@
       "devices": {
         "ios": {
           "deviceType": "iPhone 17",
-          "slimExcept": "search,store,siri,widgets"
+          "slimExcept": "search,store,siri,widgets",
+          "install": "xcodebuild build -project Voxboard.xcodeproj -scheme Voxboard -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35",
