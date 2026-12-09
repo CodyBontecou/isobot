@@ -143,7 +143,8 @@
       "6758960270": "codybontecou/GitSync.md",
       "6754865693": "codybontecou/Instarep.ly",
       "6761960794": "codybontecou/whereday",
-      "6758967337": "codybontecou/vox.md"
+      "6758967337": "codybontecou/vox.md",
+      "6826421489": "isolated-tech/Thumble"
     },
     "countries": [
       "us",
@@ -179,7 +180,7 @@
       { "project": "Instarep.ly", "repo": "codybontecou/Instarep.ly", "match": ["Instarep"] },
       { "project": "isobot", "repo": "codybontecou/isobot", "match": ["isobot"] },
       { "project": "B-Line", "match": ["B-Line", "B Line", "Fleet Map"] },
-      { "project": "Thumble", "match": ["Thumble"] },
+      { "project": "Thumble", "repo": "isolated-tech/Thumble", "match": ["Thumble"] },
       { "project": "Mappey", "match": ["Mappey"] },
       { "project": "Mooney", "match": ["Mooney"] },
       { "project": "Isolated Tech", "match": ["Isolated Tech"] },
@@ -220,7 +221,9 @@
       "com.bontecou.syncmd": "codybontecou/GitSync.md",
       "bontecou.Voxboard": "codybontecou/vox.md",
       "md.vox.android": "codybontecou/vox.md",
-      "tech.isolated.screentime": "codybontecou/screentime.md"
+      "tech.isolated.screentime": "codybontecou/screentime.md",
+      "com.thumble.ios": "isolated-tech/Thumble",
+      "com.thumble.android": "isolated-tech/Thumble"
     }
   },
   "tree": {
@@ -738,6 +741,25 @@
         "sources": ["lib/job-board/", "lib/public-api/", "packages/cli/", "app/api/", "docs/job-board.md", "README.md"],
         "notes": "The site and the product are the same Next.js app, so the 'app' side is the code behind the job board, job posting, accounts, public API, CLI and MCP endpoints. The creator rewards program was retired: any page still offering it is the site being wrong. Privacy and terms pages are legal pages."
       }
+    },
+    "isolated-tech/Thumble": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm test && npm run check",
+        "npm run mobile:check",
+        "npm run desktop:test && npm run website:test"
+      ],
+      "devices": {
+        "ios": {
+          "deviceType": "iPhone 17"
+        },
+        "android": {
+          "avd": "isobot-api35"
+        }
+      },
+      "notes": "Thumble: a phone gamepad for World of Warcraft (ConsolePort). npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
     }
   }
 }
