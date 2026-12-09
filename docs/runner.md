@@ -1343,6 +1343,44 @@ What it leaves to builders, as `isobot:ready` + `isobot:auto` issues filed once 
 `runner i18n` shows each repository's last run (missing, translated, dropped, PR); `runner i18n run [owner/repo]`
 runs one now, outside the hours.
 
+## Experiments
+
+With `"experiments": {}` and a repo's `experiments` block, isobot runs that web app's A/B tests on its own (owner
+decision 2026-12-09, ugc.community first). The app owns the test and its decision rule; isobot reads the result and
+acts on it (experiments.ts):
+
+- **Every `everyHours`** (default 6) it fetches `reportUrl` with the bearer token in `tokenEnv`. The report names the
+  running experiment, its metrics per arm and the rule's `recommendation` (`continue`, `stop-keep-control`,
+  `ship-variant`, `none`). While it runs, one line a day goes to Discord.
+- **A decision** (`stop-keep-control` on harm, `ship-variant` at the planned end) becomes one `experiment` issue with
+  the numbers and exactly what to build; with `autoApprove` it builds, merges and deploys like any fix.
+- **The next experiment:** once the report says `ended` and no experiment issue is open, a read-only agent reads the
+  app's experiments doc (`doc`, default docs/experiments.md), past results and the live site, and designs one test.
+  The runner checks it itself before filing: a new kebab-case key ending in `-YYYY-MM`, a page in `pages`, a metric the
+  report measures, and no file under `forbiddenPaths`. A refused or empty design is posted and retried after
+  `designCooldownDays`.
+- **Builds** get `EXPERIMENT_BUILD_RULES` (both arms with `data-exp-show`, control unchanged, 14 days, never prices,
+  privacy, consent, analytics, sign-in, emails or admin).
+- **Errors** (no token, endpoint down) are posted once and shown in `experiments` until it works again.
+
+`experiments sync [owner/repo]` looks now; `experiments` prints each app's last look.
+
+| `experiments` (per repo) | |
+| --- | --- |
+| `site` | the app's host; the design agent may fetch it |
+| `reportUrl` | the JSON report (https) |
+| `tokenEnv` | the runner variable with the report's bearer token |
+| `pages` | page paths a new experiment may change |
+| `forbiddenPaths` | files or directories (ending in `/`) a design may never touch |
+| `doc`, `notes` | the bounds doc and notes for the agent |
+
+| `experiments` (runner) | |
+| --- | --- |
+| `everyHours` | hours between looks per app (6) |
+| `autoApprove` | approve decision and design issues as they're opened (false) |
+| `design` | design new experiments (true) |
+| `designCooldownDays` | days between design attempts (1) |
+
 ## Site audit
 
 With `"siteAudit": {}` and a repo's `siteAudit` block, the runner checks once a week (`weekday`, default Monday,

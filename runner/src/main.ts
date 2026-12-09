@@ -12,6 +12,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { Experiments, fetchReportJson } from "./experiments.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
@@ -139,6 +140,8 @@ interface Runtime {
   i18n: I18nTrain;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
+  experiments: Experiments;
   /** The job board review (jobReview.ts); off without config.jobReview. */
   jobReview: JobReview;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
@@ -483,6 +486,13 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const experiments = new Experiments({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+    fetchReport: fetchReportJson,
+    env: name => process.env[name],
+  });
   const jobReview = new JobReview({
     config, store, github, repo: repoFor,
     // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv), plus the
@@ -601,7 +611,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -742,6 +752,8 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
+const EXPERIMENTS_LOOK_MS = 15 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
 const JOB_REVIEW_LOOK_MS = 10 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
@@ -819,6 +831,8 @@ async function loop(rt: Runtime): Promise<void> {
   let i18nRunning = false;
   let lastSiteAudit = 0;
   let siteAuditRunning = false;
+  let lastExperiments = 0;
+  let experimentsRunning = false;
   let lastJobReview = 0;
   let jobReviewRunning = false;
   let lastOutcomes = 0;
@@ -951,6 +965,8 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    if (rt.experiments.enabled()) items.push(every("experiments", "Experiments", EXPERIMENTS_LOOK_MS, lastExperiments, experimentsRunning,
+      `${rt.experiments.repos().map(r => r.split("/")[1]).join(", ")}: A/B results every ${rt.experiments.limits.everyHours} h, decisions by the app's rule, new tests when one ends`));
     if (rt.jobReview.enabled()) {
       const repos = rt.jobReview.repos();
       const runs = repos.map(r => rt.jobReview.snapshot(r)?.at).filter((v): v is string => !!v).map(Date.parse);
@@ -1050,7 +1066,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1248,6 +1264,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
+        }
+        if (leads("experiments") && !experimentsRunning && Date.now() - lastExperiments > EXPERIMENTS_LOOK_MS && rt.experiments.enabled()) {
+          lastExperiments = Date.now();
+          experimentsRunning = true;
+          // Beside the cycle, one app per look when it's due; a failure is posted once and retried next period.
+          void rt.experiments.tick().then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[experiments] ${repo}: ${snapshot.key} ${snapshot.action}${snapshot.filed.length ? `, opened ${snapshot.filed.join(" ")}` : ""}`); })
+            .catch(error => console.warn(`[experiments] failed: ${(error as Error).message}`))
+            .finally(() => { experimentsRunning = false; });
         }
         if (leads("job-review") && !jobReviewRunning && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
           lastJobReview = Date.now();
@@ -1876,6 +1900,9 @@ const HELP = `isobot runner
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
+  experiments [sync [owner/repo] | checkin]
+                      Read the next app's experiment report now and act on it (sync), or print each app's last
+                      look (checkin, the default)
   job-review [sync [owner/repo] | checkin]
                       Review the job board queue now (sync; the first board, or the one named), or print each
                       board's last review (checkin, the default)`;
@@ -2442,6 +2469,21 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "experiments": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.experiments.enabled()) {
+        console.error("Experiments are off: add \"experiments\": {} to the runner config and an experiments block to each repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, snapshot } = await rt.experiments.tick(true, arg);
+        console.log(!repo ? "Nothing to look at." : snapshot ? JSON.stringify(snapshot, null, 1) : `Couldn't read ${repo}'s report (see the check-in).`);
+      }
+      const { lines, flags } = rt.experiments.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no experiment looks recorded: run `experiments sync`)");
       return;
     }
     case "job-review": {
