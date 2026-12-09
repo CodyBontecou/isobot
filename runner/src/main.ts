@@ -347,7 +347,13 @@ function runtime(): Runtime {
     onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
   const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
-  if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
+  if (env.piUrl && env.piToken) {
+    // The developer's ids, so triage can tell their replies from the people waiting on one. Asked once, retried after a failure.
+    const staffDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+    let staff: Promise<Set<string>> | null = null;
+    sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories), fetch,
+      () => staffDiscord ? (staff ??= chatAllowlist(staffDiscord).catch(error => { staff = null; throw error; })) : Promise.resolve(new Set())));
+  }
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
   if (config.appStore) sources.push(new AppStoreSource(config.appStore));

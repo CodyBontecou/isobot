@@ -837,6 +837,28 @@ protected paths and unchanged issue text. `ownerAutonomy: "merge"` needs
 checks, like `autonomy: "merge"`. After an automatic merge, `release.onMerge`
 runs, and `release.onShip` still waits for `isobot:ship`.
 
+## Discord messages
+
+Each triage pass reads new messages in the channels and threads under the categories in
+`discordCategories`. Triage reads them the way a person would, not one line at a time:
+
+- **One person's run of new messages is one item.** A video, then "this started with the latest
+  TestFlight", then "still broken" reach triage together, and every message in it is marked seen.
+- **Context comes along.** Each item carries the messages just before it in that channel (8 at most,
+  from the last 24 hours) or thread (from the last 7 days), oldest first. Replies from the people in
+  the staff allowlist (`ISOBOT_CHAT_USERS`, else `ISOBOT_ALLOWED_USERS`, else the bot's owner) are
+  marked `(developer)`, and mentions read `@developer` or `@member`.
+- **Attachments count.** A message with only a video or screenshot reaches triage as
+  `[attached video: name.mov]`; only messages with neither text nor attachments are skipped.
+  Triage sees the file's name and type, not its contents.
+- **One issue per thread.** When a proposal comes from a thread, the runner keeps its issue
+  (`triage:discord-issue:<thread id>` in the shared cursors). Later follow-ups in that thread carry it as
+  `filedIssue`, so they aren't filed again unless they describe a different problem.
+- **Nobody is left waiting.** Triage also lists every Discord item where someone is waiting on you:
+  a question or report with no reply from you in its context, or someone asking again. The digest
+  shows them under 🙋 **Waiting on you**, with the issue already filed from that thread if there is one,
+  whether or not triage proposed anything.
+
 ## Vox.md notes
 
 Your own voice notes can feed triage directly. In Vox.md, make a capture preset
