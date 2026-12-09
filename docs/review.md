@@ -167,6 +167,59 @@ Web checks (`platform: web`) stay with you for now: the website repositories hav
 `npm run runner -- verify <repo#n>…` sends a PR that was left for you through this: it notes the issue, which queues
 a revision (merge main, review again), and that review's device checks get device rounds.
 
+## Nightly e2e
+
+A PR's device round runs only the tests that PR adds or edits, so a change that breaks an older test isn't seen until
+someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): once a night, each repository with
+`e2eNightly.enabled` gets its whole `.argent/e2e` suite run on `main`. It is off by default.
+
+1. **When.** At the repository's `hour` (local, default 3). It may start up to 4 hours later when another repository's
+   run is still going (one at a time, since they share the devices); after that the night is missed. Stagger the
+   hours of repositories with long suites. The leader runs it (`e2e-nightly` duty, Mac only).
+2. **Devices.** The runner's own job devices, leased as `isobot-nightly-<repo>` through the same `deviceBudget` and
+   `devicepool check-boot --class background` gate as builds: it counts against the background share, never shuts
+   down anyone's device and yields to an interactive session waiting for one. A platform that gets no slot within
+   `deviceWaitMinutes` (30) sits the night out: the feed says so, the issue is left as it was, and the next night
+   tries again. Physical devices are never used.
+3. **Setup.** A fresh device has no app, so the repository's `setup` commands (isobot config, per platform) build
+   `main` and install it, in the checkout under the check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL`.
+   A failed setup counts as a failure and that platform's tests don't run. Keep build output inside the checkout (`-derivedDataPath
+   .derived/nightly`): the checkout is deleted after the run, while Xcode's default DerivedData would keep a new
+   folder for every night's checkout path.
+4. **Tests.** Every test under `.argent/e2e` (nested folders too, not `fixtures/` or `suite.config.yaml`) whose
+   `requires:` names one of the run's platforms, each on its own, exactly as a PR's: `argent e2e run <test>
+   --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` under the check sandbox, with the same refusals (`script:` steps,
+   `run:` fragments, `e2e-execute`, device ids). A refused test is listed, not failed. Tests for other targets
+   (chromium, macos) are left out. Each test gets `testTimeoutMinutes` (10); tests not reached within `maxMinutes`
+   (180, setup included) are listed as not run.
+5. **Results.** A night with failures opens one issue per repository labelled `e2e-nightly` (or updates the open one:
+   new title and body, plus a comment when the set of failing tests changed). It lists each failure with its output
+   tail and the commands that reproduce it on your own simulator or emulator. The first night where every test that
+   ran passed (none skipped or cut off) comments and closes it. Triage leaves the issue alone; add `isobot:ready` to
+   have isobot build a fix. Each night posts one line to the staff channel and records an `e2e_nightly` event.
+   Failure screenshots stay on the runner Mac under the temp directory (`isobot-e2e-nightly/<owner>-<repo>/<night>`,
+   the last 7 nights), outside the checkout; the feed line names the folder.
+
+```json
+"codybontecou/health-md": {
+  "e2eNightly": {
+    "enabled": true,
+    "platforms": ["ios"],
+    "hour": 3,
+    "testTimeoutMinutes": 10,
+    "maxMinutes": 180,
+    "deviceWaitMinutes": 30,
+    "setup": {
+      "ios": ["xcodebuild build -project … -scheme … -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly",
+              "xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/nightly/Build/Products/Debug-iphonesimulator/….app"]
+    }
+  }
+}
+```
+
+`npm run runner -- e2e-nightly run <owner/repo>` runs a night now (same devices, same issue); `e2e-nightly` prints
+each repository's last night.
+
 ## After the merge
 
 Every isobot PR that merges is watched for `review.watchDays` (14) by the leader, every 6 hours
