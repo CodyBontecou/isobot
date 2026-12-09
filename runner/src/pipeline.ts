@@ -13,6 +13,7 @@ import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits,
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { siteAuditTask } from "./siteAudit.js";
+import { experimentTask } from "./experiments.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
@@ -961,6 +962,9 @@ export class Pipeline {
     // A site audit finding: how to bring every page, locale and test in line.
     const siteAudit = siteAuditTask(issue.body);
     if (siteAudit) task = [task, siteAudit].join("\n\n");
+    // An experiment decision or design: build exactly that, inside the app's experiment bounds.
+    const experiment = experimentTask(issue.body);
+    if (experiment) task = [task, experiment].join("\n\n");
     const fingerprint = createHash("sha256").update(`${issue.title}\n${issue.body}\n${proposal?.body ?? ""}`).digest("hex");
     // A stranger's issue that isobot's own proposal replaced, and that isobot itself approved as small,
     // builds from the vetted proposal, so it may go as far as the owner's own work.

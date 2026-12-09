@@ -4,7 +4,8 @@
   "maxConcurrentJobs": 3,
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
-    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "tree"
+    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "tree",
+    "experiments"
   ],
   "deviceBudget": {
     "ios": 1,
@@ -61,6 +62,7 @@
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
+  "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
   "playRollout": {},
@@ -691,6 +693,14 @@
     },
     "codybontecou/ugc-community": {
       "executor": "cloudflare",
+      "experiments": {
+        "site": "ugc.community",
+        "reportUrl": "https://ugc.community/api/experiments/report",
+        "tokenEnv": "UGC_EXPERIMENTS_TOKEN",
+        "pages": ["/", "/jobs", "/creators", "/companies", "/post-job", "/tutorials", "/guide"],
+        "forbiddenPaths": ["app/privacy/", "app/terms/", "lib/auth/", "lib/analytics/", "lib/email/", "lib/email-list/", "lib/admin/", "app/api/", "app/(dashboard)/", "app/(auth)/", "migrations/", "lib/experiments/report.ts", "lib/experiments/access.ts", "public-worker.ts"],
+        "notes": "One experiment at a time; the app's report decides it (lib/experiments/report.ts decide()). Discovery stays free: never gate search or contact behind payment. Copy follows AGENTS.md: flat primary buttons, no gradients in dark mode, numbers only from live D1 data."
+      },
       "checks": ["pnpm install --frozen-lockfile", "pnpm lint", "pnpm test", "pnpm cf:build"],
       "notes": "ugc.community: Next.js 16 on Cloudflare Workers through OpenNext, with D1 (bindings JOB_BOARD and CREATOR_DATABASE, migrations in migrations/job-board and migrations/creator-database) and a separate public static Worker (wrangler.public.jsonc). Uses pnpm 11. These checks are the same as GitHub CI on every PR (.github/workflows/ci.yml): pnpm lint, pnpm test (every lib/**/*.test.ts and the CLI tests, files in parallel) and pnpm cf:build (Next plus the OpenNext bundle, as deployed); put new tests under lib/<area>/ so pnpm test picks them up. Every push to main deploys (.github/workflows/deploy.yml): pending D1 migrations first, then both Workers and live smoke checks, so a migration must also work with the code still live: add tables and columns, drop or rename only once nothing uses them. Follow AGENTS.md: primary buttons are flat (ink in light mode, white in dark mode) with no gradient or glow; the sunset gradient is only an accent, and dark mode has no gradients.",
       "jobReview": {
