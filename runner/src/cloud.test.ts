@@ -174,7 +174,23 @@ test("a sandbox that's still up at the right commit is kept with its dependencie
   assert.ok(!existsSync(path.join(sandbox.map(dir), "node_modules.marker")), "recreated when HEAD moved");
 });
 
-const THROTTLED = "fatal: unable to access 'https://github.com/codybontecou/site.git/': The requested URL returned error: 429";
+test("a workspace a restart left at the right commit without its base file is kept, and can still be captured", async () => {
+  const { sandbox, cloud } = fixture();
+  const main = await cloud.sync("main");
+  const branch = "isobot/15-restart-mid-setup";
+  const dir = await cloud.createWorkspace(branch, main);
+  // The runner restarted after the sandbox's checkout finished but before it wrote the base file.
+  rmSync(sandbox.map(`/isobot/base/${sandboxName("codybontecou", "site", branch)}`));
+  writeFileSync(path.join(sandbox.map(dir), "node_modules.marker"), "");
+  assert.equal(await cloud.createWorkspace(branch, main), dir);
+  assert.ok(existsSync(path.join(sandbox.map(dir), "node_modules.marker")), "kept");
+  writeFileSync(path.join(sandbox.map(dir), "work.md"), "work\n");
+  await cloud.commitPending(dir, "builder's work");
+  const sha = await cloud.capture(dir, branch);
+  assert.equal(await cloud.ahead(main, sha), 1);
+});
+
+const THROTTLED ="fatal: unable to access 'https://github.com/codybontecou/site.git/': The requested URL returned error: 429";
 
 test("a clone GitHub throttles is retried in place after a wait", async () => {
   const { local, sandbox } = fixture();

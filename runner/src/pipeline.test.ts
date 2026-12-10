@@ -1474,6 +1474,28 @@ test("an interrupted build with no workspace left (a reboot cleared it) starts o
   assert.equal(t.store.get(`${REPO}#52`)!.state, "pr_open");
 });
 
+test("recovery stops an interrupted build's sandbox commands even when there's nothing to keep", async () => {
+  const t = setup();
+  t.github.add(OWNER, NAME, 54, "Thing", ["isobot:ready"]);
+  const implement = t.builder.implement.bind(t.builder);
+  t.builder.implement = async () => { t.pipeline.beginShutdown(); throw new Error("exited 143"); };
+  await cycle(t.pipeline);
+  t.builder.implement = implement;
+  // No workspace on disk yet: the sandbox's clone was still running when the runner went away.
+  const interrupted: string[] = [];
+  Object.assign(t.repo, { interrupt: async (branch: string) => { interrupted.push(branch); } });
+  const next = restarted(t);
+  await next.recover();
+  assert.deepEqual(interrupted, ["isobot/54-thing"]);
+  const event = t.store.historyEvents(`${REPO}#54`, 10).find(e => e.kind === "interrupted");
+  assert.equal(event?.detail, "nothing to keep; starts over");
+  // A sandbox that can't be reached doesn't turn "nothing to keep" into lost work.
+  Object.assign(t.repo, { interrupt: async () => { throw new Error("sandbox unreachable"); } });
+  t.store.update(`${REPO}#54`, { state: "building" });
+  await restarted(t).recover();
+  assert.equal(t.store.historyEvents(`${REPO}#54`, 10).filter(e => e.kind === "interrupted").at(-1)?.detail, "nothing to keep; starts over");
+});
+
 test("work a restart couldn't keep says why in the timeline, and the build starts over", async () => {
   const t = setup();
   t.github.add(OWNER, NAME, 53, "Thing", ["isobot:ready"]);
