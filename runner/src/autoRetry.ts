@@ -1,5 +1,6 @@
-import type { Issue } from "./github.js";
-import { TERMINAL_MARKER } from "./notes.js";
+import { createHash } from "node:crypto";
+import type { Issue, IssueComment } from "./github.js";
+import { RUNNER_MARKER, TERMINAL_MARKER } from "./notes.js";
 import { pendingWork, type HistoryJob, type Job, type Store } from "./store.js";
 
 /**
@@ -9,6 +10,10 @@ import { pendingWork, type HistoryJob, type Job, type Store } from "./store.js";
  * retried too, and one another Mac already retried is judged by its newest copy. Every runner marks its own
  * failed or stopped jobs closed once their issue or PR was closed (fixed by hand, merged, a duplicate), so
  * status no longer lists them as failed. Stopped jobs with an open issue are left alone: stopping is the owner's call.
+ *
+ * A builder that made no changes stopped for want of information (no repro, no screen, no log), not because of a
+ * passing glitch: the same build with the same input ends the same way. Such a job is retried only once the issue
+ * has something new: its text edited, or a comment that isn't isobot's own. Until then it waits, and `status` says so.
  */
 
 /** Wait after the failure before each automatic retry; its length is the number of retries a job gets. */
@@ -35,12 +40,14 @@ export interface AutoRetryLedger {
 export interface AutoRetryDeps {
   store: Store;
   github: {
-    issue(owner: string, repo: string, number: number): Promise<Pick<Issue, "state">>;
+    issue(owner: string, repo: string, number: number): Promise<Pick<Issue, "state"> & Partial<Pick<Issue, "title" | "body">>>;
+    /** For a "made no changes" failure: whether anyone added to the issue since. Without it such jobs aren't retried. */
+    issueComments?(owner: string, repo: string, number: number): Promise<IssueComment[]>;
     note(owner: string, repo: string, number: number, body: string): Promise<string>;
   };
   /** Whether this runner leads: only the leader retries; every runner closes its own resolved jobs. */
   leading?: boolean;
-  /** Pipeline.rebuild: adds the ready label after checking the issue is open and not stopped. */
+  /** Pipeline.rebuild: adds the ready label (the land label on a PR) after checking the issue is open and not stopped. */
   rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }>;
   /**
    * Called once per retry started, with its attempt number: the decision model's shadow guess (decisions.ts
@@ -53,6 +60,51 @@ export interface AutoRetryResult {
   retried: string[];
   closed: string[];
   skipped: string[];
+  /** "made no changes" failures waiting for new information on their issue. */
+  waiting: string[];
+}
+
+/** A failure the builder ended by changing nothing: a retry needs new input, not just time. */
+export function needsInput(job: Pick<Job, "lastError">): boolean {
+  return /made no changes/i.test(job.lastError ?? "");
+}
+
+/**
+ * The issue as it was when isobot gave up: a hash of its text, and the newest comment that came before isobot's
+ * failure report. An edit, or a comment that isn't isobot's own after that, is new information.
+ */
+interface InputMark { failedAt: string; text: string; comment: number }
+
+const inputKey = (jobId: string) => `${LEDGER}input:${jobId.replace(/#(\d+)$/, ":$1")}`;
+/** How often a waiting job's issue is read again. */
+const INPUT_CHECK_MS = 30 * 60_000;
+
+function issueText(issue: Partial<Pick<Issue, "title" | "body">>): string {
+  return createHash("sha256").update(`${issue.title ?? ""}\n${issue.body ?? ""}`).digest("hex");
+}
+
+/** isobot's own comments (failure reports, retry notes, leases) are never new information. */
+const fromOthers = (comments: IssueComment[]) => comments.filter(c => !c.body.includes(RUNNER_MARKER)).map(c => c.id);
+
+/** The first mark: comments after isobot's newest one (its failure report) already count as answers to it. */
+function firstMark(failedAt: string, issue: Partial<Pick<Issue, "title" | "body">>, comments: IssueComment[]): InputMark {
+  const ours = Math.max(0, ...comments.filter(c => c.body.includes(RUNNER_MARKER)).map(c => c.id));
+  return { failedAt, text: issueText(issue), comment: Math.max(0, ...fromOthers(comments).filter(id => id < ours)) };
+}
+
+function hasNewInput(mark: InputMark, issue: Partial<Pick<Issue, "title" | "body">>, comments: IssueComment[]): boolean {
+  return issueText(issue) !== mark.text || Math.max(0, ...fromOthers(comments)) > mark.comment;
+}
+
+/** Whether a job's issue looks no different from when it was marked waiting (a mark from an older failure is reset). */
+export function waitingForInput(store: Store, job: Pick<Job, "id" | "lastError" | "updatedAt">): boolean {
+  if (!needsInput(job)) return false;
+  try {
+    const mark = JSON.parse(store.cursor(inputKey(job.id)) ?? "null") as InputMark | null;
+    return mark?.failedAt === job.updatedAt;
+  } catch {
+    return false;
+  }
 }
 
 export function ledger(store: Store, jobId: string): AutoRetryLedger {
@@ -94,7 +146,7 @@ export function retryNote(job: Pick<Job, "lastError">, attempt: number): string 
 
 export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<AutoRetryResult> {
   const { store, github } = deps;
-  const result: AutoRetryResult = { retried: [], closed: [], skipped: [] };
+  const result: AutoRetryResult = { retried: [], closed: [], skipped: [], waiting: [] };
   const leading = deps.leading ?? true;
   // Only idle capacity: work queued on any runner that could start goes first (pendingWork).
   const idle = pendingWork(store).length === 0;
@@ -112,7 +164,7 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
     const checkKey = `${LEDGER}checked:${job.id}`;
     const lastCheck = store.cursor(checkKey);
     if (!wantsRetry && lastCheck && now.getTime() - Date.parse(lastCheck) < 24 * 60 * 60_000) continue;
-    let issue: Pick<Issue, "state">;
+    let issue: Awaited<ReturnType<AutoRetryDeps["github"]["issue"]>>;
     try {
       issue = await github.issue(job.owner, job.repo, job.number);
     } catch (error) {
@@ -129,6 +181,43 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
       continue;
     }
     if (!wantsRetry) continue;
+    if (needsInput(job)) {
+      // The same input gives the same "made no changes": wait until someone adds to the issue.
+      let mark: InputMark | null = null;
+      try {
+        mark = JSON.parse(store.cursor(inputKey(job.id)) ?? "null") as InputMark | null;
+      } catch {
+        // A bad mark counts as none.
+      }
+      if (mark?.failedAt !== job.updatedAt) mark = null;
+      const checkedKey = `${inputKey(job.id)}:checked`;
+      const checked = store.cursor(checkedKey);
+      if (mark && checked && now.getTime() - Date.parse(checked) < INPUT_CHECK_MS) {
+        result.waiting.push(job.id);
+        continue;
+      }
+      let comments: IssueComment[];
+      try {
+        if (!github.issueComments) throw new Error("no comment reader");
+        comments = await github.issueComments(job.owner, job.repo, job.number);
+      } catch (error) {
+        result.skipped.push(`${job.id}: ${(error as Error).message}`);
+        continue;
+      }
+      store.setCursor(checkedKey, now.toISOString());
+      if (!mark) {
+        mark = firstMark(job.updatedAt, issue, comments);
+        store.setCursor(inputKey(job.id), JSON.stringify(mark));
+        if (!hasNewInput(mark, issue, comments)) {
+          store.event(job.id, "auto_retry", "not retried: the builder made no changes, so it waits for new information on the issue (an edit or a comment)");
+          result.waiting.push(job.id);
+          continue;
+        }
+      } else if (!hasNewInput(mark, issue, comments)) {
+        result.waiting.push(job.id);
+        continue;
+      }
+    }
     const rebuilt = await deps.rebuild(job.owner, job.repo, job.number);
     if (!rebuilt.ok) {
       result.skipped.push(`${job.id}: ${rebuilt.message}`);
@@ -152,6 +241,7 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
 /** One line per job for `status`: when it retries next, or that its automatic retries are used up. */
 export function autoRetryLine(store: Store, job: Job): string | null {
   if (job.state !== "failed") return null;
+  if (waitingForInput(store, job)) return "waits for new information on the issue (an edit or a comment) before an auto-retry";
   const next = nextRetryAt(job, ledger(store, job.id));
   return next ? `auto-retry after ${next.toISOString().slice(0, 16).replace("T", " ")} UTC (when idle)`
     : `auto-retries used up (${AUTO_RETRY_DELAYS_MS.length}); \`retry\` it by hand`;

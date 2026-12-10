@@ -52,6 +52,8 @@ export class FakeGitHub implements GitHubApi {
   merged: number[] = [];
   ci: CiState = "success";
   login = "owner";
+  /** Set to act as a GitHub App: `login` is then the app's bot and this the owner it works for. */
+  ownerLogin: string | undefined;
   /** Who added each label, by `owner/repo#n:label`; unset means the token owner. */
   labelers = new Map<string, string>();
   publicRepos = new Set<string>();
@@ -82,6 +84,7 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> { return this.login; }
+  async identities(): Promise<string[]> { return this.ownerLogin ? [this.ownerLogin, this.login] : [this.login]; }
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
     const issue = this.issues.get(`${owner}/${repo}#${number}`);
     if (!issue?.labels.includes(label)) return null;
@@ -123,7 +126,10 @@ export class FakeGitHub implements GitHubApi {
   async openIssues(owner: string, repo: string): Promise<Issue[]> {
     return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && i.state === "open");
   }
-  async issue(owner: string, repo: string, number: number): Promise<Issue> { return structuredClone(this.get(owner, repo, number)); }
+  async issue(owner: string, repo: string, number: number): Promise<Issue> {
+    const issue = structuredClone(this.get(owner, repo, number));
+    return this.prIssues.has(`${owner}/${repo}#${number}`) ? { ...issue, pullRequest: true } : issue;
+  }
   async addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void> {
     const issue = this.get(owner, repo, number);
     for (const label of labels) if (!issue.labels.includes(label)) issue.labels.push(label);
@@ -298,6 +304,9 @@ export class FakeRepo implements RepoOps {
   leftBehind = new Set<string>();
   hasWorkspace(name: string): boolean { return this.leftBehind.has(name); }
   workspacePath(name: string): string { return `/tmp/wt/${name}`; }
+  /** Evidence files put in each workspace (evidence.ts). */
+  evidence: string[] = [];
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> { this.evidence.push(...files.map(f => `${dir}: ${f.name}`)); }
   async commitPending(dir: string, message = ""): Promise<void> { this.calls.push(message.startsWith("WIP") ? `wip ${dir}` : "commit"); }
   async capture(): Promise<string> { this.commits++; return `sha${this.commits}`; }
   async ahead(): Promise<number> { return this.changes ? 1 : 0; }
@@ -348,8 +357,11 @@ export class FakeBuilder implements Builder {
   timeouts: (number | undefined)[] = [];
   /** The history brief each implement/revise call got ("" for none), in call order. */
   histories: string[] = [];
+  /** The task each implement call got. */
+  implementTasks: string[] = [];
   async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number; history?: string }): Promise<AgentRun> {
     this.implementCalls++;
+    this.implementTasks.push(input.task);
     this.histories.push(input.history ?? "");
     this.timeouts.push(input.timeoutMinutes);
     this.implementSessions.push(input.sessionId);

@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
 import { cloudDutyErrors } from "./duties.js";
@@ -73,6 +74,8 @@ export interface RepoPolicy {
   siteAudit?: SiteAuditConfig;
   /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
   jobReview?: JobReviewConfig;
+  /** The app's A/B experiments, run by isobot (experiments.ts). Needs the runner-wide `experiments`. */
+  experiments?: ExperimentsConfig;
   /**
    * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
    * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
@@ -294,6 +297,37 @@ export interface SiteAuditLimits {
   /** Local hours [from, to) the audit runs in. Default [2, 8]. */
   hours?: [number, number];
   /** Repositories to audit, owner/repo. Default every repository with a `siteAudit` block. */
+  repos?: string[];
+}
+
+/** A web app whose A/B experiments isobot runs (experiments.ts, docs/experiments.md). */
+export interface ExperimentsConfig {
+  /** The app's host, e.g. ugc.community. The design agent may fetch it. */
+  site: string;
+  /** The report endpoint: JSON with the running experiment, its metrics and the rule's `recommendation`. */
+  reportUrl: string;
+  /** The runner environment variable holding the report's bearer token. */
+  tokenEnv: string;
+  /** Page paths a new experiment may change (its exposurePath), as the app's analytics stores them. */
+  pages: string[];
+  /** Files or directories (ending in /) a new experiment may never change. */
+  forbiddenPaths?: string[];
+  /** The app's experiments doc with the bounds. Default docs/experiments.md. */
+  doc?: string;
+  /** What the design agent should know. */
+  notes?: string;
+}
+
+export interface ExperimentsLimits {
+  /** Hours between looks per repository. Default 6. */
+  everyHours?: number;
+  /** True: decision and new-experiment issues are approved as they're opened (isobot:ready + isobot:auto). Default false. */
+  autoApprove?: boolean;
+  /** False: never design new experiments, only act on running ones. Default true. */
+  design?: boolean;
+  /** Days between design attempts when the agent proposes nothing or its design is refused. Default 1. */
+  designCooldownDays?: number;
+  /** Repositories, owner/repo. Default every repository with an `experiments` block. */
   repos?: string[];
 }
 
@@ -701,6 +735,8 @@ export interface RunnerConfig {
   siteAudit?: SiteAuditLimits;
   /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
   jobReview?: JobReviewLimits;
+  /** The experiments duty (experiments.ts); per-app settings live in each repo's `experiments`. Off without this block. */
+  experiments?: ExperimentsLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
   review?: ReviewConfig;
   /** Changes that came from outside (tripwires.ts, docs/review.md): the second reviewer and the daily cap. On with defaults. */
@@ -866,7 +902,8 @@ export function runnerRole(value: string | undefined): RunnerRole {
 
 export interface Environment {
   home: string;
-  githubToken: string;
+  /** ISOBOT_GITHUB_APP_DIR + ISOBOT_OWNER_LOGIN (a GitHub App), else ISOBOT_GITHUB_TOKEN: how the runner reaches GitHub. */
+  githubAuth: GitHubAuth;
   /** OPENROUTER_API_KEY: the decision model (decisions.ts). Without it nothing asks Jev. Never passed to builders. */
   openrouterKey?: string;
   piUrl?: string;
@@ -1158,6 +1195,23 @@ export function validateConfig(config: RunnerConfig): void {
     if (j.setup !== undefined && !(Array.isArray(j.setup) && j.setup.every(c => typeof c === "string" && c.trim()))) fail(`${name}: jobReview.setup must be a list of commands`);
     if (j.env !== undefined && !(Array.isArray(j.env) && j.env.every(k => typeof k === "string" && /^[A-Z][A-Z0-9_]*$/.test(k)))) fail(`${name}: jobReview.env must be a list of environment variable names`);
   }
+  if (config.experiments) {
+    const c = config.experiments;
+    if (c.everyHours !== undefined && !(typeof c.everyHours === "number" && c.everyHours >= 1 && c.everyHours <= 168)) fail("experiments.everyHours must be 1-168");
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("experiments.autoApprove must be true or false");
+    if (c.design !== undefined && typeof c.design !== "boolean") fail("experiments.design must be true or false");
+    if (c.designCooldownDays !== undefined && !(typeof c.designCooldownDays === "number" && c.designCooldownDays >= 0 && c.designCooldownDays <= 60)) fail("experiments.designCooldownDays must be 0-60");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.experiments) fail(`experiments.repos: ${r} has no experiments block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const e = policy.experiments;
+    if (!e) continue;
+    if (typeof e.site !== "string" || !e.site || /[/:]/.test(e.site)) fail(`${name}: experiments.site must be a bare host, e.g. example.com`);
+    if (typeof e.reportUrl !== "string" || !/^https:\/\//.test(e.reportUrl)) fail(`${name}: experiments.reportUrl must be an https URL`);
+    if (typeof e.tokenEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(e.tokenEnv)) fail(`${name}: experiments.tokenEnv must be an environment variable name`);
+    if (!Array.isArray(e.pages) || !e.pages.length || !e.pages.every(p => typeof p === "string" && p.startsWith("/"))) fail(`${name}: experiments.pages must list page paths starting with /`);
+    if (e.forbiddenPaths !== undefined && !(Array.isArray(e.forbiddenPaths) && e.forbiddenPaths.every(p => typeof p === "string" && p))) fail(`${name}: experiments.forbiddenPaths must be a list of paths`);
+  }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;
     if (!s) continue;
@@ -1360,6 +1414,7 @@ export function validateConfig(config: RunnerConfig): void {
       if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
       for (const p of ["ios", "android"] as const) {
         if (d[p]?.checks !== undefined && typeof d[p]!.checks !== "boolean") fail(`${name}: devices.${p}.checks must be true or false`);
+        if (d[p]?.install !== undefined && (typeof d[p]!.install !== "string" || !d[p]!.install!.trim())) fail(`${name}: devices.${p}.install must be a non-empty command`);
       }
     }
     if (policy.content) {
@@ -1581,9 +1636,25 @@ export function cloudRepos(config: RunnerConfig): string[] {
   });
 }
 
+/**
+ * A GitHub App (ISOBOT_GITHUB_APP_DIR: a folder with app.json and private-key.pem) acting for ISOBOT_OWNER_LOGIN,
+ * with its own rate limit; else the owner's own token (ISOBOT_GITHUB_TOKEN), as before.
+ */
+export function githubAuthFrom(env: NodeJS.ProcessEnv): GitHubAuth {
+  const appDir = env.ISOBOT_GITHUB_APP_DIR?.trim();
+  if (appDir) {
+    const owner = env.ISOBOT_OWNER_LOGIN?.trim();
+    if (!owner) throw new Error("ISOBOT_GITHUB_APP_DIR needs ISOBOT_OWNER_LOGIN: the GitHub account whose approvals isobot follows");
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner)) throw new Error(`ISOBOT_OWNER_LOGIN "${owner}" isn't a GitHub login`);
+    return loadGitHubApp(appDir, owner);
+  }
+  const token = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
+  if (!token) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required, or ISOBOT_GITHUB_APP_DIR with ISOBOT_OWNER_LOGIN");
+  return tokenAuth(token);
+}
+
 export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environment {
-  const githubToken = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
-  if (!githubToken) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required");
+  const githubAuth = githubAuthFrom(env);
   const piUrl = env.ISOBOT_PI_URL;
   if (piUrl && !/^https:\/\//.test(piUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(`${piUrl}/`)) {
     throw new Error("ISOBOT_PI_URL must use HTTPS");
@@ -1602,7 +1673,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
     home,
-    githubToken,
+    githubAuth,
     openrouterKey: env.OPENROUTER_API_KEY?.trim() || undefined,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,

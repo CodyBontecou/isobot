@@ -11,7 +11,8 @@ export type EventData =
   // nits, preExisting and incremental came later still (docs/review.md).
   | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[]; nits?: string[]; preExisting?: string[]; incremental?: boolean; deviceChecks?: number; final?: boolean }
   // The runner ran the change's e2e tests on the job's devices before a review (deviceChecks.ts).
-  | { type: "device_tests"; v: 1; passed: number; failed: string[]; refused: string[] }
+  // `infra` (added later): failed tests whose output reads as the devices or the Mac, not the app (alarm.ts INFRA_SIGNATURES).
+  | { type: "device_tests"; v: 1; passed: number; failed: string[]; refused: string[]; infra?: string[] }
   // Verifiers checked a review's concerns before a builder round (Pipeline.verifyConcerns).
   | { type: "verify"; v: 1; checked: number; rejected: number; verifiers: number }
   // The per-change security pass (prSecurity.ts).
@@ -24,7 +25,8 @@ export type EventData =
   | { type: "ci"; v: 1; state: string; waitedMinutes: number }
   | { type: "gate"; v: 1; merge: boolean; reasons: string[] }
   // The build went badly wrong and stopped spending rounds; the PR went to the owner (alarm.ts).
-  | { type: "alarm"; v: 1; cause: "environment" | "approach"; reason: string }
+  // `retry` (added later): instead of going to the owner, the job was put back for retry `retry` on fresh devices.
+  | { type: "alarm"; v: 1; cause: "environment" | "approach"; reason: string; retry?: number }
   | { type: "blocked"; v: 1; on: string[] }
   // Content the gates refused, closed instead of left for the owner (Pipeline.drop).
   | { type: "dropped"; v: 1; reasons: string[] }
@@ -59,7 +61,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "pr": return `PR #${data.number} (${data.files} files, ${data.lines} lines)`;
     case "ci": return `CI ${data.state} after ${data.waitedMinutes} min`;
     case "gate": return data.merge ? "gate: merge" : `gate: left to you (${data.reasons.join("; ")})`;
-    case "alarm": return `🚨 stopped (${data.cause}): ${firstLine(data.reason)}`;
+    case "alarm": return data.retry ? `🔁 environment retry ${data.retry} on fresh devices: ${firstLine(data.reason)}` : `🚨 stopped (${data.cause}): ${firstLine(data.reason)}`;
     case "blocked": return `waiting on ${data.on.join(", ")}`;
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";

@@ -37,7 +37,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
 
 Add `isobot:stop` at any time to stop. A failed issue gets `isobot:failed` and
 a comment. To retry, reply `retry` (or "try again") in the job's Discord thread or on
-the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again.
+the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again. On a pull request isobot is landing (a job keyed by the PR itself), retry and auto-retry add `isobot:land`
+instead: discovery reads `isobot:ready` on issues only.
 
 ## Setup on a Mac
 
@@ -91,7 +92,7 @@ doesn't propose your whole backlog.
 dofile(os.getenv("HOME") .. "/dev/isobot/runner/rex/isobot.lua")
 ```
 
-It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds three
+It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds four
 command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 | Action | Does |
@@ -99,6 +100,7 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 | `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. ↑/↓ (or j/k, the wheel) select a job; Enter, Space or a click/tap opens its details under it (state, origin, runner, age, attempts, issue and PR links, the error, what it waits for, the issue's first lines, its recent timeline). The issue and an event's text are read as markdown: bold, italic and code show as styles, links show their text (a GitHub issue or PR as `repo#12`) and open on a tap, and a table becomes one line per row, its first cell in bold and each other cell after its column's name, so it fits a phone; again closes them, Esc closes all, ←/→ close or open the selected one. The timeline's lines open the same way, in place: ↓ walks into an open job's events, and Enter, Space, a click or → unfolds everything kept about that event under its line: its exact time (local and UTC), how long after the previous event and before the next, the runner that wrote it and its event id, its typed data field by field (a review's verdict, confidence, risk and every concern, blocker and nit; a gate's reasons; a CI wait) and its whole text, not cut to one line. Enter, a click or ← folds it away again (← once more closes the job). ↑/↓ read through an event taller than the screen before moving on. The timeline shows the last 6 events; its *… N earlier* line opens the job's whole history the same way. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops. What changed between reads is kept until you've looked: a **✦ What changed** list on top (a job new to the queue, one that moved, e.g. *queued → building → failed*, got a PR or left the queue, and the runner pausing, resuming or going quiet), newest first, and a ✦ on each changed job's row; a tap on a change opens its job. The tab's status line names the newest unseen change, so the sidebar says what moved. The tab asks for focus reports: coming to it marks the changes seen, leaving it clears the seen ones (in a terminal without focus reports, a key or tap marks them seen and they go 10 min later); `c` clears them at once |
 | `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), open it in Claude Code, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
+| `isobot_stores`, **isobot: Store Numbers** | Opens the "app stores" tab (`runner stores --watch 300`, runner/src/storesView.ts), or shows it if it's open: every app's App Store and Google Play numbers in one view, read from what the runner already keeps in runner.sqlite (the board's Growth series, `buildMetrics`), so it makes no store calls and reads in well under a second. **Money**: the newest day, 7/30/90 days against the period before, the month so far against the same days last month, the year, Apple MRR with paid and trial counts, Play active subscriptions, and a daily proceeds sparkline. **By app**: proceeds, downloads, subscriptions, trials and MRR per app and store. **Downloads**: page views/visitors, downloads, conversion, installs, removals, sessions, active devices, 30-day trend. **Subscriptions**: active plans and the last 28 days of Apple trial events (conversion, cancels, renewals, refunds). **Months**: both stores per month. Money is USD proceeds after the stores' cut; each store's windows end on its own newest report day, and a comparison is left out when the kept days (120) don't cover it. ↑/↓, wheel, Tab or 1–5 jump to a section, `p` cycles 7/30/90 days, `r` re-reads, `o` opens the board's Growth view. `runner stores --json` prints the same snapshot |
 
 #### Claude Code conversations about a job
 
@@ -415,7 +417,7 @@ doesn't sleep inside the build for those. It saves a follow-up in `runner.sqlite
 check, when) and checks the ones that are due on every cycle. So:
 
 - **A PR waiting for CI holds no build slot.** The job shows as `awaiting_ci`; the next job
-  starts. CI is checked every 30 seconds. "No CI" is final after 5 minutes, and after 90
+  starts. CI is checked every 10 seconds, on its own clock rather than once per pass of the loop, so a PR merges within seconds of its CI passing. "No CI" is final after 5 minutes, and after 90
   minutes of pending the PR is left to you. When CI passes, a final review sees its results
   ([Review](review.md), step 7), the gates run again on the issue as it is then, and isobot
   merges (and releases) or hands the PR to you.
@@ -689,7 +691,19 @@ the hour resets and carries on by itself.
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
-- **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
+- **A builder that changed nothing** ("the builder made no changes") stopped because it lacked information (no
+  repro, no screen, no log), and the same build with the same input ends the same way. Auto-retry leaves it alone until
+  the issue has something new: its title or text edited, or a comment that isn't isobot's own (a reply after isobot's
+  failure report counts). It reads the issue again at most every 30 minutes; `status` and the queue say it "waits for new
+  information". A `retry` comment or `runner retry` still rebuilds it at once.
+- **Every build reads the report's private evidence** (`runner/src/evidence.ts`): the messages of each Discord thread or
+  message the issue or its comments link to (up to three), with their images and a frame sheet of each screen
+  recording (ffmpeg, eight frames), and the TestFlight tester's note a public crash issue leaves out (kept by the crash
+  audit). The text goes into the builder's task under "Private evidence" (people as "Person 1", "Person 2", never
+  their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
+  commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
+  (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **A failed job** (a timeout, five temporary problems in a row, a failed gate) is
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
   (`runner/src/autoRetry.ts`, at most two per 15-minute pass). A job queued behind another build of its repository
@@ -717,6 +731,11 @@ the hour resets and carries on by itself.
   repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
   [alarm](review.md)) are never
   pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
+- **Device tests failing on the environment** (a simulator argent couldn't restart, the relay, no Mac, an install
+  that never ran): when every device test failed and the failures carry those signatures, the [alarm](review.md)
+  doesn't hand the PR to you. The job retries on fresh devices 30 minutes and then 2 hours later, keeping the
+  builder's commit and its attempts, and goes to you only if the run on fresh devices still has nothing passing
+  after the second retry.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on
@@ -829,6 +848,28 @@ Every merge gate still applies: runner checks, the reviewer, GitHub CI,
 protected paths and unchanged issue text. `ownerAutonomy: "merge"` needs
 checks, like `autonomy: "merge"`. After an automatic merge, `release.onMerge`
 runs, and `release.onShip` still waits for `isobot:ship`.
+
+## Discord messages
+
+Each triage pass reads new messages in the channels and threads under the categories in
+`discordCategories`. Triage reads them the way a person would, not one line at a time:
+
+- **One person's run of new messages is one item.** A video, then "this started with the latest
+  TestFlight", then "still broken" reach triage together, and every message in it is marked seen.
+- **Context comes along.** Each item carries the messages just before it in that channel (8 at most,
+  from the last 24 hours) or thread (from the last 7 days), oldest first. Replies from the people in
+  the staff allowlist (`ISOBOT_CHAT_USERS`, else `ISOBOT_ALLOWED_USERS`, else the bot's owner) are
+  marked `(developer)`, and mentions read `@developer` or `@member`.
+- **Attachments count.** A message with only a video or screenshot reaches triage as
+  `[attached video: name.mov]`; only messages with neither text nor attachments are skipped.
+  Triage sees the file's name and type, not its contents.
+- **One issue per thread.** When a proposal comes from a thread, the runner keeps its issue
+  (`triage:discord-issue:<thread id>` in the shared cursors). Later follow-ups in that thread carry it as
+  `filedIssue`, so they aren't filed again unless they describe a different problem.
+- **Nobody is left waiting.** Triage also lists every Discord item where someone is waiting on you:
+  a question or report with no reply from you in its context, or someone asking again. The digest
+  shows them under 🙋 **Waiting on you**, with the issue already filed from that thread if there is one,
+  whether or not triage proposed anything.
 
 ## Vox.md notes
 
@@ -1336,6 +1377,44 @@ What it leaves to builders, as `isobot:ready` + `isobot:auto` issues filed once 
 `runner i18n` shows each repository's last run (missing, translated, dropped, PR); `runner i18n run [owner/repo]`
 runs one now, outside the hours.
 
+## Experiments
+
+With `"experiments": {}` and a repo's `experiments` block, isobot runs that web app's A/B tests on its own (owner
+decision 2026-12-09, ugc.community first). The app owns the test and its decision rule; isobot reads the result and
+acts on it (experiments.ts):
+
+- **Every `everyHours`** (default 6) it fetches `reportUrl` with the bearer token in `tokenEnv`. The report names the
+  running experiment, its metrics per arm and the rule's `recommendation` (`continue`, `stop-keep-control`,
+  `ship-variant`, `none`). While it runs, one line a day goes to Discord.
+- **A decision** (`stop-keep-control` on harm, `ship-variant` at the planned end) becomes one `experiment` issue with
+  the numbers and exactly what to build; with `autoApprove` it builds, merges and deploys like any fix.
+- **The next experiment:** once the report says `ended` and no experiment issue is open, a read-only agent reads the
+  app's experiments doc (`doc`, default docs/experiments.md), past results and the live site, and designs one test.
+  The runner checks it itself before filing: a new kebab-case key ending in `-YYYY-MM`, a page in `pages`, a metric the
+  report measures, and no file under `forbiddenPaths`. A refused or empty design is posted and retried after
+  `designCooldownDays`.
+- **Builds** get `EXPERIMENT_BUILD_RULES` (both arms with `data-exp-show`, control unchanged, 14 days, never prices,
+  privacy, consent, analytics, sign-in, emails or admin).
+- **Errors** (no token, endpoint down) are posted once and shown in `experiments` until it works again.
+
+`experiments sync [owner/repo]` looks now; `experiments` prints each app's last look.
+
+| `experiments` (per repo) | |
+| --- | --- |
+| `site` | the app's host; the design agent may fetch it |
+| `reportUrl` | the JSON report (https) |
+| `tokenEnv` | the runner variable with the report's bearer token |
+| `pages` | page paths a new experiment may change |
+| `forbiddenPaths` | files or directories (ending in `/`) a design may never touch |
+| `doc`, `notes` | the bounds doc and notes for the agent |
+
+| `experiments` (runner) | |
+| --- | --- |
+| `everyHours` | hours between looks per app (6) |
+| `autoApprove` | approve decision and design issues as they're opened (false) |
+| `design` | design new experiments (true) |
+| `designCooldownDays` | days between design attempts (1) |
+
 ## Site audit
 
 With `"siteAudit": {}` and a repo's `siteAudit` block, the runner checks once a week (`weekday`, default Monday,
@@ -1531,8 +1610,23 @@ use that:
   own emulators (5554+) are never touched. Checks and the isobot shell see the devices as
   `$ISOBOT_IOS_SIMULATOR` and `$ANDROID_SERIAL` (adb and Gradle read the latter; `$ANDROID_HOME`
   is always set). A device that won't boot retries the job later, keeping the builder's commit,
-  rather than failing the issue. At startup the runner deletes any `isobot-*` simulators,
-  isobot-port emulators and `isobot-job-*` AVDs a crash left behind.
+  rather than failing the issue. A missing template AVD is the Mac's setup, not the change: the job retries in 30
+  minutes, and a Mac serving the [relay](cloud-builds.md#mac-relay) stops offering `android` until the template is
+  back, so the work goes to another Mac or waits. At startup the runner deletes any `isobot-*` simulators,
+  isobot-port emulators and `isobot-job-*` AVDs a crash left behind. When argent is installed,
+  each new simulator gets argent's accessibility settings before its first boot
+  (`argent run boot-device --prepareOnly`). Without them argent "could not verify all pre-boot
+  accessibility settings" and e2e element waits can miss what's on screen.
+- **Installing the app for the runner's e2e run.** `devices.<platform>.install` is a command that
+  builds the change and installs it on `$ISOBOT_IOS_SIMULATOR` or `$ANDROID_SERIAL`. The runner
+  runs it once per platform before it runs the change's e2e tests, so the results don't depend on
+  the builder having left the app installed. Without it, a device replaced after the builder's
+  install, or a revision that built nothing, fails every test at launch. A failed install fails
+  that platform's tests with the install's output, which goes back to the builder:
+
+  ```json
+  "ios": { "deviceType": "iPhone 17", "install": "xcodebuild build -project App.xcodeproj -scheme App -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot -quiet CODE_SIGNING_ALLOWED=NO && xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/isobot/Build/Products/Debug-iphonesimulator/App.app" }
+  ```
 
 ### On demand, slim and budgeted
 

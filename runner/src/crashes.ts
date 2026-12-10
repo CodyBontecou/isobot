@@ -38,6 +38,22 @@ const PUBLISHER = "https://androidpublisher.googleapis.com/androidpublisher/v3/a
 export const PLAY_THRESHOLDS = { crash: 1.09, anr: 0.47 };
 /** The marker on issues the audit opens (dashboard.ts reads it). */
 export const CRASH_MARKER = "<!-- isobot:crash:";
+/** Where a TestFlight crash's tester note is kept when its issue is public and leaves it out (a shared cursor). */
+export const crashNoteKey = (submissionId: string) => `crashes:note:tf:${submissionId}`;
+/**
+ * Where a TestFlight crash's device context is kept for the builder (a shared cursor, never on the issue): battery,
+ * free disk, connection, screen, locale, time zone and uptime say whether it crashed under pressure, at launch or
+ * after hours, which matters most when there's no crash log.
+ */
+export const crashContextKey = (submissionId: string) => `crashes:context:tf:${submissionId}`;
+/**
+ * How long a TestFlight crash without a log waits for one before it's filed anyway. Apple can attach the log after
+ * the submission appears; vox.md#457 (2026-12-09) was filed on the first pass with "(no crash log)" and never looked
+ * again.
+ */
+const LOG_WAIT_MS = 24 * 3_600_000;
+/** The device context fields read from a TestFlight crash submission (never email or tester name). */
+const TF_CONTEXT_FIELDS = ["architecture", "connectionType", "batteryPercentage", "diskBytesAvailable", "diskBytesTotal", "screenWidthInPoints", "screenHeightInPoints", "locale", "timeZone", "appUptimeInMilliseconds", "pairedAppleWatch"];
 
 export interface GoogleJson { json(scope: string, url: string, init?: { method?: string; body?: unknown }): Promise<unknown> }
 
@@ -99,6 +115,22 @@ const plural = (n: number, word: string) => `${n.toLocaleString("en-US")} ${word
 /** `File.kt - com.x.Foo.bar$lambda$1$lambda$2` → `com.x.Foo.bar`. */
 export function frame(cause: string | undefined): string {
   return (cause ?? "").replace(/^[^ ]+ - /, "").replace(/(\$lambda\$\d+)+$/, "").replace(/\$\d+(\.invokeSuspend)?$/, "").replace(/\$/g, ".").trim();
+}
+/** A TestFlight crash submission's device context as one line per field, for the builder; empty if none came back. */
+export function tfContext(a: Record<string, unknown>): string {
+  const has = (k: string) => a[k] !== undefined && a[k] !== null && a[k] !== "";
+  const gb = (b: unknown) => `${(Number(b) / 1e9).toFixed(1)} GB`;
+  const lines: string[] = [];
+  if (has("appUptimeInMilliseconds")) lines.push(`App uptime: ${Math.round(Number(a.appUptimeInMilliseconds) / 1000)} s`);
+  if (has("batteryPercentage")) lines.push(`Battery: ${a.batteryPercentage}%`);
+  if (has("diskBytesAvailable")) lines.push(`Free disk: ${gb(a.diskBytesAvailable)}${has("diskBytesTotal") ? ` of ${gb(a.diskBytesTotal)}` : ""}`);
+  if (has("connectionType")) lines.push(`Connection: ${a.connectionType}`);
+  if (has("screenWidthInPoints")) lines.push(`Screen: ${a.screenWidthInPoints}×${a.screenHeightInPoints} pt`);
+  if (has("architecture")) lines.push(`Architecture: ${a.architecture}`);
+  if (has("locale")) lines.push(`Locale: ${a.locale}`);
+  if (has("timeZone")) lines.push(`Time zone: ${a.timeZone}`);
+  if (has("pairedAppleWatch")) lines.push(`Paired Apple Watch: ${a.pairedAppleWatch}`);
+  return lines.join("\n");
 }
 const isObfuscated = (cause: string | undefined) => /^(SourceFile|unavailable|Unknown Source) - /.test(cause ?? "") || /^[a-zA-Z]\d?(\.[a-zA-Z0-9]{1,3}){1,3}$/.test(frame(cause));
 const className = (f: string) => f.includes(".") ? f.slice(0, f.lastIndexOf(".")) : f;
@@ -216,15 +248,15 @@ export class CrashAudit {
 
   /** The labels a new crash issue gets: queued to build straight away with autoApprove, else a proposal. */
   /** `live`: the crash is in the store build users have (Play vitals), so its fix takes the train's fast lane. */
-  private issueLabels(live = false): string[] {
+  private issueLabels(live = false, approve = this.limits.autoApprove): string[] {
     const l = this.deps.config.labels;
-    const base = this.limits.autoApprove ? [l.ready, l.auto, "bug"] : [l.proposed, "bug"];
+    const base = approve ? [l.ready, l.auto, "bug"] : [l.proposed, "bug"];
     return live ? [...base, l.hotfix] : base;
   }
 
-  private footer(): string {
+  private footer(approve = this.limits.autoApprove): string {
     const l = this.deps.config.labels;
-    return this.limits.autoApprove
+    return approve
       ? `<sub>Opened by isobot's crash audit and approved automatically (crashes.autoApprove); add \`${l.stop}\` to cancel. A fix should reproduce the crash in a test first.</sub>`
       : `<sub>Opened by isobot's crash audit. Add \`${l.ready}\` to approve a fix; a fix should reproduce the crash in a test first.</sub>`;
   }
@@ -257,13 +289,15 @@ export class CrashAudit {
     if (!force && last && this.now().getTime() - Date.parse(last) < SYNC_EVERY_MS) return { filed: [] };
     store.setCursor("crashes:synced", this.now().toISOString());
     const filed: string[] = [];
+    /** Filed for the owner to look at even with autoApprove: crashes a builder can't act on yet. */
+    const proposals: string[] = [];
     for (const app of this.playApps()) {
       await this.guard(`play:${app.pkg}`, async () => { filed.push(...await this.syncPlay(app.pkg, app.repo)); });
     }
     for (const app of this.iosApps()) {
       const stop = await this.guard(`ios:${app.appId}`, async () => {
         await this.syncIos(app.appId);
-        filed.push(...await this.syncTestFlight(app.appId, app.repo));
+        filed.push(...await this.syncTestFlight(app.appId, app.repo, proposals));
       });
       if (stop) break;
     }
@@ -274,7 +308,11 @@ export class CrashAudit {
       await this.deps.notify(`💥 **Crash audit**: opened ${plural(filed.length, "issue")} for crashes users are hitting. React ${CONTROLS.start} on one to have isobot fix it, or ${CONTROLS.cleanup} to dismiss it (or add \`${this.deps.config.labels.ready}\` on GitHub).`).catch(() => undefined);
       for (const f of filed) await this.deps.notify(`🗳 ${f}`, PROPOSAL_CONTROLS).catch(() => undefined);
     }
-    return { filed };
+    if (proposals.length) {
+      await this.deps.notify(`💥 **Crash audit**: ${plural(proposals.length, "TestFlight crash")} came in with no crash log, so ${proposals.length === 1 ? "it isn't" : "they aren't"} queued: a builder would be guessing. Add what you learn (a symbolicated crash from Xcode Organizer, the tester's steps) to the issue, then react ${CONTROLS.start} or add \`${this.deps.config.labels.ready}\`.`).catch(() => undefined);
+      for (const f of proposals) await this.deps.notify(`🗳 ${f}`, PROPOSAL_CONTROLS).catch(() => undefined);
+    }
+    return { filed: [...filed, ...proposals] };
   }
 
   /** Runs one source; a failure is kept for the check-in. Returns true after App Store Connect's rate limit. */
@@ -513,13 +551,17 @@ export class CrashAudit {
   /**
    * TestFlight testers' crash submissions: each new one with its log. Submissions with the same crashed frame are
    * one issue. The first pass files only the last 7 days' and remembers the rest.
+   *
+   * A submission whose log isn't there yet waits up to LOG_WAIT_MS for it (read again each pass). Past that it's
+   * filed on its own (crashes without a log share no signature) as a proposal even with autoApprove, saying what's
+   * missing, and pushed to `proposals`: an automatic build would have nothing to reproduce (vox.md#457).
    */
-  async syncTestFlight(appId: string, repo: string): Promise<string[]> {
+  async syncTestFlight(appId: string, repo: string, proposals: string[] = []): Promise<string[]> {
     const { store } = this.deps;
     const r = await this.ascGet(`/v1/apps/${appId}/betaFeedbackCrashSubmissions`, [
       "sort=-createdDate", "limit=50", "include=build", "fields[builds]=version",
       // Never the tester's email or name: these may land in a public repository.
-      "fields[betaFeedbackCrashSubmissions]=createdDate,comment,deviceModel,osVersion,appPlatform,build",
+      `fields[betaFeedbackCrashSubmissions]=createdDate,comment,deviceModel,osVersion,appPlatform,build,${TF_CONTEXT_FIELDS.join(",")}`,
     ], false);
     const seenKey = `crashes:tf:${appId}:seen`;
     const first = store.cursor(seenKey) === null;
@@ -539,31 +581,47 @@ export class CrashAudit {
         }
         const log = await this.ascGet(`/v1/betaFeedbackCrashSubmissions/${s.id}/crashLog`, ["fields[betaCrashLogs]=logText"], false).catch(() => null);
         const excerpt = crashExcerpt(String(log?.data[0]?.attributes?.logText ?? ""));
+        // No log yet (Apple hasn't attached it, or the read failed): look again next pass, up to LOG_WAIT_MS.
+        if (!excerpt && this.now().getTime() - Date.parse(at) < LOG_WAIT_MS) continue;
         const crashed = excerpt.split("\n").find(l => /^\d+\s+\S+/.test(l.trim()) && !/libsystem|libdyld|dyld|CoreFoundation|libobjc|UIKitCore|GraphicsServices/.test(l)) ?? "";
-        const signature = crashed.trim().replace(/^\d+\s+/, "").replace(/\s+\+\s*\d+$/, "").slice(0, 160) || excerpt.split("\n")[0] || "unknown";
-        const sk = `crashes:filed:tf:${appId}:${signature.toLowerCase()}`;
+        const signature = crashed.trim().replace(/^\d+\s+/, "").replace(/\s+\+\s*\d+$/, "").slice(0, 160) || excerpt.split("\n")[0] || "";
+        // Crashes without a log have nothing in common to group by: one key each, or the first hides every later one.
+        const sk = `crashes:filed:tf:${appId}:${signature ? signature.toLowerCase() : `nolog:${s.id}`}`;
         seen.add(s.id);
         if (store.cursor(sk)) continue;
         const build = builds.get(s.relationships?.build?.data?.id ?? "") ?? "?";
         isPublic ??= await this.deps.github.isPublic(owner, name).catch(() => true);
         const comment = String(s.attributes?.comment ?? "").trim();
-        const title = `TestFlight crash in build ${build}: ${signature.split(/\s+/).slice(-1)[0] || "crash"}`.slice(0, 120);
+        const approve = this.limits.autoApprove && Boolean(excerpt);
+        const title = `TestFlight crash in build ${build}: ${signature ? signature.split(/\s+/).slice(-1)[0] || "crash" : "no crash log"}`.slice(0, 120);
         const body = [
           `A TestFlight tester's ${String(s.attributes?.appPlatform ?? "app").replace("_", " ")} build ${build} crashed on ${at.slice(0, 10)} (${[s.attributes?.deviceModel, s.attributes?.osVersion].filter(Boolean).join(", ")}).`,
           ...(comment && !isPublic ? ["", `Tester's note: ${comment.slice(0, 500)}`] : []),
           "",
-          "```", excerpt.replace(/```/g, "'''") || "(no crash log)", "```",
+          ...(excerpt
+            ? ["```", excerpt.replace(/```/g, "'''"), "```"]
+            : [
+              `**No crash log.** App Store Connect had none ${Math.round(LOG_WAIT_MS / 3_600_000)} hours after the report, so this isn't queued: a fix would be a guess. Before approving it, add one of:`,
+              `- the symbolicated crash for build ${build} from Xcode Organizer (Crashes), or a device log or sysdiagnose from the tester`,
+              "- what the tester was doing: the screen, and what was running (recording, playback, a Live Activity, the keyboard)",
+              "- whether an earlier build crashes the same way",
+            ]),
           "",
           "**Source:** TestFlight crash feedback, via isobot's crash audit",
           "",
           "---",
-          this.footer(),
+          this.footer(approve),
           `${CRASH_MARKER}testflight:${appId}:${s.id} -->`,
         ].join("\n");
-        const issue = await this.deps.github.createIssue(owner, name, title, body, this.issueLabels());
+        const issue = await this.deps.github.createIssue(owner, name, title, body, this.issueLabels(false, approve));
         store.setCursor(sk, issue.url);
+        const context = tfContext(s.attributes ?? {});
+        if (context) store.setCursor(crashContextKey(s.id), context);
+        // The tester's note is often the only clue ("it crashed after I went to the Home Screen"). A public issue
+        // leaves it out; the builder still gets it, privately, from this cursor (evidence.ts).
+        if (comment && isPublic) store.setCursor(crashNoteKey(s.id), comment.slice(0, 1000));
         store.event(null, "crash_issue", `${repo}: ${title} ${issue.url}`);
-        filed.push(`${this.name(repo, appId)} (TestFlight): ${title} <${issue.url}>`);
+        (approve || !this.limits.autoApprove ? filed : proposals).push(`${this.name(repo, appId)} (TestFlight): ${title} <${issue.url}>`);
       }
     } finally {
       store.setCursor(seenKey, JSON.stringify([...seen].slice(-500)));

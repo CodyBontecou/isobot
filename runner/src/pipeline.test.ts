@@ -268,6 +268,60 @@ test("an earlier build's evidence counts: device tests failing across builds tri
   assert.match(github.commentsFor(OWNER, NAME, 40).at(-1)!, /something looks badly wrong: every device test failed in the last 2 runs/);
 });
 
+test("device tests failing for environment reasons retry on fresh devices instead of going to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  const id = `${REPO}#41`;
+  // vox.md#415: a simulator argent couldn't restart, twice.
+  for (let i = 0; i < 2; i++) {
+    store.event(id, "device_tests", "0 of 1 passed\na: restart-app failed", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml"], refused: [], infra: ["a.yaml"] });
+  }
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 41, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  const job = store.get(id)!;
+  assert.equal(job.state, "queued", "back in the queue, not left to the owner");
+  assert.equal(job.attempts, 0, "the retry doesn't use up an attempt");
+  assert.ok(job.notBefore && job.notBefore > new Date().toISOString());
+  assert.equal(github.merged.length, 0);
+  assert.doesNotMatch(github.commentsFor(OWNER, NAME, 41).join("\n"), /something looks badly wrong/);
+  const alarms = store.eventsSince(0, { jobId: id }).flatMap(e => e.data?.type === "alarm" ? [e.data] : []);
+  assert.deepEqual(alarms.map(a => [a.cause, a.retry]), [["environment", 1]]);
+});
+
+test("environment retries are bounded: once they're used up the job goes to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  const id = `${REPO}#42`;
+  const infraRun = () => store.event(id, "device_tests", "0 of 1 passed", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml"], refused: [], infra: ["a.yaml"] });
+  infraRun(); infraRun();
+  for (let retry = 1; retry <= 2; retry++) {
+    store.event(id, "alarm", "earlier", { type: "alarm", v: 1, cause: "environment", reason: "earlier", retry });
+    if (retry === 1) infraRun();
+  }
+  infraRun();
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 42, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(github.merged.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 42).at(-1)!, /something looks badly wrong: every device test failed in the run on fresh devices/);
+});
+
+test("device tests failing on the app itself still go to the owner", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+  });
+  for (let i = 0; i < 2; i++) {
+    store.event(`${REPO}#43`, "device_tests", "0 of 1 passed\na: step 3 failed: export_preview not visible", { type: "device_tests", v: 1, passed: 0, failed: ["a.yaml"], refused: [], infra: [] });
+  }
+  builder.reviews = [{ verdict: "approve", confidence: 0.9, risk: "low", summary: "Fine", concerns: [] }];
+  github.add(OWNER, NAME, 43, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(github.commentsFor(OWNER, NAME, 43).at(-1)!, /something looks badly wrong: every device test failed in the last 2 runs/);
+});
+
 test("each review sees the previous round's concerns and the builder's answer", async () => {
   const { github, pipeline, builder } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
@@ -988,6 +1042,25 @@ test("a retry while the job is still open, or with the stop label, changes nothi
   assert.deepEqual(github.get(OWNER, NAME, 46).labels, ["isobot:stop"]);
 });
 
+test("a retry of a job keyed by a PR adds the land label, which discovery claims (the ready label is read on issues only)", async () => {
+  const { github, pipeline, store } = setup();
+  github.addPull(OWNER, NAME, 60, "Fix the sync crash", "fix/sync-crash", ["isobot:failed"], "Guards the nil URL in sync.");
+  const retried = await pipeline.rebuild(OWNER, NAME, 60);
+  assert.equal(retried.ok, true);
+  assert.ok(github.get(OWNER, NAME, 60).labels.includes("isobot:land"));
+  assert.ok(!github.get(OWNER, NAME, 60).labels.includes("isobot:ready"));
+  await cycle(pipeline);
+  const job = store.get("codybontecou/time.md#60")!;
+  assert.ok(job, "the PR was claimed");
+  assert.equal(job.prNumber, 60);
+  assert.equal(job.branch, "fix/sync-crash");
+  assert.ok(!github.get(OWNER, NAME, 60).labels.includes("isobot:failed"));
+
+  github.add(OWNER, NAME, 61, "Add CSV export", []);
+  await pipeline.rebuild(OWNER, NAME, 61);
+  assert.deepEqual(github.get(OWNER, NAME, 61).labels, ["isobot:ready"]);
+});
+
 test("🧹 cleanup closes the issue as not planned, strips isobot's labels and purges local leftovers", async () => {
   const discord = new FakeDiscord();
   const { github, pipeline, store, repo } = setup(() => {}, [], discord);
@@ -1449,6 +1522,20 @@ test("a clean approval below the bar waits for CI, and the final review with CI'
   assert.match(github.commentsFor(OWNER, NAME, 60).at(-1)!, /confidence 0\.92/);
 });
 
+test("an approval at 0.9 or higher before CI merges when CI passes, with no final review", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
+    config.builder.maxReviewRounds = 0;
+  });
+  builder.reviews = [{ verdict: "approve", confidence: 0.93, risk: "low", summary: "One-line class swap", concerns: [], blockers: [] }];
+  github.add(OWNER, NAME, 59, "Flat Contact Support button", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual(github.merged, [100], "merged once CI passed");
+  assert.equal(builder.reviewInputs.length, 1, "no second review after CI");
+  const skipped = store.eventsSince(0, { jobId: `${REPO}#59` }).filter(e => e.kind === "review" && /final review skipped/.test(e.detail ?? ""));
+  assert.equal(skipped.length, 1);
+});
+
 test("a final review that still falls short leaves the merge to the owner", async () => {
   const { github, pipeline, builder, store } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"] };
@@ -1679,6 +1766,37 @@ test("a lapsed lease (its runner died) or one written by someone else doesn't bl
   github.addComment(OWNER, NAME, 61, leaseMarker("fake", new Date(clock.t + 30 * 60_000)), "stranger");
   await cycle(pipeline);
   assert.equal(builder.implementCalls, 1);
+});
+
+// As a GitHub App the one account splits in two: the owner approves, the app's bot writes leases and proposals.
+
+test("as a GitHub App, the owner's approval starts a build and a stranger's still doesn't", async () => {
+  const { github, pipeline, builder } = setup();
+  github.login = "isolated-isobot[bot]";
+  github.ownerLogin = "owner";
+  github.add(OWNER, NAME, 63, "Change", ["isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#63:isobot:ready`, "owner");
+  github.add(OWNER, NAME, 64, "Sneaky", ["isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#64:isobot:ready`, "collaborator");
+  await cycle(pipeline);
+  assert.equal(builder.implementCalls, 1, "only the owner's approval builds");
+  assert.match(github.commentsFor(OWNER, NAME, 64)[0], /added by @collaborator/);
+});
+
+test("as a GitHub App, a live lease by the app's bot or by the owner's account (a runner on a token) holds the issue", async () => {
+  const { github, pipeline, builder, clock } = setup();
+  github.login = "isolated-isobot[bot]";
+  github.ownerLogin = "owner";
+  github.add(OWNER, NAME, 65, "Change", ["isobot:building", "isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#65:isobot:ready`, "owner");
+  github.addComment(OWNER, NAME, 65, leaseMarker("mini", new Date(clock.t + 30 * 60_000)), "isolated-isobot[bot]");
+  github.add(OWNER, NAME, 66, "Change", ["isobot:building", "isobot:ready"]);
+  github.labelers.set(`${OWNER}/${NAME}#66:isobot:ready`, "owner");
+  github.addComment(OWNER, NAME, 66, leaseMarker("laptop", new Date(clock.t + 30 * 60_000)), "owner");
+  await cycle(pipeline);
+  assert.equal(builder.implementCalls, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 65).at(-1)!, /runner `mini` is already working on this/);
+  assert.match(github.commentsFor(OWNER, NAME, 66).at(-1)!, /runner `laptop` is already working on this/);
 });
 
 test("two runners claiming the same approval at once: the earlier claim wins and the other backs off", async () => {
@@ -2592,4 +2710,32 @@ test("a stalled score stops review rounds across builds, not only within one", a
   await cycle(t.pipeline);
   assert.deepEqual(t.builder.reviseFeedback, [], "0.70 → 0.71 → 0.71 stopped improving: no fourth try at the same doubt");
   assert.equal(t.builder.reviewInputs.length, 1);
+});
+
+test("a build gets the report's private evidence: Discord messages in the task, images in the workspace, nothing public", async () => {
+  const { github, pipeline, builder, repo, store } = setup();
+  const thread = "https://discord.com/channels/1443424100759634003/1579381222537306234";
+  github.add(OWNER, NAME, 31, "UI mostly missing since the Dec 7 build", ["isobot:ready"], `A tester reports a broken screen.\n\n**Source:** ${thread}`);
+  const evidence: PipelineDeps["evidence"] = {
+    store,
+    discord: {
+      request: async <T>(): Promise<T> => [{
+        id: "1", channel_id: "c", content: "Since the latest TestFlight most of the UI is gone", timestamp: "2026-12-07T06:17:00.000Z",
+        author: { id: "u1", username: "tester-name" },
+        attachments: [{ id: "a", filename: "image0.jpg", url: "https://cdn/x", size: 1, content_type: "image/jpeg" }],
+      }] as T,
+    },
+    download: async () => Buffer.from("jpeg"),
+  };
+  Object.assign((pipeline as unknown as { deps: PipelineDeps }).deps, { evidence });
+  await cycle(pipeline);
+  const task = builder.implementTasks[0];
+  assert.match(task, /## Private evidence from the report/);
+  assert.match(task, /Person 1: Since the latest TestFlight most of the UI is gone \[image: \.git\/isobot-evidence\/01-image0\.jpg\]/);
+  assert.doesNotMatch(task, /tester-name/);
+  assert.deepEqual(repo.evidence, ["/tmp/wt/isobot/31-ui-mostly-missing-since-the-dec-7-build: 01-image0.jpg"]);
+  // Nothing of it reaches GitHub.
+  const published = [...github.commentsFor(OWNER, NAME, 31), github.get(OWNER, NAME, 31).body, ...[...github.pulls.values()].map(p => p.body)].join("\n");
+  assert.doesNotMatch(published, /most of the UI is gone/);
+  assert.ok(store.events(`${OWNER}/${NAME}#31`, 50).some(e => e.kind === "evidence" && /1 image/.test(e.detail ?? "")));
 });
