@@ -516,6 +516,16 @@ function runtime(): Runtime {
       sh(command, { cwd, env: workerEnv(Object.fromEntries(names.map(k => [k, process.env[k]]))), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
+    // Clarifications to brands are proposals in the staff channel, applied only after an owner's 👍 (jobReview.ts).
+    post: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
+    approvals: env.discordBot ? (() => {
+      const api = new DiscordApi(env.discordBot.token);
+      let owners: Promise<Set<string>> | null = null;
+      return {
+        reactors: (channelId: string, messageId: string, emoji: string) => api.reactors(channelId, messageId, emoji),
+        owners: () => (owners ??= chatAllowlist(api).catch(error => { owners = null; throw error; })),
+      };
+    })() : undefined,
   });
   const reviewEval = new ReviewEval({
     config, store, github, builder, repo: repoFor,
@@ -767,6 +777,8 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often owners' reactions on job board clarification proposals are read. */
+const JOB_PROPOSALS_LOOK_MS = 30_000;
 /** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
 const EXPERIMENTS_LOOK_MS = 15 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
@@ -850,6 +862,8 @@ async function loop(rt: Runtime): Promise<void> {
   let experimentsRunning = false;
   let lastJobReview = 0;
   let jobReviewRunning = false;
+  let lastJobProposals = 0;
+  let jobProposalsPolling = false;
   let lastOutcomes = 0;
   let outcomesRunning = false;
   let lastRollout = 0;
@@ -1296,6 +1310,13 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[job-review] failed: ${(error as Error).message}`))
             .finally(() => { jobReviewRunning = false; });
         }
+        // Owners' 👍 / 🚫 on clarification proposals: a cheap read, so it doesn't wait for a review run.
+        if (leads("job-review") && !jobProposalsPolling && rt.jobReview.enabled() && Date.now() - lastJobProposals > JOB_PROPOSALS_LOOK_MS) {
+          lastJobProposals = Date.now();
+          jobProposalsPolling = true;
+          void rt.jobReview.poll().catch(error => console.warn(`[job-review] proposals: ${(error as Error).message}`))
+            .finally(() => { jobProposalsPolling = false; });
+        }
         if (leads("outcomes") && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
           lastOutcomes = Date.now();
           outcomesRunning = true;
@@ -1526,6 +1547,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
+    jobReview: rt.jobReview.enabled() ? rt.jobReview : undefined,
     crashes: rt.crashes.enabled() ? rt.crashes : undefined,
     security: rt.security.enabled() ? rt.security : undefined,
     playRatings: rt.playAnalytics ?? undefined,

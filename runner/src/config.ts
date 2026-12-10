@@ -371,6 +371,11 @@ export interface JobReviewLimits {
   refreshAfterDays?: number;
   /** Repositories to review, owner/repo. Default every repository with a `jobReview` block. */
   repos?: string[];
+  /**
+   * What happens to a clarification the reviewer wants to send a brand. "propose" (the only value for now): it is posted
+   * to the staff channel and sent only after the owner's 👍. Auto-sending is a later phase, a config change plus a follow-up.
+   */
+  clarify?: "propose";
 }
 
 export interface SecurityLimits {
@@ -1178,6 +1183,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!between(c.batchSize, 1, 50, true)) fail("jobReview.batchSize must be 1-50");
     if (!between(c.maxPerRun, 1, 100, true)) fail("jobReview.maxPerRun must be 1-100");
     if (!between(c.refreshAfterDays, 1, 6)) fail("jobReview.refreshAfterDays must be 1-6 (listings drop off after 7)");
+    if (c.clarify !== undefined && c.clarify !== "propose") fail('jobReview.clarify must be "propose" (the owner approves every clarification)');
     for (const r of c.repos ?? []) if (!config.repos[r]?.jobReview) fail(`jobReview.repos: ${r} has no jobReview block in repos`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
