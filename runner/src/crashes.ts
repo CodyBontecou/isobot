@@ -38,6 +38,8 @@ const PUBLISHER = "https://androidpublisher.googleapis.com/androidpublisher/v3/a
 export const PLAY_THRESHOLDS = { crash: 1.09, anr: 0.47 };
 /** The marker on issues the audit opens (dashboard.ts reads it). */
 export const CRASH_MARKER = "<!-- isobot:crash:";
+/** Where a TestFlight crash's tester note is kept when its issue is public and leaves it out (a shared cursor). */
+export const crashNoteKey = (submissionId: string) => `crashes:note:tf:${submissionId}`;
 
 export interface GoogleJson { json(scope: string, url: string, init?: { method?: string; body?: unknown }): Promise<unknown> }
 
@@ -562,6 +564,9 @@ export class CrashAudit {
         ].join("\n");
         const issue = await this.deps.github.createIssue(owner, name, title, body, this.issueLabels());
         store.setCursor(sk, issue.url);
+        // The tester's note is often the only clue ("it crashed after I went to the Home Screen"). A public issue
+        // leaves it out; the builder still gets it, privately, from this cursor (evidence.ts).
+        if (comment && isPublic) store.setCursor(crashNoteKey(s.id), comment.slice(0, 1000));
         store.event(null, "crash_issue", `${repo}: ${title} ${issue.url}`);
         filed.push(`${this.name(repo, appId)} (TestFlight): ${title} <${issue.url}>`);
       }

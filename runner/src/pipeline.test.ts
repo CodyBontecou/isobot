@@ -2711,3 +2711,31 @@ test("a stalled score stops review rounds across builds, not only within one", a
   assert.deepEqual(t.builder.reviseFeedback, [], "0.70 → 0.71 → 0.71 stopped improving: no fourth try at the same doubt");
   assert.equal(t.builder.reviewInputs.length, 1);
 });
+
+test("a build gets the report's private evidence: Discord messages in the task, images in the workspace, nothing public", async () => {
+  const { github, pipeline, builder, repo, store } = setup();
+  const thread = "https://discord.com/channels/1443424100759634003/1579381222537306234";
+  github.add(OWNER, NAME, 31, "UI mostly missing since the Dec 7 build", ["isobot:ready"], `A tester reports a broken screen.\n\n**Source:** ${thread}`);
+  const evidence: PipelineDeps["evidence"] = {
+    store,
+    discord: {
+      request: async <T>(): Promise<T> => [{
+        id: "1", channel_id: "c", content: "Since the latest TestFlight most of the UI is gone", timestamp: "2026-12-07T06:17:00.000Z",
+        author: { id: "u1", username: "tester-name" },
+        attachments: [{ id: "a", filename: "image0.jpg", url: "https://cdn/x", size: 1, content_type: "image/jpeg" }],
+      }] as T,
+    },
+    download: async () => Buffer.from("jpeg"),
+  };
+  Object.assign((pipeline as unknown as { deps: PipelineDeps }).deps, { evidence });
+  await cycle(pipeline);
+  const task = builder.implementTasks[0];
+  assert.match(task, /## Private evidence from the report/);
+  assert.match(task, /Person 1: Since the latest TestFlight most of the UI is gone \[image: \.git\/isobot-evidence\/01-image0\.jpg\]/);
+  assert.doesNotMatch(task, /tester-name/);
+  assert.deepEqual(repo.evidence, ["/tmp/wt/isobot/31-ui-mostly-missing-since-the-dec-7-build: 01-image0.jpg"]);
+  // Nothing of it reaches GitHub.
+  const published = [...github.commentsFor(OWNER, NAME, 31), github.get(OWNER, NAME, 31).body, ...[...github.pulls.values()].map(p => p.body)].join("\n");
+  assert.doesNotMatch(published, /most of the UI is gone/);
+  assert.ok(store.events(`${OWNER}/${NAME}#31`, 50).some(e => e.kind === "evidence" && /1 image/.test(e.detail ?? "")));
+});
