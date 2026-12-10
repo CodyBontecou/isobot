@@ -23,6 +23,8 @@ import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
+import { ReporterUpdates } from "./reporters.js";
+import { appStoreReplier, discordReplier, emailReplier, stopChecker } from "./reporterSend.js";
 import type { CheckReport } from "./policy.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -159,6 +161,8 @@ interface Runtime {
   betas: BetaPosts;
   /** isobot's own price changes on the App Store and Google Play (pricing.ts); off without config.pricing. */
   pricing: PricingTrain;
+  /** Updates to the people who reported a change, once it's live (reporters.ts); off without config.reporters. */
+  reporters: ReporterUpdates;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
   /** The board's Artifacts view, listed from claude.ai every few hours (artifacts.ts); off without config.artifacts. */
@@ -550,6 +554,20 @@ function runtime(): Runtime {
     canPost: () => notifier.canPost,
     notify: text => notifier.discord(text),
   });
+  const reporterDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+  const reporters = new ReporterUpdates({
+    config, store, github,
+    notify: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
+    // Without a bot nothing can be held for a 🛑, so nothing is sent (the duty skips them).
+    stopped: reporterDiscord ? stopChecker(reporterDiscord) : async () => true,
+    appStatus: ascStatus,
+    ...(reporterDiscord ? { discordReply: discordReplier(reporterDiscord) } : {}),
+    ...(env.imap.length ? { emailReply: emailReplier(env.imap) } : {}),
+    appStoreReply: appStoreReplier(async args => {
+      const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+      return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
+    }),
+  });
   const asoDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
   let asoOwners: Promise<Set<string>> | null = null;
   const aso = new AsoTrain({
@@ -626,7 +644,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, reporters, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -856,6 +874,8 @@ async function loop(rt: Runtime): Promise<void> {
   let rolloutRunning = false;
   let lastBetas = 0;
   let betasRunning = false;
+  let lastReporters = 0;
+  let reportersRunning = false;
   let lastPricing = 0;
   let pricingRunning = false;
   let lastPrPoll = 0;
@@ -998,6 +1018,8 @@ async function loop(rt: Runtime): Promise<void> {
       "verifies sites, submits and removes sitemaps from the config; after merges and a daily sweep"));
     if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
       `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
+    if (rt.reporters.enabled()) items.push(every("reporters", "Reporter updates", rt.reporters.everyMs(), lastReporters, reportersRunning,
+      `${rt.reporters.pending().length} releases followed; reporters hear once their change is live, after a 🛑 hold`));
     if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
       `${rt.pricing.apps().length} apps; prices read every 6 h, judged after ${rt.config.pricing?.minDays ?? 28} days${rt.pricing.paused() ? " (paused)" : ""}`));
     if (rt.prSweep.enabled()) {
@@ -1081,7 +1103,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1339,6 +1361,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.betas.tick().then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
             .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
             .finally(() => { betasRunning = false; });
+        }
+        if (leads("reporters") && !reportersRunning && Date.now() - lastReporters > rt.reporters.everyMs() && rt.reporters.enabled()) {
+          lastReporters = Date.now();
+          reportersRunning = true;
+          // Each release's error is its own line; a failed send is retried a few times, then reported in the staff channel.
+          void rt.reporters.tick().then(lines => { for (const line of lines) console.log(`[reporters] ${line}`); })
+            .catch(error => console.warn(`[reporters] failed: ${(error as Error).message}`))
+            .finally(() => { reportersRunning = false; });
         }
         if (leads("pricing") && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
           lastPricing = Date.now();
@@ -1897,6 +1927,9 @@ const HELP = `isobot runner
   betas [run]
                       Print each app's newest TestFlight and Google Play testing build and whether it would be
                       posted (default), or read the stores and post new betas in each app's Discord channel now (run)
+  reporters [run]
+                      Print the releases whose reporters are waiting to hear, and who (default), or take each one
+                      as far as it goes now (run): check it's live, post the held updates, send those past the hold
   crashes [sync | checkin]
                       Read Google Play, App Store and TestFlight crashes now and open issues for new ones (sync),
                       or print the check-in's crash section (checkin, the default)
@@ -2549,6 +2582,25 @@ async function main(): Promise<void> {
           const found = await read().catch(error => `error: ${(error as Error).message}`);
           console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version} (${found.build})${found.where.track ? `, ${found.where.track}` : ""}` : "no beta live"}`);
         }
+      }
+      return;
+    }
+    case "reporters": {
+      if (!rt.reporters.enabled()) {
+        console.error("Reporter updates are off: add \"reporters\": {} to the runner config.");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] === "run") {
+        for (const line of await rt.reporters.tick()) console.log(line);
+        return;
+      }
+      const pending = rt.reporters.pending();
+      if (!pending.length) console.log("No releases waiting.");
+      for (const { key, release, outbox, list } of pending) {
+        const people = (list?.reporters ?? []).map(r => `${r.source} ${r.name}${outbox.sent[r.item] ? ` (${outbox.sent[r.item].status})` : ""}`);
+        console.log(`${key}: ${release.app} ${release.version}, ${outbox.live ? `live as ${outbox.live}` : "not live yet"}${outbox.draft ? `, held since ${outbox.draft.at}` : ""}` +
+          `\n  ${people.length ? people.join("\n  ") : outbox.dm ? "Discord DM (the owner answers by hand)" : "no reporters"}`);
       }
       return;
     }

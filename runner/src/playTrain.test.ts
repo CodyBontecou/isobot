@@ -231,6 +231,9 @@ test("the weekly production release promotes a soaked internal build as a staged
   assert.equal(t.github.get(OWNER, NAME, issue.number).state, "closed");
   assert.deepEqual((JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[]).map(b => b.versionCode), [42]);
   assert.ok(t.posted.some(m => /promoted to Google Play production as a staged rollout at \*\*20%\*\*/.test(m)));
+  const release = JSON.parse(t.store.cursor(`reporters-release:play:${REPO}/41`)!);
+  assert.deepEqual([release.store, release.version, release.gradual, release.liveAt], ["play", "2.0.6", true, new Date(local(24, 10, 8).getTime() + 24 * 3_600_000).toISOString()],
+    "Play reporters hear a day after promotion, once Google has reviewed it");
 
   t.advance(24 * 60);
   await t.run();

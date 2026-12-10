@@ -9,6 +9,7 @@ import { strayPaths } from "./policy.js";
 import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
+import { recordRelease } from "./reporters.js";
 import { Store, type Job } from "./store.js";
 
 /**
@@ -989,6 +990,12 @@ export class ReleaseTrain {
         jobs: jobs.map(job => ({ number: job.number, prNumber: job.prNumber })),
       };
       store.setCursor(this.key(owner, repo, "launch"), JSON.stringify(launch));
+    }
+    // A train that goes straight to App Review: its reporters hear once the version is live (reporters.ts).
+    if (this.deps.config.reporters && !beta && !fast) {
+      recordRelease(store, owner, repo, jobs.map(job => job.number), {
+        store: "appstore", version: pending.version, app: appName(train), url: storeUrl(train), appId: train.appId, platform: train.platform ?? "IOS",
+      }, this.now());
     }
     for (const job of jobs) {
       store.update(job.id, { state: "shipped" });

@@ -5,6 +5,7 @@ import { PUBLISHER_SCOPE } from "./google.js";
 import { cleanNotes, fallbackNotes, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
 import { lastSlot, nextSlot } from "./production.js";
+import { playUrl, PLAY_REVIEW_HOURS, recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
 import { compareVersions, nextVersion } from "./train.js";
 
@@ -737,6 +738,13 @@ export class PlayTrain {
     this.set(owner, repo, "builds", builds.filter(b => b.versionCode > pending.build.versionCode));
     const where = everyone ? "to **everyone**" : `as a staged rollout at **${pct}** (the Play rollout train moves it on)`;
     const review = saved ? " Play saved it, but managed publishing is on: send it for review in Play Console." : " Google reviews it first.";
+    if (this.deps.config.reporters) {
+      // Play has no "live" to read while Google reviews the release: its reporters hear a day later (reporters.ts).
+      recordRelease(store, owner, repo, pending.changes.flatMap(change => change.issue ? [change.issue] : []), {
+        store: "play", version: pending.build.versionName, app: this.appName(train, repo), url: playUrl(train.packageName),
+        liveAt: new Date(this.now().getTime() + PLAY_REVIEW_HOURS * 3_600_000).toISOString(), gradual: !everyone,
+      }, this.now());
+    }
     for (const change of pending.changes) {
       if (change.issue) await github.comment(owner, repo, change.issue, `🚀 Released on Google Play in Android ${pending.build.versionName} (#${pending.issue}), ${everyone ? "to everyone" : `starting at ${pct}`}.`).catch(() => undefined);
     }
