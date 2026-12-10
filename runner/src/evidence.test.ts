@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { crashNoteKey } from "./crashes.js";
+import { crashContextKey, crashNoteKey } from "./crashes.js";
 import type { DiscordMessage } from "./discordApi.js";
 import { crashSubmissions, discordLinks, evidenceSection, gatherEvidence } from "./evidence.js";
 import { Store } from "./store.js";
@@ -61,6 +61,9 @@ test("gatherEvidence: a TestFlight tester's note kept privately; nothing found i
   store.setCursor(crashNoteKey("sub1"), "I went to the Home Screen and afterwards the app crashed");
   const crash = await gatherEvidence({ store }, ["<!-- isobot:crash:testflight:123:sub1 -->"]);
   assert.match(crash!.text, /> I went to the Home Screen/);
+  store.setCursor(crashContextKey("sub1"), "Battery: 50%\nConnection: WIFI");
+  const withContext = await gatherEvidence({ store }, ["<!-- isobot:crash:testflight:123:sub1 -->"]);
+  assert.match(withContext!.text, /### Device when it crashed \(crash submission sub1\)\n- Battery: 50%\n- Connection: WIFI/);
   const failing = { request: async () => { throw new Error("HTTP 403"); } };
   const unread = await gatherEvidence({ store, discord: failing }, [THREAD]);
   assert.match(unread!.text, /couldn't be read: HTTP 403/);

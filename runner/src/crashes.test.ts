@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatCheckIn, type NeedsMe } from "./chatTools.js";
 import { validateConfig } from "./config.js";
-import { CrashAudit, crashExcerpt, crashNoteKey, groupIssues, iosPeriods, shortWhere, stackExcerpt, type PlayIssue } from "./crashes.js";
+import { CrashAudit, crashContextKey, crashExcerpt, crashNoteKey, groupIssues, iosPeriods, shortWhere, stackExcerpt, type PlayIssue } from "./crashes.js";
 import { itemSource } from "./dashboard.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
@@ -271,6 +271,48 @@ test("a public repository never gets the tester's note", async () => {
   assert.doesNotMatch(tf.body, /someone@example\.com/);
   // The builder still gets it, privately (evidence.ts).
   assert.equal(t.store.cursor(crashNoteKey("tf1")), "my email is someone@example.com");
+});
+
+test("a TestFlight crash without a log waits for one, then is filed alone, unqueued, saying what's missing (vox.md#457)", async () => {
+  const t = setup("2026-11-22T09:00:00Z");
+  t.config.crashes = { autoApprove: true };
+  const sub = (id: string, createdDate: string) => ({ id, attributes: { createdDate, deviceModel: "iPhone18,1", osVersion: "27.2.1", appPlatform: "IOS", batteryPercentage: 50, connectionType: "WIFI", diskBytesAvailable: 71_425_683_456, diskBytesTotal: 511_342_497_792, timeZone: "Asia/Bangkok" }, relationships: { build: { data: { id: "b1" } } } });
+  t.asc.submissions = [sub("tf-a", "2026-11-22T03:00:00Z")];
+  const logs = new Map<string, string>();
+  const run = t.asc.run.bind(t.asc);
+  t.asc.run = async (args: string[]) => {
+    const m = /betaFeedbackCrashSubmissions\/([^/]+)\/crashLog$/.exec(args[2]);
+    if (!m) return run(args);
+    const text = logs.get(m[1]);
+    return text ? { ok: true, stdout: JSON.stringify({ data: { id: "l", attributes: { logText: text } } }), stderr: "" } : { ok: false, stdout: "", stderr: "There is no resource of type 'betaCrashLogs'" };
+  };
+  // Six hours in, no log yet: nothing filed, and it's read again next pass.
+  assert.equal((await t.audit.tick(true)).filed.length, 0);
+  assert.equal(t.github.issues.size, 0);
+  // The log arrives: filed with its stack, queued as autoApprove says.
+  logs.set("tf-a", "Thread 0 Crashed:\n0   Voxboard 0x1 LiveNoteSession.flush() + 12");
+  assert.equal((await t.audit.tick(true)).filed.length, 1);
+  const withLog = [...t.github.issues.values()].find(i => /flush/.test(i.title))!;
+  assert.ok(withLog.labels.includes(t.config.labels.ready));
+
+  // Two later crashes never get a log. Past the wait each is filed on its own, as a proposal.
+  const later = new CrashAudit({ ...(t.audit as unknown as { deps: ConstructorParameters<typeof CrashAudit>[0] }).deps, now: () => new Date("2026-11-24T09:00:00Z") });
+  t.asc.submissions = [sub("tf-b", "2026-11-23T01:00:00Z"), sub("tf-c", "2026-11-23T02:00:00Z"), ...t.asc.submissions];
+  t.posted.length = 0;
+  const { filed } = await later.tick(true);
+  assert.equal(filed.length, 2, "crashes without a log share no dedupe key");
+  const nolog = [...t.github.issues.values()].filter(i => /no crash log/.test(i.title));
+  assert.equal(nolog.length, 2);
+  for (const i of nolog) {
+    assert.deepEqual(i.labels, [t.config.labels.proposed, "bug"], "never queued blind, even with autoApprove");
+    assert.match(i.body, /\*\*No crash log\.\*\*.*isn't queued/);
+    assert.match(i.body, /Xcode Organizer/);
+    assert.doesNotMatch(i.body, /Asia\/Bangkok|approved automatically/);
+  }
+  assert.match(t.posted[0], /2 TestFlight crashes came in with no crash log, so they aren't queued/);
+  assert.equal(t.posted.length, 3);
+  // The device context is kept for the builder, not put on the issue.
+  assert.match(t.store.cursor(crashContextKey("tf-b"))!, /Battery: 50%\nFree disk: 71\.4 GB of 511\.3 GB\nConnection: WIFI[\s\S]*Time zone: Asia\/Bangkok/);
 });
 
 test("check-in flags a jump week over week and a source that can't be read", async () => {

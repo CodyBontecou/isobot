@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { CRASH_MARKER, crashNoteKey } from "./crashes.js";
+import { CRASH_MARKER, crashContextKey, crashNoteKey } from "./crashes.js";
 import type { DiscordMessage } from "./discordApi.js";
 import type { Store } from "./store.js";
 
@@ -86,6 +86,8 @@ export async function gatherEvidence(deps: EvidenceDeps, texts: string[]): Promi
   for (const id of crashSubmissions(texts)) {
     const note = deps.store.cursor(crashNoteKey(id));
     if (note) sections.push(`### TestFlight tester's note (crash submission ${id})\n> ${note.replace(/\n/g, "\n> ")}`);
+    const context = deps.store.cursor(crashContextKey(id));
+    if (context) sections.push(`### Device when it crashed (crash submission ${id})\n${context.split("\n").map(l => `- ${l}`).join("\n")}`);
   }
   const people = new Map<string, string>();
   const person = (m: DiscordMessage) => {
