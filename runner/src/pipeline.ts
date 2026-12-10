@@ -19,6 +19,7 @@ import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
+import { evidenceSection, gatherEvidence, type Evidence, type EvidenceDeps } from "./evidence.js";
 import { jobHistoryBrief, seedReview } from "./jobHistory.js";
 import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
@@ -56,6 +57,11 @@ export interface RepoOps {
    * merge is left in progress, with markers in the files it returns, for the builder to resolve.
    */
   mergeMain(dir: string, sha: string): Promise<string[]>;
+  /**
+   * Puts private evidence (evidence.ts) in the workspace's `.git/isobot-evidence/`, where the builder can read it and
+   * nothing commits it. Optional: without it the builder gets the evidence's text only.
+   */
+  putEvidence?(dir: string, files: { name: string; data: Buffer }[]): Promise<void>;
   /** Publishes screenshots/recordings and returns a URL per file name (git.ts). */
   publishMedia(prefix: string, files: { file: string; name: string }[], message: string): Promise<Record<string, string>>;
 }
@@ -75,6 +81,8 @@ export interface PipelineDeps {
   checks(cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }): Promise<CheckReport>;
   /** Parent folder for each build's $ISOBOT_MEDIA (default: the system temp folder). */
   mediaRoot?: string;
+  /** Reads a report's private sources for the builder (evidence.ts); without it builds get the issue text only. */
+  evidence?: EvidenceDeps;
   /** Boots per-job simulators/emulators for repos with `devices` configured. */
   devices?: Devices;
   /** The clock follow-ups and claim leases run on (tests move it). */
@@ -973,6 +981,23 @@ export class Pipeline {
   }
 
   /**
+   * Private evidence the issue points at (evidence.ts), read fresh for each build. Never throws: a build without
+   * evidence is what isobot did before. The timeline records what was found, never its content.
+   */
+  private async evidenceFor(job: Job, issue: Issue): Promise<Evidence | null> {
+    if (!this.deps.evidence) return null;
+    try {
+      const comments = await this.deps.github.issueComments(issue.owner, issue.repo, issue.number);
+      const evidence = await gatherEvidence(this.deps.evidence, [issue.body, ...comments.map(c => c.body)]);
+      if (evidence) this.deps.store.event(job.id, "evidence", `read the report's sources: ${evidence.text.length} characters, ${evidence.files.length} image${evidence.files.length === 1 ? "" : "s"}`);
+      return evidence;
+    } catch (error) {
+      this.deps.store.event(job.id, "evidence", `couldn't read the report's sources: ${(error as Error).message.slice(0, 200)}`);
+      return null;
+    }
+  }
+
+  /**
    * isobot's own accounts: the token's login, and with a GitHub App also the owner it acts for. They are one account
    * with a personal token; an App splits it into the owner (who approves) and the app's bot (which writes leases,
    * proposals and the owner's `auto` labels), and both keep the trust the single account had.
@@ -1061,8 +1086,16 @@ export class Pipeline {
       // Everything the owner said since approving goes into the task, so the reviewer judges against it too.
       const landing = this.isLanding(job);
       // The reviewer judges a landed PR's whole change against what its author wrote, not just isobot's fixes.
-      const baseTask = landing ? `${LAND_TASK}\n\n${source.task}` : source.task;
+      // What the issue only points at (a Discord thread's screenshots, a TestFlight tester's note), read privately.
+      const evidence = landing ? null : await this.evidenceFor(job, issue);
+      const sourceTask = evidence ? `${source.task}\n\n${evidenceSection(evidence, Boolean(repo.putEvidence))}` : source.task;
+      const baseTask = landing ? `${LAND_TASK}\n\n${sourceTask}` : sourceTask;
       let task = withNotes(baseTask, notes.all);
+      const placeEvidence = async () => {
+        if (!evidence?.files.length || !repo.putEvidence || !workspace) return;
+        await repo.putEvidence(workspace, evidence.files)
+          .catch(error => store.event(job.id, "evidence", `couldn't put the evidence files in the workspace: ${(error as Error).message.slice(0, 200)}`));
+      };
       // Earlier builds of this job (other runners', and ones a restart threw away), read before this build adds its own
       // events: a builder session that can't be resumed starts from them instead of from scratch (jobHistory.ts).
       const history = jobHistoryBrief(store, job.id);
@@ -1089,6 +1122,7 @@ export class Pipeline {
       if (resume) {
         baseSha = await repo.mergeBase(mainSha, resume.sha);
         workspace = await repo.createWorkspace(branch, resume.sha);
+        await placeEvidence();
         mainSummary = resume.main;
         if (resume.retry) {
           await this.deps.notifier.say(job, `♻️ Trying again after a temporary problem (${resume.retry.slice(0, 200)}). Checks and review run again on the builder's work so far.`);
@@ -1106,6 +1140,7 @@ export class Pipeline {
       } else if (revising) {
         const head = await repo.fetchBranch(branch);
         workspace = await repo.createWorkspace(branch, head);
+        await placeEvidence();
         // Other PRs may have merged since this one was built. Bring the newest main in first, so the revision
         // is judged (and merges) against what is live now; GitHub runs no CI on a PR that conflicts.
         const conflicts = await repo.mergeMain(workspace, mainSha);
@@ -1135,6 +1170,7 @@ export class Pipeline {
       } else {
         baseSha = mainSha;
         workspace = await repo.createWorkspace(branch, baseSha);
+        await placeEvidence();
         await this.feed(job, { phase: "implementing" });
         run = await builderStep(ids => builder.implement({ cwd: workspace!, task, history, devices, media: builderMedia, timeoutMinutes, sessionId: ids.newSessionId }), null);
         store.event(job.id, "implemented", run.summary, { type: "builder", v: 1, round: "implement", ok: run.ok });

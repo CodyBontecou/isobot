@@ -304,6 +304,9 @@ export class FakeRepo implements RepoOps {
   leftBehind = new Set<string>();
   hasWorkspace(name: string): boolean { return this.leftBehind.has(name); }
   workspacePath(name: string): string { return `/tmp/wt/${name}`; }
+  /** Evidence files put in each workspace (evidence.ts). */
+  evidence: string[] = [];
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> { this.evidence.push(...files.map(f => `${dir}: ${f.name}`)); }
   async commitPending(dir: string, message = ""): Promise<void> { this.calls.push(message.startsWith("WIP") ? `wip ${dir}` : "commit"); }
   async capture(): Promise<string> { this.commits++; return `sha${this.commits}`; }
   async ahead(): Promise<number> { return this.changes ? 1 : 0; }
@@ -354,8 +357,11 @@ export class FakeBuilder implements Builder {
   timeouts: (number | undefined)[] = [];
   /** The history brief each implement/revise call got ("" for none), in call order. */
   histories: string[] = [];
+  /** The task each implement call got. */
+  implementTasks: string[] = [];
   async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number; history?: string }): Promise<AgentRun> {
     this.implementCalls++;
+    this.implementTasks.push(input.task);
     this.histories.push(input.history ?? "");
     this.timeouts.push(input.timeoutMinutes);
     this.implementSessions.push(input.sessionId);

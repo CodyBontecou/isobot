@@ -691,7 +691,19 @@ the hour resets and carries on by itself.
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
-- **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
+- **A builder that changed nothing** ("the builder made no changes") stopped because it lacked information (no
+  repro, no screen, no log), and the same build with the same input ends the same way. Auto-retry leaves it alone until
+  the issue has something new: its title or text edited, or a comment that isn't isobot's own (a reply after isobot's
+  failure report counts). It reads the issue again at most every 30 minutes; `status` and the queue say it "waits for new
+  information". A `retry` comment or `runner retry` still rebuilds it at once.
+- **Every build reads the report's private evidence** (`runner/src/evidence.ts`): the messages of each Discord thread or
+  message the issue or its comments link to (up to three), with their images and a frame sheet of each screen
+  recording (ffmpeg, eight frames), and the TestFlight tester's note a public crash issue leaves out (kept by the crash
+  audit). The text goes into the builder's task under "Private evidence" (people as "Person 1", "Person 2", never
+  their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
+  commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
+  (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **A failed job** (a timeout, five temporary problems in a row, a failed gate) is
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
   (`runner/src/autoRetry.ts`, at most two per 15-minute pass). A job queued behind another build of its repository

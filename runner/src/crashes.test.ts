@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatCheckIn, type NeedsMe } from "./chatTools.js";
 import { validateConfig } from "./config.js";
-import { CrashAudit, crashExcerpt, groupIssues, iosPeriods, shortWhere, stackExcerpt, type PlayIssue } from "./crashes.js";
+import { CrashAudit, crashExcerpt, crashNoteKey, groupIssues, iosPeriods, shortWhere, stackExcerpt, type PlayIssue } from "./crashes.js";
 import { itemSource } from "./dashboard.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
@@ -269,6 +269,8 @@ test("a public repository never gets the tester's note", async () => {
   await t.audit.tick(true);
   const tf = [...t.github.issues.values()].find(i => /TestFlight/.test(i.title))!;
   assert.doesNotMatch(tf.body, /someone@example\.com/);
+  // The builder still gets it, privately (evidence.ts).
+  assert.equal(t.store.cursor(crashNoteKey("tf1")), "my email is someone@example.com");
 });
 
 test("check-in flags a jump week over week and a source that can't be read", async () => {

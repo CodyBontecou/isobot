@@ -89,3 +89,72 @@ test("at most a couple of retries start per pass", async () => {
 test("the note asks a builder that changed nothing to say why", () => {
   assert.match(retryNote({ lastError: "the builder made no changes." }, 2), /Already done:/);
 });
+
+function withIssue(deps: ReturnType<typeof setup>["deps"], issue: { body: string; comments: { id: number; author: string; body: string }[] }) {
+  return {
+    ...deps,
+    github: {
+      ...deps.github,
+      issue: async () => ({ state: "open" as const, title: "T", body: issue.body }),
+      issueComments: async () => issue.comments,
+    },
+  };
+}
+
+const RUNNER = "<!-- isobot:runner -->";
+
+test("a builder that made no changes isn't retried until the issue gets new information", async () => {
+  const { store, deps, rebuilt, notes } = setup();
+  const job = failed(store, 7, "the builder made no changes.");
+  const issue = { body: "Crash, no log", comments: [{ id: 10, author: "isobot", body: `⚠️ isobot couldn't finish this\n\n${RUNNER}` }] };
+  const d = withIssue(deps, issue);
+  const at = Date.parse(job.updatedAt);
+  let result = await autoRetry(d, new Date(at + 2 * HOUR));
+  assert.deepEqual(result.retried, []);
+  assert.deepEqual(result.waiting, ["o/r#7"]);
+  assert.match(autoRetryLine(store, store.get("o/r#7")!)!, /waits for new information/);
+  // isobot's own comments change nothing.
+  issue.comments.push({ id: 11, author: "isobot", body: `🔁 something\n\n${RUNNER}` });
+  result = await autoRetry(d, new Date(at + 3 * HOUR));
+  assert.deepEqual(result.retried, []);
+  // Someone else answers: the next pass (after the 30-minute re-read gap) retries.
+  issue.comments.push({ id: 12, author: "tester", body: "It crashes when I go to the Home Screen" });
+  result = await autoRetry(d, new Date(at + 3 * HOUR + 10 * 60_000));
+  assert.deepEqual(result.retried, [], "not re-read within 30 minutes");
+  result = await autoRetry(d, new Date(at + 4 * HOUR));
+  assert.deepEqual(result.retried, ["o/r#7"]);
+  assert.deepEqual(rebuilt, [7]);
+  assert.equal(notes.length, 1);
+});
+
+test("an edited issue counts as new information for a no-change failure", async () => {
+  const { store, deps, rebuilt } = setup();
+  const job = failed(store, 8, "the builder made no changes.");
+  const issue = { body: "UI broken", comments: [] as { id: number; author: string; body: string }[] };
+  const d = withIssue(deps, issue);
+  const at = Date.parse(job.updatedAt);
+  await autoRetry(d, new Date(at + 2 * HOUR));
+  issue.body = "UI broken on the capture screen in the thumb layout; screenshot attached";
+  await autoRetry(d, new Date(at + 3 * HOUR));
+  assert.deepEqual(rebuilt, [8]);
+});
+
+test("a reply that came before the first look at a no-change failure still counts", async () => {
+  const { store, deps, rebuilt } = setup();
+  const job = failed(store, 9, "the builder made no changes.");
+  const d = withIssue(deps, { body: "x", comments: [
+    { id: 1, author: "reporter", body: "original report" },
+    { id: 2, author: "isobot", body: `⚠️ couldn't finish\n\n${RUNNER}` },
+    { id: 3, author: "reporter", body: "here is the log" },
+  ] });
+  await autoRetry(d, new Date(Date.parse(job.updatedAt) + 2 * HOUR));
+  assert.deepEqual(rebuilt, [9]);
+});
+
+test("without a comment reader a no-change failure is skipped, not retried blind", async () => {
+  const { store, deps, rebuilt } = setup();
+  const job = failed(store, 10, "the builder made no changes.");
+  const result = await autoRetry(deps, new Date(Date.parse(job.updatedAt) + 2 * HOUR));
+  assert.deepEqual(rebuilt, []);
+  assert.match(result.skipped[0], /no comment reader/);
+});

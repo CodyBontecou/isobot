@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
 import { ReleaseTrain } from "./train.js";
@@ -332,7 +333,15 @@ function runtime(): Runtime {
   // The governor measures how a Mac is being used; the control container isn't one.
   const governor = env.role === "control" || config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
     ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
-  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
+  // A report's private sources for the builder: Discord threads it links to (with their images and recordings) and
+  // TestFlight tester notes a public issue leaves out (evidence.ts).
+  const evidence: EvidenceDeps = {
+    store,
+    discord: env.discordBot ? new DiscordApi(env.discordBot.token) : null,
+    download: (url, maxBytes) => downloadCapped(url, maxBytes),
+    frames: ffmpegFrames,
+  };
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence,
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,

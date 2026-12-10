@@ -110,6 +110,13 @@ export class Repo {
     return (await this.git(["merge-base", a, b], this.barePath)).stdout.trim();
   }
 
+  /** Private evidence for the builder (evidence.ts): inside `.git`, so it is never committed. */
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> {
+    const target = path.join(dir, ".git", "isobot-evidence");
+    mkdirSync(target, { recursive: true });
+    for (const file of files) writeFileSync(path.join(target, path.basename(file.name)), file.data);
+  }
+
   workspacePath(name: string): string {
     return path.join(this.workRoot, this.owner, this.repo, name.replaceAll("/", "__"));
   }
