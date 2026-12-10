@@ -132,7 +132,7 @@ interface Pending {
   notes?: ReleaseNotes;
   /** When the issue was last brought up to date with the default branch (refreshPending). */
   refreshedAt?: string;
-  /** When the owner was last reminded that a first train waits for approval. */
+  /** Old cursors only: first trains used to wait for approval and remind the owner. */
   remindedAt?: string;
   /** Issue numbers of the urgent fixes it carries: the train takes the fast lane. */
   hotfix?: number[];
@@ -173,7 +173,6 @@ const REFRESH_EVERY_MS = 60 * 60_000;
 const FAST_CHECK_MS = 5 * 60_000;
 const FAST_HOLD_MINUTES = 10;
 /** How often the owner hears that a first train still waits for `isobot:ready`. */
-const REMIND_EVERY_MS = 24 * 60 * 60_000;
 
 /** What a repo's last successful train shipped: its commit, and when it was announced (its commit is main then). */
 interface Shipped { sha: string; announcedAt: string }
@@ -456,17 +455,16 @@ export class ReleaseTrain {
       if (!uploadOnly(train, { hotfix }) && await this.busy(owner, repo, train, status)) return null;
       const version = trainVersion(train, status);
       const sha = await this.deps.repo(owner, repo).sync(await github.defaultBranch(owner, repo));
-      const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
       const notes = await this.notesFor(owner, repo, train, version, jobs);
       const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
       const next: Pending = { issue: 0, sha, version, jobs: jobs.map(job => job.id), announcedAt: now.toISOString(), notes, ...(hotfix.length ? { hotfix } : {}) };
-      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, next, changelog), []);
+      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, next, changelog), []);
       next.issue = issue.number;
       store.setCursor(pendingKey, JSON.stringify(next));
       store.event(null, "train", `${owner}/${repo} ${version} announced in #${issue.number}${hotfix.length ? " (fast lane)" : ""}`);
       const fast = hotfix.length ? `🚑 Fast lane for ${hotfix.map(n => `#${n}`).join(", ")}. ` : "";
       await this.deps.notifier.discord(`${hotfix.length ? "🚑" : "🚂"} **${owner}/${repo} ${version}** is next: ${jobs.length} change${jobs.length === 1 ? "" : "s"}. ${fast}` +
-        `${firstTrain ? `First train, so it waits for \`${labels.ready}\` on` : `Ships in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+        `Ships in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on <${issue.url}>`);
       return null;
     }
 
@@ -478,18 +476,12 @@ export class ReleaseTrain {
       await this.deps.notifier.discord(`🛑 ${owner}/${repo} ${pending.version} held; the next train tries again in ${train.everyHours}h.`);
       return null;
     }
-    const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
-    if (!this.shippingBy(owner, repo, now)) pending = await this.refreshPending(owner, repo, train, pending, firstTrain);
-    if (firstTrain) {
-      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
-        ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || !(await isOwnLogin(github, by))) {
-        await this.remind(owner, repo, pending);
-        return null;
-      }
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) {
-      return null;
-    }
+    if (!this.shippingBy(owner, repo, now)) pending = await this.refreshPending(owner, repo, train, pending);
+    // No first-train approval: it ships after the hold, or at once when the owner adds the ready label.
+    const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
+      ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+    const goNow = by && await isOwnLogin(github, by);
+    if (!goNow && now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) return null;
     const shipping = this.shippingBy(owner, repo, now);
     if (shipping && shipping !== this.deps.runnerId) {
       console.log(`[train] ${owner}/${repo}: ${shipping} is shipping ${pending.version}; not starting it again here`);
@@ -509,7 +501,7 @@ export class ReleaseTrain {
   }
 
   /** The ship issue's text: what goes out, where, and when. */
-  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes, firstTrain: boolean,
+  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes,
     pending: Pick<Pending, "hotfix">, changelog = ""): string {
     const labels = this.deps.config.labels;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n");
@@ -519,9 +511,8 @@ export class ReleaseTrain {
         quote(launchMessage(appName(train), version, notes, storeUrl(train), beta))
       : "";
     const where = beta ? `TestFlight (external group **${beta.group}**, after Beta App Review)` : "App Review";
-    const when = firstTrain
-      ? `This is ${repo}'s first release train, so it waits for you: add \`${labels.ready}\` to this issue to ship it. Later trains go on their own.`
-      : `Ships ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
+    const when = `Ships ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it, ` +
+      `or \`${labels.ready}\` to ship it right away.`;
     const fast = pending.hotfix?.length
       ? `🚑 **Fast lane** for ${pending.hotfix.map(n => `#${n}`).join(", ")} (\`${labels.hotfix}\`): this train didn't wait for the daily slot` +
         `${beta && train.production ? ", and its build goes to App Review as soon as App Store Connect has processed it, without the beta soak. " +
@@ -536,7 +527,7 @@ export class ReleaseTrain {
    * merged since it was announced, the pending train takes the new commit, every shippable job, the version due now
    * and fresh notes, and the issue is rewritten to match. The hold timer and any approval on the issue stay.
    */
-  private async refreshPending(owner: string, repo: string, train: TrainConfig, pending: Pending, firstTrain: boolean): Promise<Pending> {
+  private async refreshPending(owner: string, repo: string, train: TrainConfig, pending: Pending): Promise<Pending> {
     const { store, github } = this.deps;
     const now = this.now();
     // A train with a fast lane looks more often, so an urgent fix that merges (or is marked) while it waits hurries it.
@@ -564,7 +555,7 @@ export class ReleaseTrain {
         const notes = await this.notesFor(owner, repo, train, version, jobs);
         next = { ...next, sha, version, jobs: ids, notes };
         const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
-        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, next, changelog));
+        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, next, changelog));
         const added = ids.filter(id => !pending.jobs.includes(id)).length;
         await github.comment(owner, repo, pending.issue,
           `🔄 Brought up to date: ${version} now ships \`${sha.slice(0, 12)}\` with ${jobs.length} change${jobs.length === 1 ? "" : "s"}` +
@@ -576,17 +567,6 @@ export class ReleaseTrain {
     return next;
   }
 
-  /** Reminds the owner, at most once a day, that a first train still waits for their approval. */
-  private async remind(owner: string, repo: string, pending: Pending): Promise<Pending> {
-    const now = this.now();
-    if (now.getTime() - Date.parse(pending.remindedAt ?? pending.announcedAt) < REMIND_EVERY_MS) return pending;
-    const days = Math.floor((now.getTime() - Date.parse(pending.announcedAt)) / 86_400_000);
-    const next: Pending = { ...pending, remindedAt: now.toISOString() };
-    this.deps.store.setCursor(this.key(owner, repo, "pending"), JSON.stringify(next));
-    await this.deps.notifier.discord(`⏳ **${owner}/${repo} ${pending.version}** has waited ${days} day${days === 1 ? "" : "s"} for you: ` +
-      `it's the first release train, so add \`${this.deps.config.labels.ready}\` to <https://github.com/${owner}/${repo}/issues/${pending.issue}> to ship it, or close it to drop it.`);
-    return next;
-  }
 
   /**
    * Which runner is shipping this repo's release, if another one may still be at it: a ship takes well under

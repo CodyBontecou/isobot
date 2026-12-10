@@ -98,7 +98,7 @@ test("helpers: PR numbers, path prefixes, Play names", () => {
   assert.equal(highestName(["2.0.5", "41 (2.0.10)", "beta"]), "2.0.10");
 });
 
-test("the first Play train starts from today's main, waits for the owner, dispatches the workflow and follows the run", async () => {
+test("the first Play train starts from today's main, holds, goes at once on the owner's ready label, dispatches the workflow and follows the run", async () => {
   const t = setup();
   await t.run();
   assert.equal(t.ship().length, 0);
@@ -111,11 +111,12 @@ test("the first Play train starts from today's main, waits for the owner, dispat
   const ship = t.ship()[0];
   assert.ok(ship, "android work announces a train");
   assert.match(ship.body, /#5 iOS only tweak \(PR #105\)[\s\S]*#6 Fix Android sync \(PR #106\)/);
-  assert.match(ship.body, /first Play train for this app, so it waits for you/);
+  assert.match(ship.body, /Builds 60 minutes after this issue was opened[\s\S]*`isobot:ready` to build it right away/);
+  assert.doesNotMatch(ship.body, /waits for you/, "the first train doesn't wait for the owner");
 
-  t.advance(120);
+  t.advance(30);
   await t.run();
-  assert.equal(t.github.dispatches.length, 0, "no build without the owner's approval");
+  assert.equal(t.github.dispatches.length, 0, "nothing builds during the hold");
   await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
   t.advance(3);
   await t.run();
@@ -219,7 +220,7 @@ test("the weekly production release promotes a soaked internal build as a staged
   assert.equal(issue.title, "Release Android 2.0.6 to Google Play");
   assert.match(issue.body, /staged rollout at 20%/);
   assert.doesNotMatch(issue.body, /Change 42/, "a build younger than minInternalHours waits");
-  assert.match(issue.body, /first Google Play production release from isobot, so it waits for you/);
+  assert.match(issue.body, /Promotes 4 h after this issue was opened[\s\S]*`isobot:ready` to promote it right away/);
   await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
   t.advance(3);
   await t.run();
