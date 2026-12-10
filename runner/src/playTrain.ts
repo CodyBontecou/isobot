@@ -273,17 +273,16 @@ export class PlayTrain {
     const changes = await this.changes(owner, repo, shipped, diff.commits);
     const hotfix = train.fastLane ? await this.hotfixes(owner, repo, changes, train) : [];
     if (!due && !hotfix.length) return;
-    const firstTrain = !store.cursor(playKey(owner, repo, "confirmed"));
     const notes = await this.notesFor(owner, repo, train, changes);
     const next: Pending = { issue: 0, sha: diff.head, changes, notes, announcedAt: now.toISOString(), ...(hotfix.length ? { hotfix } : {}) };
-    const issue = await github.createIssue(owner, repo, `Ship Android ${this.appName(train, repo)}`, this.issueBody(train, next, firstTrain), []);
+    const issue = await github.createIssue(owner, repo, `Ship Android ${this.appName(train, repo)}`, this.issueBody(train, next), []);
     next.issue = issue.number;
     this.set(owner, repo, "pending", next);
     store.event(null, "play_train", `${name} Android announced in #${issue.number}${hotfix.length ? " (fast lane)" : ""}`);
     const labels = this.deps.config.labels;
     await this.deps.notifier.discord(`${hotfix.length ? "🚑" : "🤖"} **${name}** Android build is next: ${changes.length} change${changes.length === 1 ? "" : "s"}` +
       `${hotfix.length ? `, fast lane for ${hotfix.map(n => `#${n}`).join(", ")}` : ""}. ` +
-      `${firstTrain ? `First Play train, so it waits for \`${labels.ready}\` on` : `Builds in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+      `Builds in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on <${issue.url}>`);
   }
 
   /** The changes in `commits`, newest last, with the isobot issue each fixed (from its `isobot/<n>-…` branch). */
@@ -322,7 +321,7 @@ export class PlayTrain {
     return found;
   }
 
-  private issueBody(train: PlayTrainConfig, pending: Pick<Pending, "sha" | "changes" | "notes" | "hotfix">, firstTrain: boolean): string {
+  private issueBody(train: PlayTrainConfig, pending: Pick<Pending, "sha" | "changes" | "notes" | "hotfix">): string {
     const labels = this.deps.config.labels;
     const list = pending.changes.length
       ? pending.changes.map(c => `- ${c.issue ? `#${c.issue} ` : ""}${c.title} (PR #${c.pr})${pending.hotfix?.includes(c.issue ?? -1) ? " 🚑" : ""}`).join("\n")
@@ -331,9 +330,8 @@ export class PlayTrain {
       ? `🚑 **Fast lane** for ${pending.hotfix.map(n => `#${n}`).join(", ")} (\`${labels.hotfix}\`): this build didn't wait for the daily slot` +
         `${train.production ? ", and it goes to production as soon as it's on the internal track, without the soak" : ""}.\n\n`
       : "";
-    const when = firstTrain
-      ? `This is the first Play train for this app, so it waits for you: add \`${labels.ready}\` to this issue to build it. Later trains go on their own.`
-      : `Builds ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
+    const when = `Builds ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it, ` +
+      `or \`${labels.ready}\` to build it right away.`;
     return `## isobot Play train\n\n${fast}The Android app from \`${pending.sha.slice(0, 12)}\` is built by \`${train.workflow ?? DEFAULT_WORKFLOW}\`, ` +
       `signed and uploaded to the Google Play **internal** track, with the next version code. Changes:\n\n${list}\n\n` +
       `**What's new**\n\n${quote(pending.notes.whatsNew)}\n\n${when}`;
@@ -351,12 +349,10 @@ export class PlayTrain {
       return;
     }
     pending = await this.refresh(owner, repo, train, pending);
-    if (!store.cursor(playKey(owner, repo, "confirmed"))) {
-      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || !(await isOwnLogin(github, by))) return;
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) {
-      return;
-    }
+    // No first-train approval: it builds after the hold, or at once when the owner adds the ready label.
+    const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+    const goNow = by && await isOwnLogin(github, by);
+    if (!goNow && now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) return;
     await this.start(owner, repo, train, pending);
   }
 
@@ -374,8 +370,7 @@ export class PlayTrain {
     let next: Pending = { ...pending, sha: diff.head, changes, refreshedAt: now.toISOString(), hotfix: hotfix.length ? hotfix : undefined };
     if (diff.head !== pending.sha) {
       next = { ...next, notes: await this.notesFor(owner, repo, train, changes) };
-      const firstTrain = !store.cursor(playKey(owner, repo, "confirmed"));
-      await github.editIssue(owner, repo, pending.issue, `Ship Android ${this.appName(train, repo)}`, this.issueBody(train, next, firstTrain));
+      await github.editIssue(owner, repo, pending.issue, `Ship Android ${this.appName(train, repo)}`, this.issueBody(train, next));
     }
     if (added.length) {
       await github.comment(owner, repo, pending.issue, `🚑 Now carries the urgent fix${added.length === 1 ? "" : "es"} ${added.map(n => `#${n}`).join(", ")}: ` +
@@ -610,13 +605,11 @@ export class PlayTrain {
         await github.comment(owner, repo, pending.issue, `🛑 Not promoted. The build waits for the ${pending.fast ? "" : "next "}weekly production release.`).catch(() => undefined);
         return;
       }
-      if (!store.cursor(playKey(owner, repo, "production-confirmed"))) {
-        const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-        if (!by || !(await isOwnLogin(github, by))) return;
-      } else {
-        const hold = pending.fast ? (train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES) * 60_000 : s.holdHours * 3_600_000;
-        if (now.getTime() - Date.parse(pending.announcedAt) < hold) return;
-      }
+      // No first-release approval: it promotes after the hold, or at once when the owner adds the ready label.
+      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase()) ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+      const goNow = by && await isOwnLogin(github, by);
+      const hold = pending.fast ? (train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES) * 60_000 : s.holdHours * 3_600_000;
+      if (!goNow && now.getTime() - Date.parse(pending.announcedAt) < hold) return;
       const everyone = Boolean(pending.fast) && issue.labels.some(l => l.toLowerCase() === labels.hotfix.toLowerCase());
       this.promoting.add(name);
       try {
@@ -653,13 +646,11 @@ export class PlayTrain {
     const covered = ahead.filter(b => b.versionCode <= pick!.versionCode);
     const changes = dedupeChanges(covered.flatMap(b => b.changes));
     const notes = await this.notesFor(owner, repo, train, changes);
-    const first = !store.cursor(playKey(owner, repo, "production-confirmed"));
     const pct = `${Math.round(s.userFraction * 100)}%`;
     const hold = fast ? `${train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES} min` : `${s.holdHours} h`;
     const list = changes.length ? changes.map(c => `- ${c.issue ? `#${c.issue} ` : ""}${c.title} (PR #${c.pr})${fast?.includes(c.issue ?? -1) ? " 🚑" : ""}`).join("\n") : "- (no tracked changes)";
-    const when = first
-      ? `This is the first Google Play production release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to promote it. Later ones go on their own.`
-      : `Promotes ${hold} after this issue was opened. Add \`${labels.stop}\` or close the issue to ${fast ? "leave it for the weekly release" : "skip this week"}.`;
+    const when = `Promotes ${hold} after this issue was opened. Add \`${labels.stop}\` or close the issue to ${fast ? "leave it for the weekly release" : "skip this week"}, ` +
+      `or \`${labels.ready}\` to promote it right away.`;
     const issue = await github.createIssue(owner, repo, `Release Android ${pick.versionName} to Google Play`,
       `## isobot ${fast ? "fast-lane " : "weekly "}Google Play release${fast ? " 🚑" : ""}\n\n` +
       `Internal build **${pick.versionName} (${pick.versionCode})** goes to production as a **staged rollout at ${pct}**; the Play rollout train moves it on ` +
@@ -669,7 +660,7 @@ export class PlayTrain {
     this.set(owner, repo, "production-pending", { issue: issue.number, build: pick, changes, notes, announcedAt: now.toISOString(), ...(fast ? { fast } : {}) } satisfies PendingPromotion);
     store.event(null, "play_train", `${name} Android ${pick.versionName} production announced in #${issue.number}${fast ? " (fast lane)" : ""}`);
     await this.deps.notifier.discord(`${fast ? "🚑" : "🤖"} **${name}** Android ${pick.versionName} (${pick.versionCode}) is ${fast ? "taking the fast lane" : "this week's release"} to Google Play production at ${pct}. ` +
-      `${first ? `First one, so it waits for \`${labels.ready}\` on` : `Promotes in ${hold} unless \`${labels.stop}\` lands on`} <${issue.url}>.` +
+      `Promotes in ${hold} unless \`${labels.stop}\` lands on <${issue.url}>.` +
       `${fast ? ` Everyone at once instead? Add \`${labels.hotfix}\` to that issue.` : ""}`);
   }
 

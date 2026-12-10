@@ -16,8 +16,8 @@ import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, 
  *      submits it for App Review, releasing automatically once approved.
  *   3. With the train's `launch` set (and `announce` not off), the launch post goes out once the version is live.
  *
- * No build is made: the binary is the one testers had. A repo's first production release waits for the
- * owner's ready label, like a first train. A missed week (runner down, a version already in review)
+ * No build is made: the binary is the one testers had. Every release goes on its own after the hold; the owner's
+ * ready label on the issue sends it at once, and the stop label (or closing the issue) skips it. A missed week (runner down, a version already in review)
  * catches up as soon as it can; a week with nothing soaked says so once and waits for the next.
  *
  * Fast lane (the train's `fastLane`): a TestFlight build the train marked as carrying urgent fixes doesn't wait for
@@ -181,12 +181,10 @@ export class ProductionRelease {
       const covered = history.filter(entry => Date.parse(entry.at) <= Date.parse(pick!.at));
       const jobs = dedupe(covered.flatMap(entry => entry.jobs));
       const notes = await this.notesFor(owner, repo, train, pick.version, jobs);
-      const firstRelease = !store.cursor(trainKey(owner, repo, "production-confirmed"));
       const list = jobs.length ? jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n") : "- (no tracked changes)";
       const soaked = Math.floor((now.getTime() - Date.parse(pick.at)) / 3_600_000);
-      const when = firstRelease
-        ? `This is ${repo}'s first weekly App Store release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to submit it. Later ones go on their own.`
-        : `Submits ${settings.holdHours} h after this issue was opened. Add \`${labels.stop}\` or close the issue to skip this week.`;
+      const when = `Submits ${settings.holdHours} h after this issue was opened. Add \`${labels.stop}\` or close the issue to skip this week, ` +
+        `or \`${labels.ready}\` to submit it right away.`;
       const issue = await github.createIssue(owner, repo, `Release ${pick.version} to the App Store`,
         `## isobot weekly App Store release\n\n` +
         `TestFlight build **${pick.version} (${pick.build})**, with external testers for ${soaked} h, goes to App Review and is released ` +
@@ -198,7 +196,7 @@ export class ProductionRelease {
       store.setCursor(pendingKey, JSON.stringify(next));
       store.event(null, "production", `${name} ${pick.version} (build ${pick.build}) announced in #${issue.number}`);
       await this.deps.notifier.discord(`📦 **${name} ${pick.version}** (build ${pick.build}) is this week's App Store release: ${jobs.length} change${jobs.length === 1 ? "" : "s"}. ` +
-        `${firstRelease ? `First one, so it waits for \`${labels.ready}\` on` : `Goes to App Review in ${settings.holdHours} h unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+        `Goes to App Review in ${settings.holdHours} h unless \`${labels.stop}\` lands on <${issue.url}>`);
       return null;
     }
 
@@ -211,13 +209,11 @@ export class ProductionRelease {
       await this.deps.notifier.discord(`🛑 ${name} ${pending.version} ${pending.fast ? "fast-lane" : ""} App Store release skipped; ${pending.fast ? "the weekly release" : "next week's"} picks up the changes.`.replace("  ", " "));
       return null;
     }
-    if (!store.cursor(trainKey(owner, repo, "production-confirmed"))) {
-      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
-        ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || !(await isOwnLogin(github, by))) return null;
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMs(train, pending)) {
-      return null;
-    }
+    // No first-release approval: it goes after the hold, or at once when the owner adds the ready label.
+    const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
+      ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+    const goNow = by && await isOwnLogin(github, by);
+    if (!goNow && now.getTime() - Date.parse(pending.announcedAt) < this.holdMs(train, pending)) return null;
     const status = await this.deps.appStatus(train.appId, platform);
     if (isBusy(status)) {
       this.busyNote(name, status);
@@ -275,12 +271,10 @@ export class ProductionRelease {
     const jobs = dedupe(covered.flatMap(entry => entry.jobs));
     const fixes = dedupeNumbers(covered.flatMap(entry => entry.hotfix ?? []));
     const notes = await this.notesFor(owner, repo, train, pick.version, jobs);
-    const firstRelease = !store.cursor(trainKey(owner, repo, "production-confirmed"));
     const holdMinutes = train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}${fixes.includes(job.number) ? " 🚑" : ""}`).join("\n");
-    const when = firstRelease
-      ? `This is ${repo}'s first App Store release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to submit it. Later ones go on their own.`
-      : `Submits ${holdMinutes} min after this issue was opened. Add \`${labels.stop}\` or close the issue to leave it for the weekly release.`;
+    const when = `Submits ${holdMinutes} min after this issue was opened. Add \`${labels.stop}\` or close the issue to leave it for the weekly release, ` +
+      `or \`${labels.ready}\` to submit it right away.`;
     const issue = await github.createIssue(owner, repo, `Release ${pick.version} to the App Store`,
       `## isobot fast-lane App Store release 🚑\n\n` +
       `TestFlight build **${pick.version} (${pick.build})** carries urgent fixes (${fixes.map(n => `#${n}`).join(", ")}), so it goes to App Review now: ` +
@@ -296,7 +290,7 @@ export class ProductionRelease {
     store.setCursor(trainKey(owner, repo, "production-pending"), JSON.stringify(next));
     store.event(null, "production", `${name} ${pick.version} (build ${pick.build}) announced in #${issue.number} (fast lane)`);
     await this.deps.notifier.discord(`🚑 **${name} ${pick.version}** (build ${pick.build}) takes the fast lane to the App Store for ${fixes.map(n => `#${n}`).join(", ")}. ` +
-      `${firstRelease ? `First release, so it waits for \`${labels.ready}\` on` : `Goes to App Review in ${holdMinutes} min with a 7-day phased release unless \`${labels.stop}\` lands on`} <${issue.url}>. ` +
+      `Goes to App Review in ${holdMinutes} min with a 7-day phased release unless \`${labels.stop}\` lands on <${issue.url}>. ` +
       `Skip the phased release? Add \`${labels.hotfix}\` to that issue.`);
     return true;
   }

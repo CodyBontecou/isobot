@@ -980,12 +980,13 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
    it, and the ship issue closes. On failure the output goes on the ship issue and the work waits
    for the next train.
 
-A repo's first train waits for you to add `isobot:ready` to its ship issue. Later trains don't.
+Every train ships after its hold, a repo's first one included; nothing waits for your approval. Add `isobot:ready` to a
+ship issue to ship it right away, or `isobot:stop` (or close it) to hold it.
 
-A ship issue that waits (a first train's approval, a version still in review) doesn't go stale: at most once an
+A ship issue that waits (a long hold, a version still in review) doesn't go stale: at most once an
 hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
 commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
-hold timer and your `isobot:ready` stay. While a first train waits for you, Discord gets a ⏳ reminder once a day.
+hold timer and your `isobot:ready` stay.
 
 ### TestFlight instead of the App Store
 
@@ -1034,7 +1035,8 @@ Add `production` to a TestFlight train to send its builds to the App Store once 
    goes out once the version is live. Set `"announce": false` where another service already announces App Store
    releases (Health.md, whose iOS releases `asc-webhook-worker` posts).
 
-A repo's first weekly release waits for you to add `isobot:ready` to its release issue. Later ones don't.
+Every weekly release submits after its hold, a repo's first one included. `isobot:ready` on the release issue submits
+it right away; `isobot:stop` or closing it skips the week.
 Only builds uploaded after this shipped are on record, so the first week after deploying passes quietly.
 A failed step leaves the work for next week and says on the issue which step failed; a half-staged version
 may be left in App Store Connect to fix or delete. Pausing, resuming or finishing a phased rollout early is
@@ -1069,7 +1071,7 @@ they don't hurry an App Store train. TestFlight crash reports come from betas an
    does nothing. The issue also links Apple's
    [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
 
-A first train or first App Store release still waits for your `isobot:ready`. With `isobot:stop`, closing the issue,
+Fast-lane trains and releases don't wait for your approval either; `isobot:ready` skips their hold. With `isobot:stop`, closing the issue,
 a failed submission, or a build TestFlight rejects or can't find within 6 hours, the fixes go out with the next
 weekly release. The fast lane doesn't try again on its own. A regular TestFlight build waiting on Beta App Review
 still holds the next regular train, but not a fast-lane upload.
@@ -1192,7 +1194,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
    `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
 
-The first build and the first production release of each app wait for your `isobot:ready`. The runner's Play key
+Builds and production releases go after their holds, each app's first ones included; `isobot:ready` skips a hold. The runner's Play key
 needs release rights for production (the same as Play rollouts).
 
 ## Content train
