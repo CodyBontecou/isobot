@@ -22,7 +22,8 @@ local.
 ## What changes for a cloud job
 
 - **No Mac slots.** A cloud job doesn't count against the Mac's build slots or the load governor, so the
-  content sites build side by side: one job per repository at a time, `maxCloudJobs` (default 8) in all
+  content sites build side by side: one content job and one issue job per repository at a time (a fix doesn't
+  wait behind a post), `maxCloudJobs` (default 8) in all
   ([runner.md](runner.md#load-governor)).
 - **No devices.** The Container is Linux, so `devices` are skipped. Content builds fall back
   to tracing a walkthrough through the source instead of running it on a simulator (the
@@ -100,7 +101,10 @@ must be running.
    clone, Claude Code, the site's content checks, and the commit back into a throwaway clone.
    It never pushes.
 
-`INSTANCE_TYPE` in `sandbox/wrangler.jsonc` sets the Container size (default `standard-2`).
+`INSTANCE_TYPE` in `sandbox/wrangler.jsonc` sets the Container size (default `standard-4`: 4 vCPU, 12 GiB).
+Checks are CPU-bound: on `standard-2`'s single vCPU, ugc.community's install, lint, tests and `cf:build` took about
+8 minutes. Cloudflare bills Container CPU by use, so the same work costs about the same on more vCPUs; memory and
+disk are billed by size for as long as the Container runs.
 
 ## Files on the owner's Mac
 
@@ -131,7 +135,10 @@ their commands run on a Mac that is connected to the relay:
   Mac don't come back: the builder edits in the Container and runs the command again.
 - **A job sticks to its Mac** while that Mac is connected, because its checkout and devices are there. Otherwise a
   task goes to the least busy Mac that has what it needs (`xcode`, `ios`, `android`; a Mac offers a platform its
-  device budget can boot). A task waits up to 30 minutes for one. A Mac that disconnects gets 2 minutes to come back
+  device budget can boot, and `android` only while every template AVD the `macRelay` repositories name in
+  `devices.android.avd`, or `isobot-api35` when none does, exists on it). The Mac checks again every 5 minutes and
+  after a task fails, and reconnects with what it offers when that changes, logging `[relay] capabilities changed
+  (-android): not offering android: the template AVD … doesn't exist on this Mac`. Its running tasks carry on. A task waits up to 30 minutes for one. A Mac that disconnects gets 2 minutes to come back
   and say what it's still running; after that its tasks are queued again (twice at most).
 - **No credentials cross.** The Container calls the Worker's own host; its outbound handler answers, naming the job
   from the Container it serves, so a sandbox can only submit and read its own tasks. Macs authenticate with

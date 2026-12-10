@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
 import { ReleaseTrain } from "./train.js";
@@ -12,6 +13,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { Experiments, fetchReportJson } from "./experiments.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
@@ -37,7 +39,7 @@ import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.j
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
 import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec } from "./cloud.js";
-import { RelayAgent, relayCaps } from "./relayAgent.js";
+import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
@@ -64,6 +66,7 @@ import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActi
 import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
+import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
 import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
@@ -76,7 +79,7 @@ import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leade
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
 import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
-import { sandboxed, sandboxProfile } from "./sandbox.js";
+import { sandboxed, sandboxProfile, runnerSecretPaths } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
 import { hasDevices, localDevices, PLATFORMS, type DeviceBudget, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
@@ -140,6 +143,8 @@ interface Runtime {
   i18n: I18nTrain;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
+  experiments: Experiments;
   /** The job board review (jobReview.ts); off without config.jobReview. */
   jobReview: JobReview;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
@@ -220,10 +225,9 @@ function runtime(): Runtime {
   // Builders don't see the global git config (credential helpers); give them its identity only.
   setGitIdentity(process.env.ISOBOT_GIT_NAME ?? globalGit("user.name"), process.env.ISOBOT_GIT_EMAIL ?? globalGit("user.email"));
   const store = new Store(path.join(env.home, "runner.sqlite"));
-  const github = new GitHub(env.githubToken);
+  const github = new GitHub(env.githubAuth);
   // Builders and checks may read the shared clones (workspaces borrow their objects) but not secrets or state.
-  const secrets = ["runner.env", "runner.sqlite", "runner.sqlite-wal", "runner.sqlite-shm", "logs", "runner.lock", "paused", "heartbeat.json", "webhooks"]
-    .map(entry => path.join(env.home, entry)).concat(path.resolve(process.cwd(), ".env.runner"));
+  const secrets = runnerSecretPaths(env.home, process.env, process.cwd());
   // Builders and checks also stay out of the staff chat's files (the owner's uploads and checkouts).
   const builderSecrets = [...secrets, path.join(env.home, "chat")];
   const shimDir = ensureShims(env.home);
@@ -252,9 +256,12 @@ function runtime(): Runtime {
     sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
-  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
+  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubAuth);
   const relayAgent = env.relay ? new RelayAgent({
-    url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, caps: relayCaps(devices), devices,
+    url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, devices,
+    // Re-read on every connect and every few minutes: a template AVD deleted (or restored) on this Mac changes
+    // whether it can take Android work (relayAgent.ts relayCaps).
+    caps: () => relayCaps(devices, relayAndroidTemplates(configuredRepos(config).map(r => policyFor(config, `${r.owner}/${r.repo}`)))),
     repoFor: async fullName => {
       const policy = policyFor(config, fullName);
       if (!policy.macRelay || !configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === fullName.toLowerCase())) return null;
@@ -330,7 +337,15 @@ function runtime(): Runtime {
   // The governor measures how a Mac is being used; the control container isn't one.
   const governor = env.role === "control" || config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
     ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
-  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
+  // A report's private sources for the builder: Discord threads it links to (with their images and recordings) and
+  // TestFlight tester notes a public issue leaves out (evidence.ts).
+  const evidence: EvidenceDeps = {
+    store,
+    discord: env.discordBot ? new DiscordApi(env.discordBot.token) : null,
+    download: (url, maxBytes) => downloadCapped(url, maxBytes),
+    frames: ffmpegFrames,
+  };
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence,
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
@@ -345,7 +360,13 @@ function runtime(): Runtime {
     onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
   const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
-  if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
+  if (env.piUrl && env.piToken) {
+    // The developer's ids, so triage can tell their replies from the people waiting on one. Asked once, retried after a failure.
+    const staffDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+    let staff: Promise<Set<string>> | null = null;
+    sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories), fetch,
+      () => staffDiscord ? (staff ??= chatAllowlist(staffDiscord).catch(error => { staff = null; throw error; })) : Promise.resolve(new Set())));
+  }
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
   if (config.appStore) sources.push(new AppStoreSource(config.appStore));
@@ -484,6 +505,13 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const experiments = new Experiments({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+    fetchReport: fetchReportJson,
+    env: name => process.env[name],
+  });
   const jobReview = new JobReview({
     config, store, github, repo: repoFor,
     // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv), plus the
@@ -616,7 +644,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, reporters, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, reporters, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -668,7 +696,7 @@ function jobConversations(rt: Runtime, jobId: string, find: (id: string) => Sess
  * Logs a claude_session event so the conversation shows in the job's list and can be resumed. Returns a line.
  */
 async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: string; number: number },
-  options: { which?: string; ref?: string | null; print?: boolean; session?: string; focus?: boolean; via?: string } = {}): Promise<string> {
+  options: { which?: string; ref?: string | null; print?: boolean; session?: string; client?: string; focus?: boolean; via?: string } = {}): Promise<string> {
   const jobId = Store.jobId(issueRef.owner, issueRef.repo, issueRef.number);
   const which = options.which ?? "best";
   const found = rt.store.historyJob(jobId);
@@ -701,7 +729,7 @@ async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: str
     choice, newSessionId: randomUUID(),
   });
   if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
-  await openRexTab(tab, { session: options.session, focus: options.focus });
+  await openRexTab(tab, { session: options.session, client: options.client, focus: options.focus });
   if (tab.sessionId) {
     rt.store.event(jobId, "opened_in_claude", options.via ? `from ${options.via}: ${tab.summary}` : tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
   }
@@ -757,6 +785,8 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
+const EXPERIMENTS_LOOK_MS = 15 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
 const JOB_REVIEW_LOOK_MS = 10 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
@@ -834,6 +864,8 @@ async function loop(rt: Runtime): Promise<void> {
   let i18nRunning = false;
   let lastSiteAudit = 0;
   let siteAuditRunning = false;
+  let lastExperiments = 0;
+  let experimentsRunning = false;
   let lastJobReview = 0;
   let jobReviewRunning = false;
   let lastOutcomes = 0;
@@ -938,6 +970,10 @@ async function loop(rt: Runtime): Promise<void> {
         `${sites.map(s => s.repo).join(", ")}; research ${from}:00–${to}:00`));
       if (weekday !== null) items.push({ id: "content-report", name: "Search report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, from).toISOString(), running: false, detail: "Search Console report per site" });
+      const aiWeekday = limits?.aiVisibilityWeekday === undefined ? 1 : limits.aiVisibilityWeekday;
+      if (aiWeekday !== null) items.push({ id: "content-ai", name: "AI visibility audit", cadence: `weekly, ${WEEKDAYS[aiWeekday]}`,
+        lastAt: null, nextAt: nextWeeklyAt(now, aiWeekday, from).toISOString(), running: false,
+        detail: "ChatGPT, Gemini, AI Mode answers per site (OpenSEO collects them Sundays)" });
     }
     const apps = asoApps(rt.config);
     if (apps.length) {
@@ -964,6 +1000,8 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    if (rt.experiments.enabled()) items.push(every("experiments", "Experiments", EXPERIMENTS_LOOK_MS, lastExperiments, experimentsRunning,
+      `${rt.experiments.repos().map(r => r.split("/")[1]).join(", ")}: A/B results every ${rt.experiments.limits.everyHours} h, decisions by the app's rule, new tests when one ends`));
     if (rt.jobReview.enabled()) {
       const repos = rt.jobReview.repos();
       const runs = repos.map(r => rt.jobReview.snapshot(r)?.at).filter((v): v is string => !!v).map(Date.parse);
@@ -1065,7 +1103,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1106,6 +1144,9 @@ async function loop(rt: Runtime): Promise<void> {
   // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
   // another runner take over a job this one is still working on.
   setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
+  // A PR waiting for CI is checked on its own clock too, so it merges seconds after CI passes, not at the next pass of
+  // the loop (pollSeconds). Does nothing while no PR waits for CI.
+  setInterval(() => void rt.pipeline.ciFollowUps().catch(error => console.warn(`[follow-up] ${(error as Error).message}`)), 5_000).unref();
   // Every runner shares its job history with the others through the watchdog (history.ts), on its own clock.
   if (rt.env.heartbeatUrl) {
     const history = new HistorySync({ client: httpHistory(rt.env.heartbeatUrl), store: rt.store, runnerId: rt.env.runnerId });
@@ -1260,6 +1301,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
+        }
+        if (leads("experiments") && !experimentsRunning && Date.now() - lastExperiments > EXPERIMENTS_LOOK_MS && rt.experiments.enabled()) {
+          lastExperiments = Date.now();
+          experimentsRunning = true;
+          // Beside the cycle, one app per look when it's due; a failure is posted once and retried next period.
+          void rt.experiments.tick().then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[experiments] ${repo}: ${snapshot.key} ${snapshot.action}${snapshot.filed.length ? `, opened ${snapshot.filed.join(" ")}` : ""}`); })
+            .catch(error => console.warn(`[experiments] failed: ${(error as Error).message}`))
+            .finally(() => { experimentsRunning = false; });
         }
         if (leads("job-review") && !jobReviewRunning && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
           lastJobReview = Date.now();
@@ -1503,7 +1552,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
   return {
     config: rt.config, store: rt.store, github: rt.github, home: rt.env.home, chatDir, live,
     // Checkouts go under the chat's directory, the only place its Read tool can reach.
-    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubToken, undefined, path.join(chatDir, "checkouts")),
+    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubAuth, undefined, path.join(chatDir, "checkouts")),
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
@@ -1580,7 +1629,7 @@ async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<Boar
 /** `cloud-smoke`: every cloud-build step for real, against a throwaway clone and branch. Nothing is pushed. */
 async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean, engine: "claude" | "codex" = "claude"): Promise<boolean> {
   const home = mkdtempSync(path.join(tmpdir(), "isobot-cloud-smoke-"));
-  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubToken))!;
+  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubAuth))!;
   const repo = cloud.repo(owner, name);
   const branch = `isobot/smoke-${Date.now()}`;
   const step = (label: string) => console.log(`[cloud-smoke] ${new Date().toISOString().slice(11, 19)} ${label}`);
@@ -1804,6 +1853,10 @@ const HELP = `isobot runner
                       or left to Haiku, its shadow triage answers against Claude's, and its auto-retry guesses against
                       how the retries went (docs/runner.md#decision-model)
   status              Show recent jobs
+  stores [--json | --watch [seconds]]
+                      App Store and Google Play money, downloads and subscriptions from the numbers the runner already
+                      keeps (no store calls). --watch is a full-screen view that re-reads every 300 s by default
+                      (Rex: "isobot: Store Numbers", runner/rex/isobot.lua)
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
                       lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
@@ -1827,9 +1880,10 @@ const HELP = `isobot runner
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
-  claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>]
+  claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]
                       Open a job in Claude Code in a new Rex tab: your last conversation about it, else isobot's
-                      builder session forked, else a new one given the issue and the whole timeline. --list shows them
+                      builder session forked, else a new one given the issue and the whole timeline. --list shows them.
+                      The Rex app it's run from (--client, else the terminal's) goes to the new tab
   verify <repo#n>...  Re-check open PRs left for you: device checks become e2e tests the runner runs on test devices
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
   inspect [repo#n] [--follow] [--json]
@@ -1841,7 +1895,7 @@ const HELP = `isobot runner
   cloud-smoke <repo> [--checks] [--codex]
                       One real build in a Cloudflare build sandbox: clone, Claude Code (or Codex), optionally the
                       site's content checks, and the commit back into a throwaway clone. Never pushes
-  content <repo> research [--dry-run] | report
+  content <repo> research [--dry-run] | report | ai
                       Run a site's content research now (files an issue; --dry-run prints the brief instead)
                       or its weekly search report
   aso <repo | package> snapshot | report | research [--dry-run]
@@ -1894,6 +1948,9 @@ const HELP = `isobot runner
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
+  experiments [sync [owner/repo] | checkin]
+                      Read the next app's experiment report now and act on it (sync), or print each app's last
+                      look (checkin, the default)
   job-review [sync [owner/repo] | checkin]
                       Review the job board queue now (sync; the first board, or the one named), or print each
                       board's last review (checkin, the default)`;
@@ -1956,6 +2013,28 @@ async function main(): Promise<void> {
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
       return;
+    }
+    case "stores": {
+      const args = process.argv.slice(3);
+      const read = () => storesSnapshot(buildMetrics(rt.config, rt.store));
+      if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));
+      const watch = args.indexOf("--watch");
+      if (watch === -1) {
+        const snap = read();
+        const color = Boolean(process.stdout.isTTY);
+        return console.log([header(snap, { period: 30, color }), "", ...storesLines(snap, { width: process.stdout.columns ?? 120, period: 30, color }).lines].join("\n"));
+      }
+      const seconds = Number(args[watch + 1] ?? 300);
+      if (!(seconds >= 5 && seconds <= 3600)) throw new Error("Usage: stores --watch [seconds, 5-3600]");
+      const board = `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/?view=growth`;
+      return runStoresTui({
+        read, seconds,
+        // In Rex, `rex open` opens it on the device whose app shows the tab; elsewhere, on this Mac.
+        open: async () => {
+          const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", board], { timeout: 15_000 }).status === 0 : false;
+          if (!viaRex) spawnSync("/usr/bin/open", [board], { timeout: 15_000 });
+        },
+      });
     }
     case "queue": {
       const args = process.argv.slice(3);
@@ -2223,11 +2302,11 @@ async function main(): Promise<void> {
     }
     case "claude": {
       const args = process.argv.slice(3);
-      const valued = ["--session", "--resume"];
+      const valued = ["--session", "--client", "--resume"];
       const target = args.find((a, i) => !a.startsWith("--") && !valued.includes(args[i - 1]));
       const ref = target ? resolveIssue(rt.config, target) : null;
       if (!ref) {
-        console.error("Usage: claude <owner/repo#n | repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>]");
+        console.error("Usage: claude <owner/repo#n | repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]");
         process.exitCode = 2;
         return;
       }
@@ -2238,7 +2317,7 @@ async function main(): Promise<void> {
         return;
       }
       const which = args.includes("--new") ? "new" : args.includes("--builder") ? "builder" : value("--resume") ?? "best";
-      console.log(await openJobInClaude(rt, ref, { which, print: args.includes("--print"), session: value("--session") }));
+      console.log(await openJobInClaude(rt, ref, { which, print: args.includes("--print"), session: value("--session"), client: value("--client") }));
       return;
     }
     case "inspect": {
@@ -2262,7 +2341,7 @@ async function main(): Promise<void> {
       const chatEnv = process.env.ISOBOT_CHAT_USERS ? "ISOBOT_CHAT_USERS" : process.env.ISOBOT_ALLOWED_USERS ? "ISOBOT_ALLOWED_USERS" : null;
       const ids = (process.env.ISOBOT_CHAT_USERS || process.env.ISOBOT_ALLOWED_USERS || "").split(",").map(s => s.trim()).filter(Boolean);
       console.log(explainGrants({
-        config: rt.config, viewer: await rt.github.viewer(), runnerId: rt.env.runnerId,
+        config: rt.config, viewer: await rt.github.identities(), runnerId: rt.env.runnerId,
         chatUsers: { ids, source: chatEnv ?? "The Discord bot's owner (ISOBOT_CHAT_USERS and ISOBOT_ALLOWED_USERS are unset)" },
         repo: ref ? `${ref.owner}/${ref.repo}` : target,
       }));
@@ -2299,12 +2378,13 @@ async function main(): Promise<void> {
     case "content": {
       const [target, what, flag] = process.argv.slice(3);
       const site = contentRepos(rt.config).find(s => target && [s.repo, `${s.owner}/${s.repo}`, s.content.site].some(n => n.toLowerCase() === target.toLowerCase()));
-      if (!site || !["research", "report"].includes(what)) {
-        console.error(`Usage: content <${contentRepos(rt.config).map(s => s.repo).join(" | ") || "repo"}> research [--dry-run] | report`);
+      if (!site || !["research", "report", "ai"].includes(what)) {
+        console.error(`Usage: content <${contentRepos(rt.config).map(s => s.repo).join(" | ") || "repo"}> research [--dry-run] | report | ai`);
         process.exitCode = 2;
         return;
       }
       if (what === "report") console.log(await rt.content.report(site, true) ?? "(no report)");
+      else if (what === "ai") console.log(JSON.stringify(await rt.content.aiVisibility(site, true), null, 2));
       else console.log(JSON.stringify(await rt.content.maybeResearch(site, true, flag === "--dry-run"), null, 2));
       return;
     }
@@ -2437,6 +2517,21 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "experiments": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.experiments.enabled()) {
+        console.error("Experiments are off: add \"experiments\": {} to the runner config and an experiments block to each repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, snapshot } = await rt.experiments.tick(true, arg);
+        console.log(!repo ? "Nothing to look at." : snapshot ? JSON.stringify(snapshot, null, 1) : `Couldn't read ${repo}'s report (see the check-in).`);
+      }
+      const { lines, flags } = rt.experiments.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no experiment looks recorded: run `experiments sync`)");
       return;
     }
     case "job-review": {

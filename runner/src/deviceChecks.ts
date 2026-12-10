@@ -63,6 +63,18 @@ export function changedTests(files: { path: string }[]): string[] {
     .filter(p => TEST_PATH.test(p) && !p.endsWith("/suite.config.yaml") && !p.includes("/fixtures/"));
 }
 
+/**
+ * Tests written for a physical phone, which a job simulator can't run (vox.md keeps its on-phone QA as
+ * `.argent/e2e/ios-device-*.yaml`). argent's `requires:` only names a platform and a runtime kind, not a physical
+ * device, so the file name is the marker. They're refused (reported as not run), never counted as failures.
+ */
+export const PHYSICAL_TEST_PREFIXES = ["ios-device-"];
+
+export function physicalOnlyTest(test: string): boolean {
+  const name = path.basename(test);
+  return PHYSICAL_TEST_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
 /** A test's `requires: platform:` (one platform only); null when it names none, several, or another target. */
 export function testPlatform(text: string): Platform | null {
   const block = text.match(/^requires:\s*\n((?:[ \t]+.*\n?)+)/m)?.[1] ?? text.match(/^requires:\s*\{([^}]*)\}/m)?.[1] ?? "";
@@ -105,12 +117,32 @@ export interface DeviceTestDeps {
   out: string;
   /** A test's text (default: from the workspace on disk). */
   read?(file: string): string | Promise<string>;
+  /**
+   * The repository's command that builds the change and installs it on the platform's job device
+   * (`devices.<platform>.install`). It runs once per platform, before that platform's first test, so the tests
+   * see the reviewed commit even when the device was replaced since the builder installed the app, or the
+   * builder had nothing to change and built nothing.
+   */
+  install?: Partial<Record<Platform, string>>;
 }
 
 /** Runs the change's e2e tests, each on its platform's job device, and reports every one (a failure doesn't stop the rest). */
 export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Promise<DeviceRun[]> {
   const read = (file: string) => readFileSync(file, "utf8");
   const runs: DeviceRun[] = [];
+  // Per platform: null once installed (or nothing to install), else why the install failed.
+  const installed = new Map<Platform, string | null>();
+  const install = async (platform: Platform): Promise<string | null> => {
+    if (!installed.has(platform)) {
+      const command = deps.install?.[platform]?.trim();
+      if (!command) installed.set(platform, null);
+      else {
+        const report = await deps.run(command, platform);
+        installed.set(platform, report.passed ? null : (report.results[0]?.output ?? "").trim().slice(-2500) || "it failed with no output");
+      }
+    }
+    return installed.get(platform)!;
+  };
   for (const test of tests.slice(0, MAX_DEVICE_TESTS)) {
     let text: string;
     try { text = await (deps.read ? deps.read(test) : read(path.join(deps.workspace, test))); } catch { continue; }
@@ -118,8 +150,14 @@ export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Pro
     const refuse = (why: string): DeviceRun => ({ test, platform: platform ?? "ios", ok: false, output: "", refused: why });
     if (!platform) { runs.push(refuse("its `requires:` block names neither ios nor android")); continue; }
     if (!deps.platforms.includes(platform)) { runs.push(refuse(`this repository has no ${platform} job device`)); continue; }
+    if (physicalOnlyTest(test)) { runs.push(refuse("it's for a physical phone (its name starts with ios-device-), and job devices are simulators")); continue; }
     const unsafe = unsafeTest(text);
     if (unsafe) { runs.push(refuse(unsafe)); continue; }
+    const notInstalled = await install(platform);
+    if (notInstalled) {
+      runs.push({ test, platform, ok: false, output: `Not run: the runner couldn't build and install the app on the ${platform} job device (devices.${platform}.install):\n${notInstalled}` });
+      continue;
+    }
     const report = await deps.run(testCommand(test, platform, deps.out), platform);
     const result = report.results[0];
     runs.push({ test, platform, ok: report.passed, output: (result?.output ?? "").slice(-3000) });
@@ -140,6 +178,26 @@ export function formatDeviceRuns(runs: DeviceRun[]): string {
       "A failure at the launch step because the app isn't installed means the device was replaced since the builder installed it, not that the code is wrong.",
     runs.map(r => `- ${mark(r)} \`${r.test}\` (${r.platform})${r.refused ? `: not run, ${r.refused}` : r.ok ? "" : `\n\n\`\`\`\n${r.output.slice(-1500)}\n\`\`\``}`).join("\n"),
   ].join("\n\n");
+}
+
+/**
+ * One line on why a device test failed, for the timeline. A build's last lines are boilerplate (Gradle's "Run with
+ * --scan … BUILD FAILED in 12s"), so the cause is taken from where the tool states it: Gradle's "What went wrong"
+ * section, or the first `error:` line (xcodebuild, the compilers). Otherwise the output's last lines.
+ */
+export function failureSummary(output: string, max = 300): string {
+  const lines = output.trim().split("\n").map(l => l.trim());
+  const wrong = lines.findIndex(l => l === "* What went wrong:");
+  let picked: string[];
+  if (wrong >= 0) {
+    const end = lines.findIndex((l, i) => i > wrong && (l === "" || l.startsWith("* ")));
+    picked = lines.slice(wrong + 1, end < 0 ? undefined : end);
+  } else {
+    const error = lines.find(l => /(^|\s)error:/i.test(l));
+    picked = error ? [error] : lines.slice(-4);
+  }
+  const text = picked.filter(Boolean).join(" | ");
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
 /** For the builder: the checks to turn into tests, and what failed last time. */

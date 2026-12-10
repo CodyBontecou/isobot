@@ -1,7 +1,7 @@
 import type { DayMetrics } from "./analytics.js";
 import type { Applied, DaySnapshot, PlayApplied } from "./aso.js";
 import { asoApps, contentRepos, type RunnerConfig } from "./config.js";
-import { localDay, type SearchWeek } from "./content.js";
+import { localDay, type AiWeek, type SearchWeek } from "./content.js";
 import { playSales, storedRates, type PlayDay, type PlaySales } from "./playAnalytics.js";
 import { blankCounts, EVENT_COUNTS, eventDays, salesDaysRead, salesRead, salesRecords, subsSnapshots, sumRecords, type EventCounts, type PlanEvents, type PlanSnapshot, type Proceeds, type SalesRecord } from "./sales.js";
 import { reviewMetrics, type ReviewMetrics } from "./reviewMetrics.js";
@@ -105,6 +105,8 @@ export interface MetricsSite {
   published: PublishedPage[];
   /** Weekly Search Console readings by the content train's report day. */
   search: ({ day: string } & SearchWeek)[];
+  /** Weekly AI visibility readings (mentions and citations per engine) by the audit's day. */
+  ai: ({ day: string } & AiWeek)[];
 }
 
 /** When the runner last looked at each store's reports (hourly), and why the last look failed, if it did. */
@@ -333,7 +335,8 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
       return at && !Number.isNaN(Date.parse(at)) && at.slice(0, 10) >= since ? [{ at, number: job.number, title: job.title, prNumber: job.prNumber }] : [];
     }).sort((a, b) => a.at.localeCompare(b.at));
     const search = days<SearchWeek>(store, `content:${repo.toLowerCase()}:search:`, since).map(d => ({ day: d.day, ...d.value }));
-    return { repo, site: site.content.site, published, search };
+    const ai = days<AiWeek>(store, `content:${repo.toLowerCase()}:ai:`, since).map(d => ({ day: d.day, ...d.value }));
+    return { repo, site: site.content.site, published, search, ai };
   });
 
   const credits = days<number>(store, "content:credits:", since).map(d => ({ day: d.day, spent: Number(d.value) || 0 }));

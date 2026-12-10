@@ -226,7 +226,10 @@ export class Decisions {
     }
   }
 
-  /** Claude's triage decision for each item of a chunk, beside Jev's answers. An item with no decision was ignored. */
+  /**
+   * Claude's triage decision for each item of a chunk, beside Jev's answers. An item with no decision was ignored.
+   * The model's reason is kept too, ignored items included, so "why was this skipped?" has an answer.
+   */
   recordTriage(items: TriageItem[], decisions: TriageDecision[]): void {
     for (const item of items) {
       const mine = decisions.filter(d => d.id === item.id);
@@ -235,7 +238,7 @@ export class Decisions {
       const main = proposed[0] ?? mine[0];
       const baseline = {
         action: proposed.length ? "propose" : "ignore", proposals: proposed.length,
-        ...(main ? { kind: main.kind, scope: main.scope, repo: item.repo ?? main.repo, confidence: main.confidence } : {}),
+        ...(main ? { kind: main.kind, scope: main.scope, repo: item.repo ?? main.repo, confidence: main.confidence, reason: main.reason } : {}),
       };
       try {
         this.store.recordDecisionBaseline("triage", item.id, baseline);

@@ -1,10 +1,11 @@
 {
   "pollSeconds": 60,
-  "triageMinutes": 30,
+  "triageMinutes": 2,
   "maxConcurrentJobs": 3,
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
-    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "tree"
+    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "tree",
+    "experiments"
   ],
   "deviceBudget": {
     "ios": 1,
@@ -61,6 +62,7 @@
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
+  "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
   "playRollout": {},
@@ -142,7 +144,8 @@
       "6758960270": "codybontecou/GitSync.md",
       "6754865693": "codybontecou/Instarep.ly",
       "6761960794": "codybontecou/whereday",
-      "6758967337": "codybontecou/vox.md"
+      "6758967337": "codybontecou/vox.md",
+      "6826421489": "isolated-tech/Thumble"
     },
     "countries": [
       "us",
@@ -178,7 +181,7 @@
       { "project": "Instarep.ly", "repo": "codybontecou/Instarep.ly", "match": ["Instarep"] },
       { "project": "isobot", "repo": "codybontecou/isobot", "match": ["isobot"] },
       { "project": "B-Line", "match": ["B-Line", "B Line", "Fleet Map"] },
-      { "project": "Thumble", "match": ["Thumble"] },
+      { "project": "Thumble", "repo": "isolated-tech/Thumble", "match": ["Thumble"] },
       { "project": "Mappey", "match": ["Mappey"] },
       { "project": "Mooney", "match": ["Mooney"] },
       { "project": "Isolated Tech", "match": ["Isolated Tech"] },
@@ -219,7 +222,9 @@
       "com.bontecou.syncmd": "codybontecou/GitSync.md",
       "bontecou.Voxboard": "codybontecou/vox.md",
       "md.vox.android": "codybontecou/vox.md",
-      "tech.isolated.screentime": "codybontecou/screentime.md"
+      "tech.isolated.screentime": "codybontecou/screentime.md",
+      "com.thumble.ios": "isolated-tech/Thumble",
+      "com.thumble.android": "isolated-tech/Thumble"
     }
   },
   "tree": {
@@ -251,11 +256,13 @@
       "devices": {
         "ios": {
           "deviceType": "iPhone 17",
-          "slimExcept": "search,store,health,icloud"
+          "slimExcept": "search,store,health,icloud",
+          "install": "make -C apps/apple prepare-healthmd-core-rust && xcodebuild build -project apps/apple/HealthMd.xcodeproj -scheme HealthMd -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35",
-          "checks": true
+          "checks": true,
+          "install": "cd apps/android && ./gradlew --console=plain --no-daemon -Phealthmd.ciAbi=arm64-v8a -Pkotlin.compiler.execution.strategy=in-process :app:installPlayE2e"
         }
       },
       "notes": "Monorepo: Apple app under apps/apple (HealthMd.xcodeproj, scheme HealthMd), Android under apps/android, Rust core and CLI. PR CI only runs scripts/ci/run.py; the runner's checks build the iOS app and its tests and run scripts/ci/android.sh (instrumented tests and the live Rust pairing test) on the job's emulator. Run that script yourself through the isobot shell before finishing, with devices: [\"android\"] (HEALTHMD_CI_ANDROID_ABI=arm64-v8a bash scripts/ci/android.sh). For Android behaviour changes, especially upgrades and background work, install the previous release and then your build on the job's emulator (adb install -r keeps data) and check it with argent. The full Apple CI runs at release.",
@@ -336,7 +343,8 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project Sync.md.xcodeproj -scheme Sync.md -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35"
@@ -414,14 +422,29 @@
       "macRelay": true,
       "checksOn": "mac",
       "checks": [
-        "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO"
+        "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO",
+        "cd worker/onboarding-analytics && npm ci --no-audit --no-fund && npm test && npm run typecheck"
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         }
       },
-      "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a worker under worker/. There's no test target, so the runner only checks that the app builds; check visible changes on the job's simulator with argent."
+      "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a Cloudflare worker under worker/onboarding-analytics. The app has no test target, so the runner checks that it builds and runs the worker's tests and typecheck; GitHub CI (.github/workflows/ci.yml) runs the worker checks too. Check visible changes on the job's simulator with argent."
+    },
+    "isolated-tech/tether": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
+      "autonomy": "pr",
+      "ownerAutonomy": "merge",
+      "requireCi": false,
+      "checks": [
+        "xcodebuild build -project Tether.xcodeproj -scheme TetherHost -destination 'platform=macOS' -configuration Debug -quiet CODE_SIGNING_ALLOWED=NO",
+        "xcodebuild build -project Tether.xcodeproj -scheme Tether -destination 'generic/platform=iOS Simulator' -configuration Debug -quiet CODE_SIGNING_ALLOWED=NO"
+      ],
+      "notes": "Tether: an iPad (Tether, iOS target, Client/) as screen, keyboard and trackpad for several Macs running Tether Host (macOS menu bar app, Host/), with Shared/ code used by both. Tether.xcodeproj is generated by XcodeGen from project.yml: change project.yml for targets, settings or files, then run xcodegen generate and commit both. There's no test target and no GitHub CI, so the runner's checks only build both apps; say in the PR what a person should check on a real iPad and Mac (streaming, input, switching Macs, sound, mic), since none of that runs on a simulator. Keep the README in step with behaviour changes. Not on the App Store: Tools/deploy.sh installs it on the owner's own Macs and iPad from a post-commit hook in the owner's checkout, so merging a PR on GitHub doesn't install anything."
     },
     "codybontecou/whereday": {
       "executor": "cloudflare",
@@ -433,7 +456,8 @@
       ],
       "devices": {
         "ios": {
-          "deviceType": "iPhone 17"
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project IsoMe.xcodeproj -scheme IsoMe -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
           "avd": "isobot-api35"
@@ -522,10 +546,12 @@
       "devices": {
         "ios": {
           "deviceType": "iPhone 17",
-          "slimExcept": "search,store,siri,widgets"
+          "slimExcept": "search,store,siri,widgets",
+          "install": "xcodebuild build -project Voxboard.xcodeproj -scheme Voxboard -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
-          "avd": "isobot-api35"
+          "avd": "isobot-api35",
+          "install": "cd apps/android && ./gradlew --console=plain --no-daemon :app:installDebug"
         }
       },
       "notes": "SwiftUI iOS/Mac/Watch app plus an Android app under apps/android. The runner's checks run the app-hosted VoxboardTests on the job's simulator, as Apple CI does; GitHub Apple CI also runs the full suite on every PR. For Android changes, run the relevant tests through the isobot shell (./apps/android/gradlew -p apps/android …, connected tests on the job's emulator) and check the app there with argent.",
@@ -671,13 +697,16 @@
     },
     "codybontecou/ugc-community": {
       "executor": "cloudflare",
-      "checks": [
-        "pnpm install --frozen-lockfile",
-        "pnpm lint",
-        "pnpm run test:agent-content && pnpm run test:public-api && pnpm run test:performance && pnpm run test:analytics && pnpm run test:job-board && pnpm run test:creator-database",
-        "pnpm build"
-      ],
-      "notes": "ugc.community: Next.js on Cloudflare (OpenNext) with D1 and a public static Worker (wrangler.public.jsonc). Uses pnpm 11 (installed globally on the runner Mac). GitHub Actions runs CI on every PR (.github/workflows/ci.yml: lint, unit tests, build) and deploys both Cloudflare Workers on every push to main (.github/workflows/deploy.yml: pnpm run deploy, i.e. OpenNext and public Worker deploy plus live smoke checks). The Deploy workflow applies pending D1 migrations (migrations/job-board, migrations/creator-database) before the new code goes out, so a migration must also work with the code still live: add tables and columns, drop or rename only once nothing uses them. Follow AGENTS.md: keep the coral-to-rose pink gradient on primary buttons.",
+      "experiments": {
+        "site": "ugc.community",
+        "reportUrl": "https://ugc.community/api/experiments/report",
+        "tokenEnv": "UGC_EXPERIMENTS_TOKEN",
+        "pages": ["/", "/jobs", "/creators", "/companies", "/post-job", "/tutorials", "/guide"],
+        "forbiddenPaths": ["app/privacy/", "app/terms/", "lib/auth/", "lib/analytics/", "lib/email/", "lib/email-list/", "lib/admin/", "app/api/", "app/(dashboard)/", "app/(auth)/", "migrations/", "lib/experiments/report.ts", "lib/experiments/access.ts", "public-worker.ts"],
+        "notes": "One experiment at a time; the app's report decides it (lib/experiments/report.ts decide()). Discovery stays free: never gate search or contact behind payment. Copy follows AGENTS.md: flat primary buttons, no gradients in dark mode, numbers only from live D1 data."
+      },
+      "checks": ["pnpm install --frozen-lockfile", "pnpm lint", "pnpm test", "pnpm cf:build"],
+      "notes": "ugc.community: Next.js 16 on Cloudflare Workers through OpenNext, with D1 (bindings JOB_BOARD and CREATOR_DATABASE, migrations in migrations/job-board and migrations/creator-database) and a separate public static Worker (wrangler.public.jsonc). Uses pnpm 11. These checks are the same as GitHub CI on every PR (.github/workflows/ci.yml): pnpm lint, pnpm test (every lib/**/*.test.ts and the CLI tests, files in parallel) and pnpm cf:build (Next plus the OpenNext bundle, as deployed); put new tests under lib/<area>/ so pnpm test picks them up. Every push to main deploys (.github/workflows/deploy.yml): pending D1 migrations first, then both Workers and live smoke checks, so a migration must also work with the code still live: add tables and columns, drop or rename only once nothing uses them. Follow AGENTS.md: primary buttons are flat (ink in light mode, white in dark mode) with no gradient or glow; the sunset gradient is only an accent, and dark mode has no gradients.",
       "jobReview": {
         "site": "ugc.community",
         "setup": ["pnpm install --frozen-lockfile"],
@@ -713,6 +742,25 @@
         "sources": ["lib/job-board/", "lib/public-api/", "packages/cli/", "app/api/", "docs/job-board.md", "README.md"],
         "notes": "The site and the product are the same Next.js app, so the 'app' side is the code behind the job board, job posting, accounts, public API, CLI and MCP endpoints. The creator rewards program was retired: any page still offering it is the site being wrong. Privacy and terms pages are legal pages."
       }
+    },
+    "isolated-tech/Thumble": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm test && npm run check",
+        "npm run mobile:check",
+        "npm run desktop:test && npm run website:test"
+      ],
+      "devices": {
+        "ios": {
+          "deviceType": "iPhone 17"
+        },
+        "android": {
+          "avd": "isobot-api35"
+        }
+      },
+      "notes": "Thumble: a phone gamepad for World of Warcraft (ConsolePort). npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
     }
   }
 }

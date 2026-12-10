@@ -198,7 +198,7 @@ export class BuildSandbox extends DurableObject<Env> {
     this.ctx.storage.kv.delete("tasks");
     this.container.start({
       image: this.container.images.sandbox,
-      instance: (this.env.INSTANCE_TYPE ?? "standard-2") as ContainerStartupOptions["instance"],
+      instance: (this.env.INSTANCE_TYPE ?? "standard-4") as ContainerStartupOptions["instance"],
       enableInternet: false,
       labels: { app: "isobot", sandbox: name },
     });

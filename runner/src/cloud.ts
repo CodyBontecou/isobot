@@ -349,6 +349,12 @@ export class CloudRepo implements RepoOps {
     return `${WORKSPACE_ROOT}${this.name(branch)}`;
   }
 
+  /** Private evidence for the builder (evidence.ts), in the sandbox's workspace under `.git`: never committed. */
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> {
+    const name = sandboxFor(dir);
+    for (const file of files) await this.api.writeFile(name, `${dir}/.git/isobot-evidence/${path.basename(file.name)}`, file.data);
+  }
+
   /**
    * A clone at `baseSha` on `branch` in the job's sandbox. A sandbox that is still up with its workspace
    * already at that commit (a runner restart mid-build) is kept as it is, with its installed dependencies.

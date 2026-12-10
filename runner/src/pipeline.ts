@@ -4,20 +4,22 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue, itemSource } from "./dashboard.js";
-import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
-import { checkPlatforms, CHECKS_WAIT_MS, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
+import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, failureSummary, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
+import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
-import { isTransient, TransientError, UsageLimitError } from "./errors.js";
+import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
 import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { siteAuditTask } from "./siteAudit.js";
+import { experimentTask } from "./experiments.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
-import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, type Alarm } from "./alarm.js";
+import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
+import { evidenceSection, gatherEvidence, type Evidence, type EvidenceDeps } from "./evidence.js";
 import { jobHistoryBrief, seedReview } from "./jobHistory.js";
 import { evaluateGate, grantedPaths, reviewShortfalls, reviewStopReason, scoreOnly, strayPaths, type CheckReport, type GateDecision } from "./policy.js";
 import { activeHold } from "./outcomes.js";
@@ -55,6 +57,11 @@ export interface RepoOps {
    * merge is left in progress, with markers in the files it returns, for the builder to resolve.
    */
   mergeMain(dir: string, sha: string): Promise<string[]>;
+  /**
+   * Puts private evidence (evidence.ts) in the workspace's `.git/isobot-evidence/`, where the builder can read it and
+   * nothing commits it. Optional: without it the builder gets the evidence's text only.
+   */
+  putEvidence?(dir: string, files: { name: string; data: Buffer }[]): Promise<void>;
   /** Publishes screenshots/recordings and returns a URL per file name (git.ts). */
   publishMedia(prefix: string, files: { file: string; name: string }[], message: string): Promise<Record<string, string>>;
 }
@@ -74,6 +81,8 @@ export interface PipelineDeps {
   checks(cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }): Promise<CheckReport>;
   /** Parent folder for each build's $ISOBOT_MEDIA (default: the system temp folder). */
   mediaRoot?: string;
+  /** Reads a report's private sources for the builder (evidence.ts); without it builds get the issue text only. */
+  evidence?: EvidenceDeps;
   /** Boots per-job simulators/emulators for repos with `devices` configured. */
   devices?: Devices;
   /** The clock follow-ups and claim leases run on (tests move it). */
@@ -162,9 +171,17 @@ const MAX_MERGE_RETRIES = 5;
 const CI_WAIT_MS = 90 * 60_000;
 /** How long a new PR may go without any CI reporting before "no CI" is final. */
 const CI_GRACE_MS = 5 * 60_000;
-/** How often a PR waiting for CI, or a job waiting on another issue, is checked. */
-const CI_POLL_MS = 30_000;
+/**
+ * How often a PR waiting for CI is checked. The CI follow-up runs on its own timer (ciFollowUps(), main.ts), not only
+ * once per pass of the loop, so a PR merges within seconds of its CI passing.
+ */
+const CI_POLL_MS = 10_000;
 const BLOCKED_POLL_MS = 2 * 60_000;
+/**
+ * A review before CI that approved at this confidence or higher, with no blockers, is final once CI passes: no
+ * second review (about 45 s of a model call) before the merge. Owner's decision, 2026-12-07.
+ */
+const FINAL_REVIEW_SKIP_CONFIDENCE = 0.9;
 /** A follow-up that keeps erroring is retried this often, and gives up (fails the job) after this many tries. */
 const FOLLOW_UP_RETRY_MS = 5 * 60_000;
 /** How long after a job finishes a reply on it ("retry", or a note) is still answered. */
@@ -274,6 +291,8 @@ export class Pipeline {
   /** Where each running build runs (startQueued). */
   private lanes = new Map<string, Lane>();
   private renewing = false;
+  /** followUp() or ciFollowUps() is running: one at a time, so a PR is never merged or handed over twice. */
+  private followingUp = false;
   /** Repos whose work this runner skips for want of devices, logged once each. */
   private toldMissing = new Set<string>();
   /** Follow-up work running beside the cycle (a merge and release after CI), by job id. */
@@ -288,7 +307,7 @@ export class Pipeline {
   private releaseChains = new Map<string, Promise<void>>();
   /** Set on SIGTERM/SIGINT: builds dying because their processes were killed are interruptions, not failures. */
   private shuttingDown = false;
-  private viewer?: string;
+  private selves?: string[];
 
   constructor(private deps: PipelineDeps) {}
 
@@ -373,7 +392,7 @@ export class Pipeline {
           }
           // Another runner (say the mini, while this is the laptop) already holds the issue: leave it to that one.
           const before = await github.issueComments(owner, repo, issue.number);
-          const viewer = await this.viewerLogin();
+          const viewer = await this.ownLogins();
           const held = hasLabel(issue, this.labels.building)
             ? liveLeases(before, viewer, this.now()).find(lease => lease.runner !== this.runnerId) : undefined;
           if (held) {
@@ -516,7 +535,7 @@ export class Pipeline {
     const commentId = await github.comment(job.owner, job.repo, job.number, `${text}\n\n${leaseMarker(this.runnerId, until)}`);
     store.setCursor(leaseKey(job.id), JSON.stringify({ commentId, until: until.toISOString(), text }));
     store.setCursor(handOffKey(job.id), "");
-    const contenders = liveLeases(await github.issueComments(job.owner, job.repo, job.number), await this.viewerLogin(), this.now())
+    const contenders = liveLeases(await github.issueComments(job.owner, job.repo, job.number), await this.ownLogins(), this.now())
       .filter(lease => lease.id > baseline).sort((a, b) => a.id - b.id);
     const winner = contenders[0];
     if (winner && winner.runner !== this.runnerId) {
@@ -590,7 +609,7 @@ export class Pipeline {
       console.warn(`[lease] ${job.id}: couldn't check the claim: ${(error as Error).message}`);
       return true;
     }
-    const taker = allLeases(comments, await this.viewerLogin()).find(l => l.id > lease.commentId && l.runner !== this.runnerId);
+    const taker = allLeases(comments, await this.ownLogins()).find(l => l.id > lease.commentId && l.runner !== this.runnerId);
     if (!taker) return true;
     if (forget) {
       store.event(job.id, "claim", `taken over by ${taker.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "superseded", holder: taker.runner });
@@ -611,7 +630,7 @@ export class Pipeline {
   async adoptLapsed(): Promise<Job[]> {
     const { github, store } = this.deps;
     const adopted: Job[] = [];
-    const viewer = await this.viewerLogin();
+    const viewer = await this.ownLogins();
     for (const { owner, repo } of configuredRepos(this.deps.config)) {
       let candidates: { issue: Issue; pull: boolean }[];
       try {
@@ -806,8 +825,9 @@ export class Pipeline {
    * Starts queued jobs up to the concurrency limits. Local builds share this Mac's slots (the governor's, or
    * config.maxConcurrentJobs), with content work capped at content.maxConcurrentJobs. Cloud builds (`executor:
    * "cloudflare"`) run in their own Container and use next to nothing here, so they don't take the Mac's slots: they
-   * start whenever they're queued, one at a time per repository (two posts to one site would edit the same shared
-   * files), up to config.maxCloudJobs in all as a cost backstop. Returns the promises for the jobs it started.
+   * start whenever they're queued, one content job and one issue job at a time per repository (two posts to one site
+   * would edit the same shared files, but a fix shouldn't wait out a post that may take two hours), up to
+   * config.maxCloudJobs in all as a cost backstop. Returns the promises for the jobs it started.
    */
   startQueued(): Promise<void>[] {
     const started: Promise<void>[] = [];
@@ -818,16 +838,18 @@ export class Pipeline {
     let local = lanes.filter(lane => !lane.cloud).length;
     let localContent = lanes.filter(lane => !lane.cloud && lane.content).length;
     let cloud = lanes.filter(lane => lane.cloud).length;
-    const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(lane => lane.repo));
+    // One cloud lane per repository and kind: content posts queue behind each other, fixes behind each other.
+    const cloudKey = (lane: Lane) => `${lane.repo} ${lane.content ? "content" : "issue"}`;
+    const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(cloudKey));
     const slots = this.deps.slots ? this.deps.slots(local) : this.deps.config.maxConcurrentJobs;
     const runnable = this.deps.store.runnable();
     for (const job of this.deps.startOrder ? this.deps.startOrder(runnable) : runnable) {
       if (this.running.has(job.id)) continue;
       const lane = this.laneOf(job);
       if (lane.cloud) {
-        if (cloud >= cloudLimit || cloudRepos.has(lane.repo)) continue;
+        if (cloud >= cloudLimit || cloudRepos.has(cloudKey(lane))) continue;
         cloud++;
-        cloudRepos.add(lane.repo);
+        cloudRepos.add(cloudKey(lane));
       } else {
         if (local >= slots) continue;
         // Content work takes its own few slots, so a day of posts never holds up app builds.
@@ -920,19 +942,19 @@ export class Pipeline {
   async ownerOriginated(issue: Issue): Promise<boolean> {
     if (!hasLabel(issue, this.labels.auto)) return false;
     const by = await this.deps.github.labeledBy(issue.owner, issue.repo, issue.number, this.labels.auto);
-    return Boolean(by) && by!.toLowerCase() === (await this.viewerLogin()).toLowerCase();
+    return Boolean(by) && isOneOf(by!, await this.ownLogins());
   }
 
   private async isTrusted(login: string): Promise<boolean> {
-    const viewer = await this.viewerLogin();
-    return [viewer, ...(this.deps.config.trustedAuthors ?? [])].some(a => a.toLowerCase() === login.toLowerCase());
+    const viewer = await this.ownLogins();
+    return isOneOf(login, [...viewer, ...(this.deps.config.trustedAuthors ?? [])]);
   }
 
   /** Builds the task text from the issue, preferring isobot's own vetted proposal over a reporter's raw text. */
   async taskFor(issue: Issue): Promise<TaskSource> {
-    const viewer = await this.viewerLogin();
+    const viewer = await this.ownLogins();
     const comments: IssueComment[] = await this.deps.github.issueComments(issue.owner, issue.repo, issue.number);
-    const proposal = comments.filter(c => c.author.toLowerCase() === viewer.toLowerCase() && c.body.includes(PROPOSAL_MARKER)).at(-1);
+    const proposal = comments.filter(c => isOneOf(c.author, viewer) && c.body.includes(PROPOSAL_MARKER)).at(-1);
     const kind = this.kindOf(issue.owner, issue.repo, issue);
     const policy = this.policyOf(issue.owner, issue.repo, kind);
     let task = buildTask(proposal ? { ...issue, body: proposal.body } : issue, policy);
@@ -948,6 +970,9 @@ export class Pipeline {
     // A site audit finding: how to bring every page, locale and test in line.
     const siteAudit = siteAuditTask(issue.body);
     if (siteAudit) task = [task, siteAudit].join("\n\n");
+    // An experiment decision or design: build exactly that, inside the app's experiment bounds.
+    const experiment = experimentTask(issue.body);
+    if (experiment) task = [task, experiment].join("\n\n");
     const fingerprint = createHash("sha256").update(`${issue.title}\n${issue.body}\n${proposal?.body ?? ""}`).digest("hex");
     // A stranger's issue that isobot's own proposal replaced, and that isobot itself approved as small,
     // builds from the vetted proposal, so it may go as far as the owner's own work.
@@ -955,9 +980,31 @@ export class Pipeline {
     return { task, trusted: vetted || await this.isTrusted(issue.author), author: issue.author, fingerprint };
   }
 
-  private async viewerLogin(): Promise<string> {
-    this.viewer ??= await this.deps.github.viewer();
-    return this.viewer;
+  /**
+   * Private evidence the issue points at (evidence.ts), read fresh for each build. Never throws: a build without
+   * evidence is what isobot did before. The timeline records what was found, never its content.
+   */
+  private async evidenceFor(job: Job, issue: Issue): Promise<Evidence | null> {
+    if (!this.deps.evidence) return null;
+    try {
+      const comments = await this.deps.github.issueComments(issue.owner, issue.repo, issue.number);
+      const evidence = await gatherEvidence(this.deps.evidence, [issue.body, ...comments.map(c => c.body)]);
+      if (evidence) this.deps.store.event(job.id, "evidence", `read the report's sources: ${evidence.text.length} characters, ${evidence.files.length} image${evidence.files.length === 1 ? "" : "s"}`);
+      return evidence;
+    } catch (error) {
+      this.deps.store.event(job.id, "evidence", `couldn't read the report's sources: ${(error as Error).message.slice(0, 200)}`);
+      return null;
+    }
+  }
+
+  /**
+   * isobot's own accounts: the token's login, and with a GitHub App also the owner it acts for. They are one account
+   * with a personal token; an App splits it into the owner (who approves) and the app's bot (which writes leases,
+   * proposals and the owner's `auto` labels), and both keep the trust the single account had.
+   */
+  private async ownLogins(): Promise<string[]> {
+    this.selves ??= await this.deps.github.identities();
+    return this.selves;
   }
 
   async build(job: Job): Promise<void> {
@@ -1039,8 +1086,16 @@ export class Pipeline {
       // Everything the owner said since approving goes into the task, so the reviewer judges against it too.
       const landing = this.isLanding(job);
       // The reviewer judges a landed PR's whole change against what its author wrote, not just isobot's fixes.
-      const baseTask = landing ? `${LAND_TASK}\n\n${source.task}` : source.task;
+      // What the issue only points at (a Discord thread's screenshots, a TestFlight tester's note), read privately.
+      const evidence = landing ? null : await this.evidenceFor(job, issue);
+      const sourceTask = evidence ? `${source.task}\n\n${evidenceSection(evidence, Boolean(repo.putEvidence))}` : source.task;
+      const baseTask = landing ? `${LAND_TASK}\n\n${sourceTask}` : sourceTask;
       let task = withNotes(baseTask, notes.all);
+      const placeEvidence = async () => {
+        if (!evidence?.files.length || !repo.putEvidence || !workspace) return;
+        await repo.putEvidence(workspace, evidence.files)
+          .catch(error => store.event(job.id, "evidence", `couldn't put the evidence files in the workspace: ${(error as Error).message.slice(0, 200)}`));
+      };
       // Earlier builds of this job (other runners', and ones a restart threw away), read before this build adds its own
       // events: a builder session that can't be resumed starts from them instead of from scratch (jobHistory.ts).
       const history = jobHistoryBrief(store, job.id);
@@ -1067,6 +1122,7 @@ export class Pipeline {
       if (resume) {
         baseSha = await repo.mergeBase(mainSha, resume.sha);
         workspace = await repo.createWorkspace(branch, resume.sha);
+        await placeEvidence();
         mainSummary = resume.main;
         if (resume.retry) {
           await this.deps.notifier.say(job, `♻️ Trying again after a temporary problem (${resume.retry.slice(0, 200)}). Checks and review run again on the builder's work so far.`);
@@ -1084,6 +1140,7 @@ export class Pipeline {
       } else if (revising) {
         const head = await repo.fetchBranch(branch);
         workspace = await repo.createWorkspace(branch, head);
+        await placeEvidence();
         // Other PRs may have merged since this one was built. Bring the newest main in first, so the revision
         // is judged (and merges) against what is live now; GitHub runs no CI on a PR that conflicts.
         const conflicts = await repo.mergeMain(workspace, mainSha);
@@ -1113,6 +1170,7 @@ export class Pipeline {
       } else {
         baseSha = mainSha;
         workspace = await repo.createWorkspace(branch, baseSha);
+        await placeEvidence();
         await this.feed(job, { phase: "implementing" });
         run = await builderStep(ids => builder.implement({ cwd: workspace!, task, history, devices, media: builderMedia, timeoutMinutes, sessionId: ids.newSessionId }), null);
         store.event(job.id, "implemented", run.summary, { type: "builder", v: 1, round: "implement", ok: run.ok });
@@ -1235,7 +1293,7 @@ export class Pipeline {
         if (devicePlatforms.length && deviceRunSha !== sha) {
           deviceRunSha = sha;
           const tests = changedTests((await repo.diffStat(baseSha, sha)).files);
-          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms }, tests, deviceOut) : [];
+          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms, install: deviceInstalls(policy.devices) }, tests, deviceOut) : [];
         }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
@@ -1263,7 +1321,15 @@ export class Pipeline {
         await this.deps.notifier.say(job, reviewLine(review));
         // Going badly wrong (every device test failing, confidence collapsing, over every build of the job): stop
         // spending rounds and hand it over (alarm.ts).
-        alarm = alarmFor(store.historyEventRecords(job.id, ALARM_EVENTS));
+        const jobEvents = store.historyEventRecords(job.id, ALARM_EVENTS);
+        alarm = alarmFor(jobEvents);
+        // Devices or the Mac broke, not the change: try again later on fresh devices (bounded) before the owner.
+        const envRetry = alarm ? environmentRetry(alarm, jobEvents) : null;
+        if (alarm && envRetry) {
+          store.event(job.id, "alarm", alarm.reason, { type: "alarm", v: 1, cause: alarm.cause, reason: alarm.reason, retry: envRetry.attempt });
+          await this.deps.notifier.say(job, retryNotice(alarm, envRetry));
+          throw new EnvironmentRetryError(`device tests failed for environment reasons; retry ${envRetry.attempt} on fresh devices`, envRetry.delayMs);
+        }
         if (alarm) {
           store.event(job.id, "alarm", alarm.reason, { type: "alarm", v: 1, cause: alarm.cause, reason: alarm.reason });
           await this.deps.notifier.say(job, alarmNotice(alarm));
@@ -1429,11 +1495,11 @@ export class Pipeline {
    * sandbox with only that platform's device held. Failures are evidence for the reviewer, not a failed build.
    */
   private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease | null, repo: RepoOps,
-    at: { workspace: string; sha: string; platforms: Platform[] }, tests: string[], out: string): Promise<DeviceRun[]> {
+    at: { workspace: string; sha: string; platforms: Platform[]; install?: Partial<Record<Platform, string>> }, tests: string[], out: string): Promise<DeviceRun[]> {
     await this.feed(job, { phase: "checking" }, `📱 Running the change's device tests: ${tests.slice(0, MAX_DEVICE_TESTS).map(t => `\`${path.basename(t, ".yaml")}\``).join(", ")}`);
-    const { workspace, sha, platforms } = at;
+    const { workspace, sha, platforms, install } = at;
     const runs = await runDeviceTests(tests, {
-      workspace, platforms, out,
+      workspace, platforms, out, install,
       // A cloud build's workspace is in its sandbox: the test comes from the commit, and runs on a Mac through the
       // relay (its check sandbox, the job's relay devices: the ones the builder installed the app on).
       ...(ex.remote ? {
@@ -1450,9 +1516,10 @@ export class Pipeline {
     });
     const passed = runs.filter(r => r.ok).length;
     // The failures' output goes in the detail, so a later build (jobHistory.ts) can see how they failed.
-    const failures = runs.filter(r => !r.ok && !r.refused).map(r => `${path.basename(r.test, ".yaml")}: ${r.output.trim().split("\n").slice(-4).join(" | ").slice(0, 300)}`);
+    const failures = runs.filter(r => !r.ok && !r.refused).map(r => `${path.basename(r.test, ".yaml")}: ${failureSummary(r.output)}`);
     this.deps.store.event(job.id, "device_tests", [`${passed} of ${runs.length} passed`, ...failures].join("\n").slice(0, 2000), {
       type: "device_tests", v: 1, passed, failed: runs.filter(r => !r.ok && !r.refused).map(r => r.test), refused: runs.filter(r => r.refused).map(r => r.test),
+      infra: runs.filter(r => !r.ok && !r.refused && infraFailure(r.output)).map(r => r.test),
     });
     if (runs.length) {
       await this.deps.notifier.say(job, `📱 Device tests: ${passed} of ${runs.length} passed\n${runs.map(r => `- ${r.refused ? "⛔" : r.ok ? "✅" : "❌"} ${path.basename(r.test, ".yaml")} (${r.platform})${r.refused ? `: not run, ${r.refused}` : ""}`).join("\n")}`);
@@ -1775,8 +1842,13 @@ export class Pipeline {
     // The merge and release run beside the cycle, like a build, so a long release doesn't hold up claiming.
     const work = (async () => {
       try {
-        // CI passed on the reviewed commit: the final review sees its results and its confidence decides the merge.
-        const judged = outcome === "success" && policy.requireCi && !context.audited && context.baseSha
+        // CI passed on the reviewed commit: the final review sees its results and its confidence decides the merge,
+        // unless the review before CI was already confident enough (FINAL_REVIEW_SKIP_CONFIDENCE).
+        const confident = isConfidentApproval(context.review);
+        if (outcome === "success" && policy.requireCi && !context.audited && confident) {
+          store.event(job.id, "review", `final review skipped: approved at ${context.review.confidence} before CI, and CI passed`);
+        }
+        const judged = outcome === "success" && policy.requireCi && !context.audited && context.baseSha && !confident
           ? await this.finalReview(job, policy, context) : context;
         // Labels and issue text can change during a long CI run; judge again right before merging.
         const gate = outcome === "success" ? await this.gate(job, policy, judged)
@@ -1939,7 +2011,7 @@ export class Pipeline {
   }
 
   private async trustedLogins(): Promise<string[]> {
-    return [await this.viewerLogin(), ...(this.deps.config.trustedAuthors ?? [])];
+    return [...await this.ownLogins(), ...(this.deps.config.trustedAuthors ?? [])];
   }
 
   /** Starts listening for owner notes on a newly claimed issue. Comments before the first claim are history. */
@@ -1996,6 +2068,14 @@ export class Pipeline {
       console.warn(`[build] ${job.id}: usage limit; builds paused until ${new Date(until).toISOString()}`);
       return;
     }
+    if (error instanceof EnvironmentRetryError) {
+      // Bounded by the alarm (ALARM_ENV_RETRIES), so it doesn't use up one of the job's attempts.
+      const delay = error.retryAfterMs ?? RETRY_DELAYS_MS[0];
+      store.requeue(job.id, delay, error.message, false);
+      await this.feed(job, { phase: "retrying", detail: `${error.message.slice(0, 200)}\nNext try <t:${Math.floor((Date.now() + delay) / 1000)}:R>` });
+      console.warn(`[build] ${job.id}: device environment, retrying on fresh devices in ${Math.round(delay / 60_000)} min`);
+      return;
+    }
     if (current.attempts >= MAX_ATTEMPTS) return this.fail(job, new Error(`still failing after ${MAX_ATTEMPTS} attempts: ${error.message}`));
     const delay = error instanceof Error && "retryAfterMs" in error && typeof error.retryAfterMs === "number"
       ? error.retryAfterMs
@@ -2009,8 +2089,33 @@ export class Pipeline {
     }
   }
 
+  /**
+   * The due CI (and blocked) follow-ups alone, between passes of the loop (main.ts runs it every few seconds). Skips
+   * when nothing waits for CI, and when followUp() is running, which runs them itself.
+   */
+  async ciFollowUps(): Promise<void> {
+    if (this.followingUp || !this.deps.store.inState("awaiting_ci").length) return;
+    this.followingUp = true;
+    try {
+      await this.runFollowUps();
+    } finally {
+      this.followingUp = false;
+    }
+  }
+
   /** Follows PRs that wait for a human: merged → release; closed → done; stop label → stopped. */
   async followUp(): Promise<void> {
+    // ciFollowUps() is mid-pass: wait for it rather than skip, so the loop's own follow-up always runs.
+    while (this.followingUp) await new Promise(resolve => setTimeout(resolve, 200));
+    this.followingUp = true;
+    try {
+      await this.followUpPass();
+    } finally {
+      this.followingUp = false;
+    }
+  }
+
+  private async followUpPass(): Promise<void> {
     const { github, store } = this.deps;
     // Leases first: a Mac back from sleep learns which of its jobs another runner took over before it acts on them.
     await this.renewLeases();
@@ -2101,8 +2206,10 @@ export class Pipeline {
 
   /**
    * Approves an issue to build again for the owner: a "retry" reply in the job's Discord thread or on the issue,
-   * or `runner retry`. It adds the ready label with the runner's own (trusted) token, so the usual claim follows
-   * on the next pass, with every note since the first approval going to the builder.
+   * `runner retry`, or auto-retry. It adds the ready label with the runner's own (trusted) token, so the usual claim
+   * follows on the next pass, with every note since the first approval going to the builder. A job keyed by a pull
+   * request (one isobot is landing) gets the land label instead: discovery reads the ready label on issues only, so
+   * on a PR it would sit there unclaimed.
    */
   async rebuild(owner: string, repo: string, number: number): Promise<{ ok: boolean; message: string }> {
     const { github, store } = this.deps;
@@ -2113,7 +2220,7 @@ export class Pipeline {
     const issue = await github.issue(owner, repo, number);
     if (issue.state === "closed") return { ok: false, message: `${issue.url} is closed; reopen it to build it again.` };
     if (hasLabel(issue, this.labels.stop)) return { ok: false, message: `${issue.url} has \`${this.labels.stop}\`; remove it to build it again.` };
-    await github.addLabels(owner, repo, number, [this.labels.ready]);
+    await github.addLabels(owner, repo, number, [issue.pullRequest ? this.labels.land : this.labels.ready]);
     return { ok: true, message: `🔁 Building ${issue.url} again; isobot picks it up on its next pass.` };
   }
 
@@ -2600,10 +2707,15 @@ export function leaseMarker(runner: string, until: Date): string {
 }
 
 /** Every lease in the issue's comments, lapsed or not, oldest first. Only the runner's own account can write one that counts. */
-export function allLeases(comments: IssueComment[], viewer: string): { id: number; runner: string; until: string }[] {
+/** Case-insensitive: is `login` one of `logins`. */
+function isOneOf(login: string, logins: string | string[]): boolean {
+  return (Array.isArray(logins) ? logins : [logins]).some(l => l.toLowerCase() === login.toLowerCase());
+}
+
+export function allLeases(comments: IssueComment[], viewer: string | string[]): { id: number; runner: string; until: string }[] {
   const leases: { id: number; runner: string; until: string }[] = [];
   for (const comment of comments) {
-    if (comment.author.toLowerCase() !== viewer.toLowerCase()) continue;
+    if (!isOneOf(comment.author, viewer)) continue;
     const match = /<!-- isobot:lease runner=([\w.-]+) until=([\dT:.\-Z]+) -->/.exec(comment.body);
     if (match) leases.push({ id: comment.id, runner: match[1], until: match[2] });
   }
@@ -2611,10 +2723,10 @@ export function allLeases(comments: IssueComment[], viewer: string): { id: numbe
 }
 
 /** Unexpired leases in the issue's comments. Only the runner's own account can write one that counts. */
-export function liveLeases(comments: IssueComment[], viewer: string, now: Date): { id: number; runner: string; until: string }[] {
+export function liveLeases(comments: IssueComment[], viewer: string | string[], now: Date): { id: number; runner: string; until: string }[] {
   const leases: { id: number; runner: string; until: string }[] = [];
   for (const comment of comments) {
-    if (comment.author.toLowerCase() !== viewer.toLowerCase()) continue;
+    if (!isOneOf(comment.author, viewer)) continue;
     const match = /<!-- isobot:lease runner=([\w.-]+) until=([\dT:.\-Z]+) -->/.exec(comment.body);
     if (match && Date.parse(match[2]) > now.getTime()) leases.push({ id: comment.id, runner: match[1], until: match[2] });
   }
@@ -2683,4 +2795,9 @@ export function lateGrantFeedback(paths: string[]): string {
     "Call `mcp__isobot__request_files` again with exactly the same path: it's approved, so the copy arrives at once in `_granted/<id>/`.",
     "Then finish the part of the task you couldn't do without it, run the checks, and say in your summary what changed now that you have it.",
   ].join("\n");
+}
+
+/** A review before CI that needs no second look once CI passes: approved, no blockers, FINAL_REVIEW_SKIP_CONFIDENCE or higher. */
+export function isConfidentApproval(review: { verdict: string; confidence: number; blockers?: unknown[] }): boolean {
+  return review.verdict === "approve" && !(review.blockers?.length) && review.confidence >= FINAL_REVIEW_SKIP_CONFIDENCE;
 }

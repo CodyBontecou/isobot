@@ -8,7 +8,7 @@ FROM ${SANDBOX_TOOLS_IMAGE} AS sandbox-tools
 
 FROM node:26-bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep python3 util-linux procps \
+  && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep python3 python3-yaml util-linux procps \
      chromium fonts-noto-core libxml2-utils \
   && rm -rf /var/lib/apt/lists/*
 # The postinstall script copies the native binary into place, so don't skip scripts.

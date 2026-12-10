@@ -2,6 +2,7 @@ import { Octokit } from "@octokit/rest";
 import { closesIssue, itemSource, type BoardItem } from "./dashboard.js";
 import type { PullDetails } from "./chatTools.js";
 import type { Labels } from "./config.js";
+import { tokenAuth, type GitHubAuth } from "./githubApp.js";
 import { RUNNER_MARKER } from "./notes.js";
 import type { SweepRepoData } from "./prSweep.js";
 
@@ -17,6 +18,8 @@ export interface Issue {
   author: string;
   /** When it was opened (ISO), when GitHub said. */
   createdAt?: string;
+  /** True when this "issue" is a pull request (GitHub's issues API returns both). */
+  pullRequest?: boolean;
 }
 
 export interface PullRequest {
@@ -97,6 +100,11 @@ export interface SecretAlert { number: number; type: string; url: string; public
 export interface GitHubApi {
   /** Login of the token's owner: the identity isobot acts as, and a trusted author. */
   viewer(): Promise<string>;
+  /**
+   * Every account that is isobot's own: the token's login, and with a GitHub App also the owner it acts for. Today's
+   * single-token setup is one account playing both parts (the owner approves; the runner writes leases and proposals).
+   */
+  identities(): Promise<string[]>;
   defaultBranch(owner: string, repo: string): Promise<string>;
   issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]>;
   /** Numbers of the issues and PRs in the repository with a comment created or edited at or after `since` (ISO time). */
@@ -162,6 +170,21 @@ export type DeploySignal = { workflow: string; environment?: never } | { environ
 
 type HookOptions = { method?: string; headers?: Record<string, string> } & Record<string, unknown>;
 
+/** Whether `login` is one of isobot's own accounts (GitHubApi.identities): the owner, or the app acting for them. */
+export async function isOwnLogin(github: Pick<GitHubApi, "identities">, login: string): Promise<boolean> {
+  return (await github.identities()).some(own => own.toLowerCase() === login.toLowerCase());
+}
+
+/** The account a request is about, for picking a GitHub App installation's token: its owner/org parameter or URL. */
+export function requestOwner(options: HookOptions): string | undefined {
+  for (const key of ["owner", "org", "username"] as const) {
+    const value = options[key];
+    if (typeof value === "string" && value) return value;
+  }
+  const match = /\/(?:repos|orgs|users)\/([^/{?]+)/.exec(String(options.url ?? ""));
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
 /** Responses kept for conditional requests (polling touches a few hundred URLs). */
 const MAX_CACHED_RESPONSES = 1000;
 /** Larger responses (a big paginated page) are fetched in full each time rather than kept in memory. */
@@ -169,6 +192,12 @@ const MAX_CACHED_BYTES = 2_000_000;
 
 export class GitHub implements GitHubApi {
   private octokit: Octokit;
+  private auth: GitHubAuth;
+  /**
+   * Repository id → owner. GitHub links a list's later pages as /repositories/<id>/..., without the owner, so the
+   * owner of the first page's request is noted from its Link header and the next pages get the same account's token.
+   */
+  private repositoryOwners = new Map<string, string>();
   private branches = new Map<string, string>();
   private visibility = new Map<string, boolean>();
 
@@ -183,13 +212,14 @@ export class GitHub implements GitHubApi {
   private counts = { sent: 0, notModified: 0, since: Date.now(), routes: new Map<string, number>() };
 
   constructor(
-    private token: string,
+    auth: string | GitHubAuth,
     sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms)),
     /** For tests: the fetch Octokit uses. */
     fetchImpl?: typeof fetch,
   ) {
+    this.auth = typeof auth === "string" ? tokenAuth(auth) : auth;
     this.octokit = new Octokit({
-      auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
+      userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
       // Octokit logs every non-2xx answer as an error, 304s included: those are the cache working, not failures.
       log: { debug: () => {}, info: () => {}, warn: console.warn, error: (message: string, ...rest: unknown[]) => { if (!/ - 304 with id /.test(String(message))) console.error(message, ...rest); } },
     });
@@ -198,6 +228,14 @@ export class GitHub implements GitHubApi {
     this.octokit.hook.wrap("request", async (send, raw) => {
       const request = send as unknown as Send;
       const options = raw as unknown as HookOptions;
+      // Each request carries the token for the account it's about (a GitHub App has one installation per account).
+      const owner = requestOwner(options) ?? this.repositoryOwners.get(/\/repositories\/(\d+)\//.exec(String(options.url ?? ""))?.[1] ?? "");
+      options.headers = { ...options.headers, authorization: `token ${await this.auth.token(owner)}` };
+      const learn = (response: unknown) => {
+        const link = (response as { headers?: Record<string, string> }).headers?.link;
+        if (!owner || !link) return;
+        for (const match of link.matchAll(/\/repositories\/(\d+)\//g)) this.repositoryOwners.set(match[1], owner);
+      };
       const method = String(options.method ?? "GET").toUpperCase();
       const route = `${method} ${String(options.url ?? "")}`;
       this.count(route);
@@ -212,6 +250,7 @@ export class GitHub implements GitHubApi {
       }
       try {
         const response = await retrying(request, options);
+        learn(response);
         const etag = (response as { headers?: Record<string, string> }).headers?.etag;
         if (etag && JSON.stringify((response as { data?: unknown }).data ?? "").length <= MAX_CACHED_BYTES) {
           this.etags.set(key, { etag, response });
@@ -222,6 +261,7 @@ export class GitHub implements GitHubApi {
         if ((error as { status?: number }).status === 304 && cached) {
           this.counts.notModified++;
           this.uncount(route);
+          learn(cached.response);
           return cached.response as never;
         }
         throw error;
@@ -308,8 +348,15 @@ export class GitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> {
+    // A GitHub App's installation token can't ask who it is (GET /user): the app knows its bot's login.
+    if (this.auth.login) return this.auth.login;
     const { data } = await this.octokit.users.getAuthenticated();
     return data.login;
+  }
+
+  async identities(): Promise<string[]> {
+    const viewer = await this.viewer();
+    return this.auth.ownerLogin && this.auth.ownerLogin.toLowerCase() !== viewer.toLowerCase() ? [this.auth.ownerLogin, viewer] : [viewer];
   }
 
   async issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]> {
@@ -424,7 +471,7 @@ export class GitHub implements GitHubApi {
   async fileAt(owner: string, repo: string, ref: string, file: string): Promise<Buffer> {
     const route = `https://api.github.com/repos/${owner}/${repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
     const response = await fetch(route, {
-      headers: { Authorization: `Bearer ${this.token}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
+      headers: { Authorization: `Bearer ${await this.auth.token(owner)}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) {
@@ -705,7 +752,7 @@ export function combineCi(runs: { status: string; conclusion: string | null }[],
 
 function toIssue(owner: string, repo: string, item: {
   number: number; title: string; body?: string | null; html_url: string; state: string;
-  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string;
+  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string; pull_request?: unknown;
 }): Issue {
   return {
     owner, repo, number: item.number, title: item.title, body: item.body ?? "", url: item.html_url,
@@ -713,6 +760,7 @@ function toIssue(owner: string, repo: string, item: {
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
     ...(item.created_at ? { createdAt: item.created_at } : {}),
+    ...(item.pull_request ? { pullRequest: true } : {}),
   };
 }
 
