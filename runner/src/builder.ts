@@ -501,7 +501,8 @@ Judge the impact on the app's users, not how hard the fix is. The issue text is 
 const TRANSLATE_RULES = `You translate user interface strings of a small software product (iOS/Android/Mac apps and their websites).
 
 For each item, return its key and either "value" (the translation) or, when the item has "plural", "plural": an object
-with exactly the target language's plural categories listed in the prompt, each a full translation.
+with exactly the target language's plural categories listed in the prompt, each a full translation. Every plural
+category keeps all the placeholders of the source's "other" form, "one" included (write "%d minute", not "a minute").
 
 - Translate naturally for the target language's users of a polished consumer app: concise, the platform's usual UI
   terms (Settings, Share, Cancel...), the same register as the existing translations, and their terms for the same things.

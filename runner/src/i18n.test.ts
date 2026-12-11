@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  AndroidResource, CatalogResource, I18nTrain, JsonResource, androidEscape, androidQualifier, checkPlural, checkTranslation,
+  AndroidResource, CatalogResource, I18nTrain, JsonResource, androidEscape, androidPlurals, androidQualifier, checkPlural, checkTranslation, cldrPlurals,
   codeOf, findResources, generated, jsonStyle, memberSpans, ownTooling, jsonLocaleName, tokens, xcodeJson, type I18nDeps, type TranslateInput, type Translation,
 } from "./i18n.js";
 
@@ -46,6 +46,20 @@ const CATALOG = `{
   },
   "version" : "1.0"
 }`;
+
+test("Android plurals list exactly CLDR's categories, each keeping the number", () => {
+  assert.deepEqual(cldrPlurals("es"), ["one", "many", "other"]);
+  assert.deepEqual(cldrPlurals("da"), ["one", "other"]);
+  assert.deepEqual(cldrPlurals("id"), ["other"]);
+  assert.deepEqual(cldrPlurals("ar"), ["zero", "one", "two", "few", "many", "other"]);
+  const src = { one: "Updated %1$s minute ago", other: "Updated %1$s minutes ago" };
+  const es = cldrPlurals("es");
+  assert.equal(checkPlural(src, { one: "Hace %1$s minuto", many: "Hace %1$s minutos", other: "Hace %1$s minutos" }, "es", es), null);
+  assert.match(checkPlural(src, { one: "Hace %1$s minuto", other: "Hace %1$s minutos" }, "es", es)!, /"many" missing/);
+  assert.match(checkPlural(src, { one: "Hace un minuto", many: "Hace %1$s minutos", other: "Hace %1$s minutos" }, "es", es)!, /one: placeholders differ/,
+    "Android counts the arguments of every form");
+  assert.match(checkTranslation("No history\\nyet", "Ei historiaa vielä", "fi")!, /line breaks differ/);
+});
 
 test("CatalogResource finds what's missing or needs review, writes translations in Xcode's layout", () => {
   const c = new CatalogResource("App/Localizable.xcstrings", CATALOG);
@@ -96,6 +110,27 @@ test("Android: strings across files, translations found in any file, new ones be
   assert.equal(codeOf("b+zh+Hant"), "zh-Hant");
   assert.equal(codeOf("in"), "id");
   assert.equal(codeOf("night"), null);
+});
+
+test("Android: plurals are translated and written, strings with no words are copied as they are", () => {
+  const strings = `<resources>\n  <string name="sep">", "</string>\n  <string name="save">Save</string>\n  <plurals name="mins">\n    <item quantity="one">%1$s minute</item>\n    <item quantity="other">%1$s minutes</item>\n  </plurals>\n  <plurals name="fixed" translatable="false">\n    <item quantity="other">x</item>\n  </plurals>\n</resources>\n`;
+  const redesign = `<resources>\n  <string name="count">11</string>\n</resources>\n`;
+  const de = `<resources>\n    <string name="save">Speichern</string>\n    <plurals name="mins">\n        <item quantity="one">%1$s Minute</item>\n        <item quantity="other">alt</item>\n    </plurals>\n</resources>\n`;
+  assert.deepEqual([...androidPlurals(strings)], [["mins", { one: "%1$s minute", other: "%1$s minutes" }]], "translatable=false is left out");
+  const a = new AndroidResource("res/values", new Map([["strings.xml", strings], ["redesign.xml", redesign]]), new Map([["de", new Map([["strings.xml", de]])]]), ["de"]);
+  assert.deepEqual(a.gaps("de", new Set()), [], "de has the plural already");
+  assert.deepEqual(a.gaps("de", new Set(["mins"])).map(g => [g.key, g.plural]), [["mins", { one: "%1$s minute", other: "%1$s minutes" }]], "a stale plural comes back");
+  assert.deepEqual(a.gaps("fr", new Set()).map(g => g.key), ["save", "mins"]);
+  assert.deepEqual(a.copies("de", new Set()), [{ key: "sep", value: '", "', verbatim: true }, { key: "count", value: "11", verbatim: true }]);
+  assert.ok(a.sources.mins, "plurals are in the stale-source ledger");
+
+  const out = a.apply("de", [...a.copies("de", new Set()), { key: "mins", plural: { other: "%1$s Minuten", one: "%1$s Minute" } }]);
+  assert.match(out.get("strings.xml")!, /<plurals name="mins">\n        <item quantity="one">%1\$s Minute<\/item>\n        <item quantity="other">%1\$s Minuten<\/item>\n    <\/plurals>/, "replaced where it was, in CLDR order");
+  assert.equal(out.get("strings.xml")!.match(/<plurals/g)!.length, 1);
+  assert.match(out.get("strings.xml")!, /    <string name="sep">", "<\/string>\n<\/resources>\n$/, "copied unescaped, appended");
+  assert.match(out.get("redesign.xml")!, /<string name="count">11<\/string>/, "beside its source file");
+  const fr = a.apply("fr", [{ key: "mins", plural: { one: "%1$s minute", many: "%1$s de minutes", other: "%1$s minutes" } }]);
+  assert.match(fr.get("strings.xml")!, /^<\?xml[\s\S]*    <plurals name="mins">\n        <item quantity="one">%1\$s minute<\/item>\n        <item quantity="many">%1\$s de minutes<\/item>/);
 });
 
 test("JSON messages: nested gaps, stale keys, new files ordered like English", () => {
@@ -244,4 +279,38 @@ test("a night's budget counts strings, not calls", async () => {
   await f.train.tick();
   // Budget 2 strings: German's single leftover, then nothing that fits (Japanese's first chunk is 2).
   assert.deepEqual(f.calls.map(c => [c.lang, c.items.length]), [["de", 1]]);
+});
+
+test("the train finishes an Android locale: plurals with the language's exact categories, wordless strings copied", async () => {
+  const res = "app/src/main/res";
+  const f = fakes({
+    [`${res}/values/strings.xml`]: `<resources>\n  <string name="save">Save</string>\n  <string name="sep">", "</string>\n  <plurals name="mins">\n    <item quantity="one">%1$s minute</item>\n    <item quantity="other">%1$s minutes</item>\n  </plurals>\n</resources>\n`,
+    [`${res}/values-de/strings.xml`]: `<resources>\n    <string name="save">Speichern</string>\n</resources>\n`,
+  }, input => input.items.map(i => i.plural
+    // The model adds a category German doesn't have: it's left out, not the whole translation.
+    ? { key: i.key, plural: (input.lang === "de" ? { zero: "keine", one: "%1$s Minute", other: "%1$s Minuten" } : { other: "%1$s 分" }) as Record<string, string> }
+    : { key: i.key, value: `[${input.lang}] ${i.source}` }), { chunksPerRun: 10 });
+  const { pr } = await f.train.tick();
+  assert.equal(pr, 42);
+  assert.deepEqual(f.calls.map(c => [c.lang, c.pluralCategories]), [["de", ["one", "other"]], ["ja", ["other"]]]);
+  const written = Object.fromEntries(f.commits[0].files.map(x => [x.path, x.content]));
+  const de = written[`${res}/values-de/strings.xml`];
+  assert.match(de, /<string name="sep">", "<\/string>/);
+  assert.match(de, /<plurals name="mins">\n        <item quantity="one">%1\$s Minute<\/item>\n        <item quantity="other">%1\$s Minuten<\/item>\n    <\/plurals>/);
+  assert.doesNotMatch(de, /zero/);
+  const ja = written[`${res}/values-ja/strings.xml`];
+  assert.match(ja, /<string name="sep">", "<\/string>/, "a new language gets the copies with its first translations");
+  assert.match(ja, /<plurals name="mins">\n        <item quantity="other">%1\$s 分<\/item>\n    <\/plurals>/);
+  assert.equal(f.train.report("me/app")!.missing, 5, "de: the plural and the copy; ja: all three");
+});
+
+test("a language the app doesn't have yet isn't started with copies alone", async () => {
+  const res = "app/src/main/res";
+  const f = fakes({
+    [`${res}/values/strings.xml`]: `<resources>\n  <string name="save">Save</string>\n  <string name="n">11</string>\n</resources>\n`,
+    [`${res}/values-de/strings.xml`]: `<resources>\n    <string name="save">Speichern</string>\n</resources>\n`,
+  }, () => { throw new Error("model down"); });
+  await f.train.tick().catch(() => undefined);
+  const files = f.commits[0]?.files.map(x => x.path) ?? [];
+  assert.deepEqual(files, [`${res}/values-de/strings.xml`], "de's copy goes in; ja waits for real translations");
 });
