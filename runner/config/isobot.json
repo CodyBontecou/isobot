@@ -328,7 +328,7 @@
         "holdMinutes": 60,
         "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],
         "production": {},
-        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "playOnlyMarker": "<!-- play -->", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
         "fastLane": {}
       }
     },

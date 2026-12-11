@@ -472,6 +472,7 @@ export const VERIFY_SCHEMA = {
 export const RELEASE_NOTES_RULES = `You write release notes for an app's users: the App Store's What's New, the app's Discord announcement and its in-app What's New list.
 - Write for people who use the app, not developers: plain, warm, concrete language about what they can now do or what works better. No issue or PR numbers, file names, code, or internal jargon.
 - Each item is one short sentence on a single line that stands on its own (it also becomes a bullet in the app's changelog). kind "new" for something users couldn't do before, "fixed" for a bug they may have hit, "improved" for a change to something that already existed.
+- purchase: true for an item about buying or paying: purchases and restoring them, subscriptions, free trials, Lifetime, the paywall, prices, plans, billing or access that has to be bought. Some apps also ship a store-free build (F-Droid) with none of that, and it leaves these items out, so keep such an item about purchasing alone and put any other change in an item of its own. false otherwise.
 - Leave out changes users can't notice (tests, CI, refactors, build tooling, internal docs). Merge changes that amount to the same thing.
 - headline: one upbeat line (under 100 characters) about the biggest change. Empty if nothing users would notice changed.
 - whatsNew: plain text for the App Store, no markdown or links, at most 1500 characters: a short opening line, then one "• " line per item. If nothing users would notice changed, "Bug fixes and improvements."
@@ -561,8 +562,8 @@ export const RELEASE_NOTES_SCHEMA = {
       type: "array",
       items: {
         type: "object",
-        properties: { kind: { type: "string", enum: ["new", "fixed", "improved"] }, text: { type: "string" } },
-        required: ["kind", "text"],
+        properties: { kind: { type: "string", enum: ["new", "fixed", "improved"] }, text: { type: "string" }, purchase: { type: "boolean" } },
+        required: ["kind", "text", "purchase"],
       },
     },
     whatsNew: { type: "string" },

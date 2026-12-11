@@ -2,7 +2,7 @@ import { configuredRepos, policyFor, type PlayBumpConfig, type PlayTrainConfig, 
 import type { GoogleJson } from "./crashes.js";
 import { isOwnLogin, type GitHubApi, type WorkflowRun } from "./github.js";
 import { PUBLISHER_SCOPE } from "./google.js";
-import { cleanNotes, fallbackNotes, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { cleanNotes, fallbackNotes, isPurchaseNote, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
 import { lastSlot, nextSlot } from "./production.js";
 import type { Store } from "./store.js";
@@ -131,6 +131,7 @@ export function highestName(names: string[]): string | null {
 }
 
 const CHANGELOG_SECTIONS = { new: "Added", improved: "Changed", fixed: "Fixed" } as const;
+const GENERAL_NOTE = "Bug fixes and improvements.";
 
 /** Sets `versionCode = N` and `versionName = "X.Y.Z"` in a Gradle file; throws when either line is missing. */
 export function bumpGradle(text: string, code: number, name: string): string {
@@ -156,15 +157,27 @@ export function bumpJson(text: string, values: { key: string; value: string | nu
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
-/** Adds a `## [X.Y.Z] - date` entry above the newest one, unless the version has one already. */
-export function changelogEntry(text: string, name: string, date: string, notes: ReleaseNotes): string {
+/**
+ * Adds a `## [X.Y.Z] - date` entry above the newest one, unless the version has one already. With `playOnlyMarker`
+ * (an app whose store-free build hides Play-only notes), notes about buying or paying end with the marker, and an
+ * entry left with only such notes gets a general one too, so the store-free build still has its version's entry.
+ */
+export function changelogEntry(text: string, name: string, date: string, notes: ReleaseNotes, playOnlyMarker?: string): string {
   if (new RegExp(`^## \\[${name.replaceAll(".", "\\.")}\\]`, "m").test(text)) return text;
+  const marker = playOnlyMarker?.trim();
+  const playOnly = (item: ReleaseNotes["items"][number]) => Boolean(marker) && (item.purchase === true || isPurchaseNote(item.text));
+  const line = (item: ReleaseNotes["items"][number]) => {
+    const t = item.text.replace(/\s+/g, " ").trim();
+    return playOnly(item) ? `${t} ${marker}` : t;
+  };
+  // A store-free build needs a note of its own for the version (Health.md's CI checks its entry has one).
+  const general = Boolean(marker) && notes.items.length > 0 && notes.items.every(playOnly);
   const sections = (Object.keys(CHANGELOG_SECTIONS) as (keyof typeof CHANGELOG_SECTIONS)[])
-    .map(kind => ({ title: CHANGELOG_SECTIONS[kind], items: notes.items.filter(i => i.kind === kind).map(i => i.text.replace(/\s+/g, " ").trim()) }))
+    .map(kind => ({ title: CHANGELOG_SECTIONS[kind], items: [...notes.items.filter(i => i.kind === kind).map(line), ...(general && kind === "improved" ? [GENERAL_NOTE] : [])] }))
     .filter(section => section.items.length);
   const body = sections.length
     ? sections.map(section => `### ${section.title}\n${section.items.map(item => `- ${item}`).join("\n")}`).join("\n\n")
-    : "### Changed\n- Bug fixes and improvements.";
+    : `### Changed\n- ${GENERAL_NOTE}`;
   const entry = `## [${name}] - ${date}\n\n${body}\n\n`;
   const at = text.search(/^## \[/m);
   return at < 0 ? `${text.trimEnd()}\n\n${entry}` : text.slice(0, at) + entry + text.slice(at);
@@ -437,7 +450,7 @@ export class PlayTrain {
     }
     if (bump.changelog) {
       const text = await read(bump.changelog);
-      const next = changelogEntry(text, running.versionName, this.now().toISOString().slice(0, 10), running.notes);
+      const next = changelogEntry(text, running.versionName, this.now().toISOString().slice(0, 10), running.notes, bump.playOnlyMarker);
       if (next !== text) files.push({ path: bump.changelog, content: next });
     }
     const title = `Android ${running.versionName} (${running.versionCode}): version for the Google Play release`;

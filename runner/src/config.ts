@@ -555,6 +555,12 @@ export interface PlayBumpConfig {
   gradle: string;
   /** Keep-a-changelog file that needs an entry for the version (`## [X.Y.Z] - date`). */
   changelog?: string;
+  /**
+   * For an app with a store-free build (F-Droid) that hides Google Play-only notes: the marker its changelog parser
+   * reads at the end of such a note (Health.md: `<!-- play -->`). Notes about buying or paying get it. Unset where every
+   * build shows every note (the marker would mean nothing there).
+   */
+  playOnlyMarker?: string;
   /** JSON files holding the version: dotted key paths for the name and the code. */
   json?: { path: string; name?: string; code?: string }[];
 }
@@ -1372,6 +1378,7 @@ export function validateConfig(config: RunnerConfig): void {
         const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && !x.startsWith("/") && !x.split("/").includes("..");
         if (!rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
         if (p.bump.changelog !== undefined && !rel(p.bump.changelog)) fail(`${name}: playTrain.bump.changelog must be a repo-relative file`);
+        if (p.bump.playOnlyMarker !== undefined && (typeof p.bump.playOnlyMarker !== "string" || !p.bump.playOnlyMarker.trim() || !p.bump.changelog)) fail(`${name}: playTrain.bump.playOnlyMarker must be a non-empty string, with bump.changelog`);
         for (const j of p.bump.json ?? []) if (!rel(j.path) || (!j.name && !j.code)) fail(`${name}: playTrain.bump.json entries need a repo-relative path and a name or code key`);
       }
       if (p.fastLane) {

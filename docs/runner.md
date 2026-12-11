@@ -1194,6 +1194,12 @@ as a staged rollout (`runner/src/playTrain.ts`).
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
    `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
 
+**Play-only notes.** For an app with a store-free build that hides Google Play-only notes (Health.md's F-Droid
+build), set `bump.playOnlyMarker` to the marker its changelog parser reads (`"<!-- play -->"`). Changelog notes about
+buying or paying (purchases, subscriptions, trials, Lifetime, the paywall, prices) end with it: the notes model flags
+them (`purchase`) and a word list catches what it misses. An entry left with only such notes also gets "Bug fixes and
+improvements.", so the store-free build still has its version's entry.
+
 Builds and production releases go after their holds, each app's first ones included; `isobot:ready` skips a hold. The runner's Play key
 needs release rights for production (the same as Play rollouts).
 
