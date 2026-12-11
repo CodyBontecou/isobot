@@ -14,7 +14,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    the runner's claim lease (see [Two runners](#two-runners)). If the issue says it waits on
    others (see [Dependencies](#dependencies)), it stays claimed and builds once they're closed.
 3. A Claude Code builder implements it on `isobot/<number>-<slug>` in a throwaway
-   clone and commits.
+   clone and commits. Its rules (`BUILDER_RULES`, builder.ts) include measuring first: a task about speed is timed
+   before and after the change, and both numbers go in its summary and so in the PR.
 4. The runner runs the repo's `checks`. Failures go back to the builder
    (up to `maxFixRounds`).
 5. A separate read-only Claude Code reviewer judges the diff, following the repo's
