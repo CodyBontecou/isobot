@@ -14,6 +14,7 @@ import { cloudDutyErrors } from "./duties.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
+import { SENSITIVE_PATHS, SIGNING_SETTINGS } from "./policy.js";
 
 /**
  * Autonomy ladder for one repository. Policy lives in the isobot repo, never in
@@ -32,6 +33,17 @@ export interface RepoPolicy {
   checks: string[];
   /** Changes to these globs always need a human. */
   protectedPaths: string[];
+  /**
+   * Globs added to the built-in sensitive paths (policy.ts SENSITIVE_PATHS: CI, signing, release and deploy config).
+   * A change to one never merges without the owner; the PR gets `labels.sensitive`. `defaults` and the repository's
+   * lists add up.
+   */
+  sensitivePaths?: string[];
+  /**
+   * Built-in sensitive globs this repository opts out of, each written exactly as in SENSITIVE_PATHS, or
+   * "signing-settings" to stop counting signing settings edited inside build files.
+   */
+  sensitiveExempt?: string[];
   minReviewConfidence: number;
   /** Wait for GitHub CI on the PR before an automatic merge. */
   requireCi: boolean;
@@ -876,6 +888,8 @@ export interface Labels {
    * Review without the beta soak). On a fast-lane release issue it means "skip the phased release". Default isobot:hotfix.
    */
   hotfix: string;
+  /** Added beside `review` when the gate leaves a change on sensitive paths to the owner. Default isobot:sensitive. */
+  sensitive?: string;
 }
 
 /**
@@ -1076,6 +1090,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.labels && !config.labels.content) config.labels.content = "isobot:content";
   if (config.labels && !config.labels.land) config.labels.land = "isobot:land";
   if (config.labels && !config.labels.hotfix) config.labels.hotfix = "isobot:hotfix";
+  if (config.labels && !config.labels.sensitive) config.labels.sensitive = "isobot:sensitive";
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
   }
@@ -1302,6 +1317,7 @@ export function validateConfig(config: RunnerConfig): void {
       fail("aso.hours must be [from, to) local hours with from < to");
     }
   }
+  for (const error of sensitiveErrors(config.defaults ?? {})) fail(`defaults: ${error}`);
   for (const [name, partial] of Object.entries(config.repos ?? {})) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(name)) fail(`repo key ${name} must be owner/repo`);
     const policy = policyFor(config, name);
@@ -1455,9 +1471,36 @@ export function validateConfig(config: RunnerConfig): void {
       }
     }
     if (!(policy.minReviewConfidence > 0 && policy.minReviewConfidence <= 1)) fail(`${name}: minReviewConfidence must be in (0, 1]`);
+    for (const error of sensitiveErrors(partial)) fail(`${name}: ${error}`);
     void partial;
   }
   if (config.searchConsole) validateSearchConsole(config, fail);
+}
+
+/**
+ * What's wrong with a policy's sensitive-path settings. Globs are repository paths (no leading "/", no ".."), and an
+ * exemption must name a built-in glob exactly, so a typo can't quietly leave a path unguarded.
+ */
+export function sensitiveErrors(policy: Pick<Partial<RepoPolicy>, "sensitivePaths" | "sensitiveExempt">): string[] {
+  const errors: string[] = [];
+  const list = (key: "sensitivePaths" | "sensitiveExempt") => {
+    const value = policy[key];
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || !value.every(x => typeof x === "string" && x.trim() === x && x.length > 0)) {
+      errors.push(`${key} must be a list of non-empty globs`);
+      return [];
+    }
+    return value;
+  };
+  for (const glob of list("sensitivePaths")) {
+    if (glob.startsWith("/") || glob.split("/").includes("..")) errors.push(`sensitivePaths: "${glob}" must be a path inside the repository`);
+  }
+  for (const entry of list("sensitiveExempt")) {
+    if (entry !== SIGNING_SETTINGS && !SENSITIVE_PATHS.includes(entry)) {
+      errors.push(`sensitiveExempt: "${entry}" isn't a built-in sensitive glob; use one of ${[...SENSITIVE_PATHS, SIGNING_SETTINGS].join(", ")}`);
+    }
+  }
+  return errors;
 }
 
 export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
@@ -1469,6 +1512,8 @@ export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
     ...own,
     autonomy: own?.autonomy ?? (key ? base.autonomy : "off"),
     protectedPaths: [...base.protectedPaths, ...(own?.protectedPaths ?? [])],
+    sensitivePaths: [...(base.sensitivePaths ?? []), ...(own?.sensitivePaths ?? [])],
+    sensitiveExempt: [...(base.sensitiveExempt ?? []), ...(own?.sensitiveExempt ?? [])],
     release: {
       onMerge: own?.release?.onMerge ?? base.release.onMerge,
       onShip: own?.release?.onShip ?? base.release.onShip,

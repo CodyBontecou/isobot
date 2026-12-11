@@ -70,7 +70,7 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    Findings at `review.securityMinSeverity` (high) or above go back to the builder as a round, and while any is
    open the merge is yours.
 6. **Gate.** As before (checks, confidence, risk, protected paths, tests, trusted author, CI), plus open security
-   findings and the repository's breaker.
+   findings, [sensitive paths](#sensitive-paths) and the repository's breaker.
 7. **Final review, after CI** (repositories with `requireCi`). A review before the push can't see GitHub CI, so it
    isn't the last word there:
    - The reviewer is told CI runs next and is waited for, so it doesn't mark a change down for tests only CI runs
@@ -91,6 +91,50 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    Every other PR in such a repository gets one: one more reviewer call, after CI and outside the build slot. It
    came from a dependency update that approved at 0.78 "until the CI e2e run passes", went to the owner, and sat
    there after CI passed.
+
+## Sensitive paths
+
+isobot pushes, reviews and merges as the owner's GitHub account, so GitHub's own "require review from code owners"
+can't hold anything back: the owner can't approve their own PRs. The gate does it instead. A change to a sensitive
+path never merges without you, whoever wrote it, however well it reviewed, and whatever the repository's autonomy:
+the PR is pushed as usual, the gate leaves the merge to you with the files it found ("touches sensitive paths (CI,
+signing, release or deploy config): …"), and the issue and the PR get **`isobot:sensitive`** beside `isobot:review`
+(`labels.sensitive`). A revision that takes those files back drops the label. PR pursuit leaves such a PR to you.
+Content jobs take the files back before review, as they do protected ones.
+
+Protected paths are the agents' own instructions (`CLAUDE.md`, `.claude/`…); sensitive paths are the release
+machinery. Built in (`runner/src/policy.ts` `SENSITIVE_PATHS`), in every repository:
+
+| What | Globs |
+| --- | --- |
+| CI: workflows, actions, Dependabot, CODEOWNERS | `.github/**` |
+| Fastlane lanes and the store metadata they upload | `**/fastlane/**` |
+| Signing files | `**/*.entitlements`, `**/ExportOptions*.plist`, `**/*.mobileprovision`, `**/*.provisionprofile`, `**/*.p12`, `**/*.p8`, `**/*.cer`, `**/*.jks`, `**/*.keystore`, `**/keystore.properties`, `**/key.properties`, `**/signing.properties`, `**/.asc/**` |
+| Cloudflare deploy config | `**/wrangler*.toml`, `**/wrangler*.json`, `**/wrangler*.jsonc` |
+| Release and deploy scripts | `**/scripts/**/*release*`, `**/scripts/**/*deploy*`, `**/scripts/**/*publish*`, `**/scripts/**/*sign*` |
+| Signing settings inside build files | any added or removed line naming `CODE_SIGN_*`, `DEVELOPMENT_TEAM`, `PROVISIONING_PROFILE*`, `ProvisioningStyle`, `signingConfig(s)`, `storeFile`, `storePassword`, `keyAlias`, `keyPassword`… in a `.pbxproj`, `.xcconfig`, `.xcscheme`, Gradle or `.properties` file (`signing-settings`) |
+
+A moved line doesn't count; a version bump next to the team ID doesn't either. Dependabot's action-pin bumps touch
+only `.github/workflows` and are guarded like anything else: you decide on them.
+
+Per repository in `runner/config/isobot.json` (or for all of them in `defaults`; the two lists add up):
+
+```json
+"codybontecou/whereday": {
+  "sensitivePaths": ["db/migrations/**"],
+  "sensitiveExempt": ["**/fastlane/**", "signing-settings"]
+}
+```
+
+- `sensitivePaths`: more globs (repository paths; no leading `/`, no `..`). isobot's own entry adds its runner
+  config (`runner/config/**`, `runner/launchd/**`, `runner/runner.env.example`).
+- `sensitiveExempt`: built-in globs this repository opts out of, each written exactly as in the table, or
+  `signing-settings`. Anything else fails the config check, so a typo can't leave a path unguarded by accident.
+
+`npm run runner -- grants` and the staff chat's `policy` tool list what applies to each repository.
+
+Once isobot acts as its own GitHub identity (a GitHub App) rather than your account, CODEOWNERS with "require
+review from code owners" can hold the same paths on GitHub's side as well.
 
 ## Changes that came from outside
 

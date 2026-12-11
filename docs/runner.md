@@ -831,6 +831,12 @@ Every configured repository currently runs at `"autonomy": "merge"` (set in
 `defaults`): isobot merges any trusted issue once every gate passes. Issues
 written by someone outside `trustedAuthors` still never merge without you.
 
+Changes to CI, signing, release and deploy config (`.github/**`, `fastlane/**`,
+entitlements, export options, keystores, `wrangler.*`, release and deploy
+scripts, signing settings in build files) never merge without you either: the
+PR gets `isobot:sensitive`. Add globs with `sensitivePaths` and opt out of a
+built-in one with `sensitiveExempt`; see [Sensitive paths](review.md#sensitive-paths).
+
 ## End to end for your own work
 
 A repository can give your own work more autonomy than community reports with
