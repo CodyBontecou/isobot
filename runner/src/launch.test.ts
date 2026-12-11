@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cleanNotes, fallbackNotes, LAUNCH_MAX_CHARS, launchMessage, mediaRefs, summaryText } from "./launch.js";
+import { cleanNotes, fallbackNotes, isPurchaseNote, LAUNCH_MAX_CHARS, launchMessage, mediaRefs, summaryText } from "./launch.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -14,6 +14,19 @@ test("model notes are cleaned before they go public", () => {
   assert.deepEqual(notes.items, [{ kind: "new", text: "Export to PDF" }, { kind: "improved", text: "Faster sync" }]);
   assert.equal(notes.whatsNew, "• Export to PDF\n• Faster sync", "a missing What's New is built from the items");
   assert.equal(cleanNotes(null).whatsNew, "Bug fixes and improvements.");
+});
+
+test("purchase notes are flagged by the model or by their words", () => {
+  const notes = cleanNotes({ headline: "", whatsNew: "", items: [
+    { kind: "new", text: "You can now buy Lifetime outright instead of starting the trial.", purchase: false },
+    { kind: "improved", text: "Clearer plan options.", purchase: true },
+    { kind: "fixed", text: "Exports no longer stall.", purchase: false },
+    { kind: "fixed", text: "Restore Purchase works during setup." },
+  ] });
+  assert.deepEqual(notes.items.map(i => i.purchase ?? false), [true, true, false, true]);
+  for (const text of ["Subscriptions with a free trial.", "Accessible paywall.", "Existing grandfathered access is preserved.", "Clearer renewal terms.",
+    "Your first export is free.", "Improved revoked-access handling.", "New prices in more countries."]) assert.ok(isPurchaseNote(text), text);
+  for (const text of ["Faster sync.", "Display settings moved.", "Folder pickers show their path.", "Trail runs export their route."]) assert.ok(!isPurchaseNote(text), text);
 });
 
 test("the fallback keeps today's What's New", () => {
