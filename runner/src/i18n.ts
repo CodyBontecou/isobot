@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { GitHubApi } from "./github.js";
 import type { Store } from "./store.js";
+import type { TrainGateApi } from "./trainGate.js";
 
 /**
  * The i18n train (docs/runner.md "i18n train"): keeps every app's and site's translations complete and current in
@@ -559,11 +560,13 @@ export interface TranslateInput {
 
 export interface I18nDeps {
   config: { i18n?: I18nLimits; labels: { ready: string; auto?: string } };
-  github: Pick<GitHubApi, "defaultBranch" | "createPull" | "merge" | "ciState" | "closePull" | "createIssue" | "openIssues"> & Required<Pick<GitHubApi, "fileAt" | "commitFiles" | "compare" | "treePaths">>;
+  github: Pick<GitHubApi, "defaultBranch" | "createPull" | "merge" | "ciState" | "closePull" | "createIssue" | "openIssues"> & Required<Pick<GitHubApi, "fileAt" | "commitFiles" | "compare" | "treePaths">> & Partial<Pick<GitHubApi, "comment">>;
   store: Pick<Store, "cursor" | "setCursor" | "deleteCursor" | "event">;
   repos(): string[];
   translate(input: TranslateInput): Promise<Translation[]>;
   notify(text: string): Promise<void>;
+  /** The repository's train checks (trainGate.ts): a PR touching their paths merges only once they pass. */
+  gate?: TrainGateApi;
   now?: () => Date;
 }
 
@@ -809,6 +812,8 @@ export class I18nTrain {
     const pull = await github.createPull(owner, name, { head, base: branch, title, body });
     const open: OpenPr = { pr: pull.number, sha, branch: head, openedAt: this.now().toISOString(), strings: translated };
     store.setCursor(this.key(repo, "open"), JSON.stringify(open));
+    // The train checks start now, beside CI, not at the next look.
+    await this.deps.gate?.check(owner, name, { number: pull.number, sha, branch: head }, "i18n").catch(error => console.warn(`[i18n] ${repo}: train checks: ${(error as Error).message}`));
     for (const [path, sources] of ledgers) store.setCursor(this.key(repo, `ledger:${path}`), JSON.stringify(hashes(sources)));
     this.saveReport(repo, { missing, translated, dropped, pr: pull.number });
     store.event(null, "i18n_pr", `${repo}#${pull.number}: ${translated} translations, ${left} left`);
@@ -835,6 +840,8 @@ export class I18nTrain {
     const open = JSON.parse(raw) as OpenPr;
     const [owner, name] = repo.split("/");
     const { github, store } = this.deps;
+    // Started beside CI, so the two run at once.
+    const gate = this.deps.gate ? await this.deps.gate.check(owner, name, { number: open.pr, sha: open.sha, branch: open.branch }, "i18n") : { state: "none" as const };
     const ci = await github.ciState(owner, name, open.sha);
     const done = (outcome: string, failed: boolean) => {
       store.deleteCursor(this.key(repo, "open"));
@@ -854,6 +861,19 @@ export class I18nTrain {
       await github.closePull(owner, name, open.pr).catch(() => undefined);
       done(ci === "failure" ? "closed: CI failed" : "closed: CI didn't finish in 6 h", ci === "failure");
       await this.deps.notify(`🌐 **i18n** ${repo}: closed #${open.pr} (${ci === "failure" ? "CI failed" : "CI didn't finish"}); its strings come back next run.`).catch(() => undefined);
+      return;
+    }
+    if (gate.state === "running") {
+      if (this.now().getTime() - Date.parse(open.openedAt) < CI_TIMEOUT_MS) return;
+      await github.closePull(owner, name, open.pr).catch(() => undefined);
+      done("closed: train checks didn't finish in 6 h", false);
+      return;
+    }
+    if (gate.state === "fail") {
+      await github.comment?.(owner, name, open.pr, `❌ The repository's train checks failed on this PR, so it won't merge (its strings come back next run):\n\n${gate.summary ?? ""}`).catch(() => undefined);
+      await github.closePull(owner, name, open.pr).catch(() => undefined);
+      done(`closed: train checks failed after ${gate.seconds ?? "?"}s`, true);
+      await this.deps.notify(`🌐 **i18n** ${repo}: closed #${open.pr}: its train checks failed; its strings come back next run.`).catch(() => undefined);
       return;
     }
     try {

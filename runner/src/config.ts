@@ -109,6 +109,12 @@ export interface RepoPolicy {
    * through the relay, in a checkout of the sandbox's commit, with the job's devices). Needs `macRelay`.
    */
   checksOn?: "sandbox" | "mac";
+  /**
+   * Checks the i18n and Play trains' own PRs must pass before they merge, when they touch `paths`: for code the
+   * repository's required CI doesn't build (trainGate.ts). They run like the repository's build checks (on a Mac
+   * through the relay with `checksOn: "mac"`, else in the check sandbox), one at a time.
+   */
+  trainChecks?: TrainChecksConfig;
   /** The coding engine that builds this repository's jobs, in place of `builder.engine` (docs/engines.md). */
   engine?: EngineName;
   /** The engine that reviews them (review, verify, security pass), in place of `builder.reviewer`. */
@@ -548,6 +554,15 @@ export interface PlayTrainConfig {
    * only ever comes from the workflow's inputs.
    */
   bump?: PlayBumpConfig;
+}
+
+export interface TrainChecksConfig {
+  /** Repo-relative prefixes (a folder ends in "/"); a train PR touching one of them gets the commands. */
+  paths: string[];
+  /** Run in order on the PR's head, from the repository root; the first failure holds the merge. */
+  commands: string[];
+  /** Per command. Default 45. */
+  timeoutMinutes?: number;
 }
 
 export interface PlayBumpConfig {
@@ -1397,6 +1412,12 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (policy.checksOn !== undefined && policy.checksOn !== "sandbox" && policy.checksOn !== "mac") fail(`${name}: checksOn must be "sandbox" or "mac"`);
     if (policy.checksOn === "mac" && !policy.macRelay) fail(`${name}: checksOn "mac" needs macRelay: true`);
+    if (policy.trainChecks !== undefined) {
+      const t = policy.trainChecks;
+      if (!Array.isArray(t.paths) || !t.paths.length || !t.paths.every(p => typeof p === "string" && p && !p.startsWith("/"))) fail(`${name}: trainChecks.paths must be repo-relative paths`);
+      if (!Array.isArray(t.commands) || !t.commands.length || !t.commands.every(c => typeof c === "string" && c.trim())) fail(`${name}: trainChecks.commands must be a list of commands`);
+      if (t.timeoutMinutes !== undefined && !(Number.isInteger(t.timeoutMinutes) && t.timeoutMinutes > 0 && t.timeoutMinutes <= 120)) fail(`${name}: trainChecks.timeoutMinutes must be 1-120`);
+    }
     for (const [where, value] of [[`${name}: engine`, policy.engine], [`${name}: reviewer`, policy.reviewer]] as const) {
       engine(where, value);
       if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);

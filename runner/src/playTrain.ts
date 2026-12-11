@@ -7,6 +7,7 @@ import type { Notifier } from "./notify.js";
 import { lastSlot, nextSlot } from "./production.js";
 import type { Store } from "./store.js";
 import { compareVersions, nextVersion } from "./train.js";
+import type { TrainGateApi } from "./trainGate.js";
 
 /**
  * The Play train: merged work reaches Google Play the way the TestFlight train and the weekly App Store release
@@ -54,6 +55,8 @@ export interface PlayTrainDeps {
   google: GoogleJson;
   notes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
   pullBody?(owner: string, repo: string, number: number): Promise<string>;
+  /** The repository's train checks (trainGate.ts): a version PR touching their paths merges only once they pass. */
+  gate?: TrainGateApi;
   now?: () => Date;
 }
 
@@ -446,6 +449,8 @@ export class PlayTrain {
     const pull = await github.createPull(owner, repo, { head, base: branch, title,
       body: `The Play train commits the version it's about to release, so the tagged commit carries it (F-Droid, tag-based workflows and local builds read it). ` +
         `isobot merges this once CI is green, then builds the release (#${running.issue}).` });
+    // The train checks start now, beside CI, not at the next look.
+    await this.deps.gate?.check(owner, repo, { number: pull.number, sha, branch: head }, "play").catch(error => console.warn(`[play-train] ${owner}/${repo}: train checks: ${(error as Error).message}`));
     return { pr: pull.number, branch: head, sha, openedAt: this.now().toISOString() };
   }
 
@@ -453,15 +458,22 @@ export class PlayTrain {
   private async followBump(owner: string, repo: string, train: PlayTrainConfig, running: Running): Promise<void> {
     const { github } = this.deps;
     const bump = running.bump!;
+    // Started beside CI, so the two run at once.
+    const gate = this.deps.gate ? await this.deps.gate.check(owner, repo, { number: bump.pr, sha: bump.sha, branch: bump.branch }, "play") : { state: "none" as const };
     const ci = await github.ciState(owner, repo, bump.sha);
-    if (ci === "pending") {
+    if (ci === "pending" || (ci !== "failure" && gate.state === "running")) {
       if (this.now().getTime() - Date.parse(bump.openedAt) < BUMP_TIMEOUT_MS) return;
       await github.closePull(owner, repo, bump.pr).catch(() => undefined);
-      return this.failed(owner, repo, train, running, `version PR #${bump.pr}'s CI didn't finish in ${BUMP_TIMEOUT_MS / 3_600_000} h`);
+      return this.failed(owner, repo, train, running, `version PR #${bump.pr}'s ${ci === "pending" ? "CI" : "train checks"} didn't finish in ${BUMP_TIMEOUT_MS / 3_600_000} h`);
     }
     if (ci === "failure") {
       await github.closePull(owner, repo, bump.pr).catch(() => undefined);
       return this.failed(owner, repo, train, running, `version PR #${bump.pr} failed CI`);
+    }
+    if (gate.state === "fail") {
+      await github.comment(owner, repo, bump.pr, `❌ The repository's train checks failed on this version PR, so it won't merge:\n\n${gate.summary ?? ""}`).catch(() => undefined);
+      await github.closePull(owner, repo, bump.pr).catch(() => undefined);
+      return this.failed(owner, repo, train, running, `version PR #${bump.pr} failed the train checks (${gate.seconds ?? "?"}s; output on the PR)`);
     }
     try {
       await github.merge(owner, repo, bump.pr, bump.sha, `Android ${running.versionName} (${running.versionCode}): version for the Google Play release (#${bump.pr})`);
