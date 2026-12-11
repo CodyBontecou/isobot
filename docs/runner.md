@@ -974,8 +974,10 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
    in App Review (`asc status`), the runner opens a **Ship x.y.z** issue listing the changes and
    their What's New text, and posts it to Discord.
 2. `holdMinutes` later, unless that issue has `isobot:stop` or was closed, it runs `prepare`, then
-   `asc publish appstore`: archive, upload, attach What's New, submit for review. The version is
-   the App Store's current one with the patch bumped; the build number is a UTC timestamp.
+   `asc publish appstore`: archive, upload, create the version, attach the build and What's New. Then it turns on a
+   7-day phased release, reads it back, and only then submits the version for App Review
+   ([phased release](#phased-release)). The version is the App Store's current one with the patch bumped; the build
+   number is a UTC timestamp.
 3. On success the commit is tagged `v<version>`, the jobs become `shipped`, their issues hear about
    it, and the ship issue closes. On failure the output goes on the ship issue and the work waits
    for the next train.
@@ -987,6 +989,24 @@ A ship issue that waits (a long hold, a version still in review) doesn't go stal
 hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
 commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
 hold timer and your `isobot:ready` stay.
+
+### Phased release
+
+Every new App Store version isobot submits gets a 7-day phased release, turned on before it is submitted and never
+after approval (a released version can't get one). The release train's App Store path and the weekly production
+release share the step (`runner/src/phasedRelease.ts`): `asc versions phased-release create --version-id <id>`, then
+`asc versions phased-release view --version-id <id>` must return a record with an id. `asc status`'s
+`phasedRelease.configured` flag is never read (on 2026-11-17 it said true while none existed). If the phased release
+can't be confirmed, nothing is submitted: the issue says which step failed and the work waits.
+
+The one exception is an urgent fix, where you decide: on a release that carries `isobot:hotfix` fixes (the fast
+lane), your own account adding `isobot:hotfix` to its release (or App Store ship) issue before it submits sends it to
+everyone once approved. A label anyone else adds doesn't count, and on a release without urgent fixes the label does
+nothing. TestFlight builds go to Beta App Review, not the App Store, so they have no phased release.
+
+isobot submits only the platform a train names (`platform`, default iOS). GitSync.md, Health.md, Vox.md and
+Whereday ship iOS through TestFlight and the weekly production release; their macOS App Store versions are submitted
+outside isobot, so turning on their phased release stays yours there (`asc versions phased-release create`).
 
 ### TestFlight instead of the App Store
 
@@ -1067,7 +1087,8 @@ they don't hurry an App Store train. TestFlight crash reports come from betas an
    `minBetaHours` soak and doesn't wait for the weekly slot. A version already in App Review holds it, as it holds
    the weekly release.
 3. **Phased release.** It stays on by default. To release to everyone once approved, add `isobot:hotfix` to the
-   release issue before it submits. The issue and the Discord post ask about this. On a weekly release issue the label
+   release issue yourself before it submits (a label someone else adds doesn't count). The issue and the Discord
+   post ask about this. On a weekly release issue the label
    does nothing. The issue also links Apple's
    [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
 

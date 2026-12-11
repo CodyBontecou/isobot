@@ -285,6 +285,20 @@ test("the hotfix label on a fast-lane release issue skips the phased release", a
   assert.match(t.github.commentsFor(OWNER, NAME, 91).at(-1)!, /released to everyone once approved \(no phased release\)/);
 });
 
+test("a hotfix label someone else added to a fast-lane release issue keeps the phased release", async () => {
+  const t = fastSetup({ releaseHoldMinutes: 0 });
+  t.beta.set("202611261400", "IN_BETA_TESTING");
+  await t.run();
+  const issue = t.releaseIssue()!;
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:hotfix"]);
+  t.github.labelers.set(`${REPO}#${issue.number}:isobot:hotfix`, "a-collaborator");
+  t.advance(6);
+  await t.run();
+  const verbs = t.calls.map(c => c.slice(0, 3).join(" "));
+  assert.ok(verbs.includes("versions phased-release create"));
+  assert.ok(verbs.indexOf("versions phased-release create") < verbs.indexOf("review submit --app"));
+});
+
 test("the hotfix label means nothing on a weekly release issue", async () => {
   const t = setup({ production: { holdHours: 0 } });
   t.store.setCursor(key("production-confirmed"), "1");

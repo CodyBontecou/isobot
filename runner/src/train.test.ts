@@ -13,6 +13,23 @@ import { compareVersions, isBusy, nextVersion, publishCommand, ReleaseTrain, tim
 const REPO = "codybontecou/vox.md";
 const [OWNER, NAME] = REPO.split("/");
 
+/** A fake App Store Connect for the App Store path's submission (phasedRelease.ts): its calls and phased release state. */
+function fakeConnect() {
+  const asc: string[][] = [];
+  const connect = { phased: false, phasedSticks: true, failing: new Set<string>() };
+  const fake = async (args: string[]) => {
+    asc.push(args);
+    const verb = args.slice(0, 3).join(" ");
+    if ([...connect.failing].some(f => verb.startsWith(f))) return { ok: false, stdout: "", output: "boom" };
+    if (verb.startsWith("builds list")) return { ok: true, stdout: JSON.stringify({ data: [{ id: "build-id-1" }] }), output: "" };
+    if (verb.startsWith("versions list")) return { ok: true, stdout: JSON.stringify({ data: [{ id: "version-id-1" }] }), output: "" };
+    if (verb === "versions phased-release view") return { ok: true, stdout: JSON.stringify({ data: { id: connect.phased ? "phased-1" : "" } }), output: "" };
+    if (verb === "versions phased-release create") { connect.phased = connect.phasedSticks; return { ok: true, stdout: "{}", output: "" }; }
+    return { ok: true, stdout: "{}", output: "" };
+  };
+  return { asc, connect, fake };
+}
+
 function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUTION" }, runnerId?: string) {
   const config: RunnerConfig = testConfig();
   config.repos = {
@@ -27,6 +44,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   let outcome = { ok: true, output: "uploaded" };
   const app = { status };
   let head = "abc123def4567890";
+  const { asc, connect, fake } = fakeConnect();
   const notifier = new Notifier({ webhookUrl: "https://discord.test/hook", fetcher: (async (_url: string, init: RequestInit) => {
     posted.push(JSON.parse(String(init.body)).content);
     return new Response(null, { status: 204 });
@@ -42,6 +60,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
     }),
     run: async (_cwd, command) => { commands.push(command); return outcome; },
     appStatus: async () => app.status,
+    asc: fake,
   });
   const merged = (number: number, title: string) => {
     store.enqueue(OWNER, NAME, number, title);
@@ -50,7 +69,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   };
   const run = async () => { for (const ship of await train.tick()) await ship; };
   return {
-    config, store, github, train, commands, tags, posted, app, merged, run,
+    config, store, github, train, commands, tags, posted, app, merged, run, asc, connect,
     advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); },
     fail: (output: string) => { outcome = { ok: false, output }; },
     moveHead: (sha: string) => { head = sha; },
@@ -76,7 +95,7 @@ test("versions, build numbers and release notes", () => {
   const command = publishCommand({ appId: "1", project: "It's.xcodeproj", scheme: "App", everyHours: 24, holdMinutes: 60 }, "1.2.3", "202611160905", "/m");
   assert.match(command, /--project 'It'\\''s\.xcodeproj'/);
   assert.match(command, /--archive-xcodebuild-flag 'MARKETING_VERSION=1\.2\.3' --archive-xcodebuild-flag 'CURRENT_PROJECT_VERSION=202611160905'/);
-  assert.match(command, /--submit --confirm/);
+  assert.doesNotMatch(command, /--submit/, "submitted only after the phased release is confirmed");
 });
 
 test("nothing merged, nothing announced", async () => {
@@ -293,6 +312,7 @@ function launchSetup() {
       return { ok: true, output: "uploaded" };
     },
     appStatus: async () => app.status,
+    asc: fakeConnect().fake,
     notes: async input => {
       inputs.push(input);
       return { headline: "Recording is one tap away", items: [
@@ -584,6 +604,7 @@ function changelogSetup(opts: { text?: string; notes?: boolean; commitError?: Er
       return { ok: true, output: "uploaded" };
     },
     appStatus: async () => ({ version: "3.0", state: "READY_FOR_DISTRIBUTION" }),
+    asc: fakeConnect().fake,
     fileAt: async (_o, _r, _ref, file) => { assert.equal(file, CHANGELOG); return Buffer.from(state.main); },
     pullAuthor: async () => state.author,
     pullFiles: async () => state.files,
@@ -963,4 +984,69 @@ test("fast lane config is validated", async () => {
   assert.throws(() => validateConfig(config), /train.fastLane.holdMinutes/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, fastLane: { releaseHoldMinutes: 5000 } } };
   assert.throws(() => validateConfig(config), /train.fastLane.releaseHoldMinutes/);
+});
+
+test("an App Store train turns on and confirms a 7-day phased release before it submits", async () => {
+  const t = setup();
+  t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(ship.body, /\*\*Phased release:\*\* 7 days, turned on and checked before it's submitted/);
+  t.advance(61);
+  await t.run();
+  const verbs = t.asc.map(a => a.slice(0, 3).join(" "));
+  assert.deepEqual(verbs, ["builds list --app", "versions list --app", "versions phased-release view", "versions phased-release create", "versions phased-release view", "review submit --app"]);
+  assert.ok(t.asc[0].includes(t.commands[0].match(/CURRENT_PROJECT_VERSION=(\d+)/)![1]), "the build the train just uploaded");
+  assert.deepEqual(t.tags, ["v3.0.1@abc123def4567890"]);
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /submitted for App Review \(7-day phased release phased-1\)/);
+});
+
+test("an App Store train never submits when the phased release can't be confirmed", async () => {
+  const t = setup();
+  t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+  t.connect.phasedSticks = false;
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  t.advance(61);
+  await t.run();
+  const verbs = t.asc.map(a => a.slice(0, 3).join(" "));
+  assert.ok(!verbs.includes("review submit --app"), "not submitted");
+  assert.deepEqual(t.tags, [], "not tagged");
+  assert.equal(t.store.get(`${REPO}#85`)!.state, "merged", "the work stays queued");
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /Uploaded, but not submitted: couldn't check phased release/);
+});
+
+test("an App Store train without asc refuses to ship rather than submit without a phased release", async () => {
+  const t = setup();
+  t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+  (t.train as unknown as { deps: { asc?: unknown } }).deps.asc = undefined;
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  t.advance(61);
+  await t.run();
+  assert.equal(t.commands.length, 0, "nothing archived or uploaded");
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /need the runner's asc to turn on and confirm the phased release/);
+});
+
+test("an urgent App Store train skips the phased release only on the owner's hotfix label", async () => {
+  for (const labeler of ["someone-else", "owner"]) {
+    const t = setup();
+    t.config.repos[REPO].train!.fastLane = {};
+    t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+    t.merged(85, "Crash on launch");
+    await t.github.addLabels(OWNER, NAME, 85, ["isobot:hotfix"]);
+    await t.run();
+    const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+    assert.match(ship.body, /To release this urgent fix to everyone once approved, add `isobot:hotfix` to this issue/);
+    await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:hotfix"]);
+    t.github.labelers.set(`${REPO}#${ship.number}:isobot:hotfix`, labeler);
+    t.advance(61);
+    await t.run();
+    const verbs = t.asc.map(a => a.slice(0, 3).join(" "));
+    assert.ok(verbs.includes("review submit --app"));
+    assert.equal(verbs.includes("versions phased-release create"), labeler !== "owner", `${labeler}'s label`);
+  }
 });
