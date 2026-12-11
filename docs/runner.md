@@ -831,6 +831,16 @@ Every configured repository currently runs at `"autonomy": "merge"` (set in
 `defaults`): isobot merges any trusted issue once every gate passes. Issues
 written by someone outside `trustedAuthors` still never merge without you.
 
+### A repo that moves to another owner
+
+Transferring a repo on GitHub (say `codybontecou/time.md` to `isolated-tech/time.md`) needs no change here: keep
+its key in `isobot.json` as it is. GitHub redirects the old path for REST, GraphQL and git, so the jobs, PRs,
+cursors and shared history isobot keeps under the old name stay valid. The two places a redirect doesn't cover
+are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
+matches nothing with the old one), and a PR whose branch is in the same repo (same repo id) is reported under the
+configured name instead of the new full name, so it isn't refused as a fork. Never create a new repo at the old
+name: that ends GitHub's redirect.
+
 ## End to end for your own work
 
 A repository can give your own work more autonomy than community reports with
