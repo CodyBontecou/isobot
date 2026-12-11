@@ -1176,7 +1176,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
    and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
-   it). A version PR that fails CI is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
+   it). The version PR also waits for the repository's [train checks](#train-checks) when it touches their paths. A version PR that fails CI or the train checks is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
    the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
@@ -1378,6 +1378,36 @@ What it leaves to builders, as `isobot:ready` + `isobot:auto` issues filed once 
 
 `runner i18n` shows each repository's last run (missing, translated, dropped, PR); `runner i18n run [owner/repo]`
 runs one now, outside the hours.
+
+## Train checks
+
+The i18n train and the Play train merge their own PRs (translations; the version PR with its changelog entry) once
+GitHub CI is green. An app's required CI may not build what those PRs change: Health.md's CI never builds the Android
+app, so a translation folder short of `<plurals>` and a purchase note without `<!-- play -->` merged and failed the
+3.5.9 Play release in its unit tests. A repository's `trainChecks` (`runner/src/trainGate.ts`) closes that gap:
+
+```json
+"trainChecks": { "paths": ["apps/android/"], "commands": ["cd apps/android && … :app:testFdroidDebugUnitTest :app:testPlayDebugUnitTest"], "timeoutMinutes": 45 }
+```
+
+- Only a train PR that touches `paths` gets the commands (`GET /pulls/{n}/files`); the rest merge on CI as before.
+- They start when the PR opens, beside CI, on the PR's head, and run the way the repository's build checks run: a
+  cloud repository with `checksOn: "mac"` in a sandbox checkout sent through the [Mac relay](cloud-builds.md#runner-checks-on-a-mac)
+  (a relay slot on a Mac, no devices unless a command names one), any other in the check sandbox here once the load
+  governor has a free build slot. One at a time across the runner. Builds use the shared `~/.gradle`.
+- The train merges only once they passed. A failure closes the PR with the failing command's output on it: the i18n
+  train's strings come back next run (it counts toward the 2-failure pause), the Play train's changes wait for the
+  next train (its ship issue says so). Checks that never ran (no Mac took the task) are tried again 15 minutes later,
+  up to 3 times.
+- Each run logs `train_checks` events: `started at <sha>` (with its queue wait) and `passed|failed in <N>s (started
+  <time>, finished <time>)`. The result is kept per commit (cursor `train-checks:<owner>/<repo>:<sha>`), so a restart
+  or a new leader reuses it, and starts again a run a restart left behind.
+- `runner train-checks <repo> [pr]` runs them now on a PR's head (or the default branch) and prints the time.
+
+Health.md runs both flavors' JVM unit tests (about 4,350 tests). Measured on the Mac mini in the check sandbox from a
+fresh checkout with the shared `~/.gradle`: 171 s when they pass (2026-12-10, #710's head; 186 s again on main after
+it merged). On #709's commit they fail in 46 s with the 7 failures the release hit (F-Droid's tests stop the run; that
+checkout's build output was already there). The relay adds the sandbox's clone and the snapshot hand-off.
 
 ## Experiments
 
