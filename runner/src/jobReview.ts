@@ -49,7 +49,7 @@ export const JOB_REVIEW_SCHEMA = {
         additionalProperties: false,
         required: ["id", "action", "confidence", "company", "title", "description", "compensationType", "compensationText", "cashAmount",
           "deliverables", "eligibility", "usageRights", "applicationEmail", "applicationUrl", "closingAt", "campaignKey", "notes",
-          "capturedSourceFinding", "evidence"],
+          "rejectionReason", "capturedSourceFinding", "evidence"],
         properties: {
           id: { type: "string", description: "The listing's id from the queue file." },
           action: { type: "string", enum: [...JOB_REVIEW_ACTIONS] },
@@ -64,6 +64,7 @@ export const JOB_REVIEW_SCHEMA = {
           closingAt: { type: ["string", "null"], description: "ISO 8601 UTC, or null when the source gives no deadline." },
           campaignKey: str,
           notes: { type: "string", description: "Why: what you checked and what decided it. Shown to the owner." },
+          rejectionReason: { type: ["string", "null"], description: "For reject only: a short, polite reason emailed to the brand (max 1500 chars), saying what to fix or when to come back. null for spam and scams (they get a generic email) and for every other action." },
           capturedSourceFinding: { type: ["string", "null"], description: "For an external listing judged from its stored capture: what the capture shows (10-1000 chars). Otherwise null." },
           evidence: {
             type: "array", maxItems: 6,
@@ -99,6 +100,8 @@ export interface AgentDecision {
   compensationType: string; compensationText: string; cashAmount: number | null;
   deliverables: string; eligibility: string; usageRights: string;
   applicationEmail: string; applicationUrl: string; closingAt: string | null; campaignKey: string; notes: string;
+  /** For reject: the brand-facing reason ugc.community emails (lib/job-board/rejection-email.ts). Never the private notes. */
+  rejectionReason?: string | null;
   capturedSourceFinding: string | null;
   evidence: { url: string; finding: string }[];
 }
@@ -158,6 +161,7 @@ export function toRepoDecision(d: AgentDecision, row: QueueRow, checkedAt: strin
       applicationEmail: d.applicationEmail, applicationUrl: d.applicationUrl, closingAt: d.closingAt, campaignKey: d.campaignKey,
       notes: `${d.notes.trim()} (isobot job review, confidence ${d.confidence.toFixed(2)})`.slice(0, 2500),
       verified: d.action === "publish",
+      ...(d.action === "reject" && d.rejectionReason?.trim() ? { rejectionReason: d.rejectionReason.trim().slice(0, 1500) } : {}),
     },
     checkedAt,
     ...(capture ? { capturedSource: capture } : {}),
@@ -203,7 +207,8 @@ export function jobReviewRules(repo: string, review: JobReviewConfig): string {
     "- Copy every field from the queue unless the source shows it's wrong; then correct it and say so in notes. Never add claims the source doesn't make.",
     "- confidence is your probability that the action is right. Only decisions above the owner's bar are applied; the rest are held for the owner, so be calibrated rather than generous: 0.9+ only when the evidence settles it, lower when you're inferring.",
     "- A listing marked featured_paid has been paid for. If you'd reject or close it, say so with your reasons: it isn't applied but goes to the owner, who decides the refund.",
-    "- notes explain the decision in a sentence or two the owner can check.",
+    "- notes explain the decision in a sentence or two the owner can check. They stay private.",
+    "- A rejection is emailed to the brand. For a plausible brand that could fix the listing or come back later, set rejectionReason to a short, polite reason it can act on (for example: the program hasn't launched, so submit it again once paid services are open). Write it to the brand, not the owner: no confidence, evidence lists or internal flags. Leave it null for spam and scams, which get a generic email, and for every action other than reject.",
     review.notes ? `\nAbout this board: ${review.notes}` : "",
   ].filter(s => s !== "").join("\n");
 }
