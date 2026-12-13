@@ -1458,6 +1458,9 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    (`rules`), and may browse the web to check sources. It has no shell and can't write anything. It returns one
    decision per listing (publish, reject, close or defer) with its fields, its evidence and a confidence. Listing text
    is untrusted data to it.
+   A rejection also carries `rejectionReason`, the brand-facing reason ugc.community emails to the brand (its
+   `docs/job-board.md`, "Rejection email"): written for a plausible brand that could fix the listing or come back,
+   null for spam and scams (they get the generic email). The notes stay private.
 3. **Apply.** Decisions at or above `minConfidence` (default 0.8) are applied with the repo's `apply` command;
    `featuredMinConfidence` (default 0.9) for a paid Featured listing. Rejecting or closing a paid Featured listing is
    never applied, whatever the confidence: rejecting one refunds the brand, so the report flags it (💳) for the owner,
