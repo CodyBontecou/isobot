@@ -751,6 +751,10 @@ the hour resets and carries on by itself.
   other work and not yet released) makes no changes and says `Already done:` with the commit or code that does it.
   The issue then closes as completed with that explanation, instead of `isobot:failed`. Reopen it and comment
   `retry` if it isn't.
+- **Duplicate**: the task lists the repository's other issues (open, or closed as fixed in the last 30 days). A
+  builder that finds one of them already covers exactly this task makes no changes and says `Duplicate of #n:` with
+  why. The issue then closes as a duplicate of #n, instead of `isobot:failed`. Only a listed issue counts, one that
+  wasn't closed as not planned or a duplicate. See [One problem, one issue](#one-problem-one-issue).
 - **Claude Code signed out**: treated as temporary; `doctor` says so.
 - **Restart, crash or reboot**: launchd restarts the runner, and interrupted builds
   pick up where they were. On startup, before clearing workspaces, the runner commits
@@ -1504,6 +1508,30 @@ builds and Google Play testing-track releases alike, in the launch post's format
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
 bounds, measures each change by value per first download against the period before it, and undoes one that clearly
 lost money. An owner's 🛑 on a change's post undoes it too. See [Pricing train](pricing.md).
+
+## One problem, one issue
+
+The same bug often reaches isobot more than once: an email and a Discord thread, two threads, a review and a message.
+Each copy used to become its own issue, and the copy waited as a failed or stale job after the other was fixed (of
+51 triage-filed issues from 2026-10-15 to 2026-12-14, at least 5 repeated one already filed). Three places stop
+that (`runner/src/issueHygiene.ts`):
+
+1. **Triage** sees each repository's open issues and those closed as fixed in the last 30 days (cached 10 minutes).
+   A report of a problem that already has an issue goes on that issue as a comment ("Another report of this
+   problem": the source and what the report adds, under the same privacy rules as a new issue) instead of a new
+   issue, and doesn't count against `maxProposalsPerTriage`. A report on a closed issue isn't reopened: a report
+   after a fix most often predates its release. The digest flags it ("reported again after it was closed") so you
+   can reopen it if the fix is out. A GitHub issue someone filed gets a pointer to the existing one and stays open.
+2. **The builder** gets the same list and may stop with `Duplicate of #n:` (see
+   [When things go wrong](#when-things-go-wrong)).
+3. **The issue sweep** (duty `issue-sweep`, every 30 minutes, `issueSweep: false` turns it off): for each issue
+   closed as completed since its last look, it asks a model which open issues isobot's triage filed are the same
+   problem, and closes those at confidence 0.8 or more as duplicates, with a comment that links the fixed issue and
+   says why. One model call per fixed issue that has candidates. The first pass only sets where to start. Results
+   post to Discord (🧹 **Issue sweep**) and the board's events.
+
+Only issues isobot filed are ever closed automatically. Each close starts with `Duplicate of #n` (so GitHub links
+the two) and says why; if it's wrong, reopen the issue and say how it differs.
 
 ## Pull request sweep
 

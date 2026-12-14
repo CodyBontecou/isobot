@@ -53,6 +53,7 @@ import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
+import { formatSweep as formatIssueSweep, IssueSweep } from "./issueHygiene.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
 import { PURSUIT_DELAYS_MS, pursuePrs, pursuitLine } from "./prPursuit.js";
 import { Decisions, decisionReport, formatDecisionReport, lastBuildSummary, severityRater } from "./decisions.js";
@@ -161,6 +162,8 @@ interface Runtime {
   pricing: PricingTrain;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
+  /** Open isobot-filed issues that duplicate one just fixed, closed (issueHygiene.ts); on unless issueSweep is false. */
+  issueSweep: IssueSweep;
   /** The board's Artifacts view, listed from claude.ai every few hours (artifacts.ts); off without config.artifacts. */
   artifacts: ArtifactSync;
   /** Runner secrets and state, for settings that keep agents out of them. */
@@ -585,6 +588,10 @@ function runtime(): Runtime {
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
     },
   });
+  const issueSweep = new IssueSweep({
+    github, store, repos: () => configuredRepos(config),
+    match: input => builder.matchIssues ? builder.matchIssues(input) : Promise.resolve([]),
+  });
   const prSweep = new PrSweep({
     config: config.prSweep, landLabel: config.labels.land, github, store,
     repos: () => configuredRepos(config).filter(r => policyFor(config, `${r.owner}/${r.repo}`).autonomy !== "off").map(r => `${r.owner}/${r.repo}`),
@@ -626,7 +633,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -779,6 +786,8 @@ const ARTIFACTS_RETRY_MS = 30 * 60_000;
 const PR_SWEEP_POLL_MS = 10 * 60_000;
 /** How often the leader retries failed jobs while idle (autoRetry.ts); each job waits its own backoff. */
 const AUTO_RETRY_EVERY_MS = 15 * 60_000;
+/** How often the leader looks for issues closed as fixed, to close their open duplicates (issueHygiene.ts). */
+const ISSUE_SWEEP_EVERY_MS = 30 * 60_000;
 /** Whether a job's repository can merge without the owner at all: PR pursuit only works on those. */
 function canMergeAlone(config: RunnerConfig, job: { owner: string; repo: string }): boolean {
   const policy = policyFor(config, `${job.owner}/${job.repo}`);
@@ -865,6 +874,8 @@ async function loop(rt: Runtime): Promise<void> {
   let prSweepRunning = false;
   let autoRetryRunning = false;
   let lastAutoRetry = 0;
+  let lastIssueSweep = 0;
+  let issueSweepRunning = false;
   let pursuitRunning = false;
   let lastPursuit = 0;
   let adoptAwayRunning = false;
@@ -1008,6 +1019,8 @@ async function loop(rt: Runtime): Promise<void> {
     }
     items.push(every("auto-retry", "Auto-retry", AUTO_RETRY_EVERY_MS, lastAutoRetry, autoRetryRunning,
       `failed jobs with an open issue, while nothing is queued: ${AUTO_RETRY_DELAYS_MS.length} retries, ${AUTO_RETRY_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} after each failure`));
+    if (rt.config.issueSweep !== false) items.push(every("issue-sweep", "Issue sweep", ISSUE_SWEEP_EVERY_MS, lastIssueSweep, issueSweepRunning,
+      "issues closed as fixed: open issues isobot filed for the same problem are closed as duplicates"));
     items.push(every("pr-pursuit", "PR pursuit", PURSUIT_EVERY_MS, lastPursuit, pursuitRunning,
       `PRs the gate left to you, while nothing is queued: a judge sends each back to work or closes it, ${PURSUIT_DELAYS_MS.length} rounds, ${PURSUIT_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} apart`));
     if (rt.artifacts.enabled() && leads("artifacts")) {
@@ -1355,6 +1368,18 @@ async function loop(rt: Runtime): Promise<void> {
             if (result) console.log(`[pr-sweep] ${result.pulls.length} open PRs, ${result.pulls.filter(p => p.action).length} need you, ${result.closed.length} closed`);
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
+        }
+        if (leads("issue-sweep") && rt.config.issueSweep !== false && !issueSweepRunning && Date.now() - lastIssueSweep > ISSUE_SWEEP_EVERY_MS) {
+          lastIssueSweep = Date.now();
+          issueSweepRunning = true;
+          // One model call per newly fixed issue that has open isobot-filed candidates; closes only isobot's own issues.
+          void rt.issueSweep.tick().then(async closes => {
+            if (closes.length) {
+              console.log(`[issue-sweep] closed ${closes.map(c => `${c.repo}#${c.number} (dup of #${c.of})`).join(", ")}`);
+              await rt.notifier.discord(formatIssueSweep(closes));
+            }
+          }).catch(error => console.warn(`[issue-sweep] failed: ${(error as Error).message}`))
+            .finally(() => { issueSweepRunning = false; });
         }
         // Every runner closes its own resolved jobs; only the leader retries, across every runner's history.
         if (!autoRetryRunning && !rt.store.pausedUntil() && Date.now() - lastAutoRetry > AUTO_RETRY_EVERY_MS) {
