@@ -367,6 +367,32 @@ test("a builder that finds the issue already done closes it as completed instead
   assert.match(github.commentsFor(OWNER, NAME, 13).at(-1)!, /already done on the default branch[\s\S]*4f2a1c9/);
 });
 
+test("a builder that finds another issue covers this one closes it as a duplicate, and the task lists the other issues", async () => {
+  const { github, pipeline, store, repo, builder } = setup();
+  repo.changes = false;
+  github.add(OWNER, NAME, 20, "Workout route map not rendering", ["bug"], "Map blank behind the route");
+  builder.implementResult = { ok: true, sessionId: "s", summary: "Duplicate of #20: the same CARTO tiles; #20 already tracks the fix." };
+  github.add(OWNER, NAME, 21, "Workout route map missing", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(builder.implementTasks.at(-1)!, /## Other issues in this repository[\s\S]*#20 \[open\] Workout route map not rendering/);
+  assert.doesNotMatch(builder.implementTasks.at(-1)!, /#21 \[/, "not the issue itself");
+  assert.equal(store.get("codybontecou/time.md#21")!.state, "closed");
+  assert.deepEqual(github.get(OWNER, NAME, 21).labels, [], "neither failed nor building");
+  assert.equal(github.closedAs.get("codybontecou/time.md#21"), "duplicate");
+  assert.match(github.commentsFor(OWNER, NAME, 21).at(-1)!, /^Duplicate of #20\n[\s\S]*same CARTO tiles/);
+});
+
+test("a builder naming an issue that doesn't qualify as the original still fails the job", async () => {
+  const { github, pipeline, store, repo, builder } = setup();
+  repo.changes = false;
+  const dropped = github.add(OWNER, NAME, 22, "Won't do", []);
+  Object.assign(dropped, { state: "closed", stateReason: "not_planned" });
+  builder.implementResult = { ok: true, sessionId: "s", summary: "Duplicate of #22: same thing." };
+  github.add(OWNER, NAME, 23, "Thing", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#23")!.state, "failed");
+});
+
 test("alreadyDone reads the marker and the plain words builders used before it", () => {
   assert.ok(alreadyDone("Already done: the guard is in Foo.kt:12"));
   assert.ok(alreadyDone("**Already done:** see abc123"));

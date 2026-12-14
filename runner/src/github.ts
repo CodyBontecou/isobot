@@ -18,9 +18,16 @@ export interface Issue {
   author: string;
   /** When it was opened (ISO), when GitHub said. */
   createdAt?: string;
+  /** When it was closed (ISO), for a closed issue. */
+  closedAt?: string;
+  /** Why it was closed: completed, not_planned, duplicate (GitHub's state_reason). */
+  stateReason?: string;
   /** True when this "issue" is a pull request (GitHub's issues API returns both). */
   pullRequest?: boolean;
 }
+
+/** GitHub's issue close reasons. "duplicate" is newer than the Octokit types; closeIssue falls back to not_planned where it's refused. */
+export type CloseReason = "completed" | "not_planned" | "duplicate";
 
 export interface PullRequest {
   number: number;
@@ -120,6 +127,8 @@ export interface GitHubApi {
   /** PRs merged at or after `since` (ISO time), newest first: the last 100 closed PRs, so a few days' worth at most. */
   mergedPulls?(owner: string, repo: string, since: string): Promise<MergedPull[]>;
   openIssues(owner: string, repo: string, since?: string): Promise<Issue[]>;
+  /** Open and closed issues (no PRs) updated since `since`, newest first, at most `limit`. */
+  recentIssues(owner: string, repo: string, since: string, limit?: number): Promise<Issue[]>;
   issue(owner: string, repo: string, number: number): Promise<Issue>;
   addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void>;
   removeLabel(owner: string, repo: string, number: number, label: string): Promise<void>;
@@ -128,7 +137,7 @@ export interface GitHubApi {
   /** Rewrites a runner comment (claim lease renewals). */
   updateComment(owner: string, repo: string, commentId: number, body: string): Promise<void>;
   createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue>;
-  closeIssue(owner: string, repo: string, number: number, reason?: "completed" | "not_planned"): Promise<void>;
+  closeIssue(owner: string, repo: string, number: number, reason?: CloseReason): Promise<void>;
   /** Rewrites an issue's title and body. */
   editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void>;
   findPull(owner: string, repo: string, branch: string): Promise<PullRequest | null>;
@@ -401,6 +410,17 @@ export class GitHub implements GitHubApi {
     return data.filter(item => !item.pull_request).map(item => toIssue(owner, repo, item));
   }
 
+  async recentIssues(owner: string, repo: string, since: string, limit = 300): Promise<Issue[]> {
+    const out: Issue[] = [];
+    for await (const page of this.octokit.paginate.iterator(this.octokit.issues.listForRepo, {
+      owner, repo, state: "all", per_page: 100, sort: "updated", direction: "desc", since,
+    })) {
+      for (const item of page.data) if (!item.pull_request) out.push(toIssue(owner, repo, item));
+      if (out.length >= limit) break;
+    }
+    return out.slice(0, limit);
+  }
+
   async issue(owner: string, repo: string, number: number): Promise<Issue> {
     const { data } = await this.octokit.issues.get({ owner, repo, issue_number: number });
     return toIssue(owner, repo, data);
@@ -434,8 +454,13 @@ export class GitHub implements GitHubApi {
     return data.html_url;
   }
 
-  async closeIssue(owner: string, repo: string, number: number, reason: "completed" | "not_planned" = "completed"): Promise<void> {
-    await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason });
+  async closeIssue(owner: string, repo: string, number: number, reason: CloseReason = "completed"): Promise<void> {
+    try {
+      await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason as "completed" });
+    } catch (error) {
+      if (reason !== "duplicate" || (error as { status?: number }).status !== 422) throw error;
+      await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: "not_planned" });
+    }
   }
 
   async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
@@ -753,6 +778,7 @@ export function combineCi(runs: { status: string; conclusion: string | null }[],
 function toIssue(owner: string, repo: string, item: {
   number: number; title: string; body?: string | null; html_url: string; state: string;
   labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string; pull_request?: unknown;
+  closed_at?: string | null; state_reason?: string | null;
 }): Issue {
   return {
     owner, repo, number: item.number, title: item.title, body: item.body ?? "", url: item.html_url,
@@ -760,6 +786,8 @@ function toIssue(owner: string, repo: string, item: {
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
     ...(item.created_at ? { createdAt: item.created_at } : {}),
+    ...(item.closed_at ? { closedAt: item.closed_at } : {}),
+    ...(item.state_reason ? { stateReason: item.state_reason } : {}),
     ...(item.pull_request ? { pullRequest: true } : {}),
   };
 }

@@ -1,3 +1,4 @@
+import { closeAsDuplicate, duplicateOf, relatedIssues, relatedSection } from "./issueHygiene.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -973,6 +974,13 @@ export class Pipeline {
     // An experiment decision or design: build exactly that, inside the app's experiment bounds.
     const experiment = experimentTask(issue.body);
     if (experiment) task = [task, experiment].join("\n\n");
+    // Other issues in the repository, so a builder can say this one is a duplicate (issueHygiene.ts). Content isn't
+    // duplicated work, and a lookup that fails just leaves the list out.
+    if (kind !== "content") {
+      const others = await relatedIssues(this.deps.github, issue.owner, issue.repo, this.now(), issue.number).catch(() => []);
+      const section = relatedSection(others);
+      if (section) task = [task, section].join("\n\n");
+    }
     const fingerprint = createHash("sha256").update(`${issue.title}\n${issue.body}\n${proposal?.body ?? ""}`).digest("hex");
     // A stranger's issue that isobot's own proposal replaced, and that isobot itself approved as small,
     // builds from the vetted proposal, so it may go as far as the owner's own work.
@@ -1186,6 +1194,8 @@ export class Pipeline {
         committed = null;
         const said = run.summary || run.error || "";
         if (alreadyDone(said)) return this.closeAlreadyDone(job, said);
+        const twin = await this.duplicateTarget(job, said);
+        if (twin) return this.closeDuplicate(job, twin, said);
         return this.fail(job, new Error(`the builder made no changes.\n\nBuilder said:\n\n${quote(said || "(nothing)")}`), false);
       }
       // Whatever stopped a job device since the last run (an idle reaper, memory pressure) boots again first.
@@ -2527,6 +2537,39 @@ export class Pipeline {
       `✅ **${job.owner}/${job.repo}#${job.number}** ${job.title}: already done on the default branch, closed`);
     await this.toTree(job, (trees, ref) => trees.ended(ref, job, {
       reason: `isobot made no changes: the builder found this already done on \`${ref.base}\`.\n\n${said.slice(0, 4000)}`,
+      issueNumber: job.number, issueUrl: this.issueUrl(job),
+    }));
+  }
+
+  /**
+   * The issue a builder that changed nothing named with `Duplicate of #n:`, when that is a real issue in the same
+   * repository that isn't this one and wasn't itself closed as not planned or a duplicate. Otherwise null.
+   */
+  private async duplicateTarget(job: Job, said: string): Promise<number | null> {
+    const named = /^\s*\**\s*Duplicate of #(\d+)\b/im.exec(said);
+    const number = named ? Number(named[1]) : NaN;
+    if (!Number.isInteger(number) || number === job.number) return null;
+    try {
+      const other = await this.deps.github.issue(job.owner, job.repo, number);
+      if (other.pullRequest || (other.state === "closed" && (other.stateReason ?? "completed") !== "completed")) return null;
+      return duplicateOf(said, new Set([number]));
+    } catch {
+      return null;
+    }
+  }
+
+  /** The builder found another issue already covers this one: it closes as a duplicate of that issue, like closeAlreadyDone. */
+  private async closeDuplicate(job: Job, of: number, said: string): Promise<void> {
+    const { github, store } = this.deps;
+    store.update(job.id, { state: "closed", lastError: null });
+    store.setCursor(checkpointKey(job.id), "");
+    store.event(job.id, "duplicate", said.slice(0, 1000), { type: "duplicate", v: 1, of });
+    await github.removeLabel(job.owner, job.repo, job.number, this.labels.building);
+    await closeAsDuplicate(github, job.owner, job.repo, job.number, of, `isobot made no changes: the builder found #${of} already covers this.\n\nBuilder said:\n\n${quote(said, 40)}`);
+    await this.feed(job, { phase: "closed", detail: `Duplicate of #${of}` }, `🔗 Nothing to build: this is the same problem as #${of}. Closed it as a duplicate.`,
+      `🔗 **${job.owner}/${job.repo}#${job.number}** ${job.title}: duplicate of #${of}, closed`);
+    await this.toTree(job, (trees, ref) => trees.ended(ref, job, {
+      reason: `isobot made no changes: the builder found #${of} already covers this.\n\n${said.slice(0, 4000)}`,
       issueNumber: job.number, issueUrl: this.issueUrl(job),
     }));
   }

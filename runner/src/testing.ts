@@ -1,3 +1,4 @@
+import type { RelatedIssue } from "./issueHygiene.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -126,6 +127,10 @@ export class FakeGitHub implements GitHubApi {
   async openIssues(owner: string, repo: string): Promise<Issue[]> {
     return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && i.state === "open");
   }
+  async recentIssues(owner: string, repo: string, since: string): Promise<Issue[]> {
+    return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && !this.prIssues.has(`${owner}/${repo}#${i.number}`)
+      && (i.closedAt ?? i.createdAt ?? since) >= since).reverse();
+  }
   async issue(owner: string, repo: string, number: number): Promise<Issue> {
     const issue = structuredClone(this.get(owner, repo, number));
     return this.prIssues.has(`${owner}/${repo}#${number}`) ? { ...issue, pullRequest: true } : issue;
@@ -151,7 +156,10 @@ export class FakeGitHub implements GitHubApi {
   }
   closedAs = new Map<string, string>();
   async closeIssue(owner: string, repo: string, number: number, reason = "completed"): Promise<void> {
-    this.get(owner, repo, number).state = "closed";
+    const issue = this.get(owner, repo, number);
+    issue.state = "closed";
+    issue.stateReason = reason;
+    issue.closedAt ??= new Date().toISOString();
     this.closedAs.set(`${owner}/${repo}#${number}`, reason);
   }
   async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
@@ -400,8 +408,10 @@ export class FakeBuilder implements Builder {
     this.reviewMedia.push(input.media);
     return this.reviews.shift() ?? { verdict: "approve", confidence: 0.95, risk: "low", summary: "Looks right.", concerns: [] };
   }
-  async triage(input: { items: TriageItem[] }): Promise<TriageResult> {
+  triageIssues: Record<string, RelatedIssue[]> | undefined;
+  async triage(input: { items: TriageItem[]; issues?: Record<string, RelatedIssue[]> }): Promise<TriageResult> {
     this.triageItems = input.items;
+    this.triageIssues = input.issues;
     return this.triageResult;
   }
 }
