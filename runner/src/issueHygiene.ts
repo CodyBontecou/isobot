@@ -41,8 +41,8 @@ export function related(issue: Issue, summaryChars = 300): RelatedIssue {
   return {
     number: issue.number, title: issue.title.slice(0, 200), state: issue.state,
     ...(issue.state === "closed" ? { closed: `${issue.stateReason ?? "closed"} ${issue.closedAt?.slice(0, 10) ?? ""}`.trim() } : {}),
-    // Markers out, then any unclosed `<!--` or stray `-->` left behind.
-    summary: issue.body.replace(/<!--[\s\S]*?-->/g, "").replace(/<!--|-->/g, "").replace(/\s+/g, " ").trim().slice(0, summaryChars),
+    // Prompt text only: comment markers out, then every angle bracket, so no markup survives in any form.
+    summary: issue.body.replace(/<!--[\s\S]*?--!?>/g, " ").replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, summaryChars),
   };
 }
 

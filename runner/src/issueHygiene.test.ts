@@ -161,7 +161,8 @@ test("on a public repository the added report never names who sent it", async ()
 
 test("an issue summary drops comment markers, closed or not", async () => {
   const github = new FakeGitHub();
-  github.add(OWNER, NAME, 1, "Bug", [], "Real text <!-- isobot:triage:x --> more <!-- unclosed").createdAt = "2026-12-10T00:00:00Z";
+  github.add(OWNER, NAME, 1, "Bug", [], "Real text <!-- isobot:triage:x --> more <!-- x --!> <b>bold</b> <!-- unclosed").createdAt = "2026-12-10T00:00:00Z";
   const [issue] = await relatedIssues(github, OWNER, NAME, NOW);
-  assert.equal(issue.summary, "Real text more unclosed");
+  assert.equal(issue.summary, "Real text more bbold/b !-- unclosed");
+  assert.doesNotMatch(issue.summary, /[<>]/);
 });
