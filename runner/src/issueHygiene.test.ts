@@ -158,3 +158,10 @@ test("on a public repository the added report never names who sent it", async ()
   assert.match(comment, /From a discord message: https:\/\/discord\.com/);
   assert.doesNotMatch(comment, /Jane Fan/);
 });
+
+test("an issue summary drops comment markers, closed or not", async () => {
+  const github = new FakeGitHub();
+  github.add(OWNER, NAME, 1, "Bug", [], "Real text <!-- isobot:triage:x --> more <!-- unclosed").createdAt = "2026-12-10T00:00:00Z";
+  const [issue] = await relatedIssues(github, OWNER, NAME, NOW);
+  assert.equal(issue.summary, "Real text more unclosed");
+});
