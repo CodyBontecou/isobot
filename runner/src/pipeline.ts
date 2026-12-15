@@ -17,6 +17,7 @@ import { siteAuditTask } from "./siteAudit.js";
 import { experimentTask } from "./experiments.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
+import { MERGE_RACE } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
 import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
@@ -154,12 +155,6 @@ const MAX_PATH_ROUNDS = 2;
 const MAX_DEVICE_RERUNS = 2;
 /** How many times a PR left behind by main is sent back to merge it in, before the gate decides as usual. */
 const MAX_MAIN_ROUNDS = 2;
-/**
- * GitHub merge refusals that clear up on their own: a required check that hasn't reported (or finished) for the
- * commit yet, though every run isobot saw was green, or another PR merging into the base the same moment.
- */
-// GitHub words it per check ("… check "CI" is queued") or as a count ("3 of 6 required status checks are in progress").
-const MERGE_RACE = /required status checks?\b.*\b((is|are) (in progress|queued|expected|pending|waiting)|have not succeeded)|base branch was modified/i;
 /** Branch protection wants the PR up to date with its base before it merges. */
 const MERGE_BEHIND = /(head branch|branch) (is|was) (not up to date|out of date)/i;
 /**
