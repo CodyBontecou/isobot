@@ -1180,7 +1180,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
    and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
-   it). A version PR that fails CI is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
+   it). A version PR that fails CI is closed and the work waits for the next train. A merge GitHub refuses because a
+   required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
+   again until the version PR's 2-hour deadline. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
    the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the

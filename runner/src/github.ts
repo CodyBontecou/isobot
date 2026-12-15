@@ -6,6 +6,13 @@ import { tokenAuth, type GitHubAuth } from "./githubApp.js";
 import { RUNNER_MARKER } from "./notes.js";
 import type { SweepRepoData } from "./prSweep.js";
 
+/**
+ * GitHub merge refusals that clear up on their own: a required check that hasn't reported (or finished) for the
+ * commit yet, though every run isobot saw was green, or another PR merging into the base the same moment.
+ * GitHub words it per check ("… check "CI" is queued") or as a count ("3 of 6 required status checks are in progress").
+ */
+export const MERGE_RACE = /required status checks?\b.*\b((is|are) (in progress|queued|expected|pending|waiting)|have not succeeded)|base branch was modified/i;
+
 export interface Issue {
   owner: string;
   repo: string;
