@@ -60,8 +60,9 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    vox.md#415 (2026-12-08), a gate:merge PR handed over for one `restart-app failed`, is why.
 
    Otherwise it records an `alarm` event and posts one 🚨 notice saying what looks wrong and which of the two it looks like.
-   No more rounds: the PR is pushed and the gate keeps it for you ("something looks badly wrong: …"), a reason PR
-   pursuit leaves alone. A note from you sends it back to work, and evidence from before the alarm doesn't count
+   No more rounds: the PR is pushed and the gate holds it ("something looks badly wrong: …"). PR pursuit's judge
+   then decides: fix the tests or their setup, try a materially different approach, close it, or (for a product
+   call) leave it to you. A note from you sends it back to work, and evidence from before the alarm doesn't count
    again. vox.md#385 (2026-12-06), 8 rounds with every device test failing and confidence ending at 0.20, is why.
 5. **Security pass.** On a change the review would let merge, in a repository that can merge without you, a
    separate agent looks for holes the change adds (`prSecurity.ts`). With `review.security: "auto"` it runs when the

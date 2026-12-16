@@ -1,4 +1,3 @@
-import { ALARM_GATE_PREFIX, ENVIRONMENT_ALARM } from "./alarm.js";
 import type { AgentJsonInput } from "./builder.js";
 import type { Issue } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -34,13 +33,13 @@ const LEDGER = "pursuit:";
 const JUDGE_TIMEOUT_MS = 10 * 60_000;
 
 /**
- * Gate reasons no revision can clear: the owner's call by policy. Jobs held by one are left alone. An alarm is one
- * unless it's an environment alarm (every device test failed even on fresh devices): that goes to the judge, which
- * can send the builder to fix the tests or their setup (vox.md#519/#520/#523, 2026-12-16, sat parked a day).
+ * Gate reasons no revision can clear: the owner's call by policy. Jobs held by one are left alone. The alarm isn't one:
+ * the judge takes it, sending the builder to fix broken tests or try a different approach, or closing the PR
+ * (owner's call, 2026-12-16: 20 alarm holds sat parked, vox.md#519/#520/#523 among them).
  */
 const OWNER_ONLY = [
   /\(human merges\)/, /stop label/, /isn't marked as yours/, /isn't trusted to merge/, /Prompt Tree/, /touches protected paths/, /outside-change checks/, /outside-originated changes don't merge/,
-  /the issue was closed/, /you sent a note isobot hasn't applied/, new RegExp(`${ALARM_GATE_PREFIX}: (?!${ENVIRONMENT_ALARM})`),
+  /the issue was closed/, /you sent a note isobot hasn't applied/,
 ];
 /** Gate reasons that pass by themselves: try again later without a round. */
 const WAITS = [/automatic merges in this repository are paused/];
@@ -170,6 +169,7 @@ Choose one action:
 
 Rules:
 - "something looks badly wrong: every device test failed…" means the device tests failed even after retries on fresh devices. That is usually the tests or their setup (a stale selector, a flow the change altered, a step the simulator or emulator can't do, such as a real store purchase), not a call only the owner can make. Prefer "continue" with instructions to read the failing tests' output, find whether the app or the test is wrong, and fix that (rewrite or replace a test that can't pass on a simulator, e.g. with a StoreKit test or a unit test). Choose "owner" only when the check truly needs the owner's real device or account.
+- "something looks badly wrong: the reviewer's confidence fell…" means the review collapsed: more rounds of the same approach won't work. Choose "continue" only if a materially different approach has a real chance; the instructions must name it and say what the builder drops, and a round that only repeats the earlier approach is wasted. If no such approach exists, or one was already tried and collapsed too, choose "close" (cant_do, wont_do or unsafe). A bug users hit deserves a new approach more than a nice-to-have feature does. Choose "owner" only when the way forward is a product decision only the owner can make.
 - Judge from the history: rounds already spent, whether the reviewer's confidence and concerns are moving, the same blocker coming back, what the builder said it tried.
 - Prefer "continue" while there's a concrete next step with a real chance of passing the gate. Prefer "close" when rounds keep failing the same way, or the issue asks for something isobot shouldn't do.
 - confidence: how sure you are. A close is only acted on at ${CLOSE_MIN_CONFIDENCE} or above.

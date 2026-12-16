@@ -728,12 +728,13 @@ the hour resets and carries on by itself.
     comment saying why, until a note of yours sends it back to work.
 
   After the last round, `continue` isn't on offer: it closes or comes to you. Gate reasons only you can clear (a
-  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
-  [alarm](review.md) for a collapsing review) are never
+  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns) are never
   pursued, and a paused-merges hold waits. Such a hold leaves one `pursuit` event naming the reason, and `status` and
-  the queue show it ("left to you by PR pursuit: …"); otherwise they show each PR's next round. The alarm for device
-  tests that fail everywhere is not one of them: after its retries on fresh devices the judge takes it, and usually
-  sends the builder to fix the tests or their setup (vox.md#519/#520/#523 sat parked on it for a day, 2026-12-16).
+  the queue show it ("left to you by PR pursuit: …"); otherwise they show each PR's next round. The
+  [alarm](review.md) is not one of them: the judge takes it. For device tests that fail everywhere (after their
+  retries on fresh devices) it usually sends the builder to fix the tests or their setup; for a collapsed review it
+  continues only with a materially different approach, and otherwise closes the PR (vox.md#519/#520/#523 and about
+  15 collapsed reviews sat parked on the alarm, 2026-12-16).
   Policy holds are checked again on each pass, so a rule change reaches jobs already parked.
 - **Device tests failing on the environment** (a simulator argent couldn't restart, the relay, no Mac, an install
   that never ran): when every device test failed and the failures carry those signatures, the [alarm](review.md)
