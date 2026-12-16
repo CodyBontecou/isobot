@@ -49,7 +49,7 @@ test("vox.md#385 (2026-12-06) trips the alarm", () => {
   assert.ok(alarmFor(newestFirst(review(0.8), failing, review(0.6), failing, review(0.4))));
 });
 
-test("the notice says what looks wrong, and an alarm's gate reason stays with the owner", () => {
+test("the notice says what looks wrong, and an approach alarm's gate reason stays with the owner", () => {
   assert.match(alarmNotice({ cause: "environment", reason: "x" }), /^🚨 isobot stopped this build: x\.\nThis looks like the environment/);
   assert.match(alarmNotice({ cause: "approach", reason: "x" }), /This looks like the approach/);
   assert.equal(holdKind([`${ALARM_GATE_PREFIX}: the reviewer's confidence fell to 0.20`]), "owner");
