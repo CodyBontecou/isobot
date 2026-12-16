@@ -66,10 +66,7 @@ export interface Alarm {
   infra?: boolean;
 }
 
-/**
- * The gate reason an alarm leaves. PR pursuit treats an approach alarm as the owner's (prPursuit.ts OWNER_ONLY); an
- * environment alarm (ENVIRONMENT_ALARM) goes to pursuit's judge, since broken device tests are rarely the owner's call.
- */
+/** The gate reason an alarm leaves. PR pursuit's judge takes either kind (prPursuit.ts PURSUIT_RULES). */
 export const ALARM_GATE_PREFIX = "something looks badly wrong";
 /** How an environment alarm's reason starts. */
 export const ENVIRONMENT_ALARM = "every device test failed";

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CLOSE_MIN_CONFIDENCE, holdKind, nextPursuitAt, parseVerdict, PURSUIT_DELAYS_MS, PURSUIT_PER_PASS, pursuePrs, pursuitLedger, pursuitLine, settle,
+  CLOSE_MIN_CONFIDENCE, holdKind, nextPursuitAt, parseVerdict, PURSUIT_DELAYS_MS, PURSUIT_PER_PASS, PURSUIT_RULES, pursuePrs, pursuitLedger, pursuitLine, settle,
   type PursuitVerdict,
 } from "./prPursuit.js";
 import { ALARM_GATE_PREFIX } from "./alarm.js";
@@ -147,28 +147,33 @@ test("a job queued behind its repository's build doesn't hold pursuit back", asy
 const ENV_ALARM = `${ALARM_GATE_PREFIX}: every device test failed in the run on fresh devices (1 test, ios-lifetime.yaml): when nothing passes, the test setup or the devices are likely broken, not just the change`;
 const APPROACH_ALARM = `${ALARM_GATE_PREFIX}: the reviewer's confidence fell to 0.20: more rounds of the same approach aren't working`;
 
-test("an environment alarm goes to the judge; an approach alarm stays with the owner", async () => {
+test("both kinds of alarm go to the judge, which is told how to treat each", async () => {
   assert.equal(holdKind(["runner checks failed", ENV_ALARM]), null);
-  assert.equal(holdKind(["the reviewer requested changes", APPROACH_ALARM]), "owner");
-  const { deps, store, prompts, log } = setup();
-  const job = held(store, 20, `runner checks failed; ${ENV_ALARM}`);
+  assert.equal(holdKind(["the reviewer requested changes", APPROACH_ALARM]), null);
+  const { deps, store, prompts, log } = setup({ 21: { action: "close", closeKind: "cant_do", confidence: 0.9 } });
+  held(store, 20, `runner checks failed; ${ENV_ALARM}`);
+  const job = held(store, 21, `the reviewer requested changes; ${APPROACH_ALARM}`);
   const result = await pursuePrs(deps, after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1));
   assert.deepEqual(result.continued, ["o/r#20"]);
+  assert.deepEqual(result.closed, ["o/r#21"]);
   assert.match(prompts[0], /every device test failed/);
+  assert.match(PURSUIT_RULES, /every device test failed/);
+  assert.match(PURSUIT_RULES, /the reviewer's confidence fell.*materially different approach/, "the rules cover a collapsed review");
   assert.ok(log.some(l => l.startsWith("note 20:")));
+  assert.ok(log.includes("closePull 121"));
 });
 
 test("a policy hold says why, once, and shows it in the status line", async () => {
   const { deps, store, prompts } = setup();
-  const job = held(store, 21, `the reviewer requested changes; ${APPROACH_ALARM}`);
+  const job = held(store, 24, 'repository autonomy is "pr" (human merges)');
   const t = after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
   await pursuePrs(deps, t);
   await pursuePrs(deps, after(t.toISOString(), HOUR));
   assert.equal(prompts.length, 0, "no judge call");
-  const events = store.historyEvents("o/r#21", 20).filter(e => e.kind === "pursuit");
+  const events = store.historyEvents("o/r#24", 20).filter(e => e.kind === "pursuit");
   assert.equal(events.length, 1);
-  assert.match(events[0].detail ?? "", /^left to the owner \(policy\): something looks badly wrong: the reviewer's confidence fell to 0.20/);
-  assert.match(pursuitLine(store, store.get("o/r#21")!) ?? "", /^left to you by PR pursuit: something looks badly wrong: the reviewer's confidence fell to 0\.20.*; a note sends it back to work$/);
+  assert.match(events[0].detail ?? "", /^left to the owner \(policy\): repository autonomy is "pr" \(human merges\)/);
+  assert.match(pursuitLine(store, store.get("o/r#24")!) ?? "", /^left to you by PR pursuit: repository autonomy is "pr" \(human merges\); a note sends it back to work$/);
 });
 
 test("a policy hold saved before the rule changed is looked at again", async () => {
