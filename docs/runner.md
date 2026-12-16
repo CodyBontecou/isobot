@@ -729,13 +729,17 @@ the hour resets and carries on by itself.
 
   After the last round, `continue` isn't on offer: it closes or comes to you. Gate reasons only you can clear (a
   repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
-  [alarm](review.md)) are never
-  pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
+  [alarm](review.md) for a collapsing review) are never
+  pursued, and a paused-merges hold waits. Such a hold leaves one `pursuit` event naming the reason, and `status` and
+  the queue show it ("left to you by PR pursuit: …"); otherwise they show each PR's next round. The alarm for device
+  tests that fail everywhere is not one of them: after its retries on fresh devices the judge takes it, and usually
+  sends the builder to fix the tests or their setup (vox.md#519/#520/#523 sat parked on it for a day, 2026-12-16).
+  Policy holds are checked again on each pass, so a rule change reaches jobs already parked.
 - **Device tests failing on the environment** (a simulator argent couldn't restart, the relay, no Mac, an install
   that never ran): when every device test failed and the failures carry those signatures, the [alarm](review.md)
   doesn't hand the PR to you. The job retries on fresh devices 30 minutes and then 2 hours later, keeping the
-  builder's commit and its attempts, and goes to you only if the run on fresh devices still has nothing passing
-  after the second retry.
+  builder's commit and its attempts, and goes to PR pursuit's judge if the run on fresh devices still has nothing
+  passing after the second retry.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on
