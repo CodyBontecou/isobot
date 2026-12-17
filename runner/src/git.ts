@@ -9,6 +9,9 @@ import { tripwires, type Tripwire } from "./tripwires.js";
 import { isTransient } from "./errors.js";
 import { run, workerEnv, type RunResult } from "./proc.js";
 
+/** What GitHub (or any git remote) says when asked for a commit it hasn't got. */
+const MISSING_COMMIT = /not our ref|couldn't find remote ref|unadvertised object|no such remote ref|bad object/i;
+
 export interface DiffStat {
   files: { path: string; added: number; removed: number; binary: boolean }[];
   changedLines: number;
@@ -159,6 +162,8 @@ export class Repo {
       await this.ensureCommit(sha);
       return true;
     } catch (error) {
+      // GitHub saying it hasn't got the commit comes as "git fetch failed", which reads as a network failure.
+      if (MISSING_COMMIT.test((error as Error).message)) return false;
       if (isTransient(error)) throw error;
       return false;
     }

@@ -55,11 +55,12 @@ export interface RepoOps {
   fetchBranch(branch: string): Promise<string>;
   mergeBase(a: string, b: string): Promise<string>;
   /**
-   * Whether the runner's clone has `sha`, fetching it from GitHub when it's there. A commit recover() kept lives
-   * only on the disk it was kept on: a runner on a fresh disk (the control Container after a deploy) doesn't have it.
+   * Whether the runner's clone has `sha` (of `branch`'s work), fetching it from GitHub, or for a cloud build from what
+   * it kept beyond the disk, when it's there. A runner on a fresh disk (the control Container after a deploy) otherwise
+   * lacks a commit recover() kept.
    * Optional for fakes; without it the commit is assumed to be there.
    */
-  hasCommit?(sha: string): Promise<boolean>;
+  hasCommit?(sha: string, branch: string): Promise<boolean>;
   /**
    * Merges `sha` (the newest main) into the workspace's branch. A clean merge is committed; on a conflict the
    * merge is left in progress, with markers in the files it returns, for the builder to resolve.
@@ -1039,7 +1040,7 @@ export class Pipeline {
     if (!(await this.stillOurs(job))) return;
     // The kept commit went with the disk it was kept on (a deploy replaced the control Container's): carry on from
     // the PR's branch, or start over, instead of failing on a commit nobody has (health-md#781, vox.md#406).
-    if (resume && repo.hasCommit && !(await repo.hasCommit(resume.sha))) {
+    if (resume && job.branch && repo.hasCommit && !(await repo.hasCommit(resume.sha, job.branch))) {
       store.event(job.id, "interrupted", `the kept commit ${resume.sha.slice(0, 12)} is gone (the runner's disk was replaced); ${revising ? "revises the PR from its branch" : "starts over"}`);
       resume = null;
     }

@@ -39,7 +39,14 @@ export interface SandboxApi {
   endRelayJob?(name: string): Promise<void>;
   /** How long the job's Mac relay tasks have waited so far (queue, checkout, devices). */
   relayWaited?(name: string): Promise<number>;
+  /** Keeps a job's file beyond its sandbox and the runner's disk (the Worker's R2, private): see KeptFile. */
+  keep?(name: string, file: KeptFile, data: Buffer): Promise<void>;
+  /** A file keep() kept for the sandbox, or null. */
+  kept?(name: string, file: KeptFile): Promise<Buffer | null>;
 }
+
+/** sessions.tgz: the sandbox's Claude Code sessions. commit.bundle: the job's newest captured work. */
+export type KeptFile = "sessions.tgz" | "commit.bundle";
 
 export class HttpSandboxApi implements SandboxApi {
   constructor(private baseUrl: string, private token: string, private fetcher: typeof fetch = fetch) {
@@ -59,7 +66,7 @@ export class HttpSandboxApi implements SandboxApi {
     } catch (error) {
       throw new TransientError(`build sandbox unreachable: ${(error as Error).message}`);
     }
-    if (response.status === 404 && method === "GET" && route.includes("/files?")) return response;
+    if (response.status === 404 && method === "GET" && (route.includes("/files?") || route.startsWith("/keep/"))) return response;
     if (!response.ok) {
       const text = (await response.text()).trim().slice(0, 500);
       // Cloudflare-side trouble (5xx, rate limits) is temporary; a 4xx is a bug or bad config.
@@ -85,6 +92,11 @@ export class HttpSandboxApi implements SandboxApi {
     return response.status === 404 ? null : Buffer.from(await response.arrayBuffer());
   }
   async writeFile(name: string, file: string, data: Buffer | string) { await this.call("PUT", `${this.sandbox(name)}/files?path=${encodeURIComponent(file)}`, undefined, data); }
+  async keep(name: string, file: KeptFile, data: Buffer) { await this.call("PUT", `/keep/${encodeURIComponent(name)}/${file}`, undefined, data); }
+  async kept(name: string, file: KeptFile) {
+    const response = await this.call("GET", `/keep/${encodeURIComponent(name)}/${file}`);
+    return response.status === 404 ? null : Buffer.from(await response.arrayBuffer());
+  }
   async endRelayJob(name: string) { await this.call("DELETE", `/relay/jobs/${name}`); }
   async relayWaited(name: string) { return ((await (await this.call("GET", `/relay/jobs/${name}`)).json()) as { waitedMs: number }).waitedMs; }
   async lateGrants(): Promise<{ id: string; job: string; path: string }[]> {
@@ -311,6 +323,10 @@ export interface LocalClone {
 /** Where a sandbox keeps the commit its workspace started from: what its bundles may assume the runner has. */
 const baseFile = (name: string) => `/isobot/base/${name}`;
 const CAPTURE_REF = "refs/isobot/capture";
+const KEEP_REF = "refs/isobot/keep";
+/** Claude Code's home in the sandbox image (HOME=/root, sandbox/src/index.ts): sessions are in its projects/. */
+const CLAUDE_HOME = "/root/.claude";
+const SESSIONS_TGZ = "/isobot/sessions.tgz";
 const UPLOAD_REF = "refs/isobot/upload";
 const BUNDLE_IN = "/isobot/in.bundle";
 const BUNDLE_OUT = "/isobot/out.bundle";
@@ -390,6 +406,9 @@ export class CloudRepo implements RepoOps {
     if (running) {
       const head = await this.gitAt(name, dir, ["rev-parse", "HEAD"]);
       if (head.code === 0 && head.stdout.trim() === baseSha) return dir;
+    } else {
+      // A new Container: bring back the job's Claude Code sessions, so a revision resumes its builder (vox.md#394).
+      await this.restoreSessions(name);
     }
     const clean = () => runRemote(this.api, name, ["rm", "-rf", dir], { cwd: "/", sleep: this.sleep });
     try {
@@ -414,6 +433,72 @@ export class CloudRepo implements RepoOps {
     return dir;
   }
 
+  /**
+   * Keeps the sandbox's Claude Code sessions beyond it (api.keep). Best effort: without them a revision starts a
+   * fresh session with the job's history brief, as before.
+   */
+  private async keepSessions(name: string): Promise<void> {
+    if (!this.api.keep) return;
+    try {
+      const options = { cwd: "/", timeoutMs: 5 * 60_000, sleep: this.sleep };
+      if ((await runRemote(this.api, name, ["test", "-d", `${CLAUDE_HOME}/projects`], options)).code !== 0) return;
+      const packed = await runRemote(this.api, name, ["tar", "-czf", SESSIONS_TGZ, "-C", CLAUDE_HOME, "projects"], options);
+      if (packed.code !== 0 || packed.timedOut) throw new Error(tail((packed.stderr || packed.stdout).trim(), 300) || `exit ${packed.code}`);
+      const data = await this.api.readFile(name, SESSIONS_TGZ);
+      if (data) await this.api.keep(name, "sessions.tgz", data);
+    } catch (error) {
+      console.warn(`[cloud] ${name}: couldn't keep its Claude Code sessions: ${(error as Error).message.slice(0, 300)}`);
+    }
+  }
+
+  private async restoreSessions(name: string): Promise<void> {
+    if (!this.api.kept) return;
+    try {
+      const data = await this.api.kept(name, "sessions.tgz");
+      if (!data) return;
+      await this.api.writeFile(name, SESSIONS_TGZ, data);
+      const options = { cwd: "/", timeoutMs: 5 * 60_000, sleep: this.sleep };
+      await runRemote(this.api, name, ["mkdir", "-p", CLAUDE_HOME], options);
+      const unpacked = await runRemote(this.api, name, ["tar", "-xzf", SESSIONS_TGZ, "-C", CLAUDE_HOME], options);
+      if (unpacked.code !== 0 || unpacked.timedOut) throw new Error(tail((unpacked.stderr || unpacked.stdout).trim(), 300) || `exit ${unpacked.code}`);
+    } catch (error) {
+      console.warn(`[cloud] ${name}: couldn't bring back its Claude Code sessions: ${(error as Error).message.slice(0, 300)}`);
+    }
+  }
+
+  /** Keeps the job's newest work beyond the runner's disk (api.keep), as a bundle on top of the default branch. */
+  private async keepCommit(name: string, sha: string): Promise<void> {
+    if (!this.api.keep) return;
+    try {
+      const bundle = await this.local.bundle(sha, KEEP_REF, this.defaultBranch);
+      if (bundle) await this.api.keep(name, "commit.bundle", bundle);
+    } catch (error) {
+      console.warn(`[cloud] ${name}: couldn't keep ${sha.slice(0, 12)}: ${(error as Error).message.slice(0, 300)}`);
+    }
+  }
+
+  /**
+   * Whether the runner's clone has `sha`: from GitHub, or from the work keepCommit kept for the branch when a deploy
+   * replaced the disk the commit was on (health-md#781, vox.md#406).
+   */
+  async hasCommit(sha: string, branch: string): Promise<boolean> {
+    if (await this.local.hasCommit(sha)) return true;
+    const bundle = await this.api.kept?.(this.name(branch), "commit.bundle");
+    if (!bundle) return false;
+    const folder = mkdtempSync(path.join(tmpdir(), "isobot-kept-"));
+    try {
+      const file = path.join(folder, "kept.bundle");
+      writeFileSync(file, bundle);
+      await this.local.fetchBundle(file, KEEP_REF, branch);
+    } catch (error) {
+      console.warn(`[cloud] ${this.name(branch)}: the kept work didn't come back: ${(error as Error).message.slice(0, 300)}`);
+      return false;
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+    return this.local.hasCommit(sha);
+  }
+
   async hasWorkspace(branch: string): Promise<boolean> {
     const name = this.name(branch);
     if (!(await this.api.status(name)).running) return false;
@@ -430,6 +515,7 @@ export class CloudRepo implements RepoOps {
   async removeWorkspace(name: string): Promise<void> {
     // Release checkouts stay local (release commands run on the runner).
     if (name.startsWith("release__")) return this.local.removeWorkspace(name);
+    if ((await this.api.status(this.name(name)).catch(() => ({ running: false }))).running) await this.keepSessions(this.name(name));
     await this.api.destroy(this.name(name));
     await this.api.endRelayJob?.(this.name(name)).catch(error => console.warn(`[relay] ending ${this.name(name)} failed: ${(error as Error).message}`));
   }
@@ -462,6 +548,8 @@ export class CloudRepo implements RepoOps {
     // After a restart on a fresh disk (the control Container) the runner has no clone yet, or one without the
     // commit the workspace started from (a PR head): get it first, or the bundle has nothing to land on.
     await this.local.ensureCommit(base);
+    // Every builder round ends in a capture: its sessions are kept now, in case the Container doesn't last.
+    await this.keepSessions(name);
     const head = (await this.git(name, ["rev-parse", "HEAD"], dir)).stdout.trim();
     // Nothing new (or history rewound to an ancestor): the runner already has that commit.
     if ((await this.git(name, ["merge-base", "--is-ancestor", head, base], dir, true)).code === 0) return head;
@@ -473,7 +561,9 @@ export class CloudRepo implements RepoOps {
     try {
       const file = path.join(folder, "capture.bundle");
       writeFileSync(file, bundle);
-      return await this.local.fetchBundle(file, CAPTURE_REF, branch);
+      const sha = await this.local.fetchBundle(file, CAPTURE_REF, branch);
+      await this.keepCommit(name, sha);
+      return sha;
     } finally {
       rmSync(folder, { recursive: true, force: true });
     }
@@ -488,6 +578,5 @@ export class CloudRepo implements RepoOps {
   purge(number: number) { return this.local.purge(number); }
   fetchBranch(branch: string) { return this.local.fetchBranch(branch); }
   mergeBase(a: string, b: string) { return this.local.mergeBase(a, b); }
-  hasCommit(sha: string) { return this.local.hasCommit(sha); }
   publishMedia(prefix: string, files: { file: string; name: string }[], message: string) { return this.local.publishMedia(prefix, files, message); }
 }
