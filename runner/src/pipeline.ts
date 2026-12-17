@@ -391,7 +391,8 @@ export class Pipeline {
           // Needs a device this Mac never boots (deviceBudget 0): left, approval and all, for a runner that does.
           if (this.missingDevices(owner, repo, this.kindOf(owner, repo, issue)).length) continue;
           // Approval is the trust boundary: only you (or trustedAuthors) may start a build.
-          const approver = await github.labeledBy(owner, repo, issue.number, this.labels.ready);
+          const approval = await github.labeled(owner, repo, issue.number, this.labels.ready);
+          const approver = approval?.by ?? null;
           if (!approver || !(await this.isTrusted(approver))) {
             await github.removeLabel(owner, repo, issue.number, this.labels.ready);
             await github.comment(owner, repo, issue.number, `isobot only builds issues approved by its owner; \`${this.labels.ready}\` was added by @${approver ?? "unknown"}.`);
@@ -422,7 +423,7 @@ export class Pipeline {
           // Only when it's there: removing an absent label is a 404 Octokit logs on every build.
           if (hasLabel(issue, this.labels.failed)) await github.removeLabel(owner, repo, issue.number, this.labels.failed);
           await github.addLabels(owner, repo, issue.number, [this.labels.building]);
-          if (!(await this.claim(job, baseline))) continue;
+          if (!(await this.claim(job, baseline, undefined, approval?.event))) continue;
           await this.listenForNotes(job);
           const { release } = this.policyOf(owner, repo, kind);
           const extraSteps = [...(release.onMerge.length ? ["Release" as const] : []), ...(release.onShip.length ? ["Ship" as const] : [])];
@@ -472,7 +473,8 @@ export class Pipeline {
           await github.removeLabel(owner, repo, issue.number, this.labels.land);
           await github.comment(owner, repo, issue.number, why);
         };
-        const approver = await github.labeledBy(owner, repo, issue.number, this.labels.land);
+        const approval = await github.labeled(owner, repo, issue.number, this.labels.land);
+        const approver = approval?.by ?? null;
         if (!approver || !(await this.isTrusted(approver))) {
           await refuse(`isobot only takes over PRs its owner asks it to; \`${this.labels.land}\` was added by @${approver ?? "unknown"}.`);
           continue;
@@ -497,7 +499,7 @@ export class Pipeline {
         const text = `🛬 isobot is taking this PR over: it brings \`${pull.headRef}\` up to date with the default branch, resolves conflicts, ` +
           `fixes failing checks, then reviews it and merges it if every gate passes (otherwise it leaves it to you with the reason). ` +
           `It keeps the PR's scope and its description. Add the \`${this.labels.stop}\` label at any time to stop.`;
-        if (!(await this.claim(store.get(job.id)!, baseline, text))) continue;
+        if (!(await this.claim(store.get(job.id)!, baseline, text, approval?.event))) continue;
         await this.listenForNotes(job);
         await this.feed(store.get(job.id)!, { phase: "queued", title: issue.title });
         claimed.push(store.get(job.id)!);
@@ -535,15 +537,24 @@ export class Pipeline {
   /**
    * Posts the claim comment with this runner's lease, then reads the issue again. Two runners that claimed the
    * same approval at once both see both leases; the earlier comment wins and the other backs off.
+   *
+   * A claim counts as a contender when it came after `baseline` (the comments this runner read before claiming)
+   * or when it answers the same approval (`approval`, the label event's id, written into the claim). The second
+   * matters when the other runner's claim lands before this one reads its baseline: the baseline then hides it,
+   * and both runners won (vox.md#406, 2026-12-17: control and the MacBook built one PR side by side).
    */
-  private async claim(job: Job, baseline: number, text = `🤖 isobot picked this up and is building it now. Add the \`${this.labels.stop}\` label at any time to stop.`): Promise<boolean> {
+  private async claim(job: Job, baseline: number, text = `🤖 isobot picked this up and is building it now. Add the \`${this.labels.stop}\` label at any time to stop.`, approval?: number): Promise<boolean> {
     const { github, store } = this.deps;
     const until = new Date(this.now().getTime() + LEASE_MS);
+    // In the text, so a renewal (which rewrites the comment from the text) keeps it.
+    if (approval !== undefined) text = `${text}\n${approvalMarker(approval)}`;
     const commentId = await github.comment(job.owner, job.repo, job.number, `${text}\n\n${leaseMarker(this.runnerId, until)}`);
     store.setCursor(leaseKey(job.id), JSON.stringify({ commentId, until: until.toISOString(), text }));
     store.setCursor(handOffKey(job.id), "");
-    const contenders = liveLeases(await github.issueComments(job.owner, job.repo, job.number), await this.ownLogins(), this.now())
-      .filter(lease => lease.id > baseline).sort((a, b) => a.id - b.id);
+    const comments = await github.issueComments(job.owner, job.repo, job.number);
+    const sameApproval = new Set(approval === undefined ? [] : comments.filter(c => c.body.includes(approvalMarker(approval))).map(c => c.id));
+    const contenders = liveLeases(comments, await this.ownLogins(), this.now())
+      .filter(lease => lease.id > baseline || sameApproval.has(lease.id)).sort((a, b) => a.id - b.id);
     const winner = contenders[0];
     if (winner && winner.runner !== this.runnerId) {
       store.forget(job.id);
@@ -2783,6 +2794,11 @@ function reviewFeedback(review: Review, shortfalls: string[], reconsider = false
 }
 
 /** The marker in a claim comment saying which runner holds the issue, and until when (renewed while it works). */
+/** Names the approval (the label event) a claim answers, beside its lease; see Pipeline.claim. */
+export function approvalMarker(event: number): string {
+  return `<!-- isobot:claim-for=${event} -->`;
+}
+
 export function leaseMarker(runner: string, until: Date): string {
   return `<!-- isobot:lease runner=${runner} until=${until.toISOString()} -->`;
 }
