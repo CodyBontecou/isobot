@@ -1534,7 +1534,7 @@ test("a kept commit the runner's clone lost (a fresh disk after a deploy) doesn'
   const id = `${REPO}#54`;
   assert.equal(t.builder.implementCalls, 1, "built from scratch");
   assert.equal(t.store.get(id)!.state, "pr_open");
-  const events = t.store.historyEvents(id, 20).filter(e => e.kind === "interrupted").map(e => e.detail);
+  const events = t.store.historyEvents(id, 20).filter(e => e.kind === "interrupted").map(e => e.detail ?? "");
   assert.ok(events.some(d => /the kept commit \w+ is gone .*starts over/.test(d)), events.join(" | "));
 });
 
