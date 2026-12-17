@@ -272,6 +272,42 @@ test("Claude Code runs in the sandbox with the prompt on stdin and never the run
   assert.equal(calls[0].argv[calls[0].argv.indexOf("--settings") + 1], JSON.stringify({ permissions: { deny: ["Skill(x)"] } }));
 });
 
+test("runRemote leaves the job's Mac relay waits out of the timeout, up to one timeout's worth", async () => {
+  const killed: string[] = [];
+  const api: SandboxApi = {
+    start: async () => ({ running: true }), status: async () => ({ running: true, repo: null }), destroy: async () => {},
+    startTask: async () => ({ id: "t" }), readTask: async () => ({ state: "running" }), killTask: async (_n, id) => { killed.push(id); },
+    runningTasks: async () => [], readFile: async () => null, writeFile: async () => {},
+  };
+  let now = 0;
+  const clock = async () => { now += 10_000; };
+  const realNow = Date.now;
+  Date.now = () => realNow() + now;
+  try {
+    // The job had waited 5 s before this run; 20 s more while it ran. A 30 s timeout then ends after about 50 s.
+    let waited = 5_000;
+    const paused = await runRemote(api, "s", ["claude"], {
+      cwd: "/workspace/s", timeoutMs: 30_000, sleep: clock,
+      waited: async () => { if (now >= 20_000) waited = 25_000; return waited; },
+    });
+    assert.equal(paused.timedOut, true);
+    assert.equal(paused.pausedMs, 20_000);
+    assert.ok(now >= 50_000 && now <= 60_000, `ran ${now} ms`);
+
+    // Waits beyond one timeout's worth don't keep it alive, and a relay that can't answer changes nothing.
+    now = 0;
+    const capped = await runRemote(api, "s", ["claude"], { cwd: "/workspace/s", timeoutMs: 30_000, sleep: clock, waited: async () => now * 10 });
+    assert.equal(capped.pausedMs, 30_000);
+    assert.ok(now <= 70_000, `ran ${now} ms`);
+    now = 0;
+    const unreachable = await runRemote(api, "s", ["claude"], { cwd: "/workspace/s", timeoutMs: 30_000, sleep: clock, waited: async () => { throw new Error("down"); } });
+    assert.equal(unreachable.pausedMs, undefined);
+    assert.ok(now <= 40_000, `ran ${now} ms`);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test("runRemote kills a command that runs past its timeout, rides out network blips, and calls a lost Container temporary", async () => {
   let reads = 0;
   const killed: string[] = [];

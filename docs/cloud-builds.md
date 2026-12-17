@@ -143,6 +143,11 @@ their commands run on a Mac that is connected to the relay:
 - **No credentials cross.** The Container calls the Worker's own host; its outbound handler answers, naming the job
   from the Container it serves, so a sandbox can only submit and read its own tasks. Macs authenticate with
   `RELAY_AGENT_TOKEN`; a Mac only runs tasks for repositories its own config marks `macRelay`.
+- **Waiting doesn't eat the build's time.** The hub adds up each job's waiting: time in the queue for a Mac,
+  plus the time the Mac reports for the checkout and for waiting for and booting devices (`setupMs`). When a cloud
+  builder session reaches its timeout, the runner asks `GET /relay/jobs/:name` and moves the deadline by what the
+  job waited during that session, up to one more timeout's worth, as a Mac build leaves device waits out
+  (`PauseClock`). A timeout then reads "timed out after 60 minutes (plus N waiting for devices)".
 - **Ending.** When the runner removes a cloud workspace it ends the relay job: the Mac releases the devices and
   deletes the checkout, and the job's snapshots leave R2. Jobs idle for 3 hours end anyway.
 

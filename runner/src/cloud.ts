@@ -37,6 +37,8 @@ export interface SandboxApi {
   writeFile(name: string, file: string, data: Buffer | string): Promise<void>;
   /** Tells the Mac relay the job is over, so its Mac drops the checkout and devices. */
   endRelayJob?(name: string): Promise<void>;
+  /** How long the job's Mac relay tasks have waited so far (queue, checkout, devices). */
+  relayWaited?(name: string): Promise<number>;
 }
 
 export class HttpSandboxApi implements SandboxApi {
@@ -84,6 +86,7 @@ export class HttpSandboxApi implements SandboxApi {
   }
   async writeFile(name: string, file: string, data: Buffer | string) { await this.call("PUT", `${this.sandbox(name)}/files?path=${encodeURIComponent(file)}`, undefined, data); }
   async endRelayJob(name: string) { await this.call("DELETE", `/relay/jobs/${name}`); }
+  async relayWaited(name: string) { return ((await (await this.call("GET", `/relay/jobs/${name}`)).json()) as { waitedMs: number }).waitedMs; }
   async lateGrants(): Promise<{ id: string; job: string; path: string }[]> {
     return ((await (await this.call("GET", "/relay/late-grants")).json()) as { grants: { id: string; job: string; path: string }[] }).grants;
   }
@@ -107,6 +110,11 @@ export interface RemoteRunOptions {
   maxBytes?: number;
   pollMs?: number;
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * The job's relay wait so far (SandboxApi.relayWaited). What it grows by during the run is left out of the timeout,
+   * up to one timeout's worth, as a Mac build leaves out device waits (builder.ts PauseClock).
+   */
+  waited?: () => Promise<number>;
 }
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -118,16 +126,28 @@ const GITHUB_RETRY_MS = [30_000, 120_000];
 /** Runs one command in a sandbox and waits for it, like proc.run. A timeout kills it (and its children). */
 export async function runRemote(api: SandboxApi, name: string, argv: string[], options: RemoteRunOptions): Promise<RunResult> {
   const sleep = options.sleep ?? wait;
+  const waitedNow = async () => options.waited ? await options.waited().catch(() => null) : null;
+  const waitedAtStart = options.timeoutMs ? await waitedNow() : null;
   const { id } = await api.startTask(name, { argv, cwd: options.cwd, env: options.env ?? {}, stdin: options.input ?? "" });
-  const deadline = options.timeoutMs ? Date.now() + options.timeoutMs : Infinity;
+  const started = Date.now();
+  let deadline = options.timeoutMs ? started + options.timeoutMs : Infinity;
+  let pausedMs = 0;
   let failures = 0;
   for (;;) {
     await sleep(options.pollMs ?? 5_000);
+    if (Date.now() > deadline && waitedAtStart !== null) {
+      // Waiting on the Mac relay doesn't count: move the deadline by what the job's relay tasks waited meanwhile.
+      const now = await waitedNow();
+      if (now !== null) {
+        pausedMs = Math.min(options.timeoutMs!, Math.max(0, now - waitedAtStart));
+        deadline = started + options.timeoutMs! + pausedMs;
+      }
+    }
     if (Date.now() > deadline) {
       await api.killTask(name, id).catch(() => undefined);
       const last = await api.readTask(name, id, options.maxBytes).catch(() => null);
       const output = last && last.state !== "running" ? last : { stdout: "", stderr: "" };
-      return { code: null, stdout: output.stdout, stderr: output.stderr, timedOut: true };
+      return { code: null, stdout: output.stdout, stderr: output.stderr, timedOut: true, ...(pausedMs ? { pausedMs } : {}) };
     }
     let status: TaskStatus;
     try {
@@ -164,8 +184,11 @@ export function sandboxName(owner: string, repo: string, branch: string): string
  * `options.env` is the runner's own environment, Claude token included, and the Container has its own.
  */
 export function remoteExec(api: SandboxApi, sleep?: (ms: number) => Promise<void>): ExecFn {
-  return (command: string, args: string[], options: RunOptions) =>
-    runRemote(api, sandboxFor(options.cwd), [command, ...args], { cwd: options.cwd, input: options.input, timeoutMs: options.timeoutMs, maxBytes: options.maxBytes, sleep });
+  return (command: string, args: string[], options: RunOptions) => {
+    const name = sandboxFor(options.cwd);
+    const waited = api.relayWaited ? () => api.relayWaited!(name) : undefined;
+    return runRemote(api, name, [command, ...args], { cwd: options.cwd, input: options.input, timeoutMs: options.timeoutMs, maxBytes: options.maxBytes, sleep, waited });
+  };
 }
 
 /** Where the sandbox image keeps the relay's MCP server (sandbox/Dockerfile). */
