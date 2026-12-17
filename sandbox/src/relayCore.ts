@@ -36,6 +36,8 @@ export interface TaskResult {
   notes?: string[];
   /** Set when the Mac couldn't run the task at all (checkout failed, no such device). */
   error?: string;
+  /** Time the Mac spent on the checkout and on waiting for and booting devices before the command ran. */
+  setupMs?: number;
 }
 
 export type TaskState =
@@ -65,6 +67,8 @@ export const MAX_TIMEOUT_MS = 90 * 60_000;
 export const DEFAULT_TIMEOUT_MS = 20 * 60_000;
 /** How long a task may wait for a Mac before it fails (a device slot can take a while, a Mac may be asleep). */
 export const QUEUE_LIMIT_MS = 30 * 60_000;
+/** The most setup time one task can report (a device slot waits at most this long). */
+export const MAX_SETUP_MS = 2 * 60 * 60_000;
 /** Dispatched tasks lost with their Mac go back to the queue this many times. */
 export const MAX_ATTEMPTS = 2;
 /** Results are kept this long for a poller that comes back late. */
@@ -137,6 +141,7 @@ export function parseFromAgent(raw: string): FromAgent | null {
         output: typeof r.output === "string" ? r.output.slice(-20_000) : "",
         ...(Array.isArray(r.notes) ? { notes: r.notes.filter((n): n is string => typeof n === "string").slice(0, 20) } : {}),
         ...(typeof r.error === "string" ? { error: r.error.slice(0, 2000) } : {}),
+        ...(typeof r.setupMs === "number" && Number.isFinite(r.setupMs) && r.setupMs > 0 ? { setupMs: Math.min(Math.round(r.setupMs), MAX_SETUP_MS) } : {}),
       },
     };
   }

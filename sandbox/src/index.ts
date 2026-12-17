@@ -478,6 +478,7 @@ async function relayForOwner(request: Request, url: URL, env: Env): Promise<Resp
  *   GET    /relay/late-grants → {grants}: approved after their job moved on, not yet acted on
  *   POST   /relay/late-grants/:id/consumed → the runner queued the job's revision with it
  *   DELETE /relay/jobs/:name  → the job is over: its Mac drops the checkout and devices
+ *   GET    /relay/jobs/:name  → {waitedMs}: how long its relay tasks waited for a Mac, checkout and devices
  */
 async function relayForRunner(request: Request, url: URL, env: Env): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
@@ -486,6 +487,9 @@ async function relayForRunner(request: Request, url: URL, env: Env): Promise<Res
   if (request.method === "POST" && parts[1] === "late-grants" && parts[3] === "consumed" && parts.length === 4) {
     await hub(env).consumeGrant(parts[2]);
     return new Response(null, { status: 204 });
+  }
+  if (request.method === "GET" && parts[1] === "jobs" && parts.length === 3 && NAME.test(parts[2] ?? "")) {
+    return Response.json({ waitedMs: await hub(env).waited(parts[2]) });
   }
   if (request.method === "DELETE" && parts[1] === "jobs" && NAME.test(parts[2] ?? "")) {
     await hub(env).endJob(parts[2]);

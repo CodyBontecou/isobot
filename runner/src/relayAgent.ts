@@ -30,6 +30,8 @@ export interface RelayResult {
   output: string;
   notes?: string[];
   error?: string;
+  /** Time spent on the checkout and on waiting for and booting devices (the hub adds it to the job's wait). */
+  setupMs?: number;
 }
 
 /** What the agent needs of git.ts Repo. */
@@ -230,8 +232,9 @@ export class RelayAgent {
     if (task.input.kind === "device") {
       const lease = await this.lease(job, task.job, config.devices);
       if (!lease || !lease.platforms.includes(task.input.platform)) return { exitCode: null, timedOut: false, output: "", error: `this job has no ${task.input.platform} device` };
+      const asked = this.now();
       const notes = await lease.ensure([task.input.platform], { maxWaitMs: BUILDER_WAIT_MS });
-      return { exitCode: 0, timedOut: false, output: lease.describe(), notes };
+      return { exitCode: 0, timedOut: false, output: lease.describe(), notes, setupMs: this.now() - asked };
     }
     const { command, head, base } = task.input;
     const started = this.now();
@@ -254,7 +257,7 @@ export class RelayAgent {
     job.last = this.now();
     this.log(`${task.job}: task ${task.id} ${result.timedOut ? "timed out" : `exit ${result.code}`} after ${seconds(job.last - ready)}` +
       `${ready - started >= 1000 ? ` (+${seconds(ready - started)} for the checkout and devices)` : ""}: ${oneLine(command)}`);
-    return { exitCode: result.code, timedOut: result.timedOut, output: tail(`${result.stdout}\n${result.stderr}`.trim(), OUTPUT_BYTES), notes };
+    return { exitCode: result.code, timedOut: result.timedOut, output: tail(`${result.stdout}\n${result.stderr}`.trim(), OUTPUT_BYTES), notes, setupMs: ready - started };
   }
 
   private job(name: string, fullName: string, repo: RelayRepo): JobState {

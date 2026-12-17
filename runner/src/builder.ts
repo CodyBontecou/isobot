@@ -747,7 +747,7 @@ export class ClaudeCodeBuilder implements Builder {
       }),
     });
     if (result.timedOut) {
-      const waited = Math.round((pauses?.pausedMs() ?? 0) / 60_000);
+      const waited = Math.round((result.pausedMs ?? pauses?.pausedMs() ?? 0) / 60_000);
       throw new Error(`Claude Code timed out after ${Math.round(timeoutMs / 60_000)} minutes${waited ? ` (plus ${waited} waiting for devices)` : ""}`);
     }
     const parsed = parseResult(result.stdout);
