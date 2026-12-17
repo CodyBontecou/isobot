@@ -147,6 +147,11 @@ simulator could have shown it (`runner/src/deviceChecks.ts`, `pipeline.ts`).
    on a fresh install (no onboarding or system folder picker left to a person); where the app can't, the builder
    adds a debug-only launch argument for it. A device round happens with or without a review
    round (it rides along with one when there are concerns too) and has its own budget, `review.deviceRounds` (2).
+   A round after a review that runs out of builder time (a review or device round) doesn't fail the job: its
+   half-made edits are dropped, the commit the review saw stands, no more rounds start, and the gate decides on that
+   review. What the round was addressing is unverified, so the PR is left to you (or PR pursuit), never merged
+   on its own (event `round_timeout`). whereday#179 failed twice, each
+   time in the device round right after an approval, and lost the approved work both times.
 3. **The runner's run.** Before every review of a new commit, the runner runs the e2e tests the change adds or edits
    itself: `argent e2e run <test> --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` (or `$ANDROID_SERIAL`) under the
    check sandbox, with only that platform's device held. The reviewer gets the results as the runner's evidence, not

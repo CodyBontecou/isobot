@@ -42,6 +42,8 @@ export interface RepoOps {
   interrupt?(name: string): Promise<void>;
   workspacePath(name: string): string;
   commitPending(dir: string, message: string): Promise<void>;
+  /** Drops what the builder changed after `sha` (a round that timed out): the workspace is back at that commit. */
+  discard?(dir: string, sha: string): Promise<void>;
   capture(dir: string, branch: string): Promise<string>;
   ahead(baseSha: string, sha: string): Promise<number>;
   diffStat(baseSha: string, sha: string): Promise<DiffStat>;
@@ -158,6 +160,8 @@ interface Lane { cloud: boolean; content: boolean; repo: string }
 const MAX_NOTE_ROUNDS = 5;
 /** Rounds a content builder gets to take back files outside the site's allowed paths before review. */
 const MAX_PATH_ROUNDS = 2;
+/** A builder call that ran out of its time (builder.ts, codex.ts). */
+const BUILDER_TIMEOUT = /\b(?:Claude Code|Codex) timed out after \d+ minutes/;
 /** Check runs repeated because a job device stopped under them (not the code's fault, so no fix round). */
 const MAX_DEVICE_RERUNS = 2;
 /** How many times a PR left behind by main is sent back to merge it in, before the gate decides as usual. */
@@ -1261,6 +1265,23 @@ export class Pipeline {
       let deviceRuns: DeviceRun[] = [];
       let deviceRunSha: string | null = null;
       let deviceRounds = 0;
+      // A round after the review (its concerns, its device checks) that runs out of time: the commit the review saw
+      // stands, the round's half-made edits go, no more rounds start, and the gate decides on that review, which
+      // leaves what's still open to the owner. Failing the job threw away approved work (whereday#179, twice, each
+      // time in the round after an approval). Any other error still fails the job.
+      const outOfTime = (error: Error): Error => {
+        if (BUILDER_TIMEOUT.test(error.message) && repo.discard) return error;
+        throw error;
+      };
+      const keepReviewed = async (label: string, error: Error) => {
+        await repo.discard!(workspace!, sha);
+        reviewRounds = this.deps.config.builder.maxReviewRounds;
+        deviceRounds = limits.deviceRounds;
+        // What the round was addressing is unverified: the PR is the owner's (or PR pursuit's), never an automatic merge.
+        alarm = { cause: "approach", reason: `${label} ran out of time (${error.message}); what it was addressing is unverified` };
+        store.event(job.id, "round_timeout", `${label}: ${error.message}; the reviewed commit stands, what it was addressing is left open`);
+        await this.deps.notifier.say(job, `⏱️ ${label} ran out of time (${error.message}). The reviewed change stands; what that round was addressing is left for you.`);
+      };
       // Content is judged as writing, not on a device. A cloud build runs them on a Mac through the relay, on the
       // same job devices its builder used there.
       const devicePlatforms = job.kind === "content" ? []
@@ -1366,38 +1387,47 @@ export class Pipeline {
         const stop = retry ? reviewStopReason(review, confidences) : null;
         // Checks a job device can settle go back to the builder as e2e tests, with or without a review round.
         const deviceWork = runnableChecks(review.deviceChecks, devicePlatforms);
-        const deviceRound = deviceWork.length > 0 && deviceRounds < limits.deviceRounds;
+        let deviceRound = deviceWork.length > 0 && deviceRounds < limits.deviceRounds;
         if (retry && !stop && reviewRounds < this.deps.config.builder.maxReviewRounds) {
           reviewRounds++;
           if (deviceRound) deviceRounds++;
           await this.feed(job, { phase: "addressing", reviewRounds });
           // The last round, after several: patching the same kinds of problem again rarely converges, a different approach might.
           const feedback = reviewFeedback(review, shortfalls, reviewRounds >= 3 && reviewRounds === this.deps.config.builder.maxReviewRounds, deviceRound);
-          run = await builderStep(ids => builder.revise({
+          const round = await builderStep(ids => builder.revise({
             cwd: workspace!, ...ids, history, task, devices, media: builderMedia, timeoutMinutes,
             feedback: deviceRound ? `${feedback}\n\n${deviceFeedback(deviceWork, deviceRuns, deviceOut)}` : feedback,
-          }));
-          laterRounds.push({ label: `Review round ${reviewRounds}`, summary: run.summary });
+          })).catch(outOfTime);
+          if (!(round instanceof Error)) {
+            run = round;
+            laterRounds.push({ label: `Review round ${reviewRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
-          previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
-          sha = await commit(`Address review for #${issue.number}`);
-          checks = await runChecks(run.summary);
-          continue;
+            previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
+            sha = await commit(`Address review for #${issue.number}`);
+            checks = await runChecks(run.summary);
+            continue;
+          }
+          await keepReviewed(`Review round ${reviewRounds}`, round);
+          deviceRound = false;
         }
         if (deviceRound) {
           deviceRounds++;
           await this.feed(job, { phase: "addressing", reviewRounds },
             `📱 Checking on a test device instead of asking you: ${deviceWork.length} device check${deviceWork.length === 1 ? "" : "s"} go${deviceWork.length === 1 ? "es" : ""} back to the builder as e2e tests.`);
-          run = await builderStep(ids => builder.revise({
+          const round = await builderStep(ids => builder.revise({
             cwd: workspace!, ...ids, history, task, devices, media: builderMedia, timeoutMinutes,
             feedback: deviceFeedback(deviceWork, deviceRuns, deviceOut),
-          }));
-          laterRounds.push({ label: `Device round ${deviceRounds}`, summary: run.summary });
-          this.builderEvent(job, laterRounds.at(-1)!.label, run);
-          previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
-          sha = await commit(`Add device tests for #${issue.number}`);
-          checks = await runChecks(run.summary);
-          continue;
+          })).catch(outOfTime);
+          if (!(round instanceof Error)) {
+            run = round;
+            laterRounds.push({ label: `Device round ${deviceRounds}`, summary: run.summary });
+            this.builderEvent(job, laterRounds.at(-1)!.label, run);
+            previous = { confidence: review.confidence, concerns: review.concerns, blockers: review.blockers ?? [], ...(review.deviceChecks?.length ? { deviceChecks: review.deviceChecks } : {}), response: run.summary };
+            sha = await commit(`Add device tests for #${issue.number}`);
+            checks = await runChecks(run.summary);
+            continue;
+          }
+          await keepReviewed(`Device round ${deviceRounds}`, round);
         }
         if (stop) await this.deps.notifier.say(job, `⏸️ No more review rounds: ${stop}.`);
         // The security pass, on a change the review would let merge. Its open findings go back like concerns and,

@@ -248,6 +248,11 @@ export class Repo {
     await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
   }
 
+  async discard(dir: string, sha: string): Promise<void> {
+    await this.git(["reset", "--hard", "--quiet", sha], dir);
+    await this.git(["clean", "-fdq"], dir);
+  }
+
   /** Copies the workspace's HEAD into the runner's bare clone and returns that commit. */
   capture(dir: string, branch: string): Promise<string> {
     return this.exclusive(async () => {
