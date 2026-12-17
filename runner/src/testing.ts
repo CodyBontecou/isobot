@@ -328,6 +328,7 @@ export class FakeRepo implements RepoOps {
   async push(sha: string, branch: string): Promise<void> { this.calls.push(`push ${sha} ${branch}`); }
   async fetchBranch(branch: string): Promise<string> { this.calls.push(`fetch ${branch}`); return `pr-head-${branch}`; }
   async mergeBase(a: string, b: string): Promise<string> { this.calls.push(`merge-base ${a} ${b}`); return "base"; }
+  hasCommit?: (sha: string) => Promise<boolean>;
   /** Files `mergeMain` reports as conflicting (none: a clean merge). */
   mainConflicts: string[] = [];
   async mergeMain(_dir: string, sha: string): Promise<string[]> { this.calls.push(`merge-main ${sha}`); return this.mainConflicts; }

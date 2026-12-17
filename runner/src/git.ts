@@ -6,6 +6,7 @@ import type { GitHubAuth } from "./githubApp.js";
 import { removeDerivedData } from "./cleanup.js";
 import { skipMarkers } from "./policy.js";
 import { tripwires, type Tripwire } from "./tripwires.js";
+import { isTransient } from "./errors.js";
 import { run, workerEnv, type RunResult } from "./proc.js";
 
 export interface DiffStat {
@@ -147,6 +148,20 @@ export class Repo {
       const has = await run("git", [...SAFE, "cat-file", "-e", `${sha}^{commit}`], { cwd: this.barePath, env: workerEnv() });
       if (has.code !== 0) await this.git(["fetch", "--quiet", "--no-tags", "origin", sha], this.barePath, true);
     });
+  }
+
+  /**
+   * Whether the bare clone has `sha` (see ensureCommit), fetched from GitHub when it's there. False when GitHub doesn't
+   * have it either (a commit kept on a disk that's gone); a network failure is thrown, so it's retried, not lost.
+   */
+  async hasCommit(sha: string): Promise<boolean> {
+    try {
+      await this.ensureCommit(sha);
+      return true;
+    } catch (error) {
+      if (isTransient(error)) throw error;
+      return false;
+    }
   }
 
   /** Fetches one commit from GitHub into the bare clone (e.g. the base a relay snapshot assumes). */

@@ -55,6 +55,12 @@ export interface RepoOps {
   fetchBranch(branch: string): Promise<string>;
   mergeBase(a: string, b: string): Promise<string>;
   /**
+   * Whether the runner's clone has `sha`, fetching it from GitHub when it's there. A commit recover() kept lives
+   * only on the disk it was kept on: a runner on a fresh disk (the control Container after a deploy) doesn't have it.
+   * Optional for fakes; without it the commit is assumed to be there.
+   */
+  hasCommit?(sha: string): Promise<boolean>;
+  /**
    * Merges `sha` (the newest main) into the workspace's branch. A clean merge is committed; on a conflict the
    * merge is left in progress, with markers in the files it returns, for the builder to resolve.
    */
@@ -1026,11 +1032,17 @@ export class Pipeline {
     const revising = job.revising && job.prNumber !== null && job.branch !== null;
     // Work a restart interrupted (recover()): it continues from its saved commit on the same branch.
     const savedCheckpoint = store.cursor(checkpointKey(job.id));
-    const resume = savedCheckpoint ? JSON.parse(savedCheckpoint) as Checkpoint : null;
+    let resume = savedCheckpoint ? JSON.parse(savedCheckpoint) as Checkpoint : null;
     store.setCursor(checkpointKey(job.id), "");
     this.setProgress(job.id, null);
     // Back from sleep, a queued job may have gone to another runner while this Mac was away.
     if (!(await this.stillOurs(job))) return;
+    // The kept commit went with the disk it was kept on (a deploy replaced the control Container's): carry on from
+    // the PR's branch, or start over, instead of failing on a commit nobody has (health-md#781, vox.md#406).
+    if (resume && repo.hasCommit && !(await repo.hasCommit(resume.sha))) {
+      store.event(job.id, "interrupted", `the kept commit ${resume.sha.slice(0, 12)} is gone (the runner's disk was replaced); ${revising ? "revises the PR from its branch" : "starts over"}`);
+      resume = null;
+    }
     // A Prompt Tree turn pushes its own deterministic branch (tree.ts); everything else isobot/<n>-<slug>.
     let branch = resume && job.branch ? job.branch : revising ? job.branch! : this.treeRef(job.id)?.branch ?? `isobot/${job.number}-${slug(job.title)}`;
     job = store.update(job.id, { state: "building", attempts, branch });
