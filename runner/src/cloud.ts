@@ -294,6 +294,7 @@ export interface LocalClone {
   fetchBundle(file: string, ref: string, branch: string): Promise<string>;
   /** Clones if this disk has no clone yet, and fetches `sha` if the clone lacks it. */
   ensureCommit(sha: string): Promise<void>;
+  hasCommit(sha: string): Promise<boolean>;
   ahead(baseSha: string, sha: string): Promise<number>;
   diffStat(baseSha: string, sha: string): Promise<DiffStat>;
   diff(baseSha: string, sha: string): Promise<string>;
@@ -487,5 +488,6 @@ export class CloudRepo implements RepoOps {
   purge(number: number) { return this.local.purge(number); }
   fetchBranch(branch: string) { return this.local.fetchBranch(branch); }
   mergeBase(a: string, b: string) { return this.local.mergeBase(a, b); }
+  hasCommit(sha: string) { return this.local.hasCommit(sha); }
   publishMedia(prefix: string, files: { file: string; name: string }[], message: string) { return this.local.publishMedia(prefix, files, message); }
 }

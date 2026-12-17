@@ -772,7 +772,8 @@ the hour resets and carries on by itself.
   the job's attempts. If the workspace is gone (a reboot cleared it) or the session is,
   the build starts over from the task and the saved commit, or from scratch. A cloud build's work lives in its
   sandbox, which outlives the runner: a runner on a fresh disk (the control Container after a deploy) clones the
-  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. So you can
+  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. A kept commit lives only on the disk it was kept on: if a later deploy replaces that disk before the job
+  restarts, the job revises its PR from the branch (or starts over) and the `interrupted` event says the commit is gone. So you can
   restart the runner to deploy a change without draining the queue first.
 - **Job history**: a builder session that starts without its earlier conversation (a first build after a failure, a
   revision whose session is gone, e.g. a recycled cloud sandbox, or a build another runner took over) gets a brief of

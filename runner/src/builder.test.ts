@@ -91,6 +91,25 @@ test("builder sessions are named up front, and resuming keeps the name", async (
   assert.match(calls, /--session-id 22222222-2222-2222-2222-222222222222/);
 });
 
+test("a revision whose session is gone starts a fresh one, even behind the untrusted-workspace warning (vox.md#394)", async () => {
+  const calls: string[][] = [];
+  const builder = new ClaudeCodeBuilder(testConfig().builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
+    settings: {},
+    exec: async (_command, args) => {
+      calls.push(args);
+      if (args.includes("--resume")) {
+        return { code: 1, stdout: "", timedOut: false, stderr: "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/workspace/vox-md-isobot-385-vox-md-show-embedded-audio-playe-7d8a4d8810\"].hasTrustDialogAccepted.\nNo conversation found with session ID: 7660c51f-25c9-4529-a76d-59fd7ee06b05" };
+      }
+      return { code: 0, stdout: JSON.stringify({ type: "result", subtype: "success", session_id: "fresh", result: "done" }), stderr: "", timedOut: false };
+    },
+  });
+  const run = await builder.revise({ cwd: "/workspace/job", sessionId: "7660c51f-25c9-4529-a76d-59fd7ee06b05", newSessionId: "22222222-2222-2222-2222-222222222222", task: "T", feedback: "F" });
+  assert.equal(run.summary, "done");
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].includes("--session-id"));
+  assert.ok(!calls[1].includes("--resume"));
+});
+
 test("a resumed revision without its session restarts from the task and the branch's work", () => {
   assert.equal(revisePrompt({ sessionId: "s", task: "T", feedback: "", resumed: true }), RESUME_PROMPT);
   assert.match(revisePrompt({ sessionId: null, task: "T", feedback: "", resumed: true }), /^T\n\n## Interrupted\n.*committed on this branch/);

@@ -1517,6 +1517,27 @@ test("work a restart couldn't keep says why in the timeline, and the build start
   assert.equal(t.builder.implementCalls, 1, "built from scratch");
 });
 
+test("a kept commit the runner's clone lost (a fresh disk after a deploy) doesn't fail the job: it starts over", async () => {
+  const t = setup();
+  t.github.add(OWNER, NAME, 54, "Thing", ["isobot:ready"]);
+  const implement = t.builder.implement.bind(t.builder);
+  t.builder.implement = async () => { t.pipeline.beginShutdown(); throw new Error("exited 143"); };
+  await cycle(t.pipeline);
+  t.builder.implement = implement;
+  t.repo.leftBehind.add("isobot/54-thing");
+  const next = restarted(t);
+  await next.recover();
+  // health-md#781, vox.md#406: "git merge-base failed: fatal: Not a valid commit name <kept sha>".
+  t.repo.hasCommit = async () => false;
+  t.repo.mergeBase = async (_a, b) => { throw new Error(`git merge-base failed: fatal: Not a valid commit name ${b}`); };
+  await Promise.all(next.startQueued());
+  const id = `${REPO}#54`;
+  assert.equal(t.builder.implementCalls, 1, "built from scratch");
+  assert.equal(t.store.get(id)!.state, "pr_open");
+  const events = t.store.historyEvents(id, 20).filter(e => e.kind === "interrupted").map(e => e.detail);
+  assert.ok(events.some(d => /the kept commit \w+ is gone .*starts over/.test(d)), events.join(" | "));
+});
+
 // Follow-ups: CI is checked from SQLite between cycles instead of inside the build.
 
 // The final review: with CI required, a clean approval's score is judged again once CI has passed on the commit.
