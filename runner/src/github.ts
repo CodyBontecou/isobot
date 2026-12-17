@@ -125,6 +125,11 @@ export interface GitHubApi {
   commentedSince(owner: string, repo: string, since: string): Promise<Set<number>>;
   /** Who most recently added `label` to the issue, or null if no such event exists. */
   labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null>;
+  /**
+   * The most recent event that added `label`: who added it and the event's id. Two runners that answer one approval
+   * read the same id, which is how their claims find each other (Pipeline.claim).
+   */
+  labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null>;
   isPublic(owner: string, repo: string): Promise<boolean>;
   /** Open secret-scanning alerts (never the secret itself); null when the repository has secret scanning off. */
   secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null>;
@@ -330,9 +335,13 @@ export class GitHub implements GitHubApi {
   }
 
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
+    return (await this.labeled(owner, repo, number, label))?.by ?? null;
+  }
+
+  async labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null> {
     const events = await this.octokit.paginate(this.octokit.issues.listEvents, { owner, repo, issue_number: number, per_page: 100 });
     const match = events.filter(e => e.event === "labeled" && (e as { label?: { name?: string } }).label?.name?.toLowerCase() === label.toLowerCase()).at(-1);
-    return match?.actor?.login ?? null;
+    return match ? { by: match.actor?.login ?? null, event: match.id } : null;
   }
 
   async secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null> {

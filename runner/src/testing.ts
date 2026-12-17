@@ -91,6 +91,12 @@ export class FakeGitHub implements GitHubApi {
     if (!issue?.labels.includes(label)) return null;
     return this.labelers.get(`${owner}/${repo}#${number}:${label}`) ?? this.login;
   }
+  /** Event ids of approvals, by `owner/repo#n:label`; an approval without one is event 1. */
+  labelEvents = new Map<string, number>();
+  async labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null> {
+    const by = await this.labeledBy(owner, repo, number, label);
+    return by === null ? null : { by, event: this.labelEvents.get(`${owner}/${repo}#${number}:${label}`) ?? 1 };
+  }
   async isPublic(owner: string, repo: string): Promise<boolean> { return this.publicRepos.has(`${owner}/${repo}`); }
   secretAlerts = new Map<string, SecretAlert[]>();
   async secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null> { return this.secretAlerts.get(`${owner}/${repo}`) ?? []; }

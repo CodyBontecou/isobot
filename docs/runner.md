@@ -500,7 +500,10 @@ that dies, sleeps or is switched off stops renewing, and its lease lapses.
   removes the ready label and comments that `<name>` has it. Approve it again once that build is
   done.
 - Two runners that claim the same approval at the same moment both post a lease, read the
-  issue again, and the earlier comment wins; the other forgets its job.
+  issue again, and the earlier comment wins; the other forgets its job. Each claim names the approval it answers
+  (the `isobot:ready` or `isobot:land` label event, `<!-- isobot:claim-for=… -->`), so a claim that landed before
+  the other runner even read the comments still counts against it (vox.md#406, 2026-12-17: control and the MacBook
+  both took one PR and built it side by side). A live claim for an earlier approval doesn't.
 - Only leases written by the runner's own GitHub account count, so nobody can block builds by
   pasting a marker.
 - **A lapsed claim is taken over.** Every couple of minutes each runner looks for `isobot:building` issues

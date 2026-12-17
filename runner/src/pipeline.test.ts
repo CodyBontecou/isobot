@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import { Notifier } from "./notify.js";
-import { alreadyDone, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps } from "./pipeline.js";
+import { alreadyDone, approvalMarker, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps } from "./pipeline.js";
 import type { CheckReport } from "./policy.js";
 import { Store } from "./store.js";
 import { DISCORD_REPLY_MARKER } from "./notes.js";
@@ -1858,6 +1858,37 @@ test("two runners claiming the same approval at once: the earlier claim wins and
   await cycle(pipeline);
   assert.equal(store.get("codybontecou/time.md#62"), null, "the local job is forgotten");
   assert.equal(builder.implementCalls, 0);
+});
+
+test("a claim that lands before this runner reads its baseline still wins: the claims name their approval (vox.md#406)", async () => {
+  const { github, pipeline, store, builder, clock } = setup();
+  github.addPull(OWNER, NAME, 67, "Fix the sync crash", "fix/sync-crash", ["isobot:land"]);
+  github.labelEvents.set(`${OWNER}/${NAME}#67:isobot:land`, 4242);
+  // An older claim, for an earlier approval, that is still live: it doesn't answer this approval.
+  github.addComment(OWNER, NAME, 67, `🛬 taking over\n${approvalMarker(1)}\n\n${leaseMarker("laptop", new Date(clock.t + 5 * 60_000))}`);
+  const read = github.issueComments.bind(github);
+  let first = true;
+  github.issueComments = async (owner, repo, number) => {
+    // The other runner answered the same approval and posted its claim just before this runner read the comments.
+    if (first && number === 67) {
+      first = false;
+      github.addComment(owner, repo, number, `🛬 taking over\n${approvalMarker(4242)}\n\n${leaseMarker("control", new Date(clock.t + 15 * 60_000))}`);
+    }
+    return read(owner, repo, number);
+  };
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#67"), null, "backs off to the earlier claim");
+  assert.equal(builder.reviseFeedback.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 67).at(-1)!, new RegExp(approvalMarker(4242)), "its own claim named the approval too");
+});
+
+test("a live claim for an earlier approval doesn't count against a new one", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 68, "Change", ["isobot:ready"]);
+  github.labelEvents.set(`${OWNER}/${NAME}#68:isobot:ready`, 7);
+  github.addComment(OWNER, NAME, 68, `🤖 picked up\n${approvalMarker(6)}\n\n${leaseMarker("mini", new Date(clock.t + 5 * 60_000))}`);
+  await pipeline.discover();
+  assert.ok(store.get("codybontecou/time.md#68"), "claimed");
 });
 
 test("a runner renews its lease while a job waits, so the claim never lapses under it", async () => {
