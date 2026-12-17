@@ -2633,6 +2633,68 @@ test("device checks a simulator can settle go back to the builder as e2e tests t
   }
 });
 
+test("a device round that runs out of time keeps the reviewed commit and leaves its checks open, instead of failing the job (whereday#179)", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, repo, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [
+    { verdict: "approve", confidence: 0.8, risk: "low", summary: "Looks right; unconfirmed on a device.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "Movements show as arcs on the map", platform: "ios", physical: false }] },
+  ];
+  github.add(OWNER, NAME, 41, "Show movements as arcs", ["isobot:ready"]);
+  builder.during = () => {
+    if (builder.reviewInputs.length) throw new Error("Claude Code timed out after 60 minutes");
+  };
+  await cycle(pipeline);
+
+  const job = store.get("codybontecou/time.md#41")!;
+  assert.notEqual(job.state, "failed");
+  assert.equal(job.prNumber, 100, "the PR is opened from the reviewed commit");
+  assert.ok(repo.calls.includes("discard sha1"), "the round's half-made edits go");
+  assert.ok(store.events(job.id).some(e => e.kind === "round_timeout" && /timed out/.test(e.detail ?? "")));
+  assert.equal(builder.reviewInputs.length, 1, "no second review of an unchanged commit");
+});
+
+test("the same holds for a device round after an approval that clears the bar", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, repo, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, minReviewConfidence: 0.75, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [
+    { verdict: "approve", confidence: 0.8, risk: "low", summary: "Looks right; unconfirmed on a device.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "Movements show as arcs on the map", platform: "ios", physical: false }] },
+  ];
+  github.add(OWNER, NAME, 43, "Show movements as arcs", ["isobot:ready"]);
+  builder.during = () => {
+    if (builder.reviewInputs.length) throw new Error("Claude Code timed out after 60 minutes (plus 12 waiting for devices)");
+  };
+  await cycle(pipeline);
+  const job = store.get("codybontecou/time.md#43")!;
+  assert.notEqual(job.state, "failed");
+  assert.ok(repo.calls.includes("discard sha1"));
+  assert.ok(store.events(job.id).some(e => e.kind === "round_timeout" && /^Device round 1/.test(e.detail ?? "")));
+  assert.deepEqual(github.merged, [], "approved, but its device checks never ran: left to the owner, not merged");
+  assert.ok(store.events(job.id).some(e => e.kind === "gate" && /ran out of time/.test(e.detail ?? "")));
+});
+
+test("a builder that fails a device round some other way still fails the job", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [
+    { verdict: "approve", confidence: 0.8, risk: "low", summary: "Looks right; unconfirmed on a device.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "Movements show as arcs on the map", platform: "ios", physical: false }] },
+  ];
+  github.add(OWNER, NAME, 42, "Show movements as arcs", ["isobot:ready"]);
+  builder.during = () => {
+    if (builder.reviewInputs.length) throw new Error("Claude Code exited 1: something broke");
+  };
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#42")!.state, "failed");
+});
+
 test("a cloud build's device tests run on a Mac through the relay, and its checks boot the devices they need", async () => {
   const devices = new FakeDevices();
   const cloudBuilder = new FakeBuilder();

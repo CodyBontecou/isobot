@@ -540,6 +540,12 @@ export class CloudRepo implements RepoOps {
     await this.git(name, ["commit", "--quiet", "--no-verify", "-m", message], dir);
   }
 
+  async discard(dir: string, sha: string): Promise<void> {
+    const name = sandboxFor(dir);
+    await this.git(name, ["reset", "--hard", "--quiet", sha], dir);
+    await this.git(name, ["clean", "-fdq"], dir);
+  }
+
   /** Brings the workspace's HEAD into the runner's bare clone, as a bundle on top of the commit it started from. */
   async capture(dir: string, branch: string): Promise<string> {
     const name = sandboxFor(dir);
