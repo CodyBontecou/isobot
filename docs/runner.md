@@ -24,7 +24,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    below `minReviewConfidence`, or high risk): the builder gets the reviewer's concerns
    and another round, sharing the same `maxReviewRounds` budget. Changes that could merge
    without you and touch an attack surface get a security pass too. See [review.md](review.md).
-6. The runner pushes and opens a PR with the summary, check results and review.
+6. The runner pushes and opens a PR with the summary, check results and review. The Summary is the builder's
+   first summary, or the [PR description it wrote](#the-builders-pr-description) when it wrote one.
 7. If every gate passes and the repo's autonomy is `merge`, it waits for GitHub
    CI, re-checks the gates, and squash-merges exactly the reviewed commit.
    Otherwise it labels `isobot:review` and explains why. The CI wait is a follow-up
@@ -1595,6 +1596,22 @@ that also blocks the keychain. SwiftPM and xcodebuild sandbox package manifests
 themselves, which macOS can't nest, so inside isobot's sandboxes `swift` and
 `xcodebuild` are wrapped to turn that inner sandbox off (the outer one already
 confines the build).
+
+### The builder's PR description
+
+Builders can't edit their PR: there is no `gh` login or GitHub token in the sandbox (local or cloud), and the
+runner rewrites the PR body after every build anyway, so an edit from inside a round would be lost. Instead the
+builder writes the Summary it wants in Markdown to `.git/isobot-pr-description.md` in its workspace. It sits
+inside `.git` (like the evidence folder), so nothing commits it. After each round the runner reads it, and
+when it pushes it puts the latest version in the PR body in place of the builder's first summary, with its own
+credentials. `Closes #N`, screenshots, the later rounds, the runner's checks and the independent review stay the
+runner's. With no file, the Summary is the builder's first summary, as before. A landed PR (someone else's)
+keeps its author's description and ignores the file. The text is trimmed, control characters dropped and cut at
+30,000 characters. The runner reads the file without following links: a symlink, a hard link, a FIFO or a `.git`
+that points elsewhere reads as no file, so a builder can't make the runner post a file the sandbox kept from it.
+A restart keeps the text in the job's checkpoint and puts it back in the recreated workspace. The builder's rules
+(`PR_DESCRIPTION_RULES` in `runner/src/prDescription.ts`) tell it all this (vox.md#469: a builder asked the owner to
+paste a baseline into the PR because it had no `gh`).
 
 Builders don't get your Link payment and identity skills (`create-payment-credential`,
 `financial-insights`, `use-link-identity`): `builder.settings.permissions.deny` blocks

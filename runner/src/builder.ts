@@ -11,6 +11,7 @@ import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { PauseClock, run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
 import { MATCH_RULES, MATCH_SCHEMA, matchPrompt, parseMatches, type IssueMatch, type MatchInput, type RelatedIssue } from "./issueHygiene.js";
+import { PR_DESCRIPTION_RULES } from "./prDescription.js";
 import { parseSecurityReview, PR_SECURITY_SCHEMA, prSecurityRules } from "./prSecurity.js";
 
 /** Runs one Claude Code process: locally (proc.run), or in a cloud build sandbox (cloud.ts). */
@@ -281,6 +282,7 @@ Rules:
 - If the task is ambiguous, unsafe or impossible, make no changes and explain why in your final message.
 - If the task is already done on this branch (e.g. the bug is already fixed and only waits for a release), make no changes and start your final message with "Already done:" followed by the commit, file and line that do it, and how you confirmed it (a test that passes, the code path you traced).
 - If the task lists other issues and one of them already covers exactly this task (the same problem, which one fix resolves), make no changes and start your final message with "Duplicate of #N:" followed by why they are the same. Use it only for a listed issue, and not for one that is merely related.
+${PR_DESCRIPTION_RULES}
 - Finish with a short summary: what changed, how you verified it, and anything a reviewer should check.`;
 
 /** An MCP server a builder session starts, as `isobot` (its tools are mcp__isobot__*). */

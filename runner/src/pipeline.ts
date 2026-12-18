@@ -73,6 +73,13 @@ export interface RepoOps {
    * nothing commits it. Optional: without it the builder gets the evidence's text only.
    */
   putEvidence?(dir: string, files: { name: string; data: Buffer }[]): Promise<void>;
+  /**
+   * The PR description the builder wrote to the workspace's `.git/isobot-pr-description.md` (prDescription.ts), or null.
+   * Optional: without it the PR's Summary is the builder's final message, as before.
+   */
+  prDescription?(dir: string): Promise<string | null>;
+  /** Puts a kept description back in a workspace a resume recreated, so the builder sees what it wrote. */
+  putPrDescription?(dir: string, text: string): Promise<void>;
   /** Publishes screenshots/recordings and returns a URL per file name (git.ts). */
   publishMedia(prefix: string, files: { file: string; name: string }[], message: string): Promise<Record<string, string>>;
 }
@@ -228,6 +235,8 @@ interface Progress {
   summary: string;
   main: string;
   media: string;
+  /** The PR description the builder wrote (prDescription.ts), kept across a restart that recreates the workspace. */
+  description?: string;
 }
 
 /** What recover() kept of an interrupted build: its work as a commit, and where it was. */
@@ -954,7 +963,10 @@ export class Pipeline {
     if (!(await repo.hasWorkspace(job.branch))) return null;
     const dir = repo.workspacePath(job.branch);
     await repo.commitPending(dir, "WIP: interrupted by a runner restart");
-    return { ...progress, sha: await repo.capture(dir, job.branch) };
+    const sha = await repo.capture(dir, job.branch);
+    // A local resume starts from a fresh clone: the builder's PR description (prDescription.ts) would be gone.
+    const description = await repo.prDescription?.(dir).catch(() => null);
+    return { ...progress, ...(description ? { description } : {}), sha };
   }
 
   private setProgress(id: string, progress: Progress | null): void {
@@ -1142,6 +1154,15 @@ export class Pipeline {
       const seeded = seedReview(store, job.id);
       let run: AgentRun;
       let mainSummary = "";
+      // The builder's own Summary for the PR (prDescription.ts), read after each round; null: its first summary.
+      let description: string | null = null;
+      const readDescription = async (): Promise<string | null> => {
+        if (!repo.prDescription || !workspace) return null;
+        return repo.prDescription(workspace).catch(error => {
+          store.event(job.id, "pr_description", `couldn't read the builder's PR description: ${(error as Error).message.slice(0, 200)}`);
+          return null;
+        });
+      };
       let baseSha: string;
       let noteRounds = 0;
       const sessionId = () => run?.sessionId ?? store.get(job.id)?.sessionId ?? null;
@@ -1164,6 +1185,12 @@ export class Pipeline {
         workspace = await repo.createWorkspace(branch, resume.sha);
         await placeEvidence();
         mainSummary = resume.main;
+        description = resume.description ?? null;
+        // A local resume recreates the workspace: what the builder wrote goes back, so a resumed session finds it.
+        if (description && repo.putPrDescription) {
+          await repo.putPrDescription(workspace, description)
+            .catch(error => store.event(job.id, "pr_description", `couldn't put the builder's PR description back: ${(error as Error).message.slice(0, 200)}`));
+        }
         if (resume.retry) {
           await this.deps.notifier.say(job, `♻️ Trying again after a temporary problem (${resume.retry.slice(0, 200)}). Checks and review run again on the builder's work so far.`);
           run = { ok: true, sessionId: sessionId(), summary: resume.summary };
@@ -1218,7 +1245,8 @@ export class Pipeline {
       const commit = async (message: string) => {
         await repo.commitPending(workspace!, message);
         const captured = await repo.capture(workspace!, branch);
-        committed = { stage: "verify", sha: captured, summary: run.summary, main: mainSummary, media: mediaDir };
+        description = (await readDescription()) ?? description;
+        committed = { stage: "verify", sha: captured, summary: run.summary, main: mainSummary, media: mediaDir, ...(description ? { description } : {}) };
         return captured;
       };
       let sha = await commit(revising ? `Apply owner feedback for #${issue.number}` : `${issue.title} (#${issue.number})\n\nImplemented by isobot for ${issue.url}`);
@@ -1497,7 +1525,11 @@ export class Pipeline {
       await repo.push(sha, branch);
       const media = await this.publishMedia(job, repo, mediaDir, sha);
       const reviewed = securitySha === sha ? security : null;
-      const body = prBody({ issue, run: mainSummary, rounds: laterRounds, checks, review, security: reviewed, diff, media: media.markdown });
+      // The builder's file, as it stands after the last round, in place of its first summary (isobot's own PRs only:
+      // a landed PR's description stays its author's).
+      description = (await readDescription()) ?? description;
+      if (description && !landing) store.event(job.id, "pr_description", `the builder wrote the PR's Summary (${description.length} characters)`);
+      const body = prBody({ issue, run: description ?? mainSummary, rounds: laterRounds, checks, review, security: reviewed, diff, media: media.markdown });
       let pr: PullRequest;
       let existing: PullRequest | null;
       if (landing) {

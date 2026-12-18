@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { PR_DESCRIPTION_FILE } from "./prDescription.js";
 import { ClaudeCodeBuilder } from "./builder.js";
 import { CloudRepo, HttpSandboxApi, remoteChecks, remoteExec, runRemote, sandboxFor, sandboxName, type KeptFile, type SandboxApi, type TaskRequest, type TaskStatus } from "./cloud.js";
 import { isTransient, TransientError } from "./errors.js";
@@ -121,6 +122,23 @@ test("a cloud workspace's commits come back to the runner's clone as bundles, an
   assert.equal(await cloud.hasWorkspace(branch), true);
   await cloud.removeWorkspace(branch);
   assert.equal(await cloud.hasWorkspace(branch), false);
+});
+
+test("the builder's PR description comes back from the sandbox's .git and is never committed", async () => {
+  const { sandbox, cloud } = fixture();
+  const main = await cloud.sync("main");
+  const branch = "isobot/9-baseline";
+  const dir = await cloud.createWorkspace(branch, main);
+  assert.equal(await cloud.prDescription(dir), null);
+  const real = sandbox.map(dir);
+  writeFileSync(path.join(real, "result.md"), "baseline\n");
+  writeFileSync(path.join(real, PR_DESCRIPTION_FILE), "\n## Baseline\n\n| a | b |\n\n");
+  await cloud.commitPending(dir, "Take the baseline");
+  const sha = await cloud.capture(dir, branch);
+  assert.equal(await cloud.prDescription(dir), "## Baseline\n\n| a | b |");
+  assert.doesNotMatch(await cloud.diff(main, sha), /isobot-pr-description/);
+  await cloud.putPrDescription(dir, "Put back");
+  assert.equal(await cloud.prDescription(dir), "Put back");
 });
 
 test("a commit GitHub doesn't have (kept after a restart) is sent to a fresh sandbox as a bundle", async () => {
