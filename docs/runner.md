@@ -706,6 +706,10 @@ the hour resets and carries on by itself.
   their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
   commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
   (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **A builder that times out** returns no result, so the runner reads the session's Claude Code transcript
+  (`~/.claude/projects/...`, in the Container for cloud builds) and adds where the time went to the failure: time in
+  tools against time in the model, time per tool, the five longest steps and the step still running
+  (`runner/src/buildTimeline.ts`). `inspect <job>` shows it; the status line keeps only the first line.
 - **A failed job** (a timeout, five temporary problems in a row, a failed gate) is
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
