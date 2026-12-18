@@ -398,6 +398,8 @@ export class CloudRepo implements RepoOps {
   /**
    * A clone at `baseSha` on `branch` in the job's sandbox. A sandbox that is still up with its workspace
    * already at that commit (a runner restart mid-build) is kept as it is, with its installed dependencies.
+   * Its base file is written again either way: a restart during the first setup can leave the clone and checkout
+   * finishing in the sandbox after the runner that would have written it is gone, and capture() needs it.
    */
   async createWorkspace(branch: string, baseSha: string): Promise<string> {
     const name = this.name(branch);
@@ -405,7 +407,10 @@ export class CloudRepo implements RepoOps {
     const { running } = await this.api.start(name, `${this.local.owner}/${this.local.repo}`);
     if (running) {
       const head = await this.gitAt(name, dir, ["rev-parse", "HEAD"]);
-      if (head.code === 0 && head.stdout.trim() === baseSha) return dir;
+      if (head.code === 0 && head.stdout.trim() === baseSha) {
+        await this.api.writeFile(name, baseFile(name), baseSha);
+        return dir;
+      }
     } else {
       // A new Container: bring back the job's Claude Code sessions, so a revision resumes its builder (vox.md#394).
       await this.restoreSessions(name);
