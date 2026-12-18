@@ -321,6 +321,10 @@ export class FakeRepo implements RepoOps {
   /** Evidence files put in each workspace (evidence.ts). */
   evidence: string[] = [];
   async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> { this.evidence.push(...files.map(f => `${dir}: ${f.name}`)); }
+  /** The builder's PR description file in each workspace (prDescription.ts), by workspace path. */
+  descriptions = new Map<string, string>();
+  async prDescription(dir: string): Promise<string | null> { return this.descriptions.get(dir) ?? null; }
+  async putPrDescription(dir: string, text: string): Promise<void> { this.calls.push(`put description ${dir}`); this.descriptions.set(dir, text); }
   async commitPending(dir: string, message = ""): Promise<void> { this.calls.push(message.startsWith("WIP") ? `wip ${dir}` : "commit"); }
   async discard(dir: string, sha: string): Promise<void> { this.calls.push(`discard ${sha}`); }
   async capture(): Promise<string> { this.commits++; return `sha${this.commits}`; }

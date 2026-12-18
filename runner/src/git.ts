@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { GitHubAuth } from "./githubApp.js";
 import { removeDerivedData } from "./cleanup.js";
+import { readPrDescriptionFile, writePrDescriptionFile } from "./prDescription.js";
 import { skipMarkers } from "./policy.js";
 import { tripwires, type Tripwire } from "./tripwires.js";
 import { isTransient } from "./errors.js";
@@ -119,6 +120,15 @@ export class Repo {
     const target = path.join(dir, ".git", "isobot-evidence");
     mkdirSync(target, { recursive: true });
     for (const file of files) writeFileSync(path.join(target, path.basename(file.name)), file.data);
+  }
+
+  /** The builder's PR description (prDescription.ts): read without following links the builder may have planted. */
+  async prDescription(dir: string): Promise<string | null> {
+    return readPrDescriptionFile(dir);
+  }
+
+  async putPrDescription(dir: string, text: string): Promise<void> {
+    writePrDescriptionFile(dir, text);
   }
 
   workspacePath(name: string): string {
