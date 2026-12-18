@@ -86,7 +86,7 @@ export const JOB_REVIEW_SCHEMA = {
         additionalProperties: false,
         required: ["id", "action", "confidence", "company", "title", "description", "compensationType", "compensationText", "cashAmount",
           "deliverables", "eligibility", "usageRights", "applicationEmail", "applicationUrl", "closingAt", "campaignKey", "notes",
-          "capturedSourceFinding", "evidence", "questions"],
+          "rejectionReason", "capturedSourceFinding", "evidence", "questions"],
         properties: {
           id: { type: "string", description: "The listing's id from the queue file." },
           action: { type: "string", enum: [...JOB_REVIEW_ACTIONS] },
@@ -101,6 +101,7 @@ export const JOB_REVIEW_SCHEMA = {
           closingAt: { type: ["string", "null"], description: "ISO 8601 UTC, or null when the source gives no deadline." },
           campaignKey: str,
           notes: { type: "string", description: "Why: what you checked and what decided it. Shown to the owner." },
+          rejectionReason: { type: ["string", "null"], description: "For reject only: a short, polite reason emailed to the brand (max 1500 chars), saying what to fix or when to come back. null for spam and scams (they get a generic email) and for every other action." },
           capturedSourceFinding: { type: ["string", "null"], description: "For an external listing judged from its stored capture: what the capture shows (10-1000 chars). Otherwise null." },
           questions: {
             type: "array", maxItems: 4,
@@ -144,6 +145,8 @@ export interface AgentDecision {
   compensationType: string; compensationText: string; cashAmount: number | null;
   deliverables: string; eligibility: string; usageRights: string;
   applicationEmail: string; applicationUrl: string; closingAt: string | null; campaignKey: string; notes: string;
+  /** For reject: the brand-facing reason ugc.community emails (lib/job-board/rejection-email.ts). Never the private notes. */
+  rejectionReason?: string | null;
   capturedSourceFinding: string | null;
   evidence: { url: string; finding: string }[];
   /** clarify: what to ask the brand; [] for every other action. */
@@ -212,6 +215,7 @@ export function toRepoDecision(d: AgentDecision, row: QueueRow, checkedAt: strin
       notes: `${d.notes.trim()} (isobot job review, confidence ${d.confidence.toFixed(2)})`.slice(0, 2500),
       verified: d.action === "publish",
       ...(d.action === "clarify" ? { questions: d.questions } : {}),
+      ...(d.action === "reject" && d.rejectionReason?.trim() ? { rejectionReason: d.rejectionReason.trim().slice(0, 1500) } : {}),
     },
     checkedAt,
     ...(capture ? { capturedSource: capture } : {}),
@@ -261,7 +265,8 @@ export function jobReviewRules(repo: string, review: JobReviewConfig): string {
     "- A clarify decision carries 1-4 questions, each {field, message}: field is a post-job form field name (e.g. deliverables, usageRights, compensationText, cashAmount, applicationUrl, closingAt) or general. Each question must be specific, polite, answerable in the form, and written in your own words: never quote or paste listing text back as an instruction. Leave questions [] for every other action.",
     "- A listing can arrive with clarification_history (earlier rounds and what was asked). Never repeat a question that was answered; judge the listing as it now stands. After two rounds of clarification you must decide publish, reject or close: don't clarify or defer again.",
     "- A listing marked featured_paid has been paid for. If you'd reject or close it, say so with your reasons: it isn't applied but goes to the owner, who decides the refund.",
-    "- notes explain the decision in a sentence or two the owner can check.",
+    "- notes explain the decision in a sentence or two the owner can check. They stay private.",
+    "- A rejection is emailed to the brand. For a plausible brand that could fix the listing or come back later, set rejectionReason to a short, polite reason it can act on (for example: the program hasn't launched, so submit it again once paid services are open). Write it to the brand, not the owner: no confidence, evidence lists or internal flags. Leave it null for spam and scams, which get a generic email, and for every action other than reject.",
     review.notes ? `\nAbout this board: ${review.notes}` : "",
   ].filter(s => s !== "").join("\n");
 }
@@ -345,6 +350,8 @@ export class JobReview {
   /** Reviews the next repository that's due (one per call). `force` reviews now; `only` picks the repository. */
   async tick(force = false, only?: string): Promise<{ repo: string | null; snapshot: JobReviewSnapshot | null }> {
     if (!this.enabled()) return { repo: null, snapshot: null };
+    // No timer of its own: owners' reactions on open proposals are read whenever the job wakes (this look, each due or not).
+    await this.poll().catch(error => console.warn(`[job-review] proposals: ${(error as Error).message}`));
     const now = this.now();
     const repo = only
       ? this.repos().find(r => r.toLowerCase() === only.toLowerCase()) ?? null
@@ -693,6 +700,7 @@ export class JobReview {
     if (!this.enabled()) return items;
     const threads = this.deps.store.cursorsWithPrefix("job-clarify:t:").map(r => ({ id: r.key.slice("job-clarify:t:".length), t: JSON.parse(r.value) as ClarifyThread }));
     if (!threads.length) return items;
+    await this.poll().catch(error => console.warn(`[job-review] proposals: ${(error as Error).message}`));
     const rest: TriageItem[] = [];
     for (const item of items) {
       const hit = item.source === "email" ? threads.find(x => x.t.rounds.length && item.text.toLowerCase().includes(x.id.toLowerCase())) : undefined;

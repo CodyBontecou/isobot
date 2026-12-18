@@ -20,7 +20,8 @@ export const CALENDAR_MAX_DAYS = 43;
  * trains, ASO, content and crash audit did. Errors (`*_error`) are matched separately.
  */
 export const HIGHLIGHT_KINDS = ["state:merged", "state:shipped", "state:failed", "train", "aso_applied", "aso_live",
-  "aso_proposed", "content_proposed", "content_dropped", "crash_issue", "pr_sweep_closed", "dropped", "already_done"];
+  "aso_proposed", "content_proposed", "content_dropped", "crash_issue", "pr_sweep_closed", "dropped", "already_done",
+  "duplicate", "issue_sweep", "triage_joined"];
 const HIGHLIGHT_LIMIT = 800;
 /** How far back a runner snapshot lists closed issues and PRs (CLOSED_DAYS in runner/src/dashboard.ts). */
 const ITEM_WINDOW_DAYS = 14;

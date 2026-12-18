@@ -500,7 +500,10 @@ that dies, sleeps or is switched off stops renewing, and its lease lapses.
   removes the ready label and comments that `<name>` has it. Approve it again once that build is
   done.
 - Two runners that claim the same approval at the same moment both post a lease, read the
-  issue again, and the earlier comment wins; the other forgets its job.
+  issue again, and the earlier comment wins; the other forgets its job. Each claim names the approval it answers
+  (the `isobot:ready` or `isobot:land` label event, `<!-- isobot:claim-for=… -->`), so a claim that landed before
+  the other runner even read the comments still counts against it (vox.md#406, 2026-12-17: control and the MacBook
+  both took one PR and built it side by side). A live claim for an earlier approval doesn't.
 - Only leases written by the runner's own GitHub account count, so nobody can block builds by
   pasting a marker.
 - **A lapsed claim is taken over.** Every couple of minutes each runner looks for `isobot:building` issues
@@ -728,14 +731,19 @@ the hour resets and carries on by itself.
     comment saying why, until a note of yours sends it back to work.
 
   After the last round, `continue` isn't on offer: it closes or comes to you. Gate reasons only you can clear (a
-  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
-  [alarm](review.md)) are never
-  pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
+  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns) are never
+  pursued, and a paused-merges hold waits. Such a hold leaves one `pursuit` event naming the reason, and `status` and
+  the queue show it ("left to you by PR pursuit: …"); otherwise they show each PR's next round. The
+  [alarm](review.md) is not one of them: the judge takes it. For device tests that fail everywhere (after their
+  retries on fresh devices) it usually sends the builder to fix the tests or their setup; for a collapsed review it
+  continues only with a materially different approach, and otherwise closes the PR (vox.md#519/#520/#523 and about
+  15 collapsed reviews sat parked on the alarm, 2026-12-16).
+  Policy holds are checked again on each pass, so a rule change reaches jobs already parked.
 - **Device tests failing on the environment** (a simulator argent couldn't restart, the relay, no Mac, an install
   that never ran): when every device test failed and the failures carry those signatures, the [alarm](review.md)
   doesn't hand the PR to you. The job retries on fresh devices 30 minutes and then 2 hours later, keeping the
-  builder's commit and its attempts, and goes to you only if the run on fresh devices still has nothing passing
-  after the second retry.
+  builder's commit and its attempts, and goes to PR pursuit's judge if the run on fresh devices still has nothing
+  passing after the second retry.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on
@@ -751,6 +759,10 @@ the hour resets and carries on by itself.
   other work and not yet released) makes no changes and says `Already done:` with the commit or code that does it.
   The issue then closes as completed with that explanation, instead of `isobot:failed`. Reopen it and comment
   `retry` if it isn't.
+- **Duplicate**: the task lists the repository's other issues (open, or closed as fixed in the last 30 days). A
+  builder that finds one of them already covers exactly this task makes no changes and says `Duplicate of #n:` with
+  why. The issue then closes as a duplicate of #n, instead of `isobot:failed`. Only a listed issue counts, one that
+  wasn't closed as not planned or a duplicate. See [One problem, one issue](#one-problem-one-issue).
 - **Claude Code signed out**: treated as temporary; `doctor` says so.
 - **Restart, crash or reboot**: launchd restarts the runner, and interrupted builds
   pick up where they were. On startup, before clearing workspaces, the runner commits
@@ -763,7 +775,8 @@ the hour resets and carries on by itself.
   the job's attempts. If the workspace is gone (a reboot cleared it) or the session is,
   the build starts over from the task and the saved commit, or from scratch. A cloud build's work lives in its
   sandbox, which outlives the runner: a runner on a fresh disk (the control Container after a deploy) clones the
-  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. So you can
+  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. A kept commit lives only on the disk it was kept on: if a later deploy replaces that disk before the job
+  restarts, the job revises its PR from the branch (or starts over) and the `interrupted` event says the commit is gone. So you can
   restart the runner to deploy a change without draining the queue first.
 - **Job history**: a builder session that starts without its earlier conversation (a first build after a failure, a
   revision whose session is gone, e.g. a recycled cloud sandbox, or a build another runner took over) gets a brief of
@@ -980,12 +993,13 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
    it, and the ship issue closes. On failure the output goes on the ship issue and the work waits
    for the next train.
 
-A repo's first train waits for you to add `isobot:ready` to its ship issue. Later trains don't.
+Every train ships after its hold, a repo's first one included; nothing waits for your approval. Add `isobot:ready` to a
+ship issue to ship it right away, or `isobot:stop` (or close it) to hold it.
 
-A ship issue that waits (a first train's approval, a version still in review) doesn't go stale: at most once an
+A ship issue that waits (a long hold, a version still in review) doesn't go stale: at most once an
 hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
 commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
-hold timer and your `isobot:ready` stay. While a first train waits for you, Discord gets a ⏳ reminder once a day.
+hold timer and your `isobot:ready` stay.
 
 ### TestFlight instead of the App Store
 
@@ -1034,7 +1048,8 @@ Add `production` to a TestFlight train to send its builds to the App Store once 
    goes out once the version is live. Set `"announce": false` where another service already announces App Store
    releases (Health.md, whose iOS releases `asc-webhook-worker` posts).
 
-A repo's first weekly release waits for you to add `isobot:ready` to its release issue. Later ones don't.
+Every weekly release submits after its hold, a repo's first one included. `isobot:ready` on the release issue submits
+it right away; `isobot:stop` or closing it skips the week.
 Only builds uploaded after this shipped are on record, so the first week after deploying passes quietly.
 A failed step leaves the work for next week and says on the issue which step failed; a half-staged version
 may be left in App Store Connect to fix or delete. Pausing, resuming or finishing a phased rollout early is
@@ -1069,7 +1084,7 @@ they don't hurry an App Store train. TestFlight crash reports come from betas an
    does nothing. The issue also links Apple's
    [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
 
-A first train or first App Store release still waits for your `isobot:ready`. With `isobot:stop`, closing the issue,
+Fast-lane trains and releases don't wait for your approval either; `isobot:ready` skips their hold. With `isobot:stop`, closing the issue,
 a failed submission, or a build TestFlight rejects or can't find within 6 hours, the fixes go out with the next
 weekly release. The fast lane doesn't try again on its own. A regular TestFlight build waiting on Beta App Review
 still holds the next regular train, but not a fast-lane upload.
@@ -1174,7 +1189,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
    and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
-   it). A version PR that fails CI is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
+   it). A version PR that fails CI is closed and the work waits for the next train. A merge GitHub refuses because a
+   required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
+   again until the version PR's 2-hour deadline. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
    the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
@@ -1192,7 +1209,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
    `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
 
-The first build and the first production release of each app wait for your `isobot:ready`. The runner's Play key
+Builds and production releases go after their holds, each app's first ones included; `isobot:ready` skips a hold. The runner's Play key
 needs release rights for production (the same as Play rollouts).
 
 ## Content train
@@ -1457,6 +1474,9 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    decision per listing (publish, reject, close, defer or clarify) with its fields, its evidence and a confidence.
    Listing text is untrusted data to it. A listing that comes back after a clarification carries its
    `clarification_history`, so a question that was answered isn't asked again.
+   A rejection also carries `rejectionReason`, the brand-facing reason ugc.community emails to the brand (its
+   `docs/job-board.md`, "Rejection email"): written for a plausible brand that could fix the listing or come back,
+   null for spam and scams (they get the generic email). The notes stay private.
 3. **Apply.** Decisions at or above `minConfidence` (default 0.8) are applied with the repo's `apply` command;
    `featuredMinConfidence` (default 0.9) for a paid Featured listing. Rejecting or closing a paid Featured listing is
    never applied, whatever the confidence: rejecting one refunds the brand, so the report flags it (💳) for the owner,
@@ -1469,7 +1489,7 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    `{field, message}` questions, where `field` is a post-job form field name or `general`. Spam, scams and listings that
    ask creators to pay are still rejected. A clarification is **never applied automatically**, whatever its confidence:
    the runner posts it to the staff channel as a proposal (the listing, the questions, the email preview) and applies it
-   with the repo's `apply` command only after an owner's 👍 (🚫 dismisses it; an unanswered one expires after 7 days).
+   with the repo's `apply` command only after an owner's 👍 (🚫 dismisses it; an unanswered one expires after 7 days). Reactions aren't polled on a timer: the runner reads them whenever the job already wakes (each job review look, and when a brand reply arrives in inbox triage), and the staff chat can approve or dismiss one at once.
    To change the questions, tell the staff chat: it proposes `job_clarify` with your wording and sends that on 👍.
    Each one is recorded as sent unchanged, sent edited or dismissed (`job-clarify:log` in the store), so we can judge
    later whether auto-sending is safe. `jobReview.clarify` is `"propose"`, the only accepted value; auto-sending
@@ -1523,6 +1543,30 @@ builds and Google Play testing-track releases alike, in the launch post's format
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
 bounds, measures each change by value per first download against the period before it, and undoes one that clearly
 lost money. An owner's 🛑 on a change's post undoes it too. See [Pricing train](pricing.md).
+
+## One problem, one issue
+
+The same bug often reaches isobot more than once: an email and a Discord thread, two threads, a review and a message.
+Each copy used to become its own issue, and the copy waited as a failed or stale job after the other was fixed (of
+51 triage-filed issues from 2026-10-15 to 2026-12-14, at least 5 repeated one already filed). Three places stop
+that (`runner/src/issueHygiene.ts`):
+
+1. **Triage** sees each repository's open issues and those closed as fixed in the last 30 days (cached 10 minutes).
+   A report of a problem that already has an issue goes on that issue as a comment ("Another report of this
+   problem": the source and what the report adds, under the same privacy rules as a new issue) instead of a new
+   issue, and doesn't count against `maxProposalsPerTriage`. A report on a closed issue isn't reopened: a report
+   after a fix most often predates its release. The digest flags it ("reported again after it was closed") so you
+   can reopen it if the fix is out. A GitHub issue someone filed gets a pointer to the existing one and stays open.
+2. **The builder** gets the same list and may stop with `Duplicate of #n:` (see
+   [When things go wrong](#when-things-go-wrong)).
+3. **The issue sweep** (duty `issue-sweep`, every 30 minutes, `issueSweep: false` turns it off): for each issue
+   closed as completed since its last look, it asks a model which open issues isobot's triage filed are the same
+   problem, and closes those at confidence 0.8 or more as duplicates, with a comment that links the fixed issue and
+   says why. One model call per fixed issue that has candidates. The first pass only sets where to start. Results
+   post to Discord (🧹 **Issue sweep**) and the board's events.
+
+Only issues isobot filed are ever closed automatically. Each close starts with `Duplicate of #n` (so GitHub links
+the two) and says why; if it's wrong, reopen the issue and say how it differs.
 
 ## Pull request sweep
 

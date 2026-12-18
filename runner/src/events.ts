@@ -32,6 +32,7 @@ export type EventData =
   | { type: "dropped"; v: 1; reasons: string[] }
   // The builder found the issue already done on the default branch; it closed as completed (Pipeline.closeAlreadyDone).
   | { type: "already_done"; v: 1 }
+  | { type: "duplicate"; v: 1; of: number }
   // Job devices that stopped mid-job and were booted again before checks (DeviceLease.revive).
   | { type: "devices_revived"; v: 1; devices: string[] }
   // GitHub refused a merge for a race (a required check not reported yet, a base that just moved); isobot waits for CI and tries again (Pipeline.retryRefusedMerge).
@@ -65,6 +66,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "blocked": return `waiting on ${data.on.join(", ")}`;
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";
+    case "duplicate": return `duplicate of #${data.of}: closed`;
     case "second_opinion": return `Second reviewer (${data.model}) ${data.approve ? "cleared" : "didn't clear"} the outside-change checks (${data.tripwires} found): ${firstLine(data.summary)}`;
     case "second_opinion_failed": return `Second reviewer unavailable, try ${data.attempt} (${firstLine(data.reason)})`;
     case "merge_retry": return `GitHub refused merging PR #${data.pr} for now (${firstLine(data.reason)}); retry ${data.attempt}`;

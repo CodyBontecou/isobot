@@ -23,7 +23,7 @@ const decision = (id: string, action: AgentDecision["action"], confidence: numbe
   compensationType: "cash", compensationText: "USD $150 per video", cashAmount: 150,
   deliverables: "3 videos", eligibility: "US", usageRights: "Organic, 6 months", applicationEmail: "",
   applicationUrl: "https://brand.example/apply", closingAt: null, campaignKey: `brand-${id}`, notes: "Checked the brand's application page.",
-  capturedSourceFinding: null, evidence: [{ url: "https://brand.example/apply", finding: "Application form is live and names the brief." }],
+  rejectionReason: null, capturedSourceFinding: null, evidence: [{ url: "https://brand.example/apply", finding: "Application form is live and names the brief." }],
   questions: [],
   ...extra,
 });
@@ -99,6 +99,16 @@ test("the confidence bar: publishes need minConfidence, Featured ones more, and 
   assert.equal(shouldApply(decision("a", "reject", 0.95), row("a"), LIMITS), true);
   assert.equal(shouldApply(decision("a", "defer", 0.2), row("a"), LIMITS), true);
   assert.equal(shouldApply(decision("a", "defer", 0.2), row("a", { status: "published", source_kind: "external" }), LIMITS), false, "deferring a live listing unpublishes it");
+});
+
+test("toRepoDecision sends the brand-facing rejection reason only with a rejection", () => {
+  const reject = toRepoDecision(decision("r", "reject", 0.95, { rejectionReason: "  Pre-launch: submit it again once paid services are open.  " }), row("r"), NOW.toISOString()) as { review: Record<string, unknown> };
+  assert.equal(reject.review.rejectionReason, "Pre-launch: submit it again once paid services are open.");
+  assert.doesNotMatch(String(reject.review.notes), /Pre-launch/, "the reason is separate from the private notes");
+  const spam = toRepoDecision(decision("s", "reject", 0.99, { rejectionReason: null }), row("s"), NOW.toISOString()) as { review: Record<string, unknown> };
+  assert.equal("rejectionReason" in spam.review, false, "spam gets the generic email");
+  const publish = toRepoDecision(decision("p", "publish", 0.9, { rejectionReason: "stray" }), row("p"), NOW.toISOString()) as { review: Record<string, unknown> };
+  assert.equal("rejectionReason" in publish.review, false);
 });
 
 test("toRepoDecision fills ids, timestamps and the capture from the queue, not the agent", () => {

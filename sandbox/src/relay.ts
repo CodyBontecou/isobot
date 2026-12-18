@@ -42,6 +42,10 @@ export class RelayHub extends DurableObject<RelayEnv> {
       agent TEXT, attempts INTEGER NOT NULL DEFAULT 0, result TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL)`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS tasks_state ON tasks (state, created)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS jobs (job TEXT PRIMARY KEY, repo TEXT NOT NULL, agent TEXT, last INTEGER NOT NULL)");
+    // Time the job's tasks spent waiting: in the queue for a Mac, then on the Mac for the checkout and devices.
+    if (!this.rows<{ name: string } & Record<string, SqlStorageValue>>("PRAGMA table_info(jobs)").some(c => c.name === "waited")) {
+      this.sql.exec("ALTER TABLE jobs ADD COLUMN waited INTEGER NOT NULL DEFAULT 0");
+    }
     // Owner grants: decided by the owner's helper, never by a Mac agent or a sandbox.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS grants (
       id TEXT PRIMARY KEY, job TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL, state TEXT NOT NULL,
@@ -82,7 +86,7 @@ export class RelayHub extends DurableObject<RelayEnv> {
       const row = this.rows("SELECT * FROM tasks WHERE id = ?", message.id)[0];
       if (row && row.state === "running" && row.agent === me.id) {
         this.sql.exec("UPDATE tasks SET state = 'done', result = ?, updated = ? WHERE id = ?", JSON.stringify(message.result), now, row.id);
-        this.sql.exec("UPDATE jobs SET last = ? WHERE job = ?", now, row.job);
+        this.sql.exec("UPDATE jobs SET last = ?, waited = waited + ? WHERE job = ?", now, message.result.setupMs ?? 0, row.job);
       }
     }
     this.dispatch();
@@ -121,6 +125,11 @@ export class RelayHub extends DurableObject<RelayEnv> {
     if (row.state === "running") return { state: "running", agent: row.agent ?? "", runningMs: now - row.updated };
     const task = JSON.parse(row.body) as Task;
     return { state: "queued", waitingMs: now - row.created, reason: queueReason(task, this.agents()) };
+  }
+
+  /** How long the job's relay tasks have waited so far (queue, checkout, devices): the runner leaves it out of build timeouts. */
+  waited(job: string): number {
+    return this.rows<{ waited: number } & Record<string, SqlStorageValue>>("SELECT waited FROM jobs WHERE job = ?", job)[0]?.waited ?? 0;
   }
 
   /** A sandbox asks for a path on the owner's Mac; `job` and `repo` come from the Worker. */
@@ -223,7 +232,8 @@ export class RelayHub extends DurableObject<RelayEnv> {
       if (!agent || !this.send(agent, { t: "task", task })) continue;
       const now = Date.now();
       this.sql.exec("UPDATE tasks SET state = 'running', agent = ?, attempts = attempts + 1, updated = ? WHERE id = ?", agent, now, row.id);
-      this.sql.exec("UPDATE jobs SET agent = ?, last = ? WHERE job = ?", agent, now, task.job);
+      // `updated` is when it was queued (or queued again after its Mac was lost).
+      this.sql.exec("UPDATE jobs SET agent = ?, last = ?, waited = waited + ? WHERE job = ?", agent, now, Math.max(0, now - row.updated), task.job);
       const info = agents.find(a => a.id === agent);
       if (info) info.busy++;
     }

@@ -751,6 +751,8 @@ export interface RunnerConfig {
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
   prSweep?: PrSweepConfig;
+  /** The issue sweep (issueHygiene.ts): false turns it off. Default on. */
+  issueSweep?: boolean;
   /** The board's Artifacts view, kept current from claude.ai (artifacts.ts). Off without this block. */
   artifacts?: ArtifactsConfig;
   /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
@@ -1239,6 +1241,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(r.evalMaxCases, 1, 100)) fail("review.evalMaxCases must be 1-100");
     if (!whole(r.evalCleanCases, 0, 100)) fail("review.evalCleanCases must be 0-100");
   }
+  if (config.issueSweep !== undefined && typeof config.issueSweep !== "boolean") fail("issueSweep must be true or false");
   if (config.prSweep) {
     const s = config.prSweep;
     if (s.enabled !== undefined && typeof s.enabled !== "boolean") fail("prSweep.enabled must be true or false");

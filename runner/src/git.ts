@@ -6,7 +6,11 @@ import type { GitHubAuth } from "./githubApp.js";
 import { removeDerivedData } from "./cleanup.js";
 import { skipMarkers } from "./policy.js";
 import { tripwires, type Tripwire } from "./tripwires.js";
+import { isTransient } from "./errors.js";
 import { run, workerEnv, type RunResult } from "./proc.js";
+
+/** What GitHub (or any git remote) says when asked for a commit it hasn't got. */
+const MISSING_COMMIT = /not our ref|couldn't find remote ref|unadvertised object|no such remote ref|bad object/i;
 
 export interface DiffStat {
   files: { path: string; added: number; removed: number; binary: boolean }[];
@@ -149,6 +153,22 @@ export class Repo {
     });
   }
 
+  /**
+   * Whether the bare clone has `sha` (see ensureCommit), fetched from GitHub when it's there. False when GitHub doesn't
+   * have it either (a commit kept on a disk that's gone); a network failure is thrown, so it's retried, not lost.
+   */
+  async hasCommit(sha: string): Promise<boolean> {
+    try {
+      await this.ensureCommit(sha);
+      return true;
+    } catch (error) {
+      // GitHub saying it hasn't got the commit comes as "git fetch failed", which reads as a network failure.
+      if (MISSING_COMMIT.test((error as Error).message)) return false;
+      if (isTransient(error)) throw error;
+      return false;
+    }
+  }
+
   /** Fetches one commit from GitHub into the bare clone (e.g. the base a relay snapshot assumes). */
   fetchCommit(sha: string): Promise<void> {
     return this.exclusive(async () => {
@@ -226,6 +246,11 @@ export class Repo {
     if (!status.stdout.trim()) return;
     await this.git(["add", "-A"], dir);
     await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
+  }
+
+  async discard(dir: string, sha: string): Promise<void> {
+    await this.git(["reset", "--hard", "--quiet", sha], dir);
+    await this.git(["clean", "-fdq"], dir);
   }
 
   /** Copies the workspace's HEAD into the runner's bare clone and returns that commit. */
