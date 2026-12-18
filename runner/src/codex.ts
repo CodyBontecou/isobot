@@ -9,6 +9,7 @@ import {
   type AgentRun, type Builder, type ConcernVerdict, type ExecFn, type JobDevices, type McpServer, type ImplementInput, type ReviewInput, type ReviseInput,
   type SecurityReview, type SecurityReviewInput, type SessionTools, type ShellToolFactory, type TriageInput, type VerifyInput,
 } from "./builder.js";
+import { MATCH_RULES, MATCH_SCHEMA, matchPrompt, parseMatches, type IssueMatch, type MatchInput } from "./issueHygiene.js";
 import type { RunnerConfig } from "./config.js";
 import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
@@ -295,7 +296,14 @@ export class CodexBuilder implements Builder {
     const result = await this.inEmptyDir(cwd => this.call({
       cwd, prompt: triagePrompt(input), rules: TRIAGE_RULES, access: "none", timeoutMs: 20 * 60_000, schema: TRIAGE_SCHEMA,
     }));
-    return parseTriage(result.structured, new Set(input.items.map(item => item.id)), new Set(input.repos.map(r => r.toLowerCase())));
+    return parseTriage(result.structured, new Set(input.items.map(item => item.id)), new Set(input.repos.map(r => r.toLowerCase())), input.issues);
+  }
+
+  async matchIssues(input: MatchInput): Promise<IssueMatch[]> {
+    const result = await this.inEmptyDir(cwd => this.call({
+      cwd, prompt: matchPrompt(input), rules: MATCH_RULES, access: "none", timeoutMs: 10 * 60_000, schema: MATCH_SCHEMA,
+    }));
+    return parseMatches(result.structured, new Set(input.candidates.map(c => c.number)));
   }
 
   async releaseNotes(input: ReleaseNotesInput): Promise<ReleaseNotes> {

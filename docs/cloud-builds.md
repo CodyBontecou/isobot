@@ -44,6 +44,16 @@ local.
   the runner stops what was running there, commits what the builder left, and resumes the same
   Claude Code session in the same Container. If the Container is gone (idle 30 minutes or
   evicted), the job starts over from the commit the runner kept, which is uploaded as a bundle.
+- **What outlives a Container and the runner's disk.** After every builder round (each `capture`) and before a
+  Container is destroyed, the runner keeps the sandbox's Claude Code sessions (`/root/.claude/projects`, as
+  `sessions.tgz`) and the job's newest work (a bundle on top of `main`, `commit.bundle`) with the sandbox Worker:
+  `PUT /keep/<sandbox>/<file>`, in R2 under `keep/` in the `isobot-relay` bucket, never on GitHub (transcripts
+  carry private evidence). A new Container for the job gets its sessions back, so a revision days later (a PR
+  behind main, a pursuit round) resumes its builder instead of starting a fresh session (vox.md#394). A runner
+  whose disk a deploy replaced brings a commit it kept after a restart back from the bundle (health-md#781,
+  vox.md#406). Keeping is best effort: a failure is logged, and the job falls back to a fresh session with the
+  history brief, or to its PR branch. Kept files expire 30 days after the job's last save (an R2 lifecycle rule:
+  `npx wrangler r2 bucket lifecycle add isobot-relay keep-expiry keep/ --expire-days 30`).
 - **GitHub throttling.** GitHub sometimes answers the sandbox's clone (or the checkout that fetches
   a partial clone's files) with `429`, even with the Worker's token, because Cloudflare's egress is
   shared. The runner retries in place after 30 s and 2 min, then requeues the job with the usual
@@ -143,6 +153,11 @@ their commands run on a Mac that is connected to the relay:
 - **No credentials cross.** The Container calls the Worker's own host; its outbound handler answers, naming the job
   from the Container it serves, so a sandbox can only submit and read its own tasks. Macs authenticate with
   `RELAY_AGENT_TOKEN`; a Mac only runs tasks for repositories its own config marks `macRelay`.
+- **Waiting doesn't eat the build's time.** The hub adds up each job's waiting: time in the queue for a Mac,
+  plus the time the Mac reports for the checkout and for waiting for and booting devices (`setupMs`). When a cloud
+  builder session reaches its timeout, the runner asks `GET /relay/jobs/:name` and moves the deadline by what the
+  job waited during that session, up to one more timeout's worth, as a Mac build leaves device waits out
+  (`PauseClock`). A timeout then reads "timed out after 60 minutes (plus N waiting for devices)".
 - **Ending.** When the runner removes a cloud workspace it ends the relay job: the Mac releases the devices and
   deletes the checkout, and the job's snapshots leave R2. Jobs idle for 3 hours end anyway.
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadConfig, type RunnerConfig } from "./config.js";
-import type { TriageDecision, TriageItem } from "./builder.js";
+import { triagePrompt, type TriageDecision, type TriageItem } from "./builder.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { simpleParser } from "mailparser";
@@ -62,6 +62,78 @@ test("Discord source maps categories to repos, starts at now, then returns only 
   assert.equal(second.cursors["discord:1000000000000000002"], "2000000000000000004");
   store.setCursor("discord:1000000000000000002", "2000000000000000004");
   assert.deepEqual((await source.collect(store)).items, [], "nothing new on the next pass");
+});
+
+test("a Discord report spread over a video and short follow-ups reaches triage as one item, with its thread's context", async () => {
+  const store = new Store(":memory:");
+  const thread = "1000000000000000006";
+  const at = (minutes: number) => new Date(Date.UTC(2026, 11, 7, 6, minutes)).toISOString();
+  const tester = (id: string, content: string, minutes: number, attachments: { filename: string; contentType: string }[] = []) =>
+    ({ ...message(id, thread, content, "tester"), author: { id: "7", username: "tester", displayName: "Tester" }, createdAt: at(minutes), attachments });
+  const owner = { ...message("2000000000000000010", thread, "Thanks, looking into it <@7>", "cody"), author: { id: "1", username: "cody", displayName: "Cody" }, createdAt: at(1) };
+  const pages: Record<string, unknown[]> = { [thread]: [owner] };
+  const fetcher = (async (url: string) => {
+    const parsed = new URL(url);
+    if (parsed.pathname.endsWith("/channels")) return Response.json({ channels });
+    return Response.json({ messages: pages[parsed.searchParams.get("channelId")!] ?? [] });
+  }) as typeof fetch;
+  const source = new DiscordSource("https://pi.test", "token", { "time.md": "codybontecou/time.md" }, fetcher, async () => new Set(["1"]));
+  for (const [key, value] of Object.entries((await source.collect(store)).cursors)) store.setCursor(key, value);
+
+  pages[thread] = [
+    tester("2000000000000000013", "So right now it's unusable", 5),
+    tester("2000000000000000012", "This happened for the first time with the latest TestFlight", 3),
+    tester("2000000000000000011", "", 2, [{ filename: "RPReplay.mov", contentType: "video/quicktime" }]),
+    owner,
+  ];
+  const { items } = await source.collect(store);
+  assert.equal(items.length, 1, "one person's run of messages is one item");
+  const [item] = items;
+  assert.equal(item.id, "discord:2000000000000000011");
+  assert.deepEqual(item.seenIds, ["discord:2000000000000000012", "discord:2000000000000000013"]);
+  assert.equal(item.text, '[thread "a thread" in #general] [attached video: RPReplay.mov]\nThis happened for the first time with the latest TestFlight\nSo right now it\'s unusable');
+  assert.equal(item.context, "Cody (developer): Thanks, looking into it @member");
+  assert.equal(item.thread, thread);
+  assert.equal(item.filedIssue, undefined);
+  assert.doesNotMatch(triagePrompt({ items, repos: [], maxProposals: 1 }), /seenIds|"thread"/, "bookkeeping never reaches the model");
+
+  store.setCursor(`triage:discord-issue:${thread}`, "https://github.com/codybontecou/time.md/issues/9");
+  store.setCursor(`discord:${thread}`, "2000000000000000013");
+  pages[thread] = [tester("2000000000000000014", "any news?", 9), ...pages[thread]];
+  const again = await source.collect(store);
+  assert.equal(again.items[0].filedIssue, "https://github.com/codybontecou/time.md/issues/9", "follow-ups know the issue already filed from their thread");
+  assert.match(again.items[0].context!, /Tester: \[attached video: RPReplay\.mov\]/);
+});
+
+test("triage marks every folded message seen, remembers the issue a thread produced, and lists who waits on a reply", async () => {
+  const config = { ...loadConfig(), autoApprove: undefined };
+  const store = new Store(":memory:");
+  const github = new FakeGitHub();
+  const builder = new FakeBuilder();
+  builder.triageResult = {
+    digest: "",
+    decisions: [{ id: "discord:5", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "small", title: "UI unresponsive since the latest TestFlight", spec: "Steps…", confidence: 0.8, reason: "video plus follow-ups" }],
+    waiting: [
+      { id: "discord:5", note: "UI unusable since the latest TestFlight, asked twice" },
+      { id: "email:1", note: "emails are answered elsewhere" },
+    ],
+  };
+  const posted: string[] = [];
+  const notifier = new Notifier({ webhookUrl: "https://discord.test/webhook", fetcher: (async (_url: string, init: RequestInit) => {
+    posted.push(JSON.parse(String(init.body)).content);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch });
+  const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
+    { id: "discord:5", source: "discord" as const, repo: "codybontecou/time.md", author: "fan", url: "https://discord.com/channels/1/6/5", text: "[attached video: a.mov]", seenIds: ["discord:7"], thread: "6" },
+    { id: "email:1", source: "email" as const, repo: null, author: "a", url: null, text: "question" },
+  ] }) }];
+
+  await triage({ config, store, github, builder, notifier, sources });
+  assert.ok(store.isSeen("triage", "discord:5") && store.isSeen("triage", "discord:7"));
+  assert.equal(store.cursor("triage:discord-issue:6"), "https://github.com/codybontecou/time.md/issues/1");
+  assert.match(posted[0], /🙋 \*\*Waiting on you\*\*/);
+  assert.match(posted[0], /• codybontecou\/time\.md: UI unusable since the latest TestFlight, asked twice <https:\/\/discord\.com\/channels\/1\/6\/5> \(filed: <https:\/\/github\.com\/codybontecou\/time\.md\/issues\/1>\)/);
+  assert.doesNotMatch(posted[0], /emails are answered elsewhere/);
 });
 
 test("GitHub source returns untriaged issues once", async () => {

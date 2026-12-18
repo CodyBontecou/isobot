@@ -4,7 +4,8 @@
   "maxConcurrentJobs": 3,
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
-    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "tree"
+    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
+    "experiments"
   ],
   "deviceBudget": {
     "ios": 1,
@@ -61,6 +62,7 @@
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
+  "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
   "playRollout": {},
@@ -141,7 +143,8 @@
       "6758960270": "codybontecou/GitSync.md",
       "6754865693": "codybontecou/Instarep.ly",
       "6761960794": "codybontecou/whereday",
-      "6758967337": "codybontecou/vox.md"
+      "6758967337": "codybontecou/vox.md",
+      "6826421489": "isolated-tech/Thumble"
     },
     "countries": [
       "us",
@@ -177,7 +180,7 @@
       { "project": "Instarep.ly", "repo": "codybontecou/Instarep.ly", "match": ["Instarep"] },
       { "project": "isobot", "repo": "codybontecou/isobot", "match": ["isobot"] },
       { "project": "B-Line", "match": ["B-Line", "B Line", "Fleet Map"] },
-      { "project": "Thumble", "match": ["Thumble"] },
+      { "project": "Thumble", "repo": "isolated-tech/Thumble", "match": ["Thumble"] },
       { "project": "Mappey", "match": ["Mappey"] },
       { "project": "Mooney", "match": ["Mooney"] },
       { "project": "Isolated Tech", "match": ["Isolated Tech"] },
@@ -218,7 +221,9 @@
       "com.bontecou.syncmd": "codybontecou/GitSync.md",
       "bontecou.Voxboard": "codybontecou/vox.md",
       "md.vox.android": "codybontecou/vox.md",
-      "tech.isolated.screentime": "codybontecou/screentime.md"
+      "tech.isolated.screentime": "codybontecou/screentime.md",
+      "com.thumble.ios": "isolated-tech/Thumble",
+      "com.thumble.android": "isolated-tech/Thumble"
     }
   },
   "tree": {
@@ -691,6 +696,14 @@
     },
     "codybontecou/ugc-community": {
       "executor": "cloudflare",
+      "experiments": {
+        "site": "ugc.community",
+        "reportUrl": "https://ugc.community/api/experiments/report",
+        "tokenEnv": "UGC_EXPERIMENTS_TOKEN",
+        "pages": ["/", "/jobs", "/creators", "/companies", "/post-job", "/tutorials", "/guide"],
+        "forbiddenPaths": ["app/privacy/", "app/terms/", "lib/auth/", "lib/analytics/", "lib/email/", "lib/email-list/", "lib/admin/", "app/api/", "app/(dashboard)/", "app/(auth)/", "migrations/", "lib/experiments/report.ts", "lib/experiments/access.ts", "public-worker.ts"],
+        "notes": "One experiment at a time; the app's report decides it (lib/experiments/report.ts decide()). Discovery stays free: never gate search or contact behind payment. Copy follows AGENTS.md: flat primary buttons, no gradients in dark mode, numbers only from live D1 data."
+      },
       "checks": ["pnpm install --frozen-lockfile", "pnpm lint", "pnpm test", "pnpm cf:build"],
       "notes": "ugc.community: Next.js 16 on Cloudflare Workers through OpenNext, with D1 (bindings JOB_BOARD and CREATOR_DATABASE, migrations in migrations/job-board and migrations/creator-database) and a separate public static Worker (wrangler.public.jsonc). Uses pnpm 11. These checks are the same as GitHub CI on every PR (.github/workflows/ci.yml): pnpm lint, pnpm test (every lib/**/*.test.ts and the CLI tests, files in parallel) and pnpm cf:build (Next plus the OpenNext bundle, as deployed); put new tests under lib/<area>/ so pnpm test picks them up. Every push to main deploys (.github/workflows/deploy.yml): pending D1 migrations first, then both Workers and live smoke checks, so a migration must also work with the code still live: add tables and columns, drop or rename only once nothing uses them. Follow AGENTS.md: primary buttons are flat (ink in light mode, white in dark mode) with no gradient or glow; the sunset gradient is only an accent, and dark mode has no gradients.",
       "jobReview": {
@@ -728,6 +741,25 @@
         "sources": ["lib/job-board/", "lib/public-api/", "packages/cli/", "app/api/", "docs/job-board.md", "README.md"],
         "notes": "The site and the product are the same Next.js app, so the 'app' side is the code behind the job board, job posting, accounts, public API, CLI and MCP endpoints. The creator rewards program was retired: any page still offering it is the site being wrong. Privacy and terms pages are legal pages."
       }
+    },
+    "isolated-tech/Thumble": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm test && npm run check",
+        "npm run mobile:check",
+        "npm run desktop:test && npm run website:test"
+      ],
+      "devices": {
+        "ios": {
+          "deviceType": "iPhone 17"
+        },
+        "android": {
+          "avd": "isobot-api35"
+        }
+      },
+      "notes": "Thumble: a phone gamepad for World of Warcraft (ConsolePort). npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
     }
   }
 }
