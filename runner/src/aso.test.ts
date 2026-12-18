@@ -185,6 +185,7 @@ test("parseProposal keeps the brand and Apple's limits, falling back field by fi
 test("research measures the draft and new phrases in the tracker and posts the diff to the staff channel only", async () => {
   const { train, tracker, posts, agents, app, store, setOutput, repo } = setup({ notes: "Keep it about notes." });
   store.setCursor("aso:6758960270:report", "2026-11-23");
+  store.setCursor(`content:${app.owner}/${app.repo}:ai:aso`.toLowerCase(), JSON.stringify({ day: "2026-11-23", hints: "AI answers call it a Git client for Obsidian." }));
   tracker.board = board([{ text: "github", rank: 30, volume: 88, inListing: true, checkedAt: "2026-11-23T07:00:00" }]);
   setOutput({
     action: "propose", reason: "", rationale: "Trade low-demand words for git notes.",
@@ -202,6 +203,7 @@ test("research measures the draft and new phrases in the tracker and posts the d
   assert.equal(agents[0].tools, "Read,Grep,Glob");
   assert.match(agents[0].system, /Keep it about notes/);
   assert.match(agents[0].prompt, /github \| #30 \| 88 \| 40 \| in listing/);
+  assert.match(agents[0].prompt, /2026-11-23 AI visibility audit[\s\S]*Git client for Obsidian/);
   assert.ok(repo.calls.some(c => c.startsWith("remove aso__research-")), "the checkout is removed");
   assert.equal(result.proposal.keywords, "github,markdown,vault", "the tracker's fitted keyword field");
   const text = posts.join("\n");

@@ -72,6 +72,48 @@ export function mayWrite(lease: Lease | null, runnerId: string, epoch: number, n
   return Boolean(lease && lease.holder === runnerId && lease.epoch === epoch && lease.until > now);
 }
 
+/**
+ * Leader lanes (docs/runner.md#lanes). Each lane is its own lease with its own holder and epoch, so the leader
+ * duties can be split between runners: `main` holds everything not moved yet, and `cloud` holds the duties
+ * `cloudDuties` (runner/config/isobot.json) hands to the always-on control container. A runner that asks without
+ * naming a lane (an older runner) asks for `main`, which is stored where the single lease always was.
+ */
+export const LANES = ["main", "cloud"] as const;
+export type Lane = typeof LANES[number];
+
+export function isLane(value: unknown): value is Lane {
+  return typeof value === "string" && (LANES as readonly string[]).includes(value);
+}
+
+/** Where a lane's lease is kept in the Durable Object's storage. */
+export function leaseKey(lane: Lane): string {
+  return lane === "main" ? "lease" : `lease:${lane}`;
+}
+
+/**
+ * Whether a push may write: `epochs` names, per lane, the epoch the runner believes it holds. Any one lane still
+ * held under its epoch is enough, because the lanes' duties write disjoint cursors; a runner that holds none of the
+ * lanes it names (it lost them without knowing) is refused, as before.
+ */
+export function mayWriteAny(leases: Partial<Record<Lane, Lease | null>>, runnerId: string, epochs: Partial<Record<Lane, number>>, now: number): boolean {
+  return LANES.some(lane => epochs[lane] !== undefined && mayWrite(leases[lane] ?? null, runnerId, epochs[lane]!, now));
+}
+
+/** A push's `epochs`: `{ main: 4, cloud: 2 }`, or the older form, a bare `epoch` for `main`. */
+export function pushEpochs(body: { epoch?: unknown; epochs?: unknown }): Partial<Record<Lane, number>> | null {
+  if (body.epochs !== undefined) {
+    if (!body.epochs || typeof body.epochs !== "object" || Array.isArray(body.epochs)) return null;
+    const epochs: Partial<Record<Lane, number>> = {};
+    for (const [lane, epoch] of Object.entries(body.epochs as Record<string, unknown>)) {
+      if (!isLane(lane) || typeof epoch !== "number" || !Number.isInteger(epoch)) return null;
+      epochs[lane] = epoch;
+    }
+    return epochs;
+  }
+  const epoch = Number(body.epoch);
+  return Number.isInteger(epoch) ? { main: epoch } : null;
+}
+
 /** A shared-state row: a runner cursor or a triage mark (`table`), with `value` null for a deleted one. */
 export interface SharedRow {
   table: "cursors" | "seen";

@@ -22,6 +22,12 @@ export interface GateInput {
   securityMinSeverity?: Severity;
   /** The repository's merge breaker (outcomes.ts): set while a recent bad isobot merge holds automatic merges back. */
   hold?: { until: string; reason: string } | null;
+  /**
+   * A final review still comes after GitHub CI (requireCi): an approval with no open concerns leaves its confidence,
+   * risk and blockers to it, so a doubt CI can settle doesn't hand the PR to the owner before CI runs. A change
+   * request or open concerns still count now. A blocker the final review keeps still goes to the owner (gate()).
+   */
+  reviewAfterCi?: boolean;
 }
 
 export interface GateDecision {
@@ -29,9 +35,13 @@ export interface GateDecision {
   reasons: string[];
   /** Some reason is the owner's doing (stop label, a note, an edit, a closed issue): theirs to settle, never dropped. */
   ownerHold?: boolean;
+  /** Not now, but not the owner's either (tripwires.ts): the gate runs again at `until` (ISO). */
+  defer?: { until: string; why: string };
+  /** Where an outside-originated change came from (tripwires.ts outsideOrigin); its merge counts toward the daily cap. */
+  outside?: string;
 }
 
-const TEST_FILE = /(^|\/)(tests?|__tests__|spec|[^/]*Tests?)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.swift$|Test\.kt$/;
+export const TEST_FILE = /(^|\/)(tests?|__tests__|spec|[^/]*Tests?)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.swift$|Test\.kt$/;
 
 /** Why the review alone keeps a change out of main. The builder gets another round for each of these. */
 export function reviewShortfalls(review: Review, policy: Pick<RepoPolicy, "minReviewConfidence">): string[] {
@@ -40,6 +50,14 @@ export function reviewShortfalls(review: Review, policy: Pick<RepoPolicy, "minRe
   if (review.confidence < policy.minReviewConfidence) reasons.push(`reviewer confidence ${review.confidence.toFixed(2)} is below ${policy.minReviewConfidence}`);
   if (review.risk === "high") reasons.push("the reviewer rated the change high risk");
   return reasons;
+}
+
+/**
+ * An approval with no open concerns: what it falls short on (confidence, risk, blockers) is a judgement the final
+ * review after CI can make again. Concerns are code problems the builder had its rounds for; CI doesn't settle them.
+ */
+export function scoreOnly(review: Review): boolean {
+  return review.verdict === "approve" && review.concerns.length === 0;
 }
 
 /** How much an approval's confidence must rise over two review rounds to be worth a third. */
@@ -86,7 +104,7 @@ export function evaluateGate(input: GateInput): GateDecision {
   if (input.issueLabels.some(label => label.toLowerCase() === input.stopLabel.toLowerCase())) reasons.push("the issue has the stop label");
   if (!checks.configured) reasons.push("no runner checks are configured for this repository");
   else if (!checks.passed) reasons.push("runner checks failed");
-  reasons.push(...reviewShortfalls(review, policy));
+  if (!(input.reviewAfterCi && scoreOnly(review))) reasons.push(...reviewShortfalls(review, policy));
   if (diff.files.length === 0) reasons.push("the change is empty");
   const stray = strayPaths(policy, diff);
   if (stray.protected.length) reasons.push(`touches protected paths: ${stray.protected.slice(0, 8).join(", ")}`);
@@ -161,6 +179,11 @@ export function skipMarkers(patch: string): { path: string; marker: string }[] {
 }
 
 /** Minimal glob: `**` spans directories, `*` stays within one, `?` is one character. Case-insensitive. */
+/** Paths under _granted/ (the owner's shared copies, sandbox/relay/mcp.mjs), at any depth. */
+export function grantedPaths(files: string[]): string[] {
+  return files.filter(f => f === "_granted" || f.startsWith("_granted/") || f.includes("/_granted/"));
+}
+
 export function matchesGlob(file: string, glob: string): boolean {
   let pattern = "";
   for (let i = 0; i < glob.length; i++) {

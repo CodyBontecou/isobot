@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateConfig, type ContentConfig, type RunnerConfig } from "./config.js";
+import { contentPolicy, policyFor, validateConfig, type ContentConfig, type RunnerConfig } from "./config.js";
 import { ContentTrain, contentEvidenceKey, CONTENT_BUILD_RULES, parseResearch, parseSearchTotals, publishedUrls, researchDue, type ContentDeps } from "./content.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Notifier } from "./notify.js";
@@ -246,11 +246,47 @@ test("research stops below the credit floor and says so once a day", async () =>
   const { config, store, github } = setup();
   store.setCursor("content:credits:balance", "120");
   const t = train(config, store, github);
+  t.outputs.push({ creditsRemaining: 120 });
   await t.content.tick();
   store.setCursor(`content:${REPO}:last`.toLowerCase(), "");
   await t.content.tick();
-  assert.equal(t.agentCalls.length, 0);
+  assert.deepEqual(t.agentCalls.map(c => c.allowedTools), [["mcp__plugin_openseo_openseo__whoami"]], "only the live balance check ran, no research");
   assert.equal(t.posted.filter(p => /Content research paused: OpenSEO balance 120/.test(p)).length, 1);
+});
+
+test("a low stored balance is re-checked live, and research resumes once credits are back", async () => {
+  const { config, store, github } = setup();
+  store.setCursor("content:credits:balance", "120");
+  const t = train(config, store, github);
+  t.outputs.push({ creditsRemaining: 900 });
+  t.outputs.push({
+    action: "propose", kind: "guide", title: "Export Time data to CSV", brief: "Brief", targetQueries: [],
+    targetUrl: "", privateEvidence: "", reason: "", creditsStart: 900, creditsEnd: 880,
+  });
+  await t.content.tick();
+  assert.equal(t.agentCalls.length, 2);
+  assert.deepEqual(t.agentCalls[0].allowedTools, ["mcp__plugin_openseo_openseo__whoami"]);
+  assert.equal(store.cursor("content:credits:balance"), "880");
+  assert.ok(t.posted.some(p => /Content research resumed: OpenSEO balance 900/.test(p)));
+});
+
+test("a live balance still below the floor keeps the pause, and is not re-checked within the hour", async () => {
+  const { config, store, github } = setup();
+  store.setCursor("content:credits:balance", "120");
+  let now = new Date(2026, 10, 18, 9);
+  const t = train(config, store, github, { now: () => now });
+  t.outputs.push({ creditsRemaining: 150 });
+  await t.content.tick();
+  assert.equal(t.agentCalls.length, 1);
+  assert.equal(store.cursor("content:credits:balance"), "150");
+  now = new Date(2026, 10, 18, 9, 30);
+  await t.content.maybeResearch({ owner: OWNER, repo: NAME, content: config.repos[REPO].content! }, true);
+  assert.equal(t.agentCalls.length, 1);
+  now = new Date(2026, 10, 18, 10, 5);
+  t.outputs.push({ creditsRemaining: 160 });
+  await t.content.maybeResearch({ owner: OWNER, repo: NAME, content: config.repos[REPO].content! }, true);
+  assert.equal(t.agentCalls.length, 2);
+  assert.equal(store.cursor("content:credits:balance"), "160");
 });
 
 test("merged content is recorded once its pages are live, with the site's IndexNow script", async () => {
@@ -307,6 +343,31 @@ test("publishing waits until a production deploy contains the merge, then report
   assert.match(u.said.at(-1)!, /no successful production deploy was found \(the Production environment\)/);
 });
 
+test("a site that deploys through the repo's release keeps onMerge and publishes once the release passed", async () => {
+  const { config, store, github } = setup({ deploy: { release: true } });
+  config.repos[REPO].release = { onMerge: ["pnpm run deploy"], onShip: [], replaySafe: true };
+  assert.deepEqual(contentPolicy(policyFor(config, REPO)).release, { onMerge: ["pnpm run deploy"], onShip: [], replaySafe: true });
+  assert.deepEqual(contentPolicy({ ...policyFor(config, REPO), content: SITE }).release.onMerge, [],
+    "sites deployed by their own CI still run no release steps");
+  const site = { owner: OWNER, repo: NAME, content: config.repos[REPO].content! };
+  github.add(OWNER, NAME, 9, "CSV guide", ["isobot:content"], "Brief\n\n---\n**Kind:** guide");
+  await github.createPull(OWNER, NAME, { head: "isobot/9-csv", base: "main", title: "x", body: "Published URLs: https://timemd.app/blog/csv/" });
+  await github.merge(OWNER, NAME, 100);
+  store.enqueue(OWNER, NAME, 9, "CSV guide", "content");
+  store.update("codybontecou/time.md#9", { state: "merged", prNumber: 100 });
+  let clock = new Date();
+  const t = train(config, store, github, { now: () => clock });
+  t.outputs.push({ indexNow: "submitted", logged: true, note: "" });
+  await t.content.publish(site);
+  assert.equal(t.agentCalls.length, 0, "merged but not released yet");
+  store.update("codybontecou/time.md#9", { state: "released" });
+  await t.content.publish(site);
+  assert.equal(t.agentCalls.length, 1);
+
+  config.repos[REPO].release = { onMerge: [], onShip: [] };
+  assert.throws(() => validateConfig(config), /needs release\.onMerge commands/);
+});
+
 test("content configuration is validated", () => {
   const config = testConfig();
   config.repos[REPO] = { content: { ...SITE, checks: [] } };
@@ -318,6 +379,8 @@ test("content configuration is validated", () => {
   config.repos[REPO] = { content: { ...SITE, minReviewConfidence: 1.5 } };
   assert.throws(() => validateConfig(config), /content\.minReviewConfidence must be in \(0, 1\]/);
   config.repos[REPO] = { content: { ...SITE, deploy: { workflow: "a.yml", environment: "Production" } as never } };
+  assert.throws(() => validateConfig(config), /content\.deploy must be/);
+  config.repos[REPO] = { content: { ...SITE, deploy: { release: "yes" } as never } };
   assert.throws(() => validateConfig(config), /content\.deploy must be/);
   config.repos[REPO] = { content: SITE };
   config.content = { hours: [22, 6] };
@@ -402,4 +465,68 @@ test("the weekly report keeps Search Console totals for the board, and skips one
   await t.content.report(site, true);
   assert.equal(store.cursor("content:codybontecou/time.md:search:2026-11-18"), null);
   assert.equal(parseSearchTotals({ clicks: -1, impressions: 1, ctr: 0, position: 1 }), null);
+});
+
+test("the weekly AI visibility audit keeps counts and gaps, feeds research and ASO, and sends each off-site task once", async () => {
+  const { config, store, github } = setup();
+  const t = train(config, store, github);
+  const site = { owner: OWNER, repo: NAME, content: config.repos[REPO].content! };
+  const audit = {
+    runId: "run-1", digest: "ChatGPT 2/12 named.", topCompetitor: "Screen Time Plus", reportId: "rep-1", creditsStart: 1000, creditsEnd: 980,
+    engines: [{ engine: "chatgpt", answered: 12, mentioned: 2, cited: 3 }, { engine: "gemini", answered: 12, mentioned: 14, cited: 0 }],
+    gaps: ["best screen time app for Mac · ChatGPT, Gemini · Screen Time Plus · no page"],
+    offsite: [{ title: "Submit to AlternativeTo", why: "Cited by 3 answers", draft: "Hi…" }],
+    appStoreHints: "AI answers call it a screen time tracker.",
+  };
+  t.outputs.push(audit);
+  const result = await t.content.aiVisibility(site, true);
+  assert.equal(result!.engines.length, 1, "a count above its answers is dropped");
+  assert.deepEqual(JSON.parse(store.cursor("content:codybontecou/time.md:ai:2026-11-18")!),
+    { runId: "run-1", engines: [{ engine: "chatgpt", answered: 12, mentioned: 2, cited: 3 }], topCompetitor: "Screen Time Plus" });
+  assert.equal(store.cursor("content:credits:2026-11-18"), "20");
+  assert.match(t.posted[0], /weekly AI visibility\nChatGPT 2\/12/);
+  assert.match(t.posted[1], /off-site, for you: Submit to AlternativeTo/);
+  assert.ok(t.agentCalls[0].allowedTools.includes("mcp__plugin_openseo_openseo__explore_prompt"));
+  assert.ok(!t.agentCalls[0].allowedTools.some(tool => /run_ai_visibility_check|set_ai_visibility_schedule|save_ai_visibility_tracker/.test(tool)));
+  assert.match(store.cursor("content:codybontecou/time.md:ai:aso")!, /screen time tracker/);
+
+  // Next week the same task, worded a little differently, isn't sent again.
+  t.outputs.push({ ...audit, offsite: [{ title: "submit to AlternativeTo!", why: "", draft: "" }] });
+  await t.content.aiVisibility(site, true);
+  assert.equal(t.posted.filter(p => /off-site/.test(p)).length, 1);
+  assert.match(t.agentCalls[1].prompt, /already sent[\s\S]*Submit to AlternativeTo/);
+
+  // Research sees the gaps.
+  t.outputs.push({ action: "skip", kind: "post", title: "", targetQueries: [], targetUrl: "", brief: "", privateEvidence: "", reason: "nothing", creditsStart: null, creditsEnd: null });
+  await t.content.maybeResearch(site, true);
+  assert.match(t.agentCalls[2].prompt, /AI visibility gaps from the 2026-11-18 audit[\s\S]*best screen time app for Mac/);
+  assert.ok(t.agentCalls[2].allowedTools.includes("mcp__plugin_openseo_openseo__get_ai_visibility_results"));
+});
+
+test("the AI visibility audit runs on its weekday, once, uses free tools when the day's budget is spent, and keeps last week's gaps when no run was read", async () => {
+  const { config, store, github } = setup();
+  const site = { owner: OWNER, repo: NAME, content: config.repos[REPO].content! };
+  // 2026-11-18 is a Wednesday.
+  config.content = { aiVisibilityWeekday: 3, maxCreditsPerDay: 100 };
+  const t = train(config, store, github);
+  store.setCursor("content:codybontecou/time.md:ai:gaps", JSON.stringify({ day: "2026-11-11", gaps: ["old gap"] }));
+  store.setCursor("content:credits:2026-11-18", "100");
+  t.outputs.push({ runId: null, digest: "No scheduled run finished this week.", engines: [], gaps: [], offsite: [], appStoreHints: "", topCompetitor: null, reportId: null, creditsStart: 500, creditsEnd: 500 });
+  await t.content.aiVisibility(site);
+  assert.equal(t.agentCalls.length, 1);
+  assert.ok(!t.agentCalls[0].allowedTools.some(tool => /explore_prompt|get_serp_results/.test(tool)));
+  assert.match(t.agentCalls[0].system, /use only free tools/);
+  assert.match(store.cursor("content:codybontecou/time.md:ai:gaps")!, /old gap/);
+  await t.content.aiVisibility(site);
+  assert.equal(t.agentCalls.length, 1, "once a day");
+  config.content.aiVisibilityWeekday = null;
+  assert.equal(await t.content.aiVisibility(site), null);
+  config.content.aiVisibilityWeekday = 7;
+  assert.throws(() => validateConfig(config), /content\.aiVisibilityWeekday must be 0-6 or null/);
+});
+
+test("comparison is a content kind, and the build rules ask for answer-first, citable, fair pages", () => {
+  assert.equal(parseResearch({ action: "propose", kind: "comparison", title: "A vs B", brief: "x" }).kind, "comparison");
+  assert.match(CONTENT_BUILD_RULES, /first two sentences/);
+  assert.match(CONTENT_BUILD_RULES, /site makes one of the apps/);
 });

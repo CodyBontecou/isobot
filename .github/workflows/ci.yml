@@ -31,6 +31,7 @@ jobs:
             watchdog/package-lock.json
             sandbox/package-lock.json
             board/package-lock.json
+            control/package-lock.json
       - run: npm ci
       - run: npm ci --prefix runner
       - run: npm ci --prefix cloudflare
@@ -38,6 +39,7 @@ jobs:
       - run: npm ci --prefix watchdog
       - run: npm ci --prefix sandbox
       - run: npm ci --prefix board
+      - run: npm ci --prefix control
       - name: Typecheck
         run: |
           npm run typecheck
@@ -47,13 +49,16 @@ jobs:
           npm run watchdog:typecheck
           npm run sandbox:typecheck
           npm run board:typecheck
+          npm run control:typecheck
       - name: Test
         run: npm test
 
   # The check-sandbox and shell-tool tests need sandbox-exec, so they skip on Linux; run them here.
   # macOS runners can queue for a long time, so this job is kept small.
   sandbox:
-    runs-on: macos-latest
+    # Mac mini self-hosted runner (ci-runner account): hosted macOS queues for hours at
+    # times. Public repo, so PRs from forks stay on hosted macOS.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","isobot-mini"]') || 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
