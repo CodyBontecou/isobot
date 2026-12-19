@@ -6,6 +6,7 @@ import { configuredRepos, type AppStoreConfig, type ImapAccount, type RunnerConf
 import type { GitHubApi } from "./github.js";
 import { CONTROLS, PROPOSAL_CONTROLS, type Notifier } from "./notify.js";
 import type { Decisions } from "./decisions.js";
+import { relatedIssues, type RelatedIssue } from "./issueHygiene.js";
 import type { Store } from "./store.js";
 
 /** New inbound items since the last pass, plus the cursor moves to apply once triage succeeds. */
@@ -423,6 +424,11 @@ export interface TriageDeps {
   sources: Source[];
   /** The decision model's shadow (decisions.ts): asked beside Claude, never acted on. Null or absent: off. */
   decisions?: Decisions | null;
+  /**
+   * Takes out the emails that reply on a job board clarification (matched by the listing reference, not the sender),
+   * proposes for the owner's approval what they ask for, and returns the items still to triage (jobReview.ts handleReplies).
+   */
+  jobReview?: { handleReplies(items: TriageItem[]): Promise<TriageItem[]> };
 }
 
 export interface TriageReport {
@@ -431,7 +437,13 @@ export interface TriageReport {
   digest: string;
 }
 
-interface Proposal { title: string; url: string; approved: boolean }
+interface Proposal { title: string; url: string; approved: boolean; /** Added to this existing issue, not filed anew. */ sameAs?: { number: number; state: "open" | "closed" } }
+
+/** Each repository's issue list for triage, reused for a few minutes: triage runs every couple of minutes. */
+const issueCache = new Map<string, { at: number; list: RelatedIssue[] }>();
+const ISSUE_CACHE_MS = 10 * 60_000;
+/** For tests: forget the cached issue lists. */
+export function clearIssueCache(): void { issueCache.clear(); }
 
 /** One triage pass: collect → decide (model) → propose (GitHub issues awaiting the owner's approval) → digest. */
 export async function triage(deps: TriageDeps): Promise<TriageReport> {
@@ -447,6 +459,17 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     }
   }
   const commitCursors = () => { for (const [key, value] of Object.entries(cursors)) deps.store.setCursor(key, value); };
+  if (deps.jobReview && items.length) {
+    try {
+      const rest = await deps.jobReview.handleReplies(items);
+      const kept = new Set(rest.map(i => i.id));
+      // A claimed reply is handled (or reported) there: it never reaches the general triage, and isn't read twice.
+      for (const item of items) if (!kept.has(item.id)) deps.store.markSeen("triage", item.id);
+      items.splice(0, items.length, ...rest);
+    } catch (error) {
+      console.warn(`[triage] job replies: ${(error as Error).message}`);
+    }
+  }
   if (items.length === 0) {
     commitCursors();
     return { items: 0, proposals: [], digest: "" };
@@ -466,6 +489,22 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
   } catch (error) {
     console.warn(`[triage] jev shadow: ${(error as Error).message}`);
   }
+  // What's already filed, so a report of a known problem joins its issue (issueHygiene.ts) instead of opening another:
+  // the repositories the items name, or every one when an item names none (email, voice notes). Content-train issues
+  // aren't reports, and short summaries keep the prompt small (~230 issues across the repos on 2026-12-14).
+  const issues: Record<string, RelatedIssue[]> = {};
+  const named = items.map(item => item.repo);
+  for (const name of new Set(named.some(r => !r) ? repos : named as string[])) {
+    const [owner, repo] = name.split("/");
+    const cached = issueCache.get(name.toLowerCase());
+    if (cached && Date.now() - cached.at < ISSUE_CACHE_MS) { issues[name] = cached.list; continue; }
+    try {
+      issues[name] = await relatedIssues(deps.github, owner, repo, new Date(), undefined, { skipLabels: [deps.config.labels.content], summaryChars: 120 });
+      issueCache.set(name.toLowerCase(), { at: Date.now(), list: issues[name] });
+    } catch (error) {
+      console.warn(`[triage] existing issues of ${name}: ${(error as Error).message}`);
+    }
+  }
   const proposals: TriageReport["proposals"] = [];
   const digests: string[] = [];
   // People waiting on the owner's reply, so a report nobody answered is never just ignored.
@@ -476,7 +515,7 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
   // If a chunk fails, cursors stay put and the next pass retries; `seen` marks keep finished items from repeating.
   for (let start = 0; start < items.length; start += TRIAGE_CHUNK) {
     const chunk = items.slice(start, start + TRIAGE_CHUNK);
-    const result = await deps.builder.triage({ items: chunk, repos, publicRepos, maxProposals: Math.max(budget, 0), hints: deps.config.vox?.hints });
+    const result = await deps.builder.triage({ items: chunk, repos, publicRepos, maxProposals: Math.max(budget, 0), hints: deps.config.vox?.hints, issues });
     if (result.digest) digests.push(result.digest);
     try {
       deps.decisions?.recordTriage(chunk, result.decisions);
@@ -496,10 +535,13 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
       if (item.repo && item.repo.toLowerCase() !== decision.repo?.toLowerCase()) decision.repo = item.repo;
       try {
         const isPublic = publicRepos.some(r => r.toLowerCase() === decision.repo!.toLowerCase());
-        const proposal = await propose(deps, decision, item, isPublic);
+        const existing = decision.sameAs ? issues[Object.keys(issues).find(r => r.toLowerCase() === decision.repo!.toLowerCase()) ?? ""]?.find(i => i.number === decision.sameAs) : undefined;
+        const proposal = existing ? await addToIssue(deps, decision, item, isPublic, existing) : await propose(deps, decision, item, isPublic);
         proposals.push(proposal);
+        if (existing) deps.store.event(null, "triage_joined", `${decision.repo}#${existing.number}: another report (${item.source}) added instead of a new issue`);
         if (item.thread) deps.store.setCursor(filedIssueKey(item.thread), proposal.url);
-        budget--;
+        // Adding to an issue isn't new work: it doesn't use up the pass's proposals.
+        if (!existing) budget--;
       } catch (error) {
         console.warn(`[triage] proposal for ${decision.id} failed: ${(error as Error).message}`);
       }
@@ -515,14 +557,16 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
   // With a bot, each proposal awaiting approval gets ✅/🧹 reactions: on the digest when it is the
   // only issue the digest links (the bridge only acts on messages about exactly one issue), else on
   // a short message of its own.
-  const unapproved = proposals.filter(p => !p.approved);
+  const unapproved = proposals.filter(p => !p.approved && !p.sameAs);
   const filed = (item: TriageItem) => item.thread ? deps.store.cursor(filedIssueKey(item.thread)) : null;
   const controls = deps.notifier.threads;
 
   const lowReviews = items.filter(item => item.source === "appstore" && (item.rating ?? 5) <= 2);
   const lines = [
     `🗂 **isobot triage**: ${items.length} new item${items.length === 1 ? "" : "s"}, ${proposals.length} proposal${proposals.length === 1 ? "" : "s"}.`,
-    ...proposals.map(p => `• ${p.approved ? "🏗 " : ""}${p.title} <${p.url}>`),
+    ...proposals.map(p => p.sameAs
+      ? `• 🔗 ${p.sameAs.state === "closed" ? "⚠️ reported again after it was closed: " : "another report of "}${p.title} <${p.url}>${p.sameAs.state === "closed" ? " (check the fix is released; reopen it if not)" : ""}`
+      : `• ${p.approved ? "🏗 " : ""}${p.title} <${p.url}>`),
     ...(lowReviews.length ? [`⚠️ ${lowReviews.length} App Store review${lowReviews.length === 1 ? "" : "s"} at 2 stars or fewer:`] : []),
     ...lowReviews.map(r => `• ${"★".repeat(r.rating ?? 0)} ${r.repo}: ${r.text.split("\n\n")[1]?.slice(0, 80) || "(no title)"} <${r.url}>`),
     ...(waiting.length ? [`🙋 **Waiting on you** (no reply yet):`] : []),
@@ -582,6 +626,36 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
   const issue = await deps.github.createIssue(owner, repo, decision.title, `${decision.spec}${source}${footer}`,
     [...(approved ? [labels.ready, labels.auto] : [labels.proposed]), ...(kindLabel ? [kindLabel] : [])]);
   return { title: decision.title, url: issue.url, approved };
+}
+
+/**
+ * A report of a problem that already has an issue: it goes on that issue as a comment (the source, and what this
+ * report adds), so one issue collects every report. A closed issue isn't reopened here: a report after a fix most
+ * often predates its release, and the digest flags it for the owner. A GitHub issue someone filed gets a pointer to
+ * the existing one, and stays open for the owner to close.
+ */
+async function addToIssue(deps: TriageDeps, decision: TriageDecision, item: TriageItem, isPublic: boolean, existing: RelatedIssue): Promise<Proposal> {
+  const [owner, repo] = decision.repo!.split("/");
+  const marker = `<!-- isobot:triage:${item.id} -->`;
+  const url = `https://github.com/${owner}/${repo}/issues/${existing.number}`;
+  if (item.source === "github") {
+    const number = Number(item.id.split("#")[1]);
+    if (number !== existing.number) {
+      await deps.github.comment(owner, repo, number,
+        `This looks like the same problem as #${existing.number}${existing.state === "closed" ? ", which was closed as fixed" : ""}. Follow that issue for updates; if this is different, say how.
+${marker}`);
+    }
+    return { title: `${decision.title} (#${number} → #${existing.number})`, url: item.url ?? url, approved: false, sameAs: { number: existing.number, state: existing.state } };
+  }
+  const who = isPublic ? "" : ` from ${item.author}`;
+  const link = item.url && item.source !== "email" ? `: ${item.url}` : "";
+  const source = item.source === "vox" ? "the owner's Vox.md voice note"
+    : item.source === "appstore" ? `an App Store review (${item.rating}/5 stars)${link}`
+    : `${item.source === "email" ? "an" : "a"} ${item.source} message${who}${link}`;
+  const after = existing.state === "closed" ? "\n\nThis report came in after the issue was closed. If the fix is already released, it may not have worked: reopen this issue." : "";
+  await deps.github.comment(owner, repo, existing.number,
+    `## Another report of this problem\n\nFrom ${source}.${decision.spec.trim() ? `\n\n${decision.spec.trim()}` : ""}${after}\n\n<sub>Added by isobot triage instead of a new issue (confidence ${decision.confidence.toFixed(2)}): ${decision.reason}</sub>\n${marker}`);
+  return { title: decision.title, url, approved: false, sameAs: { number: existing.number, state: existing.state } };
 }
 
 /** The distinct GitHub issues a message links, as the bridge counts them. */

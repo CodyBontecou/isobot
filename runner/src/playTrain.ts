@@ -1,6 +1,6 @@
 import { configuredRepos, policyFor, type PlayBumpConfig, type PlayTrainConfig, type RunnerConfig } from "./config.js";
 import type { GoogleJson } from "./crashes.js";
-import { isOwnLogin, type GitHubApi, type WorkflowRun } from "./github.js";
+import { isOwnLogin, MERGE_RACE, type GitHubApi, type WorkflowRun } from "./github.js";
 import { PUBLISHER_SCOPE } from "./google.js";
 import { cleanNotes, fallbackNotes, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
@@ -478,8 +478,12 @@ export class PlayTrain {
     try {
       await github.merge(owner, repo, bump.pr, bump.sha, `Android ${running.versionName} (${running.versionCode}): version for the Google Play release (#${bump.pr})`);
     } catch (error) {
+      const message = (error as Error).message;
+      // Every check seen so far is green, but a required one hasn't reported or finished yet (a job behind a
+      // `needs:` or queued on a self-hosted runner): wait and try again until the version PR's deadline.
+      if (MERGE_RACE.test(message) && this.now().getTime() - Date.parse(bump.openedAt) < BUMP_TIMEOUT_MS) return;
       await github.closePull(owner, repo, bump.pr).catch(() => undefined);
-      return this.failed(owner, repo, train, running, `version PR #${bump.pr} couldn't merge: ${(error as Error).message.slice(0, 300)}`);
+      return this.failed(owner, repo, train, running, `version PR #${bump.pr} couldn't merge: ${message.slice(0, 300)}`);
     }
     await this.dispatch(owner, repo, train, { ...running, bump: undefined, startedAt: this.now().toISOString() });
   }

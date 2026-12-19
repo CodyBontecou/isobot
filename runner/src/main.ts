@@ -21,6 +21,7 @@ import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
 import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
+import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
@@ -37,7 +38,7 @@ import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
-import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec } from "./cloud.js";
+import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript } from "./cloud.js";
 import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
@@ -54,6 +55,7 @@ import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
+import { formatSweep as formatIssueSweep, IssueSweep } from "./issueHygiene.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
 import { PURSUIT_DELAYS_MS, pursuePrs, pursuitLine } from "./prPursuit.js";
 import { Decisions, decisionReport, formatDecisionReport, lastBuildSummary, severityRater } from "./decisions.js";
@@ -156,6 +158,8 @@ interface Runtime {
   playRollout: PlayRollout | null;
   /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps; off without config.searchConsole. */
   searchConsole: SearchConsole;
+  /** Apple Ads within the weekly cap (appleAds.ts); off without config.appleAds and the ISOBOT_APPLE_ADS_* credentials. */
+  appleAds: AppleAds;
   /** Merged work built for Google Play and promoted to production (playTrain.ts); null without a Google key. */
   playTrain: PlayTrain | null;
   /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
@@ -164,6 +168,8 @@ interface Runtime {
   pricing: PricingTrain;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
+  /** Open isobot-filed issues that duplicate one just fixed, closed (issueHygiene.ts); on unless issueSweep is false. */
+  issueSweep: IssueSweep;
   /** The board's Artifacts view, listed from claude.ai every few hours (artifacts.ts); off without config.artifacts. */
   artifacts: ArtifactSync;
   /** Runner secrets and state, for settings that keep agents out of them. */
@@ -199,7 +205,7 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   };
   const sessionTools = relayTools(api, env.sandbox.url, relayPolicy);
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
-    exec: remoteExec(api), settings: { permissions: { deny } },
+    exec: remoteExec(api), settings: { permissions: { deny } }, readTranscript: remoteTranscript(api),
     // Repositories with `macRelay` reach Xcode and devices on a Mac through the relay (docs/cloud-builds.md).
     sessionTools,
   });
@@ -555,6 +561,16 @@ function runtime(): Runtime {
       sh(command, { cwd, env: workerEnv(Object.fromEntries(names.map(k => [k, process.env[k]]))), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
+    // Clarifications to brands are proposals in the staff channel, applied only after an owner's 👍 (jobReview.ts).
+    post: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
+    approvals: env.discordBot ? (() => {
+      const api = new DiscordApi(env.discordBot.token);
+      let owners: Promise<Set<string>> | null = null;
+      return {
+        reactors: (channelId: string, messageId: string, emoji: string) => api.reactors(channelId, messageId, emoji),
+        owners: () => (owners ??= chatAllowlist(api).catch(error => { owners = null; throw error; })),
+      };
+    })() : undefined,
   });
   const reviewEval = new ReviewEval({
     config, store, github, builder, repo: repoFor,
@@ -574,6 +590,11 @@ function runtime(): Runtime {
     google: googleAuth && !config.searchConsole?.googleKey ? googleAuth : new GoogleAuth(searchConsoleKey),
     fetch: url => fetch(url, { signal: AbortSignal.timeout(30_000) }),
     owner: env.gscOwner,
+  });
+  const appleAds = new AppleAds({
+    config, store,
+    api: env.appleAds ? new AppleAdsApi(env.appleAds, (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(60_000) }) as never) : null,
+    notify: text => notifier.discord(text),
   });
   const playTrain = googleAuth
     ? new PlayTrain({
@@ -595,6 +616,7 @@ function runtime(): Runtime {
   const aso = new AsoTrain({
     config, store, github, notifier, repo: repoFor, tracker: asoClient(config, env.home),
     agent: input => builder.agentJson(input), analytics,
+    appleAds,
     play: googleAuth && playPackages().length ? new PlayPublisher(googleAuth) : undefined,
     playAnalytics: playAnalytics ?? undefined,
     // Only the staff chat's allowlist may approve; a failed lookup is retried on the next poll.
@@ -624,6 +646,10 @@ function runtime(): Runtime {
       const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 600_000, maxBytes: 16 * 1024 * 1024 });
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
     },
+  });
+  const issueSweep = new IssueSweep({
+    github, store, repos: () => configuredRepos(config),
+    match: input => builder.matchIssues ? builder.matchIssues(input) : Promise.resolve([]),
   });
   const prSweep = new PrSweep({
     config: config.prSweep, landLabel: config.labels.land, github, store,
@@ -666,7 +692,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, playTrain, betas, pricing, prSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -819,6 +845,8 @@ const ARTIFACTS_RETRY_MS = 30 * 60_000;
 const PR_SWEEP_POLL_MS = 10 * 60_000;
 /** How often the leader retries failed jobs while idle (autoRetry.ts); each job waits its own backoff. */
 const AUTO_RETRY_EVERY_MS = 15 * 60_000;
+/** How often the leader looks for issues closed as fixed, to close their open duplicates (issueHygiene.ts). */
+const ISSUE_SWEEP_EVERY_MS = 30 * 60_000;
 /** Whether a job's repository can merge without the owner at all: PR pursuit only works on those. */
 function canMergeAlone(config: RunnerConfig, job: { owner: string; repo: string }): boolean {
   const policy = policyFor(config, `${job.owner}/${job.repo}`);
@@ -905,6 +933,8 @@ async function loop(rt: Runtime): Promise<void> {
   let prSweepRunning = false;
   let autoRetryRunning = false;
   let lastAutoRetry = 0;
+  let lastIssueSweep = 0;
+  let issueSweepRunning = false;
   let pursuitRunning = false;
   let lastPursuit = 0;
   let adoptAwayRunning = false;
@@ -915,6 +945,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastArtifactsTry = 0;
   let lastSearchConsole = 0;
   let searchConsoleRunning = false;
+  let lastAppleAds = 0;
+  let appleAdsRunning = false;
   let cycleStartedAt: number | null = null;
   let trainTicking = false;
   /**
@@ -1036,6 +1068,8 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.playRollout.apps().length} Play apps; production checked every 3 h`));
     if (rt.searchConsole.enabled()) items.push(every("search-console", "Search Console", SEARCH_CONSOLE_POLL_MS, lastSearchConsole, searchConsoleRunning,
       "verifies sites, submits and removes sitemaps from the config; after merges and a daily sweep"));
+    if (rt.appleAds.enabled()) items.push(every("apple-ads", "Apple Ads", APPLE_ADS_POLL_MS, lastAppleAds, appleAdsRunning,
+      `${rt.appleAds.apps().length} apps; ${rt.config.appleAds!.weeklyCap}/week cap checked hourly, changes once a day`));
     if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
       `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
     if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
@@ -1048,6 +1082,8 @@ async function loop(rt: Runtime): Promise<void> {
     }
     items.push(every("auto-retry", "Auto-retry", AUTO_RETRY_EVERY_MS, lastAutoRetry, autoRetryRunning,
       `failed jobs with an open issue, while nothing is queued: ${AUTO_RETRY_DELAYS_MS.length} retries, ${AUTO_RETRY_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} after each failure`));
+    if (rt.config.issueSweep !== false) items.push(every("issue-sweep", "Issue sweep", ISSUE_SWEEP_EVERY_MS, lastIssueSweep, issueSweepRunning,
+      "issues closed as fixed: open issues isobot filed for the same problem are closed as duplicates"));
     items.push(every("pr-pursuit", "PR pursuit", PURSUIT_EVERY_MS, lastPursuit, pursuitRunning,
       `PRs the gate left to you, while nothing is queued: a judge sends each back to work or closes it, ${PURSUIT_DELAYS_MS.length} rounds, ${PURSUIT_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} apart`));
     if (rt.artifacts.enabled() && leads("artifacts")) {
@@ -1121,7 +1157,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1372,6 +1408,13 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.searchConsole.tick().catch(error => console.warn(`[search-console] failed: ${(error as Error).message}`))
             .finally(() => { searchConsoleRunning = false; });
         }
+        if (leads("apple-ads") && !appleAdsRunning && Date.now() - lastAppleAds > APPLE_ADS_POLL_MS && rt.appleAds.enabled()) {
+          lastAppleAds = Date.now();
+          appleAdsRunning = true;
+          // The cap check every pass, decisions once a day; errors are logged inside.
+          void rt.appleAds.tick().catch(error => console.warn(`[apple-ads] failed: ${(error as Error).message}`))
+            .finally(() => { appleAdsRunning = false; });
+        }
         if (leads("betas") && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
           lastBetas = Date.now();
           betasRunning = true;
@@ -1395,6 +1438,18 @@ async function loop(rt: Runtime): Promise<void> {
             if (result) console.log(`[pr-sweep] ${result.pulls.length} open PRs, ${result.pulls.filter(p => p.action).length} need you, ${result.closed.length} closed`);
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
+        }
+        if (leads("issue-sweep") && rt.config.issueSweep !== false && !issueSweepRunning && Date.now() - lastIssueSweep > ISSUE_SWEEP_EVERY_MS) {
+          lastIssueSweep = Date.now();
+          issueSweepRunning = true;
+          // One model call per newly fixed issue that has open isobot-filed candidates; closes only isobot's own issues.
+          void rt.issueSweep.tick().then(async closes => {
+            if (closes.length) {
+              console.log(`[issue-sweep] closed ${closes.map(c => `${c.repo}#${c.number} (dup of #${c.of})`).join(", ")}`);
+              await rt.notifier.discord(formatIssueSweep(closes));
+            }
+          }).catch(error => console.warn(`[issue-sweep] failed: ${(error as Error).message}`))
+            .finally(() => { issueSweepRunning = false; });
         }
         // Every runner closes its own resolved jobs; only the leader retries, across every runner's history.
         if (!autoRetryRunning && !rt.store.pausedUntil() && Date.now() - lastAutoRetry > AUTO_RETRY_EVERY_MS) {
@@ -1566,6 +1621,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
+    jobReview: rt.jobReview.enabled() ? rt.jobReview : undefined,
     crashes: rt.crashes.enabled() ? rt.crashes : undefined,
     security: rt.security.enabled() ? rt.security : undefined,
     playRatings: rt.playAnalytics ?? undefined,
@@ -1935,6 +1991,10 @@ const HELP = `isobot runner
   search-console [run]
                       Print each Search Console entry and whether it's done (default), or reconcile every entry
                       now, like the daily sweep (run): verify sites, add the owner, submit and remove sitemaps
+  apple-ads [status | run [--dry-run] | report | pause <campaign id> | enable <campaign id>]
+                      Print the mode, the cap and each campaign (default); check the cap and make today's changes
+                      now (run; --dry-run prints them and changes nothing); print the weekly report (report); or
+                      pause or enable a campaign (enable checks the cap first)
   betas [run]
                       Print each app's newest TestFlight and Google Play testing build and whether it would be
                       posted (default), or read the stores and post new betas in each app's Discord channel now (run)
@@ -2586,6 +2646,38 @@ async function main(): Promise<void> {
         return;
       }
       for (const line of rt.searchConsole.status()) console.log(line);
+      return;
+    }
+    case "apple-ads": {
+      if (!rt.appleAds.enabled()) {
+        console.error("Apple Ads is off: add an \"appleAds\" block with weeklyCap to the runner config and the ISOBOT_APPLE_ADS_* credentials to runner.env (docs/apple-ads.md).");
+        process.exitCode = 2;
+        return;
+      }
+      const sub = process.argv[3] ?? "status";
+      if (sub === "run") {
+        const dryRun = process.argv.includes("--dry-run");
+        const r = await rt.appleAds.tick(true, dryRun);
+        const lines = [...(r.breached ? ["Cap breached."] : []), ...r.changes, ...r.held.map(h => `${dryRun ? "would" : "held"}: ${h}`), ...r.errors.map(e => `error: ${e}`)];
+        console.log(lines.join("\n") || "Nothing to change.");
+        if (r.errors.length) process.exitCode = 1;
+        return;
+      }
+      if (sub === "report") {
+        for (const app of rt.appleAds.apps()) console.log(rt.appleAds.weekLine(app.adamId) ?? `${app.repo}: no week yet (run \`apple-ads run\`)`, "\n");
+        return;
+      }
+      if (sub === "pause" || sub === "enable") {
+        const id = Number(process.argv[4]);
+        if (!Number.isInteger(id) || id <= 0) {
+          console.error(`Usage: apple-ads ${sub} <campaign id>`);
+          process.exitCode = 2;
+          return;
+        }
+        console.log(sub === "pause" ? await rt.appleAds.pause(id) : await rt.appleAds.enable(id));
+        return;
+      }
+      for (const line of await rt.appleAds.status()) console.log(line);
       return;
     }
     case "betas": {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import { Notifier } from "./notify.js";
-import { alreadyDone, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps } from "./pipeline.js";
+import { alreadyDone, approvalMarker, buildTask, leaseMarker, parseBlockers, Pipeline, slug, type PipelineDeps } from "./pipeline.js";
 import type { CheckReport } from "./policy.js";
 import { Store } from "./store.js";
 import { DISCORD_REPLY_MARKER } from "./notes.js";
@@ -367,6 +367,32 @@ test("a builder that finds the issue already done closes it as completed instead
   assert.match(github.commentsFor(OWNER, NAME, 13).at(-1)!, /already done on the default branch[\s\S]*4f2a1c9/);
 });
 
+test("a builder that finds another issue covers this one closes it as a duplicate, and the task lists the other issues", async () => {
+  const { github, pipeline, store, repo, builder } = setup();
+  repo.changes = false;
+  github.add(OWNER, NAME, 20, "Workout route map not rendering", ["bug"], "Map blank behind the route");
+  builder.implementResult = { ok: true, sessionId: "s", summary: "Duplicate of #20: the same CARTO tiles; #20 already tracks the fix." };
+  github.add(OWNER, NAME, 21, "Workout route map missing", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(builder.implementTasks.at(-1)!, /## Other issues in this repository[\s\S]*#20 \[open\] Workout route map not rendering/);
+  assert.doesNotMatch(builder.implementTasks.at(-1)!, /#21 \[/, "not the issue itself");
+  assert.equal(store.get("codybontecou/time.md#21")!.state, "closed");
+  assert.deepEqual(github.get(OWNER, NAME, 21).labels, [], "neither failed nor building");
+  assert.equal(github.closedAs.get("codybontecou/time.md#21"), "duplicate");
+  assert.match(github.commentsFor(OWNER, NAME, 21).at(-1)!, /^Duplicate of #20\n[\s\S]*same CARTO tiles/);
+});
+
+test("a builder naming an issue that doesn't qualify as the original still fails the job", async () => {
+  const { github, pipeline, store, repo, builder } = setup();
+  repo.changes = false;
+  const dropped = github.add(OWNER, NAME, 22, "Won't do", []);
+  Object.assign(dropped, { state: "closed", stateReason: "not_planned" });
+  builder.implementResult = { ok: true, sessionId: "s", summary: "Duplicate of #22: same thing." };
+  github.add(OWNER, NAME, 23, "Thing", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#23")!.state, "failed");
+});
+
 test("alreadyDone reads the marker and the plain words builders used before it", () => {
   assert.ok(alreadyDone("Already done: the guard is in Foo.kt:12"));
   assert.ok(alreadyDone("**Already done:** see abc123"));
@@ -451,6 +477,27 @@ test("isobot:land added by someone the runner doesn't trust is refused", async (
   assert.equal(store.get("codybontecou/time.md#51"), null);
   assert.deepEqual(github.get(OWNER, NAME, 51).labels, []);
   assert.match(github.commentsFor(OWNER, NAME, 51).at(-1)!, /added by @stranger/);
+});
+
+test("a Dependabot PR you land merges on its own when Dependabot is in trustedPrAuthors, and is left to you otherwise", async () => {
+  for (const trusted of [true, false]) {
+    const { github, pipeline } = setup(config => {
+      config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+      config.trustedPrAuthors = trusted ? ["dependabot[bot]"] : [];
+    });
+    github.addPull(OWNER, NAME, 54, "Bump vite from 8.3.5 to 8.4.4", "dependabot/npm_and_yarn/vite-8.4.4", ["isobot:land"], "Bumps vite.", "dependabot[bot]");
+    await cycle(pipeline);
+    assert.deepEqual(github.merged, trusted ? [54] : [], trusted ? "trusted: merged" : "untrusted: left to the owner");
+    if (!trusted) assert.match(github.commentsFor(OWNER, NAME, 54).at(-1)!, /dependabot\[bot\]/);
+  }
+});
+
+test("trustedPrAuthors can't approve work: their isobot:land is refused", async () => {
+  const { github, pipeline, store } = setup(config => { config.trustedPrAuthors = ["dependabot[bot]"]; });
+  github.addPull(OWNER, NAME, 55, "Bump deps", "dependabot/npm/y", ["isobot:land"], "", "dependabot[bot]");
+  github.labelers.set(`${OWNER}/${NAME}#55:isobot:land`, "dependabot[bot]");
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#55"), null);
 });
 
 test("isobot:land on a fork's PR is refused: its branch isn't in this repository", async () => {
@@ -1383,6 +1430,45 @@ test("the PR summary describes the change, not the last fix round", async () => 
   assert.match(body, /## Summary\n\nAdded the feature and tests\.\n\n<details><summary>Later rounds \(1\)<\/summary>\n\n\*\*Check fix 1:\*\* Fixed\./);
 });
 
+test("the builder's PR description file becomes the PR's Summary, with the runner's sections kept (vox.md#469)", async () => {
+  const { github, builder, repo, store, pipeline } = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; });
+  const implement = builder.implement.bind(builder);
+  builder.implement = async input => {
+    repo.descriptions.set(input.cwd, "**Baseline**\n\n| | native | fallback |\n|---|---|---|\n| Leakage | 0% | 0% |");
+    return implement(input);
+  };
+  github.add(OWNER, NAME, 45, "Take a baseline", ["isobot:ready"]);
+  await cycle(pipeline);
+  const body = github.pulls.get(100)!.body;
+  assert.match(body, /^Closes #45\n\n## Summary\n\n\*\*Baseline\*\*\n\n\| \| native \| fallback \|/);
+  assert.doesNotMatch(body, /## Summary\n\nAdded the feature and tests\./, "the file replaces the final message as the Summary");
+  assert.match(body, /## Runner checks/);
+  assert.match(body, /## Independent review/);
+  assert.ok(store.events(`${REPO}#45`).some(e => e.kind === "pr_description"));
+});
+
+test("the builder's PR description as it stands after the last round is the one used", async () => {
+  const failing: CheckReport = { configured: true, passed: false, results: [{ command: "make test", ok: false, output: "1 failing" }] };
+  const { github, builder, repo, pipeline } = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; }, [failing]);
+  const revise = builder.revise.bind(builder);
+  builder.revise = async input => {
+    repo.descriptions.set("/tmp/wt/isobot/46-repair-duplicates", "Second draft, after the fix.");
+    return revise(input);
+  };
+  github.add(OWNER, NAME, 46, "Repair duplicates", ["isobot:ready"]);
+  await cycle(pipeline);
+  const body = github.pulls.get(100)!.body;
+  assert.match(body, /## Summary\n\nSecond draft, after the fix\./);
+  assert.match(body, /Later rounds \(1\)[\s\S]*\*\*Check fix 1:\*\* Fixed\./, "later rounds still show");
+});
+
+test("without a description file the PR's Summary is the builder's first summary, as before", async () => {
+  const { github, pipeline } = setup();
+  github.add(OWNER, NAME, 47, "Thing", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(github.pulls.get(100)!.body, /## Summary\n\nAdded the feature and tests\./);
+});
+
 /** The same store, GitHub, builder and repo with a new Pipeline: what the runner has after a restart. */
 function restarted(t: ReturnType<typeof setup>) {
   return new Pipeline({
@@ -1432,6 +1518,26 @@ test("a restart mid-build keeps the builder's work and resumes its session where
   assert.ok(media);
 });
 
+test("a restart mid-build keeps the builder's PR description and puts it back in the new workspace", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; });
+  t.github.add(OWNER, NAME, 53, "Long build", ["isobot:ready"]);
+  t.builder.implement = async input => {
+    t.repo.descriptions.set(input.cwd, "What the PR should say.");
+    t.pipeline.beginShutdown();
+    throw new Error("Claude Code exited 143 without a result");
+  };
+  await cycle(t.pipeline);
+  const branch = "isobot/53-long-build";
+  t.repo.leftBehind.add(branch);
+  const next = restarted(t);
+  await next.recover();
+  // A local resume starts from a fresh clone: the file is gone from the workspace.
+  t.repo.descriptions.clear();
+  await Promise.all(next.startQueued());
+  assert.ok(t.repo.calls.includes(`put description /tmp/wt/${branch}`), "the kept description goes back for the resumed builder");
+  assert.match(t.github.pulls.get(100)!.body, /## Summary\n\nWhat the PR should say\./);
+});
+
 test("a restart during checks runs them again on the builder's work without rerunning the builder", async () => {
   const t = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; });
   t.github.add(OWNER, NAME, 51, "Add export", ["isobot:ready"]);
@@ -1474,6 +1580,28 @@ test("an interrupted build with no workspace left (a reboot cleared it) starts o
   assert.equal(t.store.get(`${REPO}#52`)!.state, "pr_open");
 });
 
+test("recovery stops an interrupted build's sandbox commands even when there's nothing to keep", async () => {
+  const t = setup();
+  t.github.add(OWNER, NAME, 54, "Thing", ["isobot:ready"]);
+  const implement = t.builder.implement.bind(t.builder);
+  t.builder.implement = async () => { t.pipeline.beginShutdown(); throw new Error("exited 143"); };
+  await cycle(t.pipeline);
+  t.builder.implement = implement;
+  // No workspace on disk yet: the sandbox's clone was still running when the runner went away.
+  const interrupted: string[] = [];
+  Object.assign(t.repo, { interrupt: async (branch: string) => { interrupted.push(branch); } });
+  const next = restarted(t);
+  await next.recover();
+  assert.deepEqual(interrupted, ["isobot/54-thing"]);
+  const event = t.store.historyEvents(`${REPO}#54`, 10).find(e => e.kind === "interrupted");
+  assert.equal(event?.detail, "nothing to keep; starts over");
+  // A sandbox that can't be reached doesn't turn "nothing to keep" into lost work.
+  Object.assign(t.repo, { interrupt: async () => { throw new Error("sandbox unreachable"); } });
+  t.store.update(`${REPO}#54`, { state: "building" });
+  await restarted(t).recover();
+  assert.equal(t.store.historyEvents(`${REPO}#54`, 10).filter(e => e.kind === "interrupted").at(-1)?.detail, "nothing to keep; starts over");
+});
+
 test("work a restart couldn't keep says why in the timeline, and the build starts over", async () => {
   const t = setup();
   t.github.add(OWNER, NAME, 53, "Thing", ["isobot:ready"]);
@@ -1489,6 +1617,27 @@ test("work a restart couldn't keep says why in the timeline, and the build start
   assert.equal(event?.detail, "couldn't keep its work (spawn git ENOENT); starts over");
   await Promise.all(next.startQueued());
   assert.equal(t.builder.implementCalls, 1, "built from scratch");
+});
+
+test("a kept commit the runner's clone lost (a fresh disk after a deploy) doesn't fail the job: it starts over", async () => {
+  const t = setup();
+  t.github.add(OWNER, NAME, 54, "Thing", ["isobot:ready"]);
+  const implement = t.builder.implement.bind(t.builder);
+  t.builder.implement = async () => { t.pipeline.beginShutdown(); throw new Error("exited 143"); };
+  await cycle(t.pipeline);
+  t.builder.implement = implement;
+  t.repo.leftBehind.add("isobot/54-thing");
+  const next = restarted(t);
+  await next.recover();
+  // health-md#781, vox.md#406: "git merge-base failed: fatal: Not a valid commit name <kept sha>".
+  t.repo.hasCommit = async () => false;
+  t.repo.mergeBase = async (_a, b) => { throw new Error(`git merge-base failed: fatal: Not a valid commit name ${b}`); };
+  await Promise.all(next.startQueued());
+  const id = `${REPO}#54`;
+  assert.equal(t.builder.implementCalls, 1, "built from scratch");
+  assert.equal(t.store.get(id)!.state, "pr_open");
+  const events = t.store.historyEvents(id, 20).filter(e => e.kind === "interrupted").map(e => e.detail ?? "");
+  assert.ok(events.some(d => /the kept commit \w+ is gone .*starts over/.test(d)), events.join(" | "));
 });
 
 // Follow-ups: CI is checked from SQLite between cycles instead of inside the build.
@@ -1811,6 +1960,37 @@ test("two runners claiming the same approval at once: the earlier claim wins and
   await cycle(pipeline);
   assert.equal(store.get("codybontecou/time.md#62"), null, "the local job is forgotten");
   assert.equal(builder.implementCalls, 0);
+});
+
+test("a claim that lands before this runner reads its baseline still wins: the claims name their approval (vox.md#406)", async () => {
+  const { github, pipeline, store, builder, clock } = setup();
+  github.addPull(OWNER, NAME, 67, "Fix the sync crash", "fix/sync-crash", ["isobot:land"]);
+  github.labelEvents.set(`${OWNER}/${NAME}#67:isobot:land`, 4242);
+  // An older claim, for an earlier approval, that is still live: it doesn't answer this approval.
+  github.addComment(OWNER, NAME, 67, `🛬 taking over\n${approvalMarker(1)}\n\n${leaseMarker("laptop", new Date(clock.t + 5 * 60_000))}`);
+  const read = github.issueComments.bind(github);
+  let first = true;
+  github.issueComments = async (owner, repo, number) => {
+    // The other runner answered the same approval and posted its claim just before this runner read the comments.
+    if (first && number === 67) {
+      first = false;
+      github.addComment(owner, repo, number, `🛬 taking over\n${approvalMarker(4242)}\n\n${leaseMarker("control", new Date(clock.t + 15 * 60_000))}`);
+    }
+    return read(owner, repo, number);
+  };
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#67"), null, "backs off to the earlier claim");
+  assert.equal(builder.reviseFeedback.length, 0);
+  assert.match(github.commentsFor(OWNER, NAME, 67).at(-1)!, new RegExp(approvalMarker(4242)), "its own claim named the approval too");
+});
+
+test("a live claim for an earlier approval doesn't count against a new one", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 68, "Change", ["isobot:ready"]);
+  github.labelEvents.set(`${OWNER}/${NAME}#68:isobot:ready`, 7);
+  github.addComment(OWNER, NAME, 68, `🤖 picked up\n${approvalMarker(6)}\n\n${leaseMarker("mini", new Date(clock.t + 5 * 60_000))}`);
+  await pipeline.discover();
+  assert.ok(store.get("codybontecou/time.md#68"), "claimed");
 });
 
 test("a runner renews its lease while a job waits, so the claim never lapses under it", async () => {
@@ -2553,6 +2733,68 @@ test("device checks a simulator can settle go back to the builder as e2e tests t
   } finally {
     rmSync("/tmp/wt/isobot/40-fix-the-export", { recursive: true, force: true });
   }
+});
+
+test("a device round that runs out of time keeps the reviewed commit and leaves its checks open, instead of failing the job (whereday#179)", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, repo, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [
+    { verdict: "approve", confidence: 0.8, risk: "low", summary: "Looks right; unconfirmed on a device.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "Movements show as arcs on the map", platform: "ios", physical: false }] },
+  ];
+  github.add(OWNER, NAME, 41, "Show movements as arcs", ["isobot:ready"]);
+  builder.during = () => {
+    if (builder.reviewInputs.length) throw new Error("Claude Code timed out after 60 minutes");
+  };
+  await cycle(pipeline);
+
+  const job = store.get("codybontecou/time.md#41")!;
+  assert.notEqual(job.state, "failed");
+  assert.equal(job.prNumber, 100, "the PR is opened from the reviewed commit");
+  assert.ok(repo.calls.includes("discard sha1"), "the round's half-made edits go");
+  assert.ok(store.events(job.id).some(e => e.kind === "round_timeout" && /timed out/.test(e.detail ?? "")));
+  assert.equal(builder.reviewInputs.length, 1, "no second review of an unchanged commit");
+});
+
+test("the same holds for a device round after an approval that clears the bar", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, repo, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, minReviewConfidence: 0.75, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [
+    { verdict: "approve", confidence: 0.8, risk: "low", summary: "Looks right; unconfirmed on a device.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "Movements show as arcs on the map", platform: "ios", physical: false }] },
+  ];
+  github.add(OWNER, NAME, 43, "Show movements as arcs", ["isobot:ready"]);
+  builder.during = () => {
+    if (builder.reviewInputs.length) throw new Error("Claude Code timed out after 60 minutes (plus 12 waiting for devices)");
+  };
+  await cycle(pipeline);
+  const job = store.get("codybontecou/time.md#43")!;
+  assert.notEqual(job.state, "failed");
+  assert.ok(repo.calls.includes("discard sha1"));
+  assert.ok(store.events(job.id).some(e => e.kind === "round_timeout" && /^Device round 1/.test(e.detail ?? "")));
+  assert.deepEqual(github.merged, [], "approved, but its device checks never ran: left to the owner, not merged");
+  assert.ok(store.events(job.id).some(e => e.kind === "gate" && /ran out of time/.test(e.detail ?? "")));
+});
+
+test("a builder that fails a device round some other way still fails the job", async () => {
+  const devices = new FakeDevices();
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false, devices: { ios: { deviceType: "iPhone 17" } } };
+  }, [], undefined, devices);
+  builder.reviews = [
+    { verdict: "approve", confidence: 0.8, risk: "low", summary: "Looks right; unconfirmed on a device.", concerns: [], blockers: [],
+      deviceChecks: [{ check: "Movements show as arcs on the map", platform: "ios", physical: false }] },
+  ];
+  github.add(OWNER, NAME, 42, "Show movements as arcs", ["isobot:ready"]);
+  builder.during = () => {
+    if (builder.reviewInputs.length) throw new Error("Claude Code exited 1: something broke");
+  };
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#42")!.state, "failed");
 });
 
 test("a cloud build's device tests run on a Mac through the relay, and its checks boot the devices they need", async () => {
