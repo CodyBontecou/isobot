@@ -209,6 +209,19 @@ test("Pipeline.startQueued leaves local jobs the budget holds, but always starts
   assert.deepEqual(started, [2, 1], "a revision starts even when its severity is held");
 });
 
+test("a job the budget holds doesn't take a build slot from the next one", async () => {
+  const config = testConfig();
+  config.maxConcurrentJobs = 1;
+  const store = new Store(":memory:");
+  const budget = { allows: (job: Job) => job.number !== 1, scope: () => ({}), extraContentSlot: () => false };
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, budget } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  for (const n of [1, 2]) store.enqueue("me", "app", n, `job ${n}`);
+  const started: number[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(j.number); };
+  await Promise.all(pipeline.startQueued());
+  assert.deepEqual(started, [2]);
+});
+
 test("validateConfig checks the budget block", () => {
   const config = testConfig();
   config.budget = { ownerShare: 0.25, duties: { aso: "low" } };
