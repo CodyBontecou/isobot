@@ -14,6 +14,7 @@ app that measures App Store search. Code: `runner/src/aso.ts`.
    page → download conversion, new downloads, proceeds, the first-run paywall's trial and paid rates, paid
    subscriptions) against the 7 before, and research
    gets the same line, so a listing change is judged by conversion as well as by rank.
+   With [Apple Ads](apple-ads.md) on, the app's ads week follows its report as a second message.
 3. **Propose (every `researchEveryDays`).** After that week's report, a Claude run gets the app's current listing
    (refreshed from App Store Connect), its 150 highest-demand measured phrases, its previous proposal and a
    read-only checkout of the app. It drafts a name, subtitle, keyword field and promotional text, and lists new
@@ -73,6 +74,12 @@ Per app: `locale` (default `en-US`), `storefront` (default `us`), `notes` (brand
 or `MAC_OS`) for where an approved proposal is written. Proposals always keep the brand at
 the start of the name. A field over Apple's limit falls back to the current text.
 
+`mustKeep` lists phrases the listing must keep, enforced in code rather than asked of the model: wherever the live
+text has one, a drafted field that drops it falls back to the live text (the staff message says which and why). It
+is judged on the whole draft, so moving a phrase from one field to another is fine, and a plural counts. The prompt
+names the phrases too. It applies to the fields the train writes (name, subtitle, keywords, promotional text; also
+after ASO Tracker fits the keyword field) and, with `play.mustKeep` added, to the Play listing.
+
 The tracker's background process runs under launchd (`~/Library/LaunchAgents/tech.isolated.aso-tracker.plist`,
 log `~/Library/Logs/aso-tracker.log`), so daily checks continue after a reboot. The CLI starts the process itself
 if it isn't running.
@@ -103,8 +110,12 @@ It goes through the same steps, with Play's differences:
 - **Proposal**: title (30 characters), short description (80) and full description (4000) for one language
   (`language`, default `en-US`). Play has no keyword field. A field falls back to the live text when it's over the
   limit, drops the brand, adds another company's name (title and short description), uses words Play's metadata
-  policy forbids there (#1, best, top, free, sale, calls to action, emoji, all caps), or repeats a word enough to read
-  as keyword stuffing.
+  policy forbids there (#1, best, top, free, sale, calls to action, emoji, all caps), repeats a word enough to read
+  as keyword stuffing, or drops a must-keep phrase the live text has. Every Play app always keeps the other devices
+  and surfaces its listing describes (`PLAY_MUST_KEEP` in `listingKeep.ts`: Wear OS, complication, tile, Android
+  Auto, Android TV, Google TV, tablet, Chromebook, widget), because Google wants the listing to describe each form
+  factor the app ships to: in December 2026 it rejected Vox.md's Wear OS release after an ASO rewrite dropped the
+  watch section. Only phrases the live listing has are held, so an app without a watch is not affected.
 - **Apply**: an Android Publisher edit that patches only the changed fields and commits. It goes to Google's review
   and is live once approved (usually hours); no release is needed. A field changed in Play Console since the draft
   is left alone. Under managed publishing the commit is saved with `changesNotSentForReview` and the staff channel
@@ -120,8 +131,8 @@ It goes through the same steps, with Play's differences:
 "repos": { "codybontecou/vox.md": { "aso": { "appId": "6758967337", "play": { "packageName": "md.vox.android" } } } }
 ```
 
-`play` takes `packageName`, `language`, `notes` (default: the App Store notes) and `autonomy` (default: the App
-Store's).
+`play` takes `packageName`, `language`, `notes` (default: the App Store notes), `mustKeep` (added to the App
+Store's) and `autonomy` (default: the App Store's).
 
 ## Store numbers in research
 
