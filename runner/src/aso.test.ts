@@ -182,6 +182,16 @@ test("parseProposal keeps the brand and Apple's limits, falling back field by fi
   assert.equal(same.action, "skip");
 });
 
+test("parseProposal keeps a field whose rewrite drops one of the app's mustKeep phrases", () => {
+  const live = { ...CURRENT, promotionalText: "Now on Apple Watch: sync from your wrist." };
+  const p = parseProposal({ action: "propose", reason: "", rationale: "r", ...live, keywords: "git,notes", promotionalText: "Sync your notes everywhere.", newPhrases: [] }, live, ["Apple Watch"]);
+  assert.equal(p.promotionalText, live.promotionalText);
+  assert.equal(p.keywords, "git,notes", "other fields still change");
+  assert.match(p.dropped?.join("\n") ?? "", /drops "Apple Watch"/);
+  const free = parseProposal({ action: "propose", reason: "", rationale: "r", ...live, promotionalText: "Sync your notes everywhere.", newPhrases: [] }, live);
+  assert.equal(free.promotionalText, "Sync your notes everywhere.", "without mustKeep nothing is held on the App Store");
+});
+
 test("research measures the draft and new phrases in the tracker and posts the diff to the staff channel only", async () => {
   const { train, tracker, posts, agents, app, store, setOutput, repo } = setup({ notes: "Keep it about notes." });
   store.setCursor("aso:6758960270:report", "2026-11-23");

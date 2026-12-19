@@ -46,6 +46,7 @@ export const DUTIES = {
   "pr-sweep": { what: "the PR sweep" },
   "auto-retry": { what: "auto-retry of failed jobs" },
   "pr-pursuit": { what: "PR pursuit: held PRs back to work or closed" },
+  "issue-sweep": { what: "the issue sweep: duplicates of fixed issues closed" },
   tree: { what: "Prompt Tree turns" },
 } satisfies Record<string, DutyInfo>;
 

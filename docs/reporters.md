@@ -20,9 +20,9 @@ means automatic updates arrive over the next days.
 ## How it works
 
 1. **Who reported it.** When triage files a proposal it records the item's reporter for that issue, plus any other
-   items in the same batch the model folded into it (`alsoFrom`). Triage is also shown the open issues of each repo;
-   an item reporting the same thing as one of them is a `duplicate`: its reporter is added to that issue, and the issue
-   gets a `➕ Reported again (a Discord message)` comment without names. Who reported what never goes into an issue (repos
+   items in the same batch the model folded into it (`alsoFrom`). Triage is also shown each repo's existing issues (issue hygiene): a report of the same problem is added to that
+   issue as a comment (`sameAs`), and its reporter is recorded on that issue when it is open (a closed one is already
+   out, so its reporters would never hear). Who reported what never goes into an issue (repos
    may be public): it's kept in the runner's shared state, with emails reduced to where the mail is (account, UIDVALIDITY,
    UID). The address and thread are read from the mailbox when the reply goes out.
 2. **Which version carries it.** The release steps record each issue's version: the weekly App Store release
