@@ -464,3 +464,39 @@ test("Play analytics: every sales month in the bucket is read once, and again wh
   await pa.sync();
   assert.equal(reads(), before + 1);
 });
+
+test("parsePlayProposal keeps the live text of a field whose rewrite drops a must-keep phrase (Wear OS by default)", () => {
+  const live: PlayListing = {
+    ...LIVE,
+    fullDescription: `${LIVE.fullDescription}\n\nON YOUR WEAR OS WATCH\nRecord from your wrist and add the Vox.md complication to your watch face.`,
+  };
+  const rewrite = "Vox.md turns your voice into Markdown notes, transcribed privately on your phone.\n\nRecord, transcribe and save to any folder.";
+  const lost = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: "Record voice notes and save them as Markdown files.", fullDescription: rewrite, newPhrases: [] }, live);
+  assert.equal(lost.fullDescription, live.fullDescription, "the description that drops the Wear OS section is refused");
+  assert.equal(lost.shortDescription, "Record voice notes and save them as Markdown files.", "other fields still change");
+  assert.match(lost.dropped.join("\n"), /Full description kept: it drops "Wear OS", "complication"/);
+
+  const kept = `${rewrite}\n\nOn your Wear OS watch: record from your wrist, with complications for your watch face.`;
+  const ok = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: LIVE.shortDescription, fullDescription: kept, newPhrases: [] }, live);
+  assert.equal(ok.fullDescription, kept, "a rewrite that keeps them (a plural counts) is applied");
+  assert.deepEqual(ok.dropped, []);
+
+  const moved = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: "Voice notes to Markdown, on your phone and Wear OS.", fullDescription: `${rewrite}\n\nAdd the complication to your watch face.`, newPhrases: [] }, live);
+  assert.notEqual(moved.fullDescription, live.fullDescription, "a phrase moved to another field still counts as kept");
+
+  const none = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: LIVE.shortDescription, fullDescription: rewrite, newPhrases: [] }, LIVE);
+  assert.equal(none.fullDescription, rewrite, "an app whose listing never mentioned a watch is not held back");
+
+  const own = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: LIVE.shortDescription, fullDescription: "Vox.md: voice notes.", newPhrases: [] }, LIVE, ["on device"]);
+  assert.equal(own.fullDescription, LIVE.fullDescription, "the app's own mustKeep phrases are enforced too");
+  assert.equal(own.action, "skip", "nothing left to change");
+});
+
+test("asoApps gives the Play app the App Store's mustKeep plus its own", () => {
+  const config = testConfig();
+  config.aso = { cli: "aso" } as typeof config.aso;
+  config.repos = { "o/app": { aso: { appId: "1", mustKeep: ["Apple Watch"], play: { packageName: "p.app", mustKeep: ["Wear OS"] } } } } as typeof config.repos;
+  const apps = asoApps(config);
+  assert.deepEqual(apps.find(a => a.store === "appstore")?.aso.mustKeep, ["Apple Watch"]);
+  assert.deepEqual(apps.find(a => a.store === "play")?.aso.mustKeep, ["Apple Watch", "Wear OS"]);
+});

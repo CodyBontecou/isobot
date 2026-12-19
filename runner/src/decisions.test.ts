@@ -150,8 +150,10 @@ test("triage asks Jev about each item in the background and keeps Claude's decis
   assert.equal(rows.length, 8);
   const first = rows.find(r => r.subject === "discord:1")!;
   assert.equal((first.answers as Record<string, Answer & { choice?: string }>).repo.choice, "codybontecou/time.md", "choice keys are mapped back to the repository");
-  assert.deepEqual(first.baseline, { action: "propose", proposals: 1, kind: "bug", scope: "small", repo: "codybontecou/time.md", confidence: 0.9 });
-  assert.equal((rows.find(r => r.subject === "discord:2")!.baseline as { action: string }).action, "ignore");
+  assert.deepEqual(first.baseline, { action: "propose", proposals: 1, kind: "bug", scope: "small", repo: "codybontecou/time.md", confidence: 0.9, reason: "clear" });
+  const ignored = rows.find(r => r.subject === "discord:2")!.baseline as { action: string; reason: string };
+  assert.equal(ignored.action, "ignore");
+  assert.equal(ignored.reason, "chat", "an ignored item keeps the model's reason, so a skip can be explained later");
 
   const report2 = decisionReport(store);
   assert.deepEqual(report2.triage.actionable, { compared: 8, agreed: 1 }, "Jev said actionable to all 8; Claude proposed 1");

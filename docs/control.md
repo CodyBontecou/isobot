@@ -54,6 +54,7 @@ Since 2026-12-05 every duty that doesn't need a Mac is in `cloudDuties`, except 
 | `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file (`.config/isobot/play-isobot-aso.json`) |
 | `security` | `osv-scanner` and `gitleaks`, in the image (pinned to the Macs' versions) |
 | `site-audit` | Claude |
+| `experiments` | Claude; each app's report token (ugc.community: `UGC_EXPERIMENTS_TOKEN`, in `RUNNER_ENV_EXTRA`) |
 | `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude, `asc` for App Store reviews |
 | `chat`, `board` | Discord bot token, chat channel, board URL/token; chat's App Store tools need `asc` |
 | `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` (in the image) with `.asc/config.json` + `.asc/keys/AuthKey.p8` as files and `ASC_BYPASS_KEYCHAIN=1`; `ASC_VENDOR_NUMBER`; the Google key |
@@ -77,6 +78,16 @@ It also has `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` this way (a D1-on
 review: the container has no Wrangler login, and a board's `jobReview.env` names are the only runner variables its
 commands see past the scrubbed environment. `RUNNER_ENV_EXTRA` is one secret, so `secret put` replaces all of it:
 write every key it should hold each time.
+
+Any secret named `RUNNER_ENV_<NAME>` works the same way (appended after `RUNNER_ENV`, in name order), and
+`RUNNER_FILES_<NAME>` secrets are merged into `RUNNER_FILES` (later names win a path; one that isn't a JSON object
+is skipped and logged). So a new group of keys gets its own secrets and nothing else is retyped. The GitHub App
+(isobot's own rate limit, see `runner/runner.env.example`) uses them:
+
+- `RUNNER_ENV_GITHUB_APP`: `ISOBOT_GITHUB_APP_DIR=/home/isobot/.config/isobot/github-apps/isobot` and
+  `ISOBOT_OWNER_LOGIN=CodyBontecou`.
+- `RUNNER_FILES_GITHUB_APP`: `app.json` and `private-key.pem` under `.config/isobot/github-apps/isobot/`
+  (`.config/isobot` is on the agents' deny list).
 
 The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
 runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),

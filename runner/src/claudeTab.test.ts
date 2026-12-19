@@ -94,11 +94,49 @@ test("openRexTab opens a Rex window running claude through the login shell", asy
   const calls: string[][] = [];
   const tab = claudeTab(inputs());
   await openRexTab(tab, { shell: "/bin/zsh", exec: async args => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; } });
-  assert.deepEqual(calls[0].slice(0, 9), ["--autostart=false", "window", "new", tab.label, "--cwd", tab.cwd, "--shell", "/bin/zsh", "--"]);
-  assert.equal(calls[0][9], "claude");
+  assert.deepEqual(calls[0].slice(0, 10), ["--autostart=false", "window", "new", "--json", tab.label, "--cwd", tab.cwd, "--shell", "/bin/zsh", "--"]);
+  assert.equal(calls[0][10], "claude");
   await openRexTab(tab, { session: "isobot", exec: async args => { calls.push(args); return { code: 0, stdout: "", stderr: "" }; } });
-  assert.deepEqual(calls[1].slice(0, 6), ["--autostart=false", "window", "new", "--session", "isobot", tab.label]);
+  assert.deepEqual(calls[1].slice(0, 7), ["--autostart=false", "window", "new", "--session", "isobot", "--json", tab.label]);
   await assert.rejects(openRexTab(tab, { exec: async () => ({ code: 1, stdout: "", stderr: "no server" }) }), /no server/);
+});
+
+test("openRexTab takes the Rex app you opened it from to the new tab", async () => {
+  const tab = claudeTab(inputs());
+  const fake = (calls: string[][]) => async (args: string[]) => {
+    calls.push(args);
+    if (args.includes("new")) return { code: 0, stdout: JSON.stringify({ window_id: "window:new" }), stderr: "" };
+    if (args[1] === "block") return { code: 0, stdout: JSON.stringify({ block: { owner: "client:phone" } }), stderr: "" };
+    if (args[1] === "window" && args[2] === "inspect") return { code: 0, stdout: JSON.stringify({ session_id: "session:s", window_id: "window:new" }), stderr: "" };
+    return { code: 0, stdout: "null", stderr: "" };
+  };
+  const saved = process.env.REX_BLOCK;
+  try {
+    // From the queue tab: the app in control of its terminal.
+    process.env.REX_BLOCK = "block:queue";
+    let calls: string[][] = [];
+    await openRexTab(tab, { exec: fake(calls) });
+    assert.deepEqual(calls[1], ["--autostart=false", "block", "inspect", "block:queue", "--json"]);
+    assert.deepEqual(calls.at(-1), ["--autostart=false", "-C", "client:phone", "do", "session.select", "session_id=session:s", "window_id=window:new"]);
+    // From the palette: the client it names.
+    calls = [];
+    await openRexTab(tab, { client: "client:mac", exec: fake(calls) });
+    assert.equal(calls.some(c => c[1] === "block"), false);
+    assert.deepEqual(calls.at(-1)!.slice(1, 3), ["-C", "client:mac"]);
+    // From the board (no terminal, no client) or with focus off: no app is moved.
+    delete process.env.REX_BLOCK;
+    calls = [];
+    await openRexTab(tab, { exec: fake(calls) });
+    assert.equal(calls.length, 1);
+    process.env.REX_BLOCK = "block:queue";
+    calls = [];
+    await openRexTab(tab, { focus: false, exec: fake(calls) });
+    assert.equal(calls.length, 1);
+    // A failed jump doesn't fail the open.
+    await openRexTab(tab, { exec: async args => args.includes("new") ? { code: 0, stdout: "{\"window_id\":\"window:new\"}", stderr: "" } : { code: 1, stdout: "", stderr: "gone" } });
+  } finally {
+    if (saved === undefined) delete process.env.REX_BLOCK; else process.env.REX_BLOCK = saved;
+  }
 });
 
 const MINE = "7a1d6c8e-1111-4c4c-9a9a-0123456789ab";
