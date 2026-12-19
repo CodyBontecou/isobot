@@ -1,0 +1,30 @@
+# Weekly dependency updates (docs/runner.md, "GitHub identity"). Minor and patch updates come grouped, one PR per
+# ecosystem; majors come one by one. They are not isobot jobs: the owner reviews and merges them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels: [dependencies]
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directories:
+      - /
+      - /runner
+      - /cloudflare
+      - /bridge
+      - /watchdog
+      - /sandbox
+      - /board
+      - /control
+    schedule:
+      interval: weekly
+    labels: [dependencies]
+    open-pull-requests-limit: 10
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
