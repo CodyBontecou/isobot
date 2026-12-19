@@ -12,6 +12,9 @@
 --   isobot_manage   isobot: Manage a Job…    Pick a job (each shows where it came from), then: open the issue or PR, open it in Claude Code, follow its timeline, build it again,
 --                                            stop it, dismiss it, or send isobot a note about it
 --   isobot_pause    isobot: Pause or Resume  Stops or restarts new work (running builds finish), like `runner pause`
+--   isobot_stores   isobot: Store Numbers    Opens the "app stores" tab (`runner stores --watch`): App Store + Google Play
+--                                            money, downloads and subscriptions from what the runner already keeps,
+--                                            or shows it if it's open
 --
 -- Every change goes through the runner's own CLI (`runner job`, `say`, `pause`, `resume`), so it is the same label
 -- change the board and Discord make, and it lands on the job's timeline.
@@ -60,12 +63,13 @@ end
 
 -- ── The queue tab ────────────────────────────────────────────────────────────
 
-local function find_tab()
+local function find_tab(label)
+  label = label or TAB
   local list = rex.call("session.list", {})
   for _, s in ipairs((list and list.sessions) or {}) do
     local view = rex.call("session.view", { session_id = s.session_id })
     for _, w in ipairs((view and view.windows) or {}) do
-      if w.label == TAB then return s.session_id, w.window_id end
+      if w.label == label then return s.session_id, w.window_id end
     end
   end
   return nil
@@ -202,6 +206,8 @@ local function act(ctx, job, action)
   if action == "claude" then
     local argv = { "claude", job.ref }
     if ctx.session_id then argv[#argv + 1] = "--session" argv[#argv + 1] = ctx.session_id end
+    -- and which app to take to the new tab (the one that ran the action).
+    if ctx.client_id then argv[#argv + 1] = "--client" argv[#argv + 1] = ctx.client_id end
     return runner(argv, 60)
   end
   if action == "say" then
@@ -272,5 +278,38 @@ rex.action{
     }
     if choice == nil then return nil end
     return { result = runner({ choice }) }
+  end,
+}
+
+-- ── Store numbers ────────────────────────────────────────────────────────────
+
+local STORES_TAB = "app stores"
+
+rex.action{
+  name = "isobot_stores",
+  title = "isobot: Store Numbers",
+  description = "App Store and Google Play: proceeds, downloads, subscriptions, MRR and months, for every app",
+  category = "isobot",
+  keywords = "analytics revenue money sales proceeds downloads installs subscriptions mrr app store play dashboard",
+  run = function(ctx)
+    local sid, wid = find_tab(STORES_TAB)
+    if sid then
+      show(ctx, sid, wid)
+      return { session_id = sid, window_id = wid }
+    end
+    sid = session_named("isobot") or ctx.session_id
+    if not sid then error("isobot: no session to open the store numbers in", 0) end
+    local res, err = rex.call("session.new_window", {
+      session_id = sid,
+      window_label = STORES_TAB,
+      layout = { block = {
+        flavor = "com.superlogical.terminal.shell",
+        label = STORES_TAB,
+        options = { cwd = ROOT, command = { NODE, MAIN, "stores", "--watch", "300" } },
+      } },
+    })
+    if not res then error("isobot: couldn't open the store numbers: " .. tostring(err), 0) end
+    show(ctx, sid, res.window_id)
+    return { session_id = sid, window_id = res.window_id }
   end,
 }

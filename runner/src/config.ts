@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
 import { cloudDutyErrors } from "./duties.js";
@@ -73,6 +74,8 @@ export interface RepoPolicy {
   siteAudit?: SiteAuditConfig;
   /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
   jobReview?: JobReviewConfig;
+  /** The app's A/B experiments, run by isobot (experiments.ts). Needs the runner-wide `experiments`. */
+  experiments?: ExperimentsConfig;
   /**
    * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
    * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
@@ -172,6 +175,12 @@ export interface AsoAppConfig {
   /** What to protect or aim for in this app's listing (brand, tone, phrases to keep). */
   notes?: string;
   /**
+   * Phrases the listing must keep wherever the live text has them, enforced in code: a drafted field that drops
+   * one falls back to the live text (listingKeep.ts). Applies to the App Store fields the train writes and, with
+   * `play.mustKeep` added, to the Play listing (which also always keeps PLAY_MUST_KEEP, such as "Wear OS").
+   */
+  mustKeep?: string[];
+  /**
    * off: follow nothing; report: snapshot and weekly report only; propose: also research listing proposals,
    * applied on an owner's ✅; apply: research and apply them without asking. Default propose.
    */
@@ -189,6 +198,8 @@ export interface AsoPlayConfig {
   language?: string;
   /** Play-specific notes for the listing; the App Store notes apply when absent. */
   notes?: string;
+  /** Phrases the Play listing must keep, on top of the app's `mustKeep` and PLAY_MUST_KEEP (listingKeep.ts). */
+  mustKeep?: string[];
   /** As for the App Store; default the App Store's autonomy. */
   autonomy?: "off" | "report" | "propose" | "apply";
 }
@@ -297,6 +308,37 @@ export interface SiteAuditLimits {
   repos?: string[];
 }
 
+/** A web app whose A/B experiments isobot runs (experiments.ts, docs/experiments.md). */
+export interface ExperimentsConfig {
+  /** The app's host, e.g. ugc.community. The design agent may fetch it. */
+  site: string;
+  /** The report endpoint: JSON with the running experiment, its metrics and the rule's `recommendation`. */
+  reportUrl: string;
+  /** The runner environment variable holding the report's bearer token. */
+  tokenEnv: string;
+  /** Page paths a new experiment may change (its exposurePath), as the app's analytics stores them. */
+  pages: string[];
+  /** Files or directories (ending in /) a new experiment may never change. */
+  forbiddenPaths?: string[];
+  /** The app's experiments doc with the bounds. Default docs/experiments.md. */
+  doc?: string;
+  /** What the design agent should know. */
+  notes?: string;
+}
+
+export interface ExperimentsLimits {
+  /** Hours between looks per repository. Default 6. */
+  everyHours?: number;
+  /** True: decision and new-experiment issues are approved as they're opened (isobot:ready + isobot:auto). Default false. */
+  autoApprove?: boolean;
+  /** False: never design new experiments, only act on running ones. Default true. */
+  design?: boolean;
+  /** Days between design attempts when the agent proposes nothing or its design is refused. Default 1. */
+  designCooldownDays?: number;
+  /** Repositories, owner/repo. Default every repository with an `experiments` block. */
+  repos?: string[];
+}
+
 /** A job board whose listings the runner reviews on a schedule (jobReview.ts). Commands run in a fresh checkout of main. */
 export interface JobReviewConfig {
   /** The board's host, e.g. ugc.community, for reports. */
@@ -337,6 +379,11 @@ export interface JobReviewLimits {
   refreshAfterDays?: number;
   /** Repositories to review, owner/repo. Default every repository with a `jobReview` block. */
   repos?: string[];
+  /**
+   * What happens to a clarification the reviewer wants to send a brand. "propose" (the only value for now): it is posted
+   * to the staff channel and sent only after the owner's 👍. Auto-sending is a later phase, a config change plus a follow-up.
+   */
+  clarify?: "propose";
 }
 
 export interface SecurityLimits {
@@ -392,6 +439,33 @@ export interface SearchConsoleConfig {
   sites?: SearchConsoleSite[];
   /** Sitemaps to delete from a property; one already gone counts as done. `repo` gets the report comment (else the check-in). */
   removeSitemaps?: { property: string; sitemap: string; repo?: string }[];
+}
+
+/** Apple Ads (Search Ads) management (appleAds.ts, docs/apple-ads.md). Credentials live in runner.env. */
+export interface AppleAdsConfig {
+  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the org, together. The owner sets it. */
+  weeklyCap: number;
+  /** The org's currency, which budgets and the cap are in. Default "USD". */
+  currency?: string;
+  /** "report": read, report and enforce the cap only. "auto": also pause, cut bids and budgets, add negative keywords
+   * and shift budget, after a first report-only week. "off": nothing. Default "report". */
+  autonomy?: "off" | "report" | "auto";
+  /** Days of report-only before "auto" acts, counted from the first successful read. Default 7. */
+  reportOnlyDays?: number;
+  /** App Store ids whose campaigns isobot manages (a subset of appStore.apps). Default every app in appStore.apps. */
+  apps?: string[];
+  /** Days of data each decision looks at. Default 14. */
+  lookbackDays?: number;
+  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 20. */
+  pauseAfterSpend?: number;
+  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 5. */
+  negativeAfterSpend?: number;
+  /** Above this estimated cost per paying user a keyword's bid is cut by a quarter. Default 40. */
+  maxCostPerPayingUser?: number;
+  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 5. */
+  maxCostPerInstall?: number;
+  /** Changes made in one daily pass at most. Default 20. */
+  maxChangesPerDay?: number;
 }
 
 export interface PlayRolloutLimits {
@@ -621,6 +695,10 @@ export interface DeviceBudgetConfig {
 
 export interface RunnerConfig {
   pollSeconds: number;
+  /**
+   * Minutes between triage passes. A pass with nothing new only polls the sources (no Claude call), so a short
+   * interval mostly costs API polling; it decides how long a bug report waits before it becomes an issue.
+   */
   triageMinutes: number;
   /**
    * Leader duties the `cloud` lane leads (duties.ts, docs/runner.md#lanes): the control container while it's up,
@@ -629,7 +707,8 @@ export interface RunnerConfig {
   cloudDuties?: string[];
   maxConcurrentJobs: number;
   /**
-   * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one per repository at a time. They run
+   * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one content and one issue job per
+   * repository at a time. They run
    * in their own Containers, so they don't take maxConcurrentJobs or the governor's slots. A cost backstop. Default 8.
    */
   maxCloudJobs?: number;
@@ -667,6 +746,11 @@ export interface RunnerConfig {
   labels: Labels;
   /** GitHub logins (besides the token's owner) whose issues may merge without a human. */
   trustedAuthors?: string[];
+  /**
+   * GitHub logins (e.g. `dependabot[bot]`) whose own pull requests, once you add `isobot:land`, may merge without you
+   * after every gate passes. Narrower than `trustedAuthors`: they can't approve work and their comments aren't your notes.
+   */
+  trustedPrAuthors?: string[];
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
   /** The owner's Vox.md captures, posted by a Vox HTTP preset to one Pi conversation. */
@@ -691,6 +775,8 @@ export interface RunnerConfig {
   siteAudit?: SiteAuditLimits;
   /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
   jobReview?: JobReviewLimits;
+  /** The experiments duty (experiments.ts); per-app settings live in each repo's `experiments`. Off without this block. */
+  experiments?: ExperimentsLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
   review?: ReviewConfig;
   /** Changes that came from outside (tripwires.ts, docs/review.md): the second reviewer and the daily cap. On with defaults. */
@@ -699,12 +785,16 @@ export interface RunnerConfig {
   playRollout?: PlayRolloutLimits;
   /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps. Off without this block. */
   searchConsole?: SearchConsoleConfig;
+  /** Apple Ads (appleAds.ts): campaigns managed within a weekly cap. Off without this block and the runner.env credentials. */
+  appleAds?: AppleAdsConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
   prSweep?: PrSweepConfig;
+  /** The issue sweep (issueHygiene.ts): false turns it off. Default on. */
+  issueSweep?: boolean;
   /** The board's Artifacts view, kept current from claude.ai (artifacts.ts). Off without this block. */
   artifacts?: ArtifactsConfig;
   /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
@@ -856,7 +946,8 @@ export function runnerRole(value: string | undefined): RunnerRole {
 
 export interface Environment {
   home: string;
-  githubToken: string;
+  /** ISOBOT_GITHUB_APP_DIR + ISOBOT_OWNER_LOGIN (a GitHub App), else ISOBOT_GITHUB_TOKEN: how the runner reaches GitHub. */
+  githubAuth: GitHubAuth;
   /** OPENROUTER_API_KEY: the decision model (decisions.ts). Without it nothing asks Jev. Never passed to builders. */
   openrouterKey?: string;
   piUrl?: string;
@@ -910,6 +1001,8 @@ export interface Environment {
   board?: { url: string; token: string };
   /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
   gscOwner?: string;
+  /** Apple Ads API credentials (ISOBOT_APPLE_ADS_*), when the client id is set. */
+  appleAds?: { clientId: string; teamId: string; keyId: string; orgId: string; keyPath: string };
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -982,10 +1075,27 @@ function validateSearchConsole(config: RunnerConfig, fail: (message: string) => 
   }
 }
 
+function validateAppleAds(config: RunnerConfig, fail: (message: string) => never): void {
+  const a = config.appleAds!;
+  if (!(typeof a.weeklyCap === "number" && a.weeklyCap > 0 && a.weeklyCap <= 10_000)) fail("appleAds.weeklyCap must be the weekly cap, more than 0 (and at most 10000)");
+  if (a.currency !== undefined && !/^[A-Z]{3}$/.test(a.currency)) fail("appleAds.currency must be a three-letter currency code like USD");
+  if (a.autonomy !== undefined && !["off", "report", "auto"].includes(a.autonomy)) fail("appleAds.autonomy must be off, report or auto");
+  if (a.reportOnlyDays !== undefined && !(Number.isInteger(a.reportOnlyDays) && a.reportOnlyDays >= 0 && a.reportOnlyDays <= 60)) fail("appleAds.reportOnlyDays must be 0-60");
+  if (a.apps !== undefined && !Array.isArray(a.apps)) fail("appleAds.apps must be a list of App Store ids");
+  if (!config.appStore) fail("appleAds needs appStore.apps (the apps whose campaigns it manages)");
+  for (const id of a.apps ?? []) if (!config.appStore?.apps?.[id]) fail(`appleAds.apps: ${id} isn't in appStore.apps`);
+  if (a.lookbackDays !== undefined && !(Number.isInteger(a.lookbackDays) && a.lookbackDays >= 7 && a.lookbackDays <= 90)) fail("appleAds.lookbackDays must be 7-90");
+  for (const key of ["pauseAfterSpend", "negativeAfterSpend", "maxCostPerPayingUser", "maxCostPerInstall"] as const) {
+    const v = a[key];
+    if (v !== undefined && !(typeof v === "number" && v > 0)) fail(`appleAds.${key} must be more than 0`);
+  }
+  if (a.maxChangesPerDay !== undefined && !(Number.isInteger(a.maxChangesPerDay) && a.maxChangesPerDay >= 0 && a.maxChangesPerDay <= 200)) fail("appleAds.maxChangesPerDay must be 0-200");
+}
+
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
-  if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
+  if (!(config.triageMinutes >= 1)) fail("triageMinutes must be at least 1");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
   if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
@@ -1136,6 +1246,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!between(c.batchSize, 1, 50, true)) fail("jobReview.batchSize must be 1-50");
     if (!between(c.maxPerRun, 1, 100, true)) fail("jobReview.maxPerRun must be 1-100");
     if (!between(c.refreshAfterDays, 1, 6)) fail("jobReview.refreshAfterDays must be 1-6 (listings drop off after 7)");
+    if (c.clarify !== undefined && c.clarify !== "propose") fail('jobReview.clarify must be "propose" (the owner approves every clarification)');
     for (const r of c.repos ?? []) if (!config.repos[r]?.jobReview) fail(`jobReview.repos: ${r} has no jobReview block in repos`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
@@ -1146,6 +1257,23 @@ export function validateConfig(config: RunnerConfig): void {
     if (typeof j.apply !== "string" || !j.apply.trim()) fail(`${name}: jobReview.apply must be the command that applies a decisions file`);
     if (j.setup !== undefined && !(Array.isArray(j.setup) && j.setup.every(c => typeof c === "string" && c.trim()))) fail(`${name}: jobReview.setup must be a list of commands`);
     if (j.env !== undefined && !(Array.isArray(j.env) && j.env.every(k => typeof k === "string" && /^[A-Z][A-Z0-9_]*$/.test(k)))) fail(`${name}: jobReview.env must be a list of environment variable names`);
+  }
+  if (config.experiments) {
+    const c = config.experiments;
+    if (c.everyHours !== undefined && !(typeof c.everyHours === "number" && c.everyHours >= 1 && c.everyHours <= 168)) fail("experiments.everyHours must be 1-168");
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("experiments.autoApprove must be true or false");
+    if (c.design !== undefined && typeof c.design !== "boolean") fail("experiments.design must be true or false");
+    if (c.designCooldownDays !== undefined && !(typeof c.designCooldownDays === "number" && c.designCooldownDays >= 0 && c.designCooldownDays <= 60)) fail("experiments.designCooldownDays must be 0-60");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.experiments) fail(`experiments.repos: ${r} has no experiments block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const e = policy.experiments;
+    if (!e) continue;
+    if (typeof e.site !== "string" || !e.site || /[/:]/.test(e.site)) fail(`${name}: experiments.site must be a bare host, e.g. example.com`);
+    if (typeof e.reportUrl !== "string" || !/^https:\/\//.test(e.reportUrl)) fail(`${name}: experiments.reportUrl must be an https URL`);
+    if (typeof e.tokenEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(e.tokenEnv)) fail(`${name}: experiments.tokenEnv must be an environment variable name`);
+    if (!Array.isArray(e.pages) || !e.pages.length || !e.pages.every(p => typeof p === "string" && p.startsWith("/"))) fail(`${name}: experiments.pages must list page paths starting with /`);
+    if (e.forbiddenPaths !== undefined && !(Array.isArray(e.forbiddenPaths) && e.forbiddenPaths.every(p => typeof p === "string" && p))) fail(`${name}: experiments.forbiddenPaths must be a list of paths`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;
@@ -1174,6 +1302,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(r.evalMaxCases, 1, 100)) fail("review.evalMaxCases must be 1-100");
     if (!whole(r.evalCleanCases, 0, 100)) fail("review.evalCleanCases must be 0-100");
   }
+  if (config.issueSweep !== undefined && typeof config.issueSweep !== "boolean") fail("issueSweep must be true or false");
   if (config.prSweep) {
     const s = config.prSweep;
     if (s.enabled !== undefined && typeof s.enabled !== "boolean") fail("prSweep.enabled must be true or false");
@@ -1349,6 +1478,7 @@ export function validateConfig(config: RunnerConfig): void {
       if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
       for (const p of ["ios", "android"] as const) {
         if (d[p]?.checks !== undefined && typeof d[p]!.checks !== "boolean") fail(`${name}: devices.${p}.checks must be true or false`);
+        if (d[p]?.install !== undefined && (typeof d[p]!.install !== "string" || !d[p]!.install!.trim())) fail(`${name}: devices.${p}.install must be a non-empty command`);
       }
     }
     if (policy.content) {
@@ -1398,6 +1528,7 @@ export function validateConfig(config: RunnerConfig): void {
     void partial;
   }
   if (config.searchConsole) validateSearchConsole(config, fail);
+  if (config.appleAds) validateAppleAds(config, fail);
 }
 
 export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
@@ -1549,7 +1680,7 @@ export function asoApps(config: RunnerConfig): { owner: string; repo: string; as
     const play = aso.play;
     const autonomy = play?.autonomy ?? aso.autonomy ?? "propose";
     if (play && autonomy !== "off") {
-      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy } });
+      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] } });
     }
     return out;
   });
@@ -1570,9 +1701,25 @@ export function cloudRepos(config: RunnerConfig): string[] {
   });
 }
 
+/**
+ * A GitHub App (ISOBOT_GITHUB_APP_DIR: a folder with app.json and private-key.pem) acting for ISOBOT_OWNER_LOGIN,
+ * with its own rate limit; else the owner's own token (ISOBOT_GITHUB_TOKEN), as before.
+ */
+export function githubAuthFrom(env: NodeJS.ProcessEnv): GitHubAuth {
+  const appDir = env.ISOBOT_GITHUB_APP_DIR?.trim();
+  if (appDir) {
+    const owner = env.ISOBOT_OWNER_LOGIN?.trim();
+    if (!owner) throw new Error("ISOBOT_GITHUB_APP_DIR needs ISOBOT_OWNER_LOGIN: the GitHub account whose approvals isobot follows");
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner)) throw new Error(`ISOBOT_OWNER_LOGIN "${owner}" isn't a GitHub login`);
+    return loadGitHubApp(appDir, owner);
+  }
+  const token = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
+  if (!token) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required, or ISOBOT_GITHUB_APP_DIR with ISOBOT_OWNER_LOGIN");
+  return tokenAuth(token);
+}
+
 export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environment {
-  const githubToken = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
-  if (!githubToken) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required");
+  const githubAuth = githubAuthFrom(env);
   const piUrl = env.ISOBOT_PI_URL;
   if (piUrl && !/^https:\/\//.test(piUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(`${piUrl}/`)) {
     throw new Error("ISOBOT_PI_URL must use HTTPS");
@@ -1591,7 +1738,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
     home,
-    githubToken,
+    githubAuth,
     openrouterKey: env.OPENROUTER_API_KEY?.trim() || undefined,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,
@@ -1618,7 +1765,20 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     relay: relayEnv(env),
     board: boardEnv(env),
     gscOwner: env.ISOBOT_GSC_OWNER?.trim() || undefined,
+    appleAds: appleAdsEnv(env),
   };
+}
+
+/** Apple Ads API credentials: all four ids, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
+function appleAdsEnv(env: NodeJS.ProcessEnv): Environment["appleAds"] {
+  const get = (name: string) => env[`ISOBOT_APPLE_ADS_${name}`]?.trim() || "";
+  const clientId = get("CLIENT_ID");
+  if (!clientId) return undefined;
+  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), orgId = get("ORG_ID");
+  if (!teamId || !keyId || !orgId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID, ISOBOT_APPLE_ADS_KEY_ID and ISOBOT_APPLE_ADS_ORG_ID");
+  if (!/^\d+$/.test(orgId)) throw new Error("ISOBOT_APPLE_ADS_ORG_ID must be the org's numeric id");
+  const keyPath = (get("KEY") || "~/.config/isobot/apple-ads.pem").replace(/^~(?=\/)/, homedir());
+  return { clientId, teamId, keyId, orgId, keyPath };
 }
 
 function envLimit(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {

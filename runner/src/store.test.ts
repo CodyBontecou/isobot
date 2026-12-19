@@ -78,4 +78,9 @@ test("pending work: queued jobs that could start, not ones behind their reposito
   assert.deepEqual(pendingWork(store), []);
   store.enqueue("o", "free", 4, "Could start");
   assert.deepEqual(pendingWork(store).map(job => job.id), ["o/free#4"]);
+  store.enqueue("o", "site", 5, "A post", "content");
+  store.update("o/site#5", { state: "building" });
+  store.enqueue("o", "site", 6, "A fix beside the post");
+  store.enqueue("o", "site", 7, "The next post", "content");
+  assert.deepEqual(pendingWork(store).map(job => job.id).sort(), ["o/free#4", "o/site#6"], "a fix isn't held up by its site's post; the next post is");
 });

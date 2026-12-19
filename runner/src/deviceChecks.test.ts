@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changedTests, deviceFeedback, deviceSection, formatDeviceRuns, parseDeviceChecks, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
+import { changedTests, deviceFeedback, deviceSection, failureSummary, formatDeviceRuns, parseDeviceChecks, physicalOnlyTest, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
 
 const TEST = `# Export: All Time previews
 version: 2
@@ -108,6 +108,50 @@ test("runDeviceTests runs safe tests and refuses the rest without running them",
   assert.match(text, /❌ `\.argent\/e2e\/fails\.yaml`[\s\S]*export_preview not visible/);
 });
 
+test("runDeviceTests refuses physical-phone tests (ios-device-*) instead of failing them on a simulator", async () => {
+  assert.equal(physicalOnlyTest(".argent/e2e/ios-device-route-side-rail.yaml"), true);
+  assert.equal(physicalOnlyTest(".argent/e2e/qa/ios-device-x.yaml"), true);
+  assert.equal(physicalOnlyTest(".argent/e2e/ios-route-side-rail.yaml"), false);
+  const ran: string[] = [];
+  const runs = await runDeviceTests([".argent/e2e/ios-device-route-side-rail.yaml", ".argent/e2e/ios-route-side-rail.yaml"], {
+    workspace: "/w", platforms: ["ios"], out: "/tmp/o", install: { ios: "make install-ios" },
+    read: () => TEST,
+    run: async command => { ran.push(command.split(" ").slice(0, 4).join(" ")); return { configured: true, passed: true, results: [{ command, ok: true, output: "passed" }] }; },
+  });
+  assert.deepEqual(ran, ["make install-ios", "argent e2e run '.argent/e2e/ios-route-side-rail.yaml'"]);
+  assert.equal(runs[0].ok, false);
+  assert.match(runs[0].refused ?? "", /physical phone/);
+  assert.equal(runs[1].ok, true);
+});
+
+test("runDeviceTests installs the app once per platform before its tests, and skips them when the install fails", async () => {
+  const files: Record<string, string> = {
+    ".argent/e2e/a.yaml": TEST,
+    ".argent/e2e/b.yaml": TEST,
+    ".argent/e2e/droid.yaml": TEST.replace("platform: ios", "platform: android"),
+  };
+  const ran: string[] = [];
+  const runs = await runDeviceTests(Object.keys(files), {
+    workspace: "/w", platforms: ["ios", "android"], out: "/tmp/o",
+    install: { ios: "make install-ios", android: "make install-android" },
+    read: file => files[file],
+    run: async (command, platform) => {
+      ran.push(`${platform}: ${command.split(" ").slice(0, 4).join(" ")}`);
+      const ok = command !== "make install-android";
+      return { configured: true, passed: ok, results: [{ command, ok, output: ok ? "passed" : "adb: device offline" }] };
+    },
+  });
+  assert.deepEqual(ran, [
+    "ios: make install-ios",
+    "ios: argent e2e run '.argent/e2e/a.yaml'",
+    "ios: argent e2e run '.argent/e2e/b.yaml'",
+    "android: make install-android",
+  ]);
+  assert.deepEqual(runs.map(r => [r.test, r.ok]), [[".argent/e2e/a.yaml", true], [".argent/e2e/b.yaml", true], [".argent/e2e/droid.yaml", false]]);
+  assert.match(runs[2].output, /couldn't build and install the app on the android job device[\s\S]*device offline/);
+  assert.equal(runs[2].refused, undefined, "a failed install counts as a failure, so the builder hears about it");
+});
+
 test("deviceFeedback asks for self-contained tests and passes on what failed", () => {
   const text = deviceFeedback(parseDeviceChecks([{ check: "Preview opens", platform: "ios", physical: false }]),
     [{ test: ".argent/e2e/x.yaml", platform: "ios", ok: false, output: "step 2 failed" }], "/tmp/o");
@@ -123,4 +167,27 @@ test("deviceSection lists the runner's runs and the checks left for the owner, w
   assert.match(text, /Device checks for you[\s\S]*Real history loads/);
   assert.match(text, /argent e2e run \.argent\/e2e\/x\.yaml --platform ios --device "\$\(myphone id\)"/);
   assert.equal(deviceSection([], []), "");
+});
+
+test("a failure's timeline line names the cause, not the build tool's closing boilerplate", () => {
+  const gradle = [
+    "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.15s",
+    "FAILURE: Build failed with an exception.",
+    "",
+    "* What went wrong:",
+    "Execution failed for task ':app:validateSigningPlayE2e'.",
+    "> java.io.IOException: Unable to create debug keystore in /Users/me/.android because it is not writable.",
+    "",
+    "* Try:",
+    "> Run with --stacktrace option to get the stack trace.",
+    "> Run with --scan to get full insights.",
+    "> Get more help at https://help.gradle.org.",
+    "",
+    "BUILD FAILED in 12s",
+  ].join("\n");
+  assert.equal(failureSummary(gradle),
+    "Execution failed for task ':app:validateSigningPlayE2e'. | > java.io.IOException: Unable to create debug keystore in /Users/me/.android because it is not writable.");
+  assert.equal(failureSummary("Compiling…\n/src/App.swift:3:1: error: cannot find 'Foo' in scope\n** BUILD FAILED **"), "/src/App.swift:3:1: error: cannot find 'Foo' in scope");
+  assert.equal(failureSummary("a\nb\nc\nd\ne"), "b | c | d | e");
+  assert.equal(failureSummary("x".repeat(400)).length, 300);
 });

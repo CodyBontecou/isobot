@@ -75,7 +75,7 @@ test("weekly slots are local weekday and hour", () => {
   assert.deepEqual(nextSlot(local(24, 10, 5), 2, 10), new Date(2026, 11, 1, 10));
 });
 
-test("the first weekly release waits for the owner, then stages, turns on phased release and submits the soaked build", async () => {
+test("the owner's ready label sends a weekly release before its hold ends: it stages, turns on phased release and submits the soaked build", async () => {
   const t = setup();
   t.betas([
     entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")]),
@@ -90,11 +90,12 @@ test("the first weekly release waits for the owner, then stages, turns on phased
   assert.match(issue.body, /#85 One-tap recording[\s\S]*#86 Lock screen fix/);
   assert.doesNotMatch(issue.body, /Too fresh/, "a build younger than minBetaHours isn't included");
   assert.match(issue.body, /7-day phased release/);
-  assert.match(issue.body, /first weekly App Store release from isobot, so it waits for you/);
+  assert.match(issue.body, /Submits 4 h after this issue was opened[\s\S]*`isobot:ready` to submit it right away/);
+  assert.doesNotMatch(issue.body, /waits for you/, "no release waits for the owner, the first one included");
 
-  t.advance(10 * 60);
+  t.advance(60);
   await t.run();
-  assert.equal(t.calls.length, 0, "no submission without the owner's ready label on the first release");
+  assert.equal(t.calls.length, 0, "nothing is submitted during the 4 h hold");
 
   await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
   t.advance(6);
@@ -119,9 +120,8 @@ test("the first weekly release waits for the owner, then stages, turns on phased
   assert.ok(t.posted.some(m => /submitted for App Review with a 7-day phased release/.test(m)));
 });
 
-test("a later week goes on its own after the hold, and only once per week", async () => {
+test("every week, the first one included, goes on its own after the hold, and only once per week", async () => {
   const t = setup({ production: { holdHours: 4 } });
-  t.store.setCursor(key("production-confirmed"), "1");
   t.betas([entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")])]);
   t.beta.set("202611201000", "IN_BETA_TESTING");
   await t.run();
