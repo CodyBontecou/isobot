@@ -212,7 +212,7 @@ export class PrSweep {
   async sweep(now = this.deps.now?.() ?? new Date(), dryRun = false): Promise<SweepResult> {
     const { github, store } = this.deps;
     const result: SweepResult = { at: now.toISOString(), pulls: [], closed: [], errors: [] };
-    const jobs = store.all(1000);
+    const jobs = store.history(1000);
     for (const repo of this.deps.repos()) {
       const [owner, name] = repo.split("/");
       let data: SweepRepoData;

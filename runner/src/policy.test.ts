@@ -68,19 +68,23 @@ test("adding tests is not treated as weakening them", () => {
   assert.equal(decision.merge, true);
 });
 
-test("the default protected paths cover auth, purchase and credential files, not just folders", () => {
+test("the default protected paths cover only agent instructions and tooling config", () => {
   const globs = loadConfig(path.join(import.meta.dirname, "..", "config", "isobot.json")).defaults.protectedPaths;
   const isProtected = (file: string) => globs.some(glob => matchesGlob(file, glob));
   for (const file of [
-    "Sources/AuthManager.swift", "App/PurchaseManager.swift", "IsoMe/Services/StoreManager.swift",
-    "Sync.md/Services/OAuthService.swift", "Sync.md/Services/KeychainService.swift", "cloudflare/src/account-auth.ts",
-    "ios/Isobot/App/GitHubSignIn.swift", "ios/Isobot/App/CredentialStore.swift", "src/auth.ts",
-    "android/app/src/main/kotlin/x/billing/BillingGateway.kt", "InstaReply/PaywallView.swift",
-    "Sync.md/Services/AppUnlock.swift", "app/src/main/AndroidManifest.xml", "App/PrivacyInfo.xcprivacy",
-    "App/HealthAuthorizationView.swift", "LoginScreen.kt",
+    ".claude/settings.json", "CLAUDE.md", "apps/web/AGENTS.md", "REVIEW.md", ".mcp.json", ".gitmodules", ".husky/pre-commit",
   ]) assert.ok(isProtected(file), `${file} should be protected`);
+  // The owner gave isobot full control of app code on 2026-12-03: auth, sign-in, credentials, purchases, paywalls,
+  // entitlements, privacy, CI and .env merge on the reviewer, security pass and CI alone.
   for (const file of [
-    "src/view.swift", "HealthProviderCaptureAuthority.kt", "CaptureDateTokenValues.swift", "docs/authors.md", "src/github.ts",
+    "src/view.swift", "docs/authors.md", "src/github.ts",
+    "Sources/AuthManager.swift", "Sync.md/Services/OAuthService.swift", "cloudflare/src/account-auth.ts", "src/auth.ts",
+    "oauth-server/package-lock.json", "apps/apple/worker/oauth-broker/package.json",
+    "App/PurchaseManager.swift", "IsoMe/Services/StoreManager.swift", "Sync.md/Services/KeychainService.swift",
+    "ios/Isobot/App/GitHubSignIn.swift", "ios/Isobot/App/CredentialStore.swift", "LoginScreen.kt",
+    "android/app/src/main/kotlin/x/billing/BillingGateway.kt", "InstaReply/PaywallView.swift", "Sync.md/Services/AppUnlock.swift",
+    "app/src/main/AndroidManifest.xml", "App/PrivacyInfo.xcprivacy", "App/App.entitlements", "App/Info.plist",
+    ".github/workflows/ci.yml", ".env.example", "worker/wrangler.toml", "db/migrations/0001.sql", "fastlane/Fastfile",
   ]) assert.ok(!isProtected(file), `${file} should not be protected`);
 });
 

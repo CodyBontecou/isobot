@@ -1,10 +1,9 @@
 import { configuredRepos, contentPolicy, policyFor, type RepoPolicy, type RunnerConfig } from "./config.js";
-import { UNPUSHABLE_PATHS } from "./pipeline.js";
 
 export interface GrantsInput {
   config: RunnerConfig;
-  /** The runner's GitHub account (the token's owner). */
-  viewer: string;
+  /** isobot's own accounts (GitHubApi.identities): the owner, and a GitHub App's bot when it acts for them. */
+  viewer: string | string[];
   /** Discord user ids allowed to chat and use 💻, and where that list came from. */
   chatUsers: { ids: string[]; source: string };
   runnerId: string;
@@ -17,9 +16,10 @@ export interface GrantsInput {
  * so you can check the setup without reading code. Read-only.
  */
 export function explainGrants(input: GrantsInput): string {
-  const { config, viewer } = input;
+  const { config } = input;
+  const own = Array.isArray(input.viewer) ? input.viewer : [input.viewer];
   const labels = config.labels;
-  const trusted = [viewer, ...(config.trustedAuthors ?? [])].map(login => `@${login}`);
+  const trusted = [...own, ...(config.trustedAuthors ?? [])].map(login => `@${login}`);
   const lines: string[] = [
     `isobot grants (runner \`${input.runnerId}\`)`,
     "",
@@ -30,7 +30,7 @@ export function explainGrants(input: GrantsInput): string {
     "",
     "Merge without you",
     `  Only issues written by ${trusted.join(", ")}, or a stranger's issue rebuilt from isobot's own proposal that it auto-approved.`,
-    `  Owner autonomy applies only when \`${labels.auto}\` was added by @${viewer}.`,
+    `  Owner autonomy applies only when \`${labels.auto}\` was added by ${own.map(login => `@${login}`).join(" or ")}.`,
     "",
     "Notes to a build",
     `  Issue comments by ${trusted.join(", ")}; Discord thread replies count when the bridge relays them as one of those accounts.`,
@@ -49,7 +49,7 @@ export function explainGrants(input: GrantsInput): string {
     "",
     "Builders and checks",
     "  Builders get no GitHub, Pi, email or API credentials and write only to their workspace; checks run sandboxed with no keychain.",
-    `  Never pushed: ${UNPUSHABLE_PATHS.join(", ")}.`,
+    "  CI configuration (.github/workflows, …) is pushed like any other file; the runner's token needs the `workflow` scope.",
     "",
     `Protected paths (any change to these is left to you): ${config.defaults.protectedPaths.join(", ") || "(none)"}`,
     "",

@@ -4,6 +4,7 @@ import { localDay, type ContentRepoOps } from "./content.js";
 import type { GitHubApi } from "./github.js";
 import type { AnalyticsView } from "./analytics.js";
 import { PLAY_FIELDS, type PlayField, type PlayListing, type PlayPublisher } from "./google.js";
+import { lostPhrases, mustKeepList, mustKeepRule } from "./listingKeep.js";
 import { parsePlayProposal, playChanged, playFieldName, playProposalMessage, playRules, PLAY_PROPOSAL_SCHEMA, type PlayProposal } from "./play.js";
 import type { PlayAnalytics } from "./playAnalytics.js";
 import type { Store } from "./store.js";
@@ -208,6 +209,8 @@ export interface Proposal extends Listing {
   reason: string;
   rationale: string;
   newPhrases: { text: string; concept: string }[];
+  /** Fields that fell back to the live text, and why (shown in the staff message). */
+  dropped?: string[];
 }
 
 const PROPOSAL_SCHEMA = {
@@ -236,7 +239,7 @@ const chars = (s: string) => [...s].length;
  * The model's proposal, made safe to measure: fields over Apple's limits or a name without the brand fall
  * back to the current value, so a bad field can't take the rest of the proposal with it.
  */
-export function parseProposal(value: unknown, current: Listing): Proposal {
+export function parseProposal(value: unknown, current: Listing, mustKeep: string[] = []): Proposal {
   const v = (value ?? {}) as Record<string, unknown>;
   const field = (key: keyof Listing) => {
     const text = String(v[key] ?? "").replace(/\s+/g, key === "keywords" ? "" : " ").trim();
@@ -267,10 +270,32 @@ export function parseProposal(value: unknown, current: Listing): Proposal {
     rationale: String(v.rationale ?? "").trim().slice(0, 3000),
     name, subtitle: noNewBrands("subtitle"), keywords: keywords || current.keywords, promotionalText: field("promotionalText"), newPhrases,
   };
+  const dropped = keepRequired(proposal, current, mustKeep);
+  if (dropped.length) proposal.dropped = dropped;
   if (proposal.action === "propose" && (["name", "subtitle", "keywords", "promotionalText"] as const).every(k => proposal[k] === current[k])) {
     return { ...proposal, action: "skip", reason: proposal.reason || "the proposal matched the current listing" };
   }
   return proposal;
+}
+
+const LISTING_FIELDS = ["name", "subtitle", "keywords", "promotionalText"] as const;
+
+/**
+ * Puts back the live text of every field that lost one of the app's must-keep phrases (`aso.mustKeep`,
+ * listingKeep.ts), judged on the whole draft so a phrase moved between fields still counts. Returns what it kept.
+ */
+export function keepRequired(draft: Listing, current: Listing, mustKeep: string[]): string[] {
+  const phrases = mustKeepList(mustKeep);
+  const out: string[] = [];
+  if (!phrases.length) return out;
+  for (const key of LISTING_FIELDS) {
+    const lost = lostPhrases(current[key], LISTING_FIELDS.map(k => draft[k]).join("\n"), phrases);
+    if (draft[key] !== current[key] && lost.length) {
+      out.push(`${FIELD_NAMES[key]} kept: it drops ${lost.map(p => `"${p}"`).join(", ")}, which the listing must keep`);
+      draft[key] = current[key];
+    }
+  }
+  return out;
 }
 
 /** The listing for one locale from a `listing_get` result. */
@@ -306,13 +331,14 @@ export function measuredOption(audit: unknown, draft: Pick<Listing, "name" | "su
   };
 }
 
-function proposalRules(app: string, notes: string | undefined): string {
+function proposalRules(app: string, notes: string | undefined, mustKeep: string[] = []): string {
   return `You are isobot's App Store optimization strategist for ${app}. Draft the next App Store listing text for one locale, to win App Store search placement that brings qualified downloads.
 How App Store search works, and the rules you must follow:
 - Apple indexes the app name (30 characters), the subtitle (30) and the keyword field (100 characters, comma-separated, no spaces needed). Words already in the name or subtitle gain nothing in the keyword field; don't repeat them, don't use plurals of words already present, and never use "app", category names or competitors' brand names (App Review guideline 2.3.7).
 - Promotional text (170 characters) is not indexed for search; it is the first thing a visitor reads, so write it for conversion. It is the only field that changes without a new app version.
 - Keep the brand at the start of the name exactly as it is now. Name and subtitle must read naturally to a person: no keyword lists.
 - Every claim must be true of the app. Check what the app actually does in this checkout (its source, README and existing App Store text); when you can't verify a capability, leave it out.
+${mustKeepRule(mustKeepList(mustKeep))}
 How to read the data in the prompt: rank is the app's position in App Store search for that phrase (1 is the top; "—" means outside the first 200). Demand is ASO Tracker's 0-100 estimate from Apple's autocomplete and result relevance, not Apple's search volume. Difficulty is 0-100, from how established the top apps are. Phrases "in listing" are already covered by the current text.
 Aim for phrases with real demand where the app is relevant and the difficulty is attainable. Free up keyword-field space held by words that rank nowhere and have little demand. Keep what already ranks well unless a clearly better phrase needs the room.
 List up to 20 newPhrases you want measured that aren't tracked yet (search phrases a person would type, lower case), each with a short concept label.
@@ -344,6 +370,8 @@ export interface PendingListing {
   waitNoted?: boolean;
   /** The last apply error the owner heard about, so a failing hour doesn't repeat itself. */
   lastError?: string;
+  /** A transient error seen once and not reported yet: it's only posted if the next try fails the same way. */
+  failing?: string;
 }
 
 /** A Play proposal on its way to Google Play: `aso:<package>:apply`. */
@@ -357,9 +385,23 @@ export interface PlayPending {
   state: PendingListing["state"];
   approvedBy?: string;
   lastError?: string;
+  failing?: string;
 }
 
 type AnyPending = PendingListing | PlayPending;
+
+/** What the runner's asc wrapper says when asc failed without output: a timeout or a dropped connection. */
+export const TRANSIENT_ASC = "no answer from App Store Connect";
+
+/**
+ * Whether an apply failure is posted to Discord. The same error is posted once; a transient one (asc gave no
+ * output) is posted only when the next try fails the same way, so a one-off network blip stays off the channel.
+ */
+export function failureNotice(p: { lastError?: string; failing?: string }, message: string): { quiet: boolean; update: { lastError?: string; failing?: string } } {
+  if (p.lastError === message) return { quiet: true, update: { lastError: message, failing: undefined } };
+  if (message.includes(TRANSIENT_ASC) && p.failing !== message) return { quiet: true, update: { lastError: p.lastError, failing: message } };
+  return { quiet: false, update: { lastError: message, failing: undefined } };
+}
 
 /** One applied Play change: `aso:<package>:history`. `liveAt` is when it was committed (Google reviews it after). */
 export interface PlayApplied {
@@ -589,6 +631,21 @@ export class AsoTrain {
   }
 
   /** What the last changes did to ranks, for the research prompt. */
+  /**
+   * How AI answers describe the app's category, from the content train's weekly AI visibility audit of the same
+   * repo's site (content.ts aiVisibility): wording worth weighing for the name and subtitle, never a competitor's name.
+   */
+  private aiHints(app: App): string {
+    const stored = this.deps.store.cursor(`content:${app.owner}/${app.repo}:ai:aso`.toLowerCase());
+    if (!stored) return "";
+    try {
+      const { day, hints } = JSON.parse(stored) as { day: string; hints: string };
+      return hints ? `How AI answers (ChatGPT, Gemini, Google AI Mode) describe this kind of app, from the ${day} AI visibility audit of the app's website. Weigh this wording for the name and subtitle where it also has App Store demand; it is not a measurement of App Store search:\n${String(hints).slice(0, 1000)}` : "";
+    } catch {
+      return "";
+    }
+  }
+
   private outcomes(app: App): string {
     if (isPlay(app)) return this.playOutcomes(app);
     const lines = this.history(app).slice(-3).map(e => {
@@ -757,7 +814,7 @@ export class AsoTrain {
         }
       }
       const done = (!fields.includes("promotionalText") || p.promoDone) && (!versioned.length || p.listingDoneOn);
-      p = { ...p, state: done ? "done" : "approved", lastError: undefined };
+      p = { ...p, state: done ? "done" : "approved", lastError: undefined, failing: undefined };
       this.savePending(app, p);
       if (done) {
         this.deps.store.event(null, "aso_applied", `${this.name(app)}: ${fields.join(", ")}${p.listingDoneOn ? ` on ${p.listingDoneOn}` : ""}`);
@@ -765,8 +822,8 @@ export class AsoTrain {
       }
     } catch (error) {
       const message = (error as Error).message.slice(0, 400);
-      const quiet = p.lastError === message;
-      this.savePending(app, { ...p, lastError: message });
+      const { quiet, update } = failureNotice(p, message);
+      this.savePending(app, { ...p, ...update });
       this.deps.store.event(null, "aso_error", `${this.name(app)} apply: ${message}`);
       if (!quiet) await this.deps.notifier.discord(`❌ **${this.name(app)}** listing update failed: ${message}${lines.length ? `\n${lines.join("\n")}` : ""}\nIt's retried every few minutes.`);
       throw error;
@@ -796,13 +853,13 @@ export class AsoTrain {
       const fields = wanted.filter(f => !conflicts.includes(f) && live[f] !== p.draft[f]);
       const extra = conflicts.length ? ` Left alone, since they changed in Play Console after the draft: ${conflicts.map(playFieldName).join(", ").toLocaleLowerCase()}.` : "";
       if (!fields.length) {
-        this.savePending(app, { ...p, state: "done", lastError: undefined });
+        this.savePending(app, { ...p, state: "done", lastError: undefined, failing: undefined });
         const text = `${APPROVE} **${this.name(app)}** listing: nothing to send, the live listing already has it.${extra}`;
         await this.deps.notifier.discord(text);
         return text;
       }
       const result = await play.update(pkg, p.locale, Object.fromEntries(fields.map(f => [f, p.draft[f]])) as Partial<PlayListing>);
-      this.savePending(app, { ...p, state: "done", lastError: undefined });
+      this.savePending(app, { ...p, state: "done", lastError: undefined, failing: undefined });
       this.deps.store.event(null, "aso_applied", `${this.name(app)}: ${fields.join(", ")}`);
       this.record(app, { at: p.at, fields, draft: p.draft, liveAt: this.now().toISOString(), ...(result.notSentForReview ? { notSentForReview: true } : {}) });
       const who = p.approvedBy === "auto" ? " (on its own)" : by && by !== "cli" ? ` (approved by <@${by}>)` : "";
@@ -814,8 +871,8 @@ export class AsoTrain {
       return text;
     } catch (error) {
       const message = (error as Error).message.slice(0, 400);
-      const quiet = p.lastError === message;
-      this.savePending(app, { ...p, lastError: message });
+      const { quiet, update } = failureNotice(p, message);
+      this.savePending(app, { ...p, ...update });
       this.deps.store.event(null, "aso_error", `${this.name(app)} apply: ${message}`);
       if (!quiet) await this.deps.notifier.discord(`❌ **${this.name(app)}** listing update failed: ${message}\nIt's retried every few minutes.`);
       throw error;
@@ -896,13 +953,13 @@ export class AsoTrain {
     let output: unknown;
     try {
       ({ output } = await this.deps.agent({
-        cwd: dir, prompt, system: playRules(app.repo, app.aso.notes), schema: PLAY_PROPOSAL_SCHEMA,
+        cwd: dir, prompt, system: playRules(app.repo, app.aso.notes, app.aso.mustKeep), schema: PLAY_PROPOSAL_SCHEMA,
         tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 30 * 60_000,
       }));
     } finally {
       await repo.removeWorkspace(name).catch(() => undefined);
     }
-    const proposal = parsePlayProposal(output, current);
+    const proposal = parsePlayProposal(output, current, app.aso.mustKeep);
     const tracked = new Set(cells.map(c => c.text.toLocaleLowerCase()));
     const fresh = proposal.newPhrases.filter(p => !tracked.has(p.text));
     let importNote = "";
@@ -951,6 +1008,7 @@ export class AsoTrain {
       `Measured phrases (${cells.length} tracked in ${storefront}; up to 150 with the highest demand). phrase | rank | demand | difficulty | coverage:\n${table.join("\n") || "(none measured yet)"}`,
       previous ? `Your previous proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 4000)}` : "No previous proposal.",
       this.outcomes(app),
+      this.aiHints(app),
       ((line) => line ? `How the App Store listing converts, from Apple's analytics (impressions and product page views are App Store visits; page → download is first-time downloads per product page view; the promotional text, screenshots and subtitle are what a visitor reads):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
       "The app's repository (main branch) is the current directory, read-only.",
     ].filter(Boolean).join("\n\n");
@@ -960,13 +1018,13 @@ export class AsoTrain {
     let output: unknown;
     try {
       ({ output } = await this.deps.agent({
-        cwd: dir, prompt, system: proposalRules(this.name(app), app.aso.notes), schema: PROPOSAL_SCHEMA,
+        cwd: dir, prompt, system: proposalRules(this.name(app), app.aso.notes, app.aso.mustKeep), schema: PROPOSAL_SCHEMA,
         tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 30 * 60_000,
       }));
     } finally {
       await repo.removeWorkspace(name).catch(() => undefined);
     }
-    const proposal = parseProposal(output, current);
+    const proposal = parseProposal(output, current, app.aso.mustKeep);
     if (proposal.action === "skip") {
       return { proposal, base: current, message: `🔎 **${this.name(app)}** listing research (${locale}): no change proposed. ${proposal.reason}` };
     }
@@ -997,6 +1055,10 @@ export class AsoTrain {
     }
     // The tracker fits the keyword field (dedupes words already in the name and subtitle, trims to 100).
     if (measured?.keywords) proposal.keywords = measured.keywords;
+    // The fitted keyword field can lose a must-keep phrase the model's draft still had.
+    const refit = keepRequired(proposal, current, app.aso.mustKeep ?? []);
+    if (refit.length) proposal.dropped = [...(proposal.dropped ?? []), ...refit];
+    const keptNote = proposal.dropped?.length ? `\n⚠️ ${proposal.dropped.join("\n⚠️ ")}` : "";
     const newCells = fresh.length
       ? boardCells(await tracker.call("board_get", { appId }, { timeoutMs: 180_000 }))
         .filter(c => c.storefront === storefront && c.checkedAt && !c.error && fresh.some(p => p.text === c.text.toLocaleLowerCase()))
@@ -1004,7 +1066,7 @@ export class AsoTrain {
     const unmeasured = fresh.length - newCells.length;
     const newNote = fresh.length && unmeasured
       ? `\n⚠️ ${unmeasured} of ${fresh.length} new phrases weren't measured${importError ? `: ${importError.slice(0, 200)}` : ""}` : "";
-    return { proposal, base: { name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, message: proposalMessage({ app: this.name(app), locale, current, proposal, measured, newCells, notes: `${newNote}${draftNote}`, auto: app.aso.autonomy === "apply" }) };
+    return { proposal, base: { name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, message: proposalMessage({ app: this.name(app), locale, current, proposal, measured, newCells, notes: `${keptNote}${newNote}${draftNote}`, auto: app.aso.autonomy === "apply" }) };
   }
 }
 

@@ -1,16 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { GitHubAuth } from "./githubApp.js";
 import { removeDerivedData } from "./cleanup.js";
+import { readPrDescriptionFile, writePrDescriptionFile } from "./prDescription.js";
 import { skipMarkers } from "./policy.js";
+import { tripwires, type Tripwire } from "./tripwires.js";
+import { isTransient } from "./errors.js";
 import { run, workerEnv, type RunResult } from "./proc.js";
+
+/** What GitHub (or any git remote) says when asked for a commit it hasn't got. */
+const MISSING_COMMIT = /not our ref|couldn't find remote ref|unadvertised object|no such remote ref|bad object/i;
 
 export interface DiffStat {
   files: { path: string; added: number; removed: number; binary: boolean }[];
   changedLines: number;
   /** Test-disabling markers the change adds on net (see policy.ts skipMarkers). */
   skipMarkers?: { path: string; marker: string }[];
+  /** What the outside-change checks found (tripwires.ts); absent in contexts saved before they existed. */
+  tripwires?: Tripwire[];
 }
 
 /** Binary changes can't be counted in lines; weigh them heavily so they can't slip under size limits. */
@@ -36,7 +45,8 @@ export class Repo {
     private home: string,
     readonly owner: string,
     readonly repo: string,
-    private token: string,
+    /** A fixed token, or a GitHub App whose token for this repository's owner is fetched for each command. */
+    private auth: string | GitHubAuth,
     /** Overridable for tests (a local bare repository). */
     readonly remote = `https://github.com/${owner}/${repo}.git`,
     private workRoot = path.join(home, "work"),
@@ -44,17 +54,19 @@ export class Repo {
     this.barePath = path.join(home, "repos", owner, `${repo}.git`);
   }
 
-  private authArgs(): string[] {
-    const basic = Buffer.from(`x-access-token:${this.token}`).toString("base64");
+  private authArgs(token: string): string[] {
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
     return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
   }
 
   private async git(args: string[], cwd: string, auth = false, input?: string): Promise<RunResult> {
-    const result = await run("git", [...SAFE, ...(auth ? this.authArgs() : []), ...args], {
+    const token = auth ? (typeof this.auth === "string" ? this.auth : await this.auth.token(this.owner)) : "";
+    const result = await run("git", [...SAFE, ...(auth ? this.authArgs(token) : []), ...args], {
       cwd, env: workerEnv({ GIT_CONFIG_NOSYSTEM: "1" }), timeoutMs: 15 * 60_000, input,
     });
     if (result.code !== 0) {
-      const message = (result.stderr || result.stdout).replaceAll(this.token, "***").trim();
+      const output = result.stderr || result.stdout;
+      const message = (token ? output.replaceAll(token, "***") : output).trim();
       throw new Error(`git ${args[0]} failed: ${message.slice(-1500)}`);
     }
     return result;
@@ -103,6 +115,22 @@ export class Repo {
     return (await this.git(["merge-base", a, b], this.barePath)).stdout.trim();
   }
 
+  /** Private evidence for the builder (evidence.ts): inside `.git`, so it is never committed. */
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> {
+    const target = path.join(dir, ".git", "isobot-evidence");
+    mkdirSync(target, { recursive: true });
+    for (const file of files) writeFileSync(path.join(target, path.basename(file.name)), file.data);
+  }
+
+  /** The builder's PR description (prDescription.ts): read without following links the builder may have planted. */
+  async prDescription(dir: string): Promise<string | null> {
+    return readPrDescriptionFile(dir);
+  }
+
+  async putPrDescription(dir: string, text: string): Promise<void> {
+    writePrDescriptionFile(dir, text);
+  }
+
   workspacePath(name: string): string {
     return path.join(this.workRoot, this.owner, this.repo, name.replaceAll("/", "__"));
   }
@@ -115,6 +143,60 @@ export class Repo {
       mkdirSync(path.dirname(dir), { recursive: true });
       await this.git(["clone", "--quiet", "--shared", "--no-checkout", this.barePath, dir], path.dirname(dir));
       await this.git(["checkout", "--quiet", "-B", branch, baseSha], dir);
+      return dir;
+    });
+  }
+
+  /**
+   * Makes sure the bare clone exists and has `sha`: cloned (every branch) if this disk has none yet, and the one
+   * commit fetched from GitHub if it's missing. A runner on a fresh disk (the control Container after a restart)
+   * needs it before it can take in a bundle a cloud sandbox made on top of that commit (CloudRepo.capture).
+   */
+  ensureCommit(sha: string): Promise<void> {
+    return this.exclusive(async () => {
+      if (!existsSync(path.join(this.barePath, "HEAD"))) {
+        mkdirSync(path.dirname(this.barePath), { recursive: true });
+        await this.git(["clone", "--bare", "--quiet", this.remote, this.barePath], path.dirname(this.barePath), true);
+      }
+      const has = await run("git", [...SAFE, "cat-file", "-e", `${sha}^{commit}`], { cwd: this.barePath, env: workerEnv() });
+      if (has.code !== 0) await this.git(["fetch", "--quiet", "--no-tags", "origin", sha], this.barePath, true);
+    });
+  }
+
+  /**
+   * Whether the bare clone has `sha` (see ensureCommit), fetched from GitHub when it's there. False when GitHub doesn't
+   * have it either (a commit kept on a disk that's gone); a network failure is thrown, so it's retried, not lost.
+   */
+  async hasCommit(sha: string): Promise<boolean> {
+    try {
+      await this.ensureCommit(sha);
+      return true;
+    } catch (error) {
+      // GitHub saying it hasn't got the commit comes as "git fetch failed", which reads as a network failure.
+      if (MISSING_COMMIT.test((error as Error).message)) return false;
+      if (isTransient(error)) throw error;
+      return false;
+    }
+  }
+
+  /** Fetches one commit from GitHub into the bare clone (e.g. the base a relay snapshot assumes). */
+  fetchCommit(sha: string): Promise<void> {
+    return this.exclusive(async () => {
+      await this.git(["fetch", "--quiet", "--no-tags", "origin", sha], this.barePath, true);
+    });
+  }
+
+  /**
+   * Moves an existing workspace to the commit at `refs/isobot/<branch>` in the bare clone (fetchBundle put it
+   * there), keeping ignored files such as dependencies and build output, so a Mac relay checkout builds
+   * incrementally between calls.
+   */
+  updateWorkspace(name: string, branch: string): Promise<string> {
+    return this.exclusive(async () => {
+      const dir = this.workspacePath(name);
+      await this.git(["fetch", "--quiet", "--no-tags", "--force", "origin", `+refs/isobot/${branch}:refs/isobot/relay-head`], dir);
+      await this.git(["checkout", "--quiet", "--force", "--detach", "refs/isobot/relay-head"], dir);
+      await this.git(["clean", "--quiet", "-fd"], dir);
       return dir;
     });
   }
@@ -176,6 +258,11 @@ export class Repo {
     await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
   }
 
+  async discard(dir: string, sha: string): Promise<void> {
+    await this.git(["reset", "--hard", "--quiet", sha], dir);
+    await this.git(["clean", "-fdq"], dir);
+  }
+
   /** Copies the workspace's HEAD into the runner's bare clone and returns that commit. */
   capture(dir: string, branch: string): Promise<string> {
     return this.exclusive(async () => {
@@ -231,6 +318,7 @@ export class Repo {
       files,
       changedLines: files.reduce((sum, f) => sum + (f.binary ? BINARY_FILE_WEIGHT : f.added + f.removed), 0),
       skipMarkers: skipMarkers(patch.stdout),
+      tripwires: tripwires(patch.stdout),
     };
   }
 
@@ -238,6 +326,12 @@ export class Repo {
     const result = await run("git", [...SAFE, "diff", "--no-renames", baseSha, sha], { cwd: this.barePath, env: workerEnv(), maxBytes: maxBytes * 2 });
     const text = result.stdout;
     return text.length > maxBytes ? `${text.slice(0, maxBytes)}\n… diff truncated (${text.length} bytes) …` : text;
+  }
+
+  /** A file's text at a commit, or null when it isn't there. */
+  async show(sha: string, file: string): Promise<string | null> {
+    const result = await run("git", [...SAFE, "show", `${sha}:${file}`], { cwd: this.barePath, env: workerEnv(), maxBytes: 1024 * 1024 });
+    return result.code === 0 ? result.stdout : null;
   }
 
   /** Commits between base and sha (0 means the builder changed nothing). */
@@ -282,6 +376,30 @@ export class Repo {
       await this.git(["push", "--quiet", "origin", `${commit}:refs/heads/${MEDIA_BRANCH}`], this.barePath, true);
       return Object.fromEntries(files.map(f => [f.name, `https://github.com/${this.owner}/${this.repo}/blob/${commit}/${prefix}/${f.name}?raw=true`]));
     });
+  }
+
+  /**
+   * Commits one file's new text on top of `baseSha` and pushes it to `branch` on GitHub (an isobot/* branch, so it
+   * may be overwritten). Built in a throwaway clone and copied into the bare clone first, like a builder's work;
+   * no hooks run. Returns the commit.
+   */
+  async commitFile(baseSha: string, branch: string, file: string, text: string, message: string): Promise<string> {
+    const name = `commit__${branch}`;
+    const dir = await this.createWorkspace(name, baseSha);
+    try {
+      const target = path.resolve(dir, file);
+      if (!target.startsWith(`${dir}${path.sep}`)) throw new Error(`${file} is outside the repository`);
+      if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`${file} is a symbolic link`);
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, text);
+      await this.git(["add", "--", file], dir);
+      await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
+      const sha = await this.capture(dir, branch);
+      await this.push(sha, branch);
+      return sha;
+    } finally {
+      await this.removeWorkspace(name).catch(() => undefined);
+    }
   }
 
   /** Tags a released commit on GitHub (never moves an existing tag). */

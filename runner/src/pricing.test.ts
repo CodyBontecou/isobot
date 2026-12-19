@@ -48,6 +48,8 @@ class FakeAsc {
     }
     if (cmd === "iap pricing price-points") return ok({ data: [9.99, 49.99, 59.99, 79.99, 99.99, 109.99, 129.99, 149.99, 159.99].map(p => ({ attributes: { customerPrice: String(p) } })) });
     if (cmd === "iap pricing schedules") {
+      // Apple rejects a schedule whose only interval starts in the future.
+      if (args.includes("--start-date")) return { ok: false, stdout: "", stderr: "Error: iap pricing schedules create: failed to create: There is a problem with the request entity: Entire timeline must be covered for USA." };
       this.writes.push(args);
       this.iaps.find(i => i.id === args[args.indexOf("--iap-id") + 1])!.price = Number(args[args.indexOf("--price") + 1]);
       return ok({ id: "sched" });
@@ -372,7 +374,7 @@ test("Play: converted regional prices go onto the base plan and are read back", 
     json: async (_s: string, url: string, init: { method?: string; body?: unknown } = {}) => {
       const method = init.method ?? "GET";
       calls.push({ method, url, body: init.body });
-      if (url.endsWith("/pricing:convertRegionPrices")) return { convertedRegionPrices: { US: { regionCode: "US", price: { currencyCode: "USD", units: "3", nanos: 490000000 } }, DE: { regionCode: "DE", price: { currencyCode: "EUR", units: "3", nanos: 490000000 } } }, convertedOtherRegionsPrice: { usdPrice: { currencyCode: "USD", units: "3" }, eurPrice: { currencyCode: "EUR", units: "3" } } };
+      if (url.endsWith("/pricing:convertRegionPrices")) return { convertedRegionPrices: { US: { regionCode: "US", price: { currencyCode: "USD", units: "3", nanos: 490000000 } }, DE: { regionCode: "DE", price: { currencyCode: "EUR", units: "3", nanos: 490000000 } } }, convertedOtherRegionsPrice: { usdPrice: { currencyCode: "USD", units: "3" }, eurPrice: { currencyCode: "EUR", units: "3" } }, regionVersion: { version: "2026/01" } };
       if (url.endsWith("/subscriptions") && method === "GET") return { subscriptions: [sub()] };
       if (url.endsWith("/oneTimeProducts")) return { oneTimeProducts: [] };
       if (url.endsWith("/subscriptions/sub") && method === "GET") return sub();
@@ -391,7 +393,7 @@ test("Play: converted regional prices go onto the base plan and are read back", 
   await train.snapshot(app);
   await train.apply(app, { changes: [{ id: "sub/weekly", price: 3.49 }] });
   const patch = calls.find(c => c.method === "PATCH")!;
-  assert.match(patch.url, /updateMask=basePlans&regionsVersion\.version=2022%2F02/);
+  assert.match(patch.url, /updateMask=basePlans&regionsVersion\.version=2026%2F01/);
   const plan = (patch.body as ReturnType<typeof sub>).basePlans[0];
   assert.deepEqual(plan.regionalConfigs.map(r => `${r.regionCode} ${r.price.units}.${r.price.nanos}`), ["US 3.490000000", "DE 3.490000000"]);
   assert.equal(plan.regionalConfigs[0].newSubscriberAvailability, true);

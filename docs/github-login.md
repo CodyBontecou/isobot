@@ -62,12 +62,51 @@ separate SQLite `AccountAuth` object. Browser sessions use Secure, HttpOnly,
 SameSite=Lax cookies, and mutations require the session's CSRF value and the
 configured origin. Logout invalidates the stored session immediately.
 
+## Native and app sign-in
+
+Apps sign in through a fixed handoff instead of a browser session cookie. Each client id maps to a callback in
+code (`NATIVE_CALLBACKS` in `cloudflare/src/account-routes.ts`); the callback is never read from the request, and
+any other client is refused with `400`.
+
+| Client | Callback | Exchange `Origin` | Exchange returns |
+| --- | --- | --- | --- |
+| `ios` (isobot app) | `isobot://auth` | `https://pi.isolated.tech` | a seven-day session (`credential`, `csrfToken`) |
+| `prompttree` (Prompt Tree app) | `prompttree://auth/callback` | `https://pi.isolated.tech` | an account API token |
+| `prompttree-web` (Prompt Tree web) | `https://prompt-tree.pages.dev/auth/callback` | a `TREE_ALLOWED_ORIGINS` origin | an account API token |
+
+1. The app makes a random PKCE verifier and opens
+   `/auth/github/login?client=<client>&code_challenge=<S256 challenge>` (the native app in an auth session, the web
+   app as a full-page redirect).
+2. The Worker runs the normal GitHub login (its own PKCE, single-use ten-minute state bound to the browser). It
+   checks the GitHub ID against `GITHUB_OAUTH_ALLOWED_IDS`, then redirects to the client's callback with
+   `?code=<one-time code>` (valid two minutes, bound to the app's challenge and to the client), or with
+   `?error=denied|not_allowed|invalid_state|login_failed|not_configured`.
+3. The app posts `{ "code", "codeVerifier" }` to `POST /api/auth/native/exchange` as `application/json`, with the
+   `Origin` from the table. A code is redeemed only by its own client's origin; from any other it reads as invalid
+   (`401`) and stays unused.
+
+For the Prompt Tree clients the exchange returns `{ token, tokenId, name, scopes, expiresAt, user, server }`: an
+`isobot_pat_…` token named `Prompt Tree (web)`, `Prompt Tree (iPhone)` or (with `"platform": "android"` in the
+body) `Prompt Tree (Android)`, read/write, expiring in 90 days. It counts toward the 50-token limit (`409` when
+full) and appears in the console's token list, where it can be revoked. It works on the Prompt Tree app routes and
+on every route that takes account tokens (see [prompt-tree.md](prompt-tree.md)). The app signs out with
+`DELETE /api/auth/token` (the token revokes only itself). The Prompt Tree web origins get CORS headers on both
+routes, errors included.
+
+### Prompt Tree
+
+No OAuth app change is needed: GitHub always returns to `/auth/github/callback`, and the Worker forwards to the
+app's callback. Deploy the Worker before the web build, since the web build's sign-in calls the new routes.
+
 ## Account API
 
 | Endpoint | Behavior |
 | --- | --- |
 | `GET /auth/github/login?conversation=vox` | Start GitHub sign-in |
-| `GET /auth/github/callback` | Validate the GitHub callback and set the session |
+| `GET /auth/github/login?client=…&code_challenge=…` | Start app sign-in (see above) |
+| `GET /auth/github/callback` | Validate the GitHub callback and set the session (or hand off to the app) |
+| `POST /api/auth/native/exchange` | Redeem an app's one-time code |
+| `DELETE /api/auth/token` | Revoke the bearer account token itself |
 | `GET /api/auth/session` | Session identity and CSRF token, or signed-out status |
 | `GET /api/auth/tokens` | Token metadata; never the full token |
 | `POST /api/auth/tokens` | Create a token; returns its full value once |

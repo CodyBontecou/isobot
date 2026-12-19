@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claim, mayWrite, release, validRows } from "./coord.js";
+import { claim, mayWrite, release, validRows, HISTORY_PUSH_LIMIT, validHistory } from "./coord.js";
 
 const T = Date.UTC(2026, 10, 28, 12);
 const TTL = 90_000;
@@ -79,4 +79,32 @@ test("shared rows are checked before they're stored", () => {
   assert.equal(validRows([{ table: "cursors", key: "", value: "y" }]), false);
   assert.equal(validRows([{ table: "cursors", key: "k", value: 3 }]), false);
   assert.equal(validRows({}), false);
+});
+
+test("history rows: jobs and events as JSON strings, within size limits", () => {
+  const row = { kind: "job", key: "o/r#1", at: "2026-12-01T00:00:00Z", value: "{}" };
+  assert.ok(validHistory([row, { ...row, kind: "event", key: "42" }]));
+  assert.ok(!validHistory([{ ...row, kind: "cursor" }]));
+  assert.ok(!validHistory([{ ...row, value: "x".repeat(20_001) }]));
+  assert.ok(!validHistory([{ ...row, key: "" }]));
+  assert.ok(!validHistory(Array.from({ length: HISTORY_PUSH_LIMIT + 1 }, () => row)));
+  assert.ok(!validHistory("nope"));
+});
+
+test("lanes: each has its own lease key; a push needs any one lane still held under its epoch", async () => {
+  const { leaseKey, mayWriteAny, pushEpochs, isLane } = await import("./coord.js");
+  assert.equal(leaseKey("main"), "lease", "main stays where the single lease always was");
+  assert.equal(leaseKey("cloud"), "lease:cloud");
+  assert.equal(isLane("cloud"), true);
+  assert.equal(isLane("moon"), false);
+  const main = claim(null, { runnerId: "mini", preferred: true }, T, TTL).lease;
+  const cloud = claim(null, { runnerId: "control", preferred: true }, T, TTL).lease;
+  assert.equal(mayWriteAny({ main, cloud }, "control", { cloud: 1 }, T + 1), true);
+  assert.equal(mayWriteAny({ main, cloud }, "control", { main: 1 }, T + 1), false, "it doesn't hold main");
+  assert.equal(mayWriteAny({ main, cloud }, "mini", { main: 1, cloud: 1 }, T + 1), true, "one of them is enough");
+  assert.equal(mayWriteAny({ main, cloud }, "control", { cloud: 1 }, T + TTL + 1), false, "lapsed");
+  assert.deepEqual(pushEpochs({ epoch: 3 }), { main: 3 }, "an older runner's push is for main");
+  assert.deepEqual(pushEpochs({ epochs: { main: 3, cloud: 2 }, epoch: 3 }), { main: 3, cloud: 2 });
+  assert.equal(pushEpochs({ epochs: { moon: 1 } }), null);
+  assert.equal(pushEpochs({ epoch: "x" }), null);
 });

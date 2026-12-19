@@ -274,3 +274,33 @@ test("the builder's device tool boots its device; the shell drops device ids the
     await stop();
   }
 });
+
+test("setLimit: raising grants waiting jobs at once; lowering lets slots in use run out first", async () => {
+  const budget = new DeviceBudget({ ios: 2, android: 1 });
+  budget.setLimit("ios", 1);
+  assert.equal(budget.limits.ios, 1);
+  const first = await budget.acquire("ios", "a", "s");
+  let second: (() => void) | null = null;
+  const waiting = budget.acquire("ios", "b", "s").then(give => { second = give; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second, null, "one slot, in use");
+  budget.setLimit("ios", 5);
+  assert.equal(budget.limits.ios, 2, "never above the configured ceiling");
+  await waiting;
+  assert.ok(second, "granted as soon as the limit rose");
+  assert.equal(budget.inUse("ios"), 2);
+  budget.setLimit("ios", 0);
+  assert.equal(budget.limits.ios, 1, "never below one where the ceiling has one");
+  let third: (() => void) | null = null;
+  const queued = budget.acquire("ios", "c", "s").then(give => { third = give; });
+  first();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(third, null, "still 1 in use against a limit of 1: no slot yet");
+  (second as unknown as () => void)();
+  await queued;
+  assert.ok(third);
+  assert.equal(budget.inUse("ios"), 1);
+  const none = new DeviceBudget({ ios: 0, android: 1 });
+  none.setLimit("ios", 2);
+  assert.equal(none.limits.ios, 0, "a runner that boots no simulators keeps booting none");
+});

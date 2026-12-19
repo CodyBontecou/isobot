@@ -18,8 +18,8 @@ import type { Store } from "./store.js";
  *     unverified hints; the agent reports only what it can tie to a concrete attack
  *
  * Each finding at or above `minSeverity` becomes one GitHub issue labelled `security`, approved straight away with
- * `autoApprove` (isobot:ready + isobot:auto) so isobot builds, reviews, merges and ships the fix. Fixes that touch
- * protected paths (auth, payments, entitlements, CI) still wait for the owner's review, as any build does.
+ * `autoApprove` (isobot:ready + isobot:auto) so isobot builds, reviews, merges and ships the fix. Only fixes that touch
+ * protected paths (agent instructions and tooling config) wait for the owner's review, as any build does.
  *
  * Most of isobot's repositories are public, and a public issue that describes an unfixed hole is a disclosure. On a
  * public repository a code finding's issue says only where and how bad; the details (what's wrong, how it's
@@ -515,6 +515,10 @@ export class SecurityAudit {
           store.setCursor(`security:filed:${id}`, issue.url);
           store.setCursor(`security:known:${key}`, JSON.stringify([...this.known(key), `${f.title} (${f.files[0]})`].slice(-40)));
           store.event(null, "security_issue", `${repo}: ${title} ${issue.url}`);
+          // Lets the outcome watcher (outcomes.ts) tie the finding to a recent merge that changed these files.
+          store.event(null, "finding", `${repo}: ${f.severity} in ${f.files[0]}`, { type: "finding", v: 1, source: "security", repo, files: f.files, severity: f.severity, url: issue.url });
+          // Lets the outcome watcher (outcomes.ts) tie the finding to a recent merge that changed these files.
+          store.event(null, "finding", `${repo}: ${f.severity} in ${f.files[0]}`, { type: "finding", v: 1, source: "security", repo, files: f.files, severity: f.severity, url: issue.url });
           urls.set(f, issue.url);
           lines.push(`${repo}: ${f.title} (${f.severity}) <${issue.url}>`);
         },

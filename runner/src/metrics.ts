@@ -1,9 +1,10 @@
 import type { DayMetrics } from "./analytics.js";
 import type { Applied, DaySnapshot, PlayApplied } from "./aso.js";
 import { asoApps, contentRepos, type RunnerConfig } from "./config.js";
-import { localDay, type SearchWeek } from "./content.js";
+import { localDay, type AiWeek, type SearchWeek } from "./content.js";
 import { playSales, storedRates, type PlayDay, type PlaySales } from "./playAnalytics.js";
 import { blankCounts, EVENT_COUNTS, eventDays, salesDaysRead, salesRead, salesRecords, subsSnapshots, sumRecords, type EventCounts, type PlanEvents, type PlanSnapshot, type Proceeds, type SalesRecord } from "./sales.js";
+import { reviewMetrics, type ReviewMetrics } from "./reviewMetrics.js";
 import type { Store } from "./store.js";
 
 /**
@@ -104,6 +105,8 @@ export interface MetricsSite {
   published: PublishedPage[];
   /** Weekly Search Console readings by the content train's report day. */
   search: ({ day: string } & SearchWeek)[];
+  /** Weekly AI visibility readings (mentions and citations per engine) by the audit's day. */
+  ai: ({ day: string } & AiWeek)[];
 }
 
 /** When the runner last looked at each store's reports (hourly), and why the last look failed, if it did. */
@@ -120,6 +123,8 @@ export interface BoardMetrics {
   apps: MetricsApp[];
   sites: MetricsSite[];
   credits: { days: { day: string; spent: number }[]; balance: number | null };
+  /** The Review view (reviewMetrics.ts). */
+  review?: ReviewMetrics;
 }
 
 /** Apple's per-day fields the board charts; subscription events are folded into trials and paid starts. */
@@ -320,7 +325,7 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
     });
   }
 
-  const jobs = store.all(1000);
+  const jobs = store.history(1000);
   const sites = contentRepos(config).map(site => {
     const repo = `${site.owner}/${site.repo}`;
     const published = jobs.flatMap(job => {
@@ -330,7 +335,8 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
       return at && !Number.isNaN(Date.parse(at)) && at.slice(0, 10) >= since ? [{ at, number: job.number, title: job.title, prNumber: job.prNumber }] : [];
     }).sort((a, b) => a.at.localeCompare(b.at));
     const search = days<SearchWeek>(store, `content:${repo.toLowerCase()}:search:`, since).map(d => ({ day: d.day, ...d.value }));
-    return { repo, site: site.content.site, published, search };
+    const ai = days<AiWeek>(store, `content:${repo.toLowerCase()}:ai:`, since).map(d => ({ day: d.day, ...d.value }));
+    return { repo, site: site.content.site, published, search, ai };
   });
 
   const credits = days<number>(store, "content:credits:", since).map(d => ({ day: d.day, spent: Number(d.value) || 0 }));
@@ -341,5 +347,5 @@ export function buildMetrics(config: RunnerConfig, store: Store, now = new Date(
     play: store.cursor("playstats:synced"),
     playError: store.cursor("playstats:error"),
   };
-  return { at: now.toISOString(), checks, apps, sites, credits: { days: credits, balance: Number.isFinite(balance) && store.cursor("content:credits:balance") !== null ? balance : null } };
+  return { at: now.toISOString(), checks, apps, sites, credits: { days: credits, balance: Number.isFinite(balance) && store.cursor("content:credits:balance") !== null ? balance : null }, review: reviewMetrics(store, now) };
 }

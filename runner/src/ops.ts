@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -44,6 +45,10 @@ export interface Heartbeat {
   manuallyPaused: boolean;
   lastTriageAt: string | null;
   lastCycleError: string | null;
+  /** The load governor's last decision (governor.ts), when it's on. */
+  governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
+  /** Set when this is another Mac's runner, read from the watchdog (shownHeartbeat): the runner that leads. */
+  runner?: string;
 }
 
 export function writeHeartbeat(home: string, beat: Heartbeat): void {
@@ -54,6 +59,28 @@ export function writeHeartbeat(home: string, beat: Heartbeat): void {
 
 export function readHeartbeat(home: string): Heartbeat | null {
   try { return JSON.parse(readFileSync(path.join(home, "heartbeat.json"), "utf8")) as Heartbeat; } catch { return null; }
+}
+
+/**
+ * The heartbeat a Mac shows (status, queue): its own runner's while that one is fresh. Otherwise, when the watchdog is
+ * set, the leader's last healthy ping (only a healthy leader pings), so a Mac whose own runner is off, e.g. the
+ * MacBook, still sees the runner that leads instead of its own old heartbeat.json. Never throws.
+ */
+export async function shownHeartbeat(local: Heartbeat | null, aliveMs: number,
+  watchdog: (() => Promise<{ lastPing?: number | null; lease?: { holder: string } | null }>) | null,
+  now = Date.now()): Promise<Heartbeat | null> {
+  const age = heartbeatAge(local, now);
+  if (!watchdog || (age !== null && age < aliveMs)) return local;
+  try {
+    const { lastPing, lease } = await watchdog();
+    if (!lastPing || (local && Date.parse(local.at) >= lastPing)) return local;
+    return {
+      at: new Date(lastPing).toISOString(), pid: 0, activeJobs: [], queued: 0, buildsPausedUntil: null,
+      manuallyPaused: false, lastTriageAt: null, lastCycleError: null, runner: lease?.holder ?? "leader",
+    };
+  } catch {
+    return local;
+  }
 }
 
 /** Whether a heartbeat is recent enough to believe the runner is alive and cycling. */
@@ -74,4 +101,15 @@ export async function pingHeartbeat(url: string, fetchImpl: typeof fetch = fetch
 
 export function heartbeatAge(beat: Heartbeat | null, now = Date.now()): number | null {
   return beat ? now - Date.parse(beat.at) : null;
+}
+
+let battery: { at: number; on: boolean } | null = null;
+
+/** Whether this Mac runs on battery now (`pmset -g batt`), read at most once a minute. A desktop, or a failed read, is never on battery. */
+export function onBattery(now = Date.now(), read = () => execFileSync("pmset", ["-g", "batt"], { encoding: "utf8", timeout: 5000 })): boolean {
+  if (battery && now - battery.at < 60_000) return battery.on;
+  let on = false;
+  try { on = /drawing from 'Battery Power'/.test(read()); } catch { /* no pmset: not a laptop on battery */ }
+  battery = { at: now, on };
+  return on;
 }

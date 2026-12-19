@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { asoApps, validateConfig, type AsoAppConfig } from "./config.js";
-import { applyHint, AsoTrain, boardCells, brandOf, brandWarnings, changedFields, editableAppInfo, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, type AsoClient, type Listing } from "./aso.js";
+import { applyHint, AsoTrain, boardCells, brandOf, brandWarnings, changedFields, editableAppInfo, failureNotice, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, TRANSIENT_ASC, type AsoClient, type Listing } from "./aso.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Store } from "./store.js";
 import { FakeGitHub, FakeRepo, testConfig } from "./testing.js";
@@ -182,9 +182,20 @@ test("parseProposal keeps the brand and Apple's limits, falling back field by fi
   assert.equal(same.action, "skip");
 });
 
+test("parseProposal keeps a field whose rewrite drops one of the app's mustKeep phrases", () => {
+  const live = { ...CURRENT, promotionalText: "Now on Apple Watch: sync from your wrist." };
+  const p = parseProposal({ action: "propose", reason: "", rationale: "r", ...live, keywords: "git,notes", promotionalText: "Sync your notes everywhere.", newPhrases: [] }, live, ["Apple Watch"]);
+  assert.equal(p.promotionalText, live.promotionalText);
+  assert.equal(p.keywords, "git,notes", "other fields still change");
+  assert.match(p.dropped?.join("\n") ?? "", /drops "Apple Watch"/);
+  const free = parseProposal({ action: "propose", reason: "", rationale: "r", ...live, promotionalText: "Sync your notes everywhere.", newPhrases: [] }, live);
+  assert.equal(free.promotionalText, "Sync your notes everywhere.", "without mustKeep nothing is held on the App Store");
+});
+
 test("research measures the draft and new phrases in the tracker and posts the diff to the staff channel only", async () => {
   const { train, tracker, posts, agents, app, store, setOutput, repo } = setup({ notes: "Keep it about notes." });
   store.setCursor("aso:6758960270:report", "2026-11-23");
+  store.setCursor(`content:${app.owner}/${app.repo}:ai:aso`.toLowerCase(), JSON.stringify({ day: "2026-11-23", hints: "AI answers call it a Git client for Obsidian." }));
   tracker.board = board([{ text: "github", rank: 30, volume: 88, inListing: true, checkedAt: "2026-11-23T07:00:00" }]);
   setOutput({
     action: "propose", reason: "", rationale: "Trade low-demand words for git notes.",
@@ -202,6 +213,7 @@ test("research measures the draft and new phrases in the tracker and posts the d
   assert.equal(agents[0].tools, "Read,Grep,Glob");
   assert.match(agents[0].system, /Keep it about notes/);
   assert.match(agents[0].prompt, /github \| #30 \| 88 \| 40 \| in listing/);
+  assert.match(agents[0].prompt, /2026-11-23 AI visibility audit[\s\S]*Git client for Obsidian/);
   assert.ok(repo.calls.some(c => c.startsWith("remove aso__research-")), "the checkout is removed");
   assert.equal(result.proposal.keywords, "github,markdown,vault", "the tracker's fitted keyword field");
   const text = posts.join("\n");
@@ -421,4 +433,18 @@ test("a proposal never adds other companies' names, but keeps ones the live list
   assert.equal(p.name, "Health.md", "a new brand in the name falls back");
   assert.equal(p.subtitle, current.subtitle);
   assert.equal(p.keywords, "obsidian,hrv,steps");
+});
+
+test("an apply failure with no answer from App Store Connect is posted only when it happens twice in a row", () => {
+  const blip = `asc versions list failed: ${TRANSIENT_ASC} (timed out after 2 minutes)`;
+  const first = failureNotice({}, blip);
+  assert.equal(first.quiet, true, "a one-off blip stays off Discord");
+  assert.equal(first.update.failing, blip);
+  const second = failureNotice(first.update, blip);
+  assert.equal(second.quiet, false, "the second one in a row is posted");
+  assert.deepEqual(second.update, { lastError: blip, failing: undefined });
+  assert.equal(failureNotice(second.update, blip).quiet, true, "and not repeated after that");
+  const real = "asc localizations update failed: Forbidden";
+  assert.equal(failureNotice({}, real).quiet, false, "a real error is posted the first time");
+  assert.equal(failureNotice({ lastError: real }, real).quiet, true);
 });

@@ -9,7 +9,9 @@ released change. This page is the target design; keep new work consistent with i
  Discord ─┐              summarise · dedupe · score           GitHub issues
  GitHub  ─┼─▶ inbox ──▶  "worth building?" → spec      ──▶    isobot:* labels
  Email   ─┤              never acts on message text
- Vox/you ─┘                                                        │
+ Vox/you ─┤                                                        │
+ Scrawl  ─┤ (phone captures → ready issues, docs/scrawl.md)       │
+ Prompt  ─┘ (Tree app turns → tree PRs, docs/prompt-tree.md)      │
                                                                    ▼
  You ◀── Discord/issue updates ◀── Release ◀── Gates ◀── Build (runner, Mac)
                                    onMerge      checks    worktree per issue
@@ -22,13 +24,17 @@ released change. This page is the target design; keep new work consistent with i
 | Component | Where it runs | Role |
 | --- | --- | --- |
 | Discord bridge (`src/`, `bridge/`) | Cloudflare Container → Mac mini | Discord Gateway, GitHub webhook sync, Discord history API |
-| Pi agent (`cloudflare/`) | Cloudflare Worker → Mac mini | Chat, console, iOS app, Vox captures, Discord ticket creation |
+| Pi agent (`cloudflare/`) | Cloudflare Worker → Mac mini | Chat, console, iOS app, Vox captures, Scrawl intake, [Prompt Tree](prompt-tree.md) storage, Discord ticket creation |
 | Runner (`runner/`) | This Mac → Mac mini | Triage, build, review, merge, release ([runbook](runner.md)) |
 | Build sandbox (`sandbox/`) | Cloudflare Containers | Builds for repos and sites with `executor: "cloudflare"` ([cloud builds](cloud-builds.md)) |
+| Mac relay (`sandbox/src/relay.ts`, `runner/src/relayAgent.ts`) | Cloudflare Durable Object ↔ each Mac | Cloud builders' Xcode, simulator and emulator commands, run on a connected Mac ([Mac relay](cloud-builds.md#mac-relay)) |
 | Board (`board/`) | Cloudflare Worker | Read-only dashboard at bot.isolated.tech, fed by the runner ([board](board.md)) |
+| Control container (`control/`) | Cloudflare Container, always on | The runner as the `control` role: leads the `cloud` lane's duties and, with `ISOBOT_BUILDS=on`, builds ([control](control.md)) |
 
 The runner is plain Node with local SQLite (`node:sqlite`), a launchd agent and
-the `claude` CLI. It already runs on any Mac, including the mini, unchanged.
+the `claude` CLI. It already runs on any Mac, including the mini, unchanged. With `ISOBOT_STORE_MIRROR=1` its SQLite
+is also copied to the watchdog's Durable Object SQLite and restored onto a new disk, so it can run where the
+disk doesn't last ([store mirror](runner.md#store-mirror)).
 
 ## The work queue is GitHub labels
 
@@ -61,12 +67,19 @@ instructions:
 3. For a proposal, builders get isobot's own vetted spec, not the reporter's
    text. Issues by anyone other than you (or `trustedAuthors`) can be built but
    never merge without you, and an issue edited mid-build loses auto-merge.
+   Work that started as someone else's words and merges without you passes the
+   outside-change checks: fixed code flags new hosts, dependencies, permissions,
+   CI, sign-in or purchase code and code that runs code, and a second reviewer
+   from another model family must clear those from the diff and isobot's spec
+   alone, with a daily cap per repository ([review.md](review.md#changes-that-came-from-outside)).
 4. Builders work in a throwaway clone with a scrubbed environment: no GitHub,
    Pi, email or API credentials, no global git config (credential helpers), no
    `gh` login. Shell commands run in Claude Code's sandbox, which can write only
    to the workspace and toolchain caches and can't read credential folders or
    runner state. The runner copies the builder's commit into its own clone,
    diffs and judges it there, and pushes that exact commit with git hooks off.
+   A builder sees the owner's files only through `request_files`, one path per approval the owner gives
+   in the queue, copied read-only and never pushed ([owner-helper.md](owner-helper.md)).
    The runner's own checks (`npm test`, `xcodebuild test`…) execute
    builder-written code, so they run under a macOS sandbox profile with the
    same limits plus no keychain access. Changes to CI workflows are never
@@ -88,9 +101,11 @@ Per repository in `runner/config/isobot.json`:
   automatically when every gate passes.
 - Gates for an automatic merge: configured runner checks pass; the independent
   reviewer approves with confidence ≥ `minReviewConfidence` and not high risk;
-  no protected paths (auth, sign-in,
-  credentials, purchases, paywalls, entitlements, Info.plist, CI, migrations…,
-  matched as folders and as file names); no net deletion of test lines and no
+  the per-change security pass has no open finding at `review.securityMinSeverity`;
+  the repository's breaker isn't paused after a bad merge ([review.md](review.md));
+  no protected paths (only agent instructions and tooling config: `.claude/`,
+  `CLAUDE.md`, `AGENTS.md`, `REVIEW.md`, `.mcp.json`, git hooks…; app code,
+  auth, purchases, entitlements, CI and `.env` are isobot's to merge); no net deletion of test lines and no
   new skip/ignore/focus markers (`it.skip`, `XCTSkip`, `-skip-testing`,
   `@Ignore`…) in any file; no stop label; issue unchanged and written by a trusted author; GitHub CI green
   when `requireCi` (a PR with no CI at all counts as not green, so set
@@ -121,7 +136,9 @@ Each step widens what merges without you, so take them in order:
 
 ## Models
 
-Builders, reviewers and triage use Claude Code with your claude.ai subscription
+Builders and reviewers run on a configurable coding engine ([engines](engines.md)): Claude Code by default,
+or the Codex CLI, per role and per repository, with automatic failover when one engine is over its usage limit.
+Triage and the trains use Claude Code with your claude.ai subscription
 (`claude -p`); `ANTHROPIC_API_KEY` is stripped from their environment so usage
 never falls back to API billing. Each call counts toward your plan's usage
 limits, which is why `maxConcurrentJobs` and the fix/review round limits exist.

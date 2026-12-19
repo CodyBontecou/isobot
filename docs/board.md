@@ -11,6 +11,7 @@ link), and a side pane with a job's full timeline.
 | Summary | One day, week (Mon–Sun) or month at a time, in your time zone, against the period before (or, for one still under way, the same stretch of it): PRs merged, issues opened and closed, failed builds, runner errors, activity by hour or day, what shipped, new issues by source, what the trains, content and ASO did, problems, work per repository, and store numbers, listing changes and published pages. Step with ‹ › or the arrow keys, jump with the calendar (shaded by activity) or **Today** (`t`); `d`/`w`/`m` switch period, and clicking a day in the chart opens it. `?view=summary&period=month&date=2026-11-01` links to a period |
 | Growth | What the scheduled work measures and what it changed, over 30/90/120 days: installs and listing traffic (App Store and Play), Google Play's overall rating and the days with new ratings, search phrases in the top 10, conversion, trials, proceeds, a Revenue section from Apple's Sales and Trends reports and Play's sales report (proceeds by month by kind over both stores, this month against last and the last 30 days with each store's share, the recurring run-rate, trial conversion, yearly totals, each app's last four months on each store and trials and cancellations; per app its proceeds by month on both stores, active subscriptions by plan, and trials, conversion, renewals and cancellations by week). Play's proceeds are estimates (item price before tax, less Google's 15% fee and refunds), a per-phrase rank table with 7- and 28-day moves, Search Console clicks per week, OpenSEO credits. Listing changes (◆) and published pages (●) are marked on every chart |
 | Vox notes | Your Vox.md voice notes as the vox-inbox task files them ([how](#how-it-works)): notes by day with kind (idea, bug, goal, theory, history, misc), project and status filters and search, each opening in a side pane with its text, linked issues (with their state) and actions; the action checklist by project; recurring themes; what the notebook is waiting on you for, and its latest run. The repository filter narrows to that project's notes. `?view=vox&note=notes/ideas/…md` links to a note |
+| Review | How isobot's code review is doing over 30 days ([review.md](review.md)): mean reviews until a build settles, the share settled in one review and in five or more, the share merged without you, how long PRs left to you waited, bad merges with their rate (the guardrail) and the 90-day list, what verifiers dropped, security passes, review eval scores, and repositories whose automatic merges are paused |
 | Tasks | The `isobot:*` label queue as columns (proposed → ready → building → review, failed), plus work merged in the last 7 days. Each card has buttons for what can be done to it ([Task actions](#task-actions)) |
 | Activity | The runner's event timeline by day (7 days), split into job and runner-level events, with text search |
 | Schedule | Triage, content and ASO trains, analytics, the daily check-in, search and rank reports, release trains, and pending follow-ups |
@@ -73,6 +74,7 @@ treats it the same way:
 | Stop (🛑) | Ready, building | `+isobot:stop`, `-isobot:ready` |
 | Retry (🔁) | Failed or stopped | `-isobot:stop`, `+isobot:ready` unless a build or PR is already on it |
 | Dismiss (🧹) | Any (asks "Close it?" first) | `+isobot:cleanup` (and `+isobot:stop` if building): the runner closes the issue as not planned and cleans up |
+| Claude | Any, and **Open in Claude Code** in a job's side pane | None: opens the task in Claude Code in a new Rex tab on your Mac ([below](#open-in-claude-code)) |
 
 How a click travels:
 
@@ -91,6 +93,29 @@ runner  ──next push (sent at once): actionResults──▶ board marks it do
   the pipeline's "who added it" check. Approving doesn't add `isobot:auto`, like ✅ in Discord.
 - While a click waits, the page refreshes every 4 seconds; the runner pushes a fresh GitHub read with the result,
   so the card moves columns within seconds of the runner applying it.
+
+### Open in Claude Code
+
+**Claude** on a task card, or **Open in Claude Code** in a job's side pane (a card's *timeline →*, a Done card, a
+row in Jobs), opens the task in an interactive Claude Code session in a new tab of Rex on your Mac. It's the same
+session as `c` in the terminal queue ([runner.md](runner.md#open-in-claude-code)): the builder's session forked when
+the Mac has it, else a new one given the issue and its whole timeline, or just the issue for a task isobot hasn't built.
+
+It can't go the way of the other buttons, because the runner that leads the board (and applies those) may be the
+control container, which has no Mac. So `claude` clicks are a lane of their own:
+
+```
+browser ──POST /api/actions {kind: "claude"}──▶ board: actions table, pending (never in a push's answer)
+Mac runner leading the handoff duty ──GET /api/ingest/actions?for=mac every 5 s──▶ the claude clicks
+runner: rex window new --session isobot … claude …  ──POST /api/ingest/actions {results}──▶ board marks it done or failed
+```
+
+- The tab opens in the Rex session named by `handoff.rexSession` (default `isobot`, which autotab files isobot work
+  in); a runner never starts a Rex server of its own (`--autostart=false`), so a Mac without one reports a failure.
+- A click nobody takes within 3 minutes is marked failed ("No Mac runner picked it up"), sooner than the others,
+  since a tab opening long after the click would surprise you. A click replaces a waiting one of its own lane only,
+  so it never withdraws a pending Approve.
+- It runs with the owner's own Claude sign-in through the login shell; none of the runner's tokens go to the tab.
 
 ## Agent
 
