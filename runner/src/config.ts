@@ -545,6 +545,8 @@ export interface TrainConfig {
   changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
   launch?: LaunchConfig;
+  /** Keep a standing overview message in the app's Discord overview channel current after each App Store release (overview.ts). */
+  overview?: OverviewConfig;
   /**
    * Ship to TestFlight instead of the App Store: each train uploads a build, adds it to this external
    * group and submits it for Beta App Review. Nothing goes to App Review, and the launch post
@@ -663,6 +665,15 @@ export interface BetaAppConfig {
   testflight?: boolean;
   /** Post Google Play testing-track releases. Default true. */
   play?: boolean;
+}
+
+export interface OverviewConfig {
+  /** The app's overview channel. Needs the bot. The message id is kept by the runner. */
+  channelId: string;
+  /** A short description of the app. */
+  description?: string;
+  /** Website, docs and other routes to list under the App Store link. */
+  links?: { label: string; url: string }[];
 }
 
 export interface LaunchConfig {
@@ -1399,6 +1410,13 @@ export function validateConfig(config: RunnerConfig): void {
       if (t.launch) {
         if (!/^\d{17,20}$/.test(t.launch.channelId ?? "")) fail(`${name}: train.launch.channelId must be a Discord channel id`);
         if (t.launch.storeUrl !== undefined && !/^https:\/\/\S+$/.test(t.launch.storeUrl)) fail(`${name}: train.launch.storeUrl must be an https URL`);
+      }
+      if (t.overview) {
+        if (!/^\d{17,20}$/.test(t.overview.channelId ?? "")) fail(`${name}: train.overview.channelId must be a Discord channel id`);
+        if (!t.launch) fail(`${name}: train.overview needs train.launch (it's updated with the launch)`);
+        for (const link of t.overview.links ?? []) {
+          if (!link?.label || !/^https:\/\/\S+$/.test(link.url ?? "")) fail(`${name}: train.overview.links need a label and an https url`);
+        }
       }
       if (t.production) {
         const p = t.production;

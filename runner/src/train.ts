@@ -6,6 +6,7 @@ import { CRASH_MARKER } from "./crashes.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
 import { strayPaths } from "./policy.js";
+import { overviewMessage, type OtherApp } from "./overview.js";
 import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
@@ -825,8 +826,9 @@ export class ReleaseTrain {
     }
     const app = appName(train);
     const beta = launch.build ? train.testflight ?? {} : undefined;
+    let files: UploadFile[] = [];
     try {
-      const files = await this.launchMedia(owner, repo, launch);
+      files = await this.launchMedia(owner, repo, launch);
       await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
     } catch (error) {
       const failures = (launch.failures ?? 0) + 1;
@@ -839,9 +841,35 @@ export class ReleaseTrain {
       return;
     }
     store.setCursor(key, "");
+    if (!beta) await this.updateOverview(owner, repo, train, launch.version, files);
     store.event(null, "train", `${name} ${launch.version} launch posted`);
     await notifier.discord(`📣 **${app} ${launch.version}** is ${beta ? `on TestFlight for external testers (build ${launch.build})` : "live on the App Store"}; ` +
       `the launch post is in <#${train.launch.channelId}>.`);
+  }
+
+  /**
+   * Edits the app's overview message for a live version (posting it the first time) with the version, links, the
+   * sibling apps and the release's captures. Best effort: the launch is already out, so a failure only warns.
+   */
+  private async updateOverview(owner: string, repo: string, train: TrainConfig, version: string, files: UploadFile[]): Promise<void> {
+    const overview = train.overview;
+    const { store, notifier } = this.deps;
+    if (!overview) return;
+    const key = this.key(owner, repo, "overview");
+    const self = `${owner}/${repo}`;
+    const others: OtherApp[] = [];
+    for (const other of configuredRepos(this.deps.config)) {
+      if (`${other.owner}/${other.repo}` === self) continue;
+      const t = policyFor(this.deps.config, `${other.owner}/${other.repo}`).train;
+      if (t?.launch) others.push({ name: appName(t), url: storeUrl(t) });
+    }
+    try {
+      const text = overviewMessage({ name: appName(train), version, description: overview.description, storeUrl: storeUrl(train), links: overview.links }, others);
+      const id = await notifier.upsert(overview.channelId, text, files, store.cursor(key) || undefined);
+      if (id) store.setCursor(key, id);
+    } catch (error) {
+      console.warn(`[train] ${self}: overview update skipped: ${(error as Error).message}`);
+    }
   }
 
   /** One capture per change (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
