@@ -2,6 +2,7 @@
   "pollSeconds": 60,
   "triageMinutes": 2,
   "maxConcurrentJobs": 3,
+  "handoff": { "enabled": false },
   "cloudDuties": [
     "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
     "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
