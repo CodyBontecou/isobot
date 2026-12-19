@@ -522,6 +522,16 @@ function runtime(): Runtime {
       sh(command, { cwd, env: workerEnv(Object.fromEntries(names.map(k => [k, process.env[k]]))), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
+    // Clarifications to brands are proposals in the staff channel, applied only after an owner's 👍 (jobReview.ts).
+    post: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
+    approvals: env.discordBot ? (() => {
+      const api = new DiscordApi(env.discordBot.token);
+      let owners: Promise<Set<string>> | null = null;
+      return {
+        reactors: (channelId: string, messageId: string, emoji: string) => api.reactors(channelId, messageId, emoji),
+        owners: () => (owners ??= chatAllowlist(api).catch(error => { owners = null; throw error; })),
+      };
+    })() : undefined,
   });
   const reviewEval = new ReviewEval({
     config, store, github, builder, repo: repoFor,
@@ -1571,6 +1581,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
+    jobReview: rt.jobReview.enabled() ? rt.jobReview : undefined,
     crashes: rt.crashes.enabled() ? rt.crashes : undefined,
     security: rt.security.enabled() ? rt.security : undefined,
     playRatings: rt.playAnalytics ?? undefined,
