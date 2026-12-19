@@ -175,6 +175,12 @@ export interface AsoAppConfig {
   /** What to protect or aim for in this app's listing (brand, tone, phrases to keep). */
   notes?: string;
   /**
+   * Phrases the listing must keep wherever the live text has them, enforced in code: a drafted field that drops
+   * one falls back to the live text (listingKeep.ts). Applies to the App Store fields the train writes and, with
+   * `play.mustKeep` added, to the Play listing (which also always keeps PLAY_MUST_KEEP, such as "Wear OS").
+   */
+  mustKeep?: string[];
+  /**
    * off: follow nothing; report: snapshot and weekly report only; propose: also research listing proposals,
    * applied on an owner's ✅; apply: research and apply them without asking. Default propose.
    */
@@ -192,6 +198,8 @@ export interface AsoPlayConfig {
   language?: string;
   /** Play-specific notes for the listing; the App Store notes apply when absent. */
   notes?: string;
+  /** Phrases the Play listing must keep, on top of the app's `mustKeep` and PLAY_MUST_KEEP (listingKeep.ts). */
+  mustKeep?: string[];
   /** As for the App Store; default the App Store's autonomy. */
   autonomy?: "off" | "report" | "propose" | "apply";
 }
@@ -371,6 +379,11 @@ export interface JobReviewLimits {
   refreshAfterDays?: number;
   /** Repositories to review, owner/repo. Default every repository with a `jobReview` block. */
   repos?: string[];
+  /**
+   * What happens to a clarification the reviewer wants to send a brand. "propose" (the only value for now): it is posted
+   * to the staff channel and sent only after the owner's 👍. Auto-sending is a later phase, a config change plus a follow-up.
+   */
+  clarify?: "propose";
 }
 
 export interface SecurityLimits {
@@ -426,6 +439,33 @@ export interface SearchConsoleConfig {
   sites?: SearchConsoleSite[];
   /** Sitemaps to delete from a property; one already gone counts as done. `repo` gets the report comment (else the check-in). */
   removeSitemaps?: { property: string; sitemap: string; repo?: string }[];
+}
+
+/** Apple Ads (Search Ads) management (appleAds.ts, docs/apple-ads.md). Credentials live in runner.env. */
+export interface AppleAdsConfig {
+  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the org, together. The owner sets it. */
+  weeklyCap: number;
+  /** The org's currency, which budgets and the cap are in. Default "USD". */
+  currency?: string;
+  /** "report": read, report and enforce the cap only. "auto": also pause, cut bids and budgets, add negative keywords
+   * and shift budget, after a first report-only week. "off": nothing. Default "report". */
+  autonomy?: "off" | "report" | "auto";
+  /** Days of report-only before "auto" acts, counted from the first successful read. Default 7. */
+  reportOnlyDays?: number;
+  /** App Store ids whose campaigns isobot manages (a subset of appStore.apps). Default every app in appStore.apps. */
+  apps?: string[];
+  /** Days of data each decision looks at. Default 14. */
+  lookbackDays?: number;
+  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 20. */
+  pauseAfterSpend?: number;
+  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 5. */
+  negativeAfterSpend?: number;
+  /** Above this estimated cost per paying user a keyword's bid is cut by a quarter. Default 40. */
+  maxCostPerPayingUser?: number;
+  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 5. */
+  maxCostPerInstall?: number;
+  /** Changes made in one daily pass at most. Default 20. */
+  maxChangesPerDay?: number;
 }
 
 export interface PlayRolloutLimits {
@@ -706,6 +746,11 @@ export interface RunnerConfig {
   labels: Labels;
   /** GitHub logins (besides the token's owner) whose issues may merge without a human. */
   trustedAuthors?: string[];
+  /**
+   * GitHub logins (e.g. `dependabot[bot]`) whose own pull requests, once you add `isobot:land`, may merge without you
+   * after every gate passes. Narrower than `trustedAuthors`: they can't approve work and their comments aren't your notes.
+   */
+  trustedPrAuthors?: string[];
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
   /** The owner's Vox.md captures, posted by a Vox HTTP preset to one Pi conversation. */
@@ -740,12 +785,16 @@ export interface RunnerConfig {
   playRollout?: PlayRolloutLimits;
   /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps. Off without this block. */
   searchConsole?: SearchConsoleConfig;
+  /** Apple Ads (appleAds.ts): campaigns managed within a weekly cap. Off without this block and the runner.env credentials. */
+  appleAds?: AppleAdsConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
   prSweep?: PrSweepConfig;
+  /** The issue sweep (issueHygiene.ts): false turns it off. Default on. */
+  issueSweep?: boolean;
   /** The board's Artifacts view, kept current from claude.ai (artifacts.ts). Off without this block. */
   artifacts?: ArtifactsConfig;
   /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
@@ -952,6 +1001,8 @@ export interface Environment {
   board?: { url: string; token: string };
   /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
   gscOwner?: string;
+  /** Apple Ads API credentials (ISOBOT_APPLE_ADS_*), when the client id is set. */
+  appleAds?: { clientId: string; teamId: string; keyId: string; orgId: string; keyPath: string };
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1022,6 +1073,23 @@ function validateSearchConsole(config: RunnerConfig, fail: (message: string) => 
     if (typeof r.sitemap !== "string" || !SITEMAP.test(r.sitemap)) fail(`searchConsole.removeSitemaps: ${String(r.sitemap)} isn't an https sitemap URL`);
     if (r.repo !== undefined && (typeof r.repo !== "string" || !REPO_NAME.test(r.repo))) fail(`searchConsole.removeSitemaps: ${String(r.repo)} must be a repository, owner/repo`);
   }
+}
+
+function validateAppleAds(config: RunnerConfig, fail: (message: string) => never): void {
+  const a = config.appleAds!;
+  if (!(typeof a.weeklyCap === "number" && a.weeklyCap > 0 && a.weeklyCap <= 10_000)) fail("appleAds.weeklyCap must be the weekly cap, more than 0 (and at most 10000)");
+  if (a.currency !== undefined && !/^[A-Z]{3}$/.test(a.currency)) fail("appleAds.currency must be a three-letter currency code like USD");
+  if (a.autonomy !== undefined && !["off", "report", "auto"].includes(a.autonomy)) fail("appleAds.autonomy must be off, report or auto");
+  if (a.reportOnlyDays !== undefined && !(Number.isInteger(a.reportOnlyDays) && a.reportOnlyDays >= 0 && a.reportOnlyDays <= 60)) fail("appleAds.reportOnlyDays must be 0-60");
+  if (a.apps !== undefined && !Array.isArray(a.apps)) fail("appleAds.apps must be a list of App Store ids");
+  if (!config.appStore) fail("appleAds needs appStore.apps (the apps whose campaigns it manages)");
+  for (const id of a.apps ?? []) if (!config.appStore?.apps?.[id]) fail(`appleAds.apps: ${id} isn't in appStore.apps`);
+  if (a.lookbackDays !== undefined && !(Number.isInteger(a.lookbackDays) && a.lookbackDays >= 7 && a.lookbackDays <= 90)) fail("appleAds.lookbackDays must be 7-90");
+  for (const key of ["pauseAfterSpend", "negativeAfterSpend", "maxCostPerPayingUser", "maxCostPerInstall"] as const) {
+    const v = a[key];
+    if (v !== undefined && !(typeof v === "number" && v > 0)) fail(`appleAds.${key} must be more than 0`);
+  }
+  if (a.maxChangesPerDay !== undefined && !(Number.isInteger(a.maxChangesPerDay) && a.maxChangesPerDay >= 0 && a.maxChangesPerDay <= 200)) fail("appleAds.maxChangesPerDay must be 0-200");
 }
 
 export function validateConfig(config: RunnerConfig): void {
@@ -1178,6 +1246,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!between(c.batchSize, 1, 50, true)) fail("jobReview.batchSize must be 1-50");
     if (!between(c.maxPerRun, 1, 100, true)) fail("jobReview.maxPerRun must be 1-100");
     if (!between(c.refreshAfterDays, 1, 6)) fail("jobReview.refreshAfterDays must be 1-6 (listings drop off after 7)");
+    if (c.clarify !== undefined && c.clarify !== "propose") fail('jobReview.clarify must be "propose" (the owner approves every clarification)');
     for (const r of c.repos ?? []) if (!config.repos[r]?.jobReview) fail(`jobReview.repos: ${r} has no jobReview block in repos`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
@@ -1233,6 +1302,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(r.evalMaxCases, 1, 100)) fail("review.evalMaxCases must be 1-100");
     if (!whole(r.evalCleanCases, 0, 100)) fail("review.evalCleanCases must be 0-100");
   }
+  if (config.issueSweep !== undefined && typeof config.issueSweep !== "boolean") fail("issueSweep must be true or false");
   if (config.prSweep) {
     const s = config.prSweep;
     if (s.enabled !== undefined && typeof s.enabled !== "boolean") fail("prSweep.enabled must be true or false");
@@ -1458,6 +1528,7 @@ export function validateConfig(config: RunnerConfig): void {
     void partial;
   }
   if (config.searchConsole) validateSearchConsole(config, fail);
+  if (config.appleAds) validateAppleAds(config, fail);
 }
 
 export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
@@ -1609,7 +1680,7 @@ export function asoApps(config: RunnerConfig): { owner: string; repo: string; as
     const play = aso.play;
     const autonomy = play?.autonomy ?? aso.autonomy ?? "propose";
     if (play && autonomy !== "off") {
-      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy } });
+      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] } });
     }
     return out;
   });
@@ -1694,7 +1765,20 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     relay: relayEnv(env),
     board: boardEnv(env),
     gscOwner: env.ISOBOT_GSC_OWNER?.trim() || undefined,
+    appleAds: appleAdsEnv(env),
   };
+}
+
+/** Apple Ads API credentials: all four ids, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
+function appleAdsEnv(env: NodeJS.ProcessEnv): Environment["appleAds"] {
+  const get = (name: string) => env[`ISOBOT_APPLE_ADS_${name}`]?.trim() || "";
+  const clientId = get("CLIENT_ID");
+  if (!clientId) return undefined;
+  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), orgId = get("ORG_ID");
+  if (!teamId || !keyId || !orgId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID, ISOBOT_APPLE_ADS_KEY_ID and ISOBOT_APPLE_ADS_ORG_ID");
+  if (!/^\d+$/.test(orgId)) throw new Error("ISOBOT_APPLE_ADS_ORG_ID must be the org's numeric id");
+  const keyPath = (get("KEY") || "~/.config/isobot/apple-ads.pem").replace(/^~(?=\/)/, homedir());
+  return { clientId, teamId, keyId, orgId, keyPath };
 }
 
 function envLimit(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {

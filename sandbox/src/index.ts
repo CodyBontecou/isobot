@@ -478,6 +478,7 @@ async function relayForOwner(request: Request, url: URL, env: Env): Promise<Resp
  *   GET    /relay/late-grants → {grants}: approved after their job moved on, not yet acted on
  *   POST   /relay/late-grants/:id/consumed → the runner queued the job's revision with it
  *   DELETE /relay/jobs/:name  → the job is over: its Mac drops the checkout and devices
+ *   GET    /relay/jobs/:name  → {waitedMs}: how long its relay tasks waited for a Mac, checkout and devices
  */
 async function relayForRunner(request: Request, url: URL, env: Env): Promise<Response> {
   const parts = url.pathname.split("/").filter(Boolean);
@@ -487,8 +488,33 @@ async function relayForRunner(request: Request, url: URL, env: Env): Promise<Res
     await hub(env).consumeGrant(parts[2]);
     return new Response(null, { status: 204 });
   }
+  if (request.method === "GET" && parts[1] === "jobs" && parts.length === 3 && NAME.test(parts[2] ?? "")) {
+    return Response.json({ waitedMs: await hub(env).waited(parts[2]) });
+  }
   if (request.method === "DELETE" && parts[1] === "jobs" && NAME.test(parts[2] ?? "")) {
     await hub(env).endJob(parts[2]);
+    return new Response(null, { status: 204 });
+  }
+  return new Response("not found\n", { status: 404 });
+}
+
+/** A kept file's name: one of a sandbox's, so a key can't reach anything but `keep/<sandbox>/<file>`. */
+const KEPT_FILE = /^(sessions\.tgz|commit\.bundle)$/;
+
+/**
+ * What outlives a build sandbox and the runner's disk (runner/src/cloud.ts): the job's Claude Code sessions, so a
+ * revision in a new Container resumes them, and the work a restart kept, as a bundle. Private, in R2; never GitHub.
+ */
+async function keepRoute(request: Request, parts: string[], env: Env): Promise<Response> {
+  const [, name, file] = parts;
+  if (parts.length !== 3 || !NAME.test(name) || !KEPT_FILE.test(file)) return new Response("not found\n", { status: 404 });
+  const key = `keep/${name}/${file}`;
+  if (request.method === "GET") {
+    const object = await env.RELAY_BUNDLES.get(key);
+    return object ? new Response(object.body) : new Response("not found\n", { status: 404 });
+  }
+  if (request.method === "PUT") {
+    await env.RELAY_BUNDLES.put(key, request.body);
     return new Response(null, { status: 204 });
   }
   return new Response("not found\n", { status: 404 });
@@ -505,6 +531,8 @@ async function relayForRunner(request: Request, url: URL, env: Env): Promise<Res
  *   DELETE /sandboxes/:name/tasks/:id                           → kills it and its children
  *   GET    /sandboxes/:name/files?path=/abs                     → the file (404 if missing)
  *   PUT    /sandboxes/:name/files?path=/abs  (raw body)         → writes it
+ *   GET    /keep/:sandbox/:file                                  → what the runner kept for a job (404 if nothing)
+ *   PUT    /keep/:sandbox/:file              (raw body)         → keeps it (R2, keep/…; expires 30 days after the last put)
  *   GET    /codex/login                                         → LoginStatus (cloud Codex's ChatGPT login)
  *   PUT    /codex/login                   (a Codex auth.json)   → stores it: the Worker is its only holder from now on
  *   POST   /codex/login/renew                                   → renews it now (LoginStatus)
@@ -521,6 +549,7 @@ export default {
     if (relay === "runner") return relayForRunner(request, url, env);
     if (url.pathname === "/codex/login" || url.pathname === "/codex/login/renew") return codexLoginRoute(request, url, env);
     const parts = url.pathname.split("/").filter(Boolean);
+    if (parts[0] === "keep") return keepRoute(request, parts, env);
     if (parts[0] !== "sandboxes" || !parts[1] || !NAME.test(parts[1])) return new Response("not found\n", { status: 404 });
     const name = parts[1];
     const sandbox = env.SANDBOX.getByName(name);
