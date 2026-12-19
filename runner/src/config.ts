@@ -746,6 +746,11 @@ export interface RunnerConfig {
   labels: Labels;
   /** GitHub logins (besides the token's owner) whose issues may merge without a human. */
   trustedAuthors?: string[];
+  /**
+   * GitHub logins (e.g. `dependabot[bot]`) whose own pull requests, once you add `isobot:land`, may merge without you
+   * after every gate passes. Narrower than `trustedAuthors`: they can't approve work and their comments aren't your notes.
+   */
+  trustedPrAuthors?: string[];
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
   /** The owner's Vox.md captures, posted by a Vox HTTP preset to one Pi conversation. */
