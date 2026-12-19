@@ -3,6 +3,7 @@ import { isOwnLogin, type GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
 import type { Store } from "./store.js";
+import { ensurePhasedRelease, ownerSkipsPhased, StepError, type AscResult } from "./phasedRelease.js";
 import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
 
 /**
@@ -33,11 +34,7 @@ const FAST_RELEASE_HOLD_MINUTES = 30;
 const FAST_MISSING_HOURS = 6;
 const EXPEDITE_URL = "https://developer.apple.com/contact/app-store/?topic=expedite";
 
-export interface AscResult {
-  ok: boolean;
-  stdout: string;
-  output: string;
-}
+export type { AscResult } from "./phasedRelease.js";
 
 export interface ProductionDeps {
   config: RunnerConfig;
@@ -225,7 +222,8 @@ export class ProductionRelease {
       await github.closeIssue(owner, repo, pending.issue, "not_planned").catch(() => undefined);
       return null;
     }
-    const everyone = Boolean(pending.fast) && issue.labels.some(l => l.toLowerCase() === labels.hotfix.toLowerCase());
+    // Only an urgent (fast-lane) release, and only on the owner's own hotfix label (phasedRelease.ts).
+    const everyone = await ownerSkipsPhased(github, owner, repo, pending.issue, issue.labels, labels.hotfix, Boolean(pending.fast));
     return () => this.submit(owner, repo, train, pending, !everyone);
   }
 
@@ -363,12 +361,8 @@ export class ProductionRelease {
         await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
       }
       await call("release after approval", ["versions", "update", "--version-id", versionId, "--release-type", "AFTER_APPROVAL", "--output", "json"]);
-      const phasedId = async () => json(await call("check phased release", ["versions", "phased-release", "view", "--version-id", versionId, "--output", "json"]).catch(() => "{}"))?.data?.id as string | undefined;
-      if (phased && !(await phasedId())) {
-        await call("turn on phased release", ["versions", "phased-release", "create", "--version-id", versionId, "--output", "json"]);
-        // Never submit without it: once released, a version can't get a phased release.
-        if (!(await phasedId())) throw new StepError("check phased release", "the phased release didn't show up after creating it");
-      }
+      // Created and read back, or nothing is submitted (phasedRelease.ts).
+      if (phased) await ensurePhasedRelease(asc, versionId, log);
       await call("submit for review", ["review", "submit", "--app", train.appId, "--version-id", versionId, "--build-id", buildId, "--platform", platform, "--confirm", "--output", "json"]);
     } catch (error) {
       if (this.deps.stopping?.()) return;
@@ -416,11 +410,6 @@ export class ProductionRelease {
   }
 }
 
-class StepError extends Error {
-  constructor(readonly step: string, readonly detail: string) {
-    super(`${step}: ${detail}`);
-  }
-}
 
 function json(text: string): any {
   try {
