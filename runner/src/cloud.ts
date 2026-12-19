@@ -9,6 +9,7 @@ import { isTransient, TransientError } from "./errors.js";
 import type { DiffStat } from "./git.js";
 import type { RepoOps } from "./pipeline.js";
 import type { CheckReport } from "./policy.js";
+import { cleanPrDescription, PR_DESCRIPTION_FILE } from "./prDescription.js";
 import { tail, type RunOptions, type RunResult } from "./proc.js";
 
 /**
@@ -399,6 +400,19 @@ export class CloudRepo implements RepoOps {
   async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> {
     const name = sandboxFor(dir);
     for (const file of files) await this.api.writeFile(name, `${dir}/.git/isobot-evidence/${path.basename(file.name)}`, file.data);
+  }
+
+  /**
+   * The builder's PR description (prDescription.ts), from the sandbox. The Container holds no runner secrets, so a
+   * link there can only point at the sandbox's own files.
+   */
+  async prDescription(dir: string): Promise<string | null> {
+    const data = await this.api.readFile(sandboxFor(dir), `${dir}/${PR_DESCRIPTION_FILE}`);
+    return cleanPrDescription(data?.toString("utf8"));
+  }
+
+  async putPrDescription(dir: string, text: string): Promise<void> {
+    await this.api.writeFile(sandboxFor(dir), `${dir}/${PR_DESCRIPTION_FILE}`, text);
   }
 
   /**

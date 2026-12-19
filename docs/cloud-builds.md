@@ -36,6 +36,10 @@ local.
 - **The builder can't push.** git reads the job's own repository through the Worker, which adds
   a read token for that repository only and refuses `git-receive-pack`. The runner pushes the
   commit it reviewed, as before.
+- **The PR description goes back as a file.** The builder writes the Summary it wants to
+  `.git/isobot-pr-description.md`; the runner reads it from the Container after each round and puts it in the PR
+  body with its own credentials ([runner.md](runner.md#the-builders-pr-description)). There is no `gh` login or
+  GitHub API token in the Container, and none is needed for this.
 - **No credentials in the Container.** Claude Code starts with a placeholder token, and the
   Worker replaces it on requests to `api.anthropic.com`. Every other host gets no credentials.
   Plain HTTP is refused. The builder has the rest of the internet over HTTPS, as a local build

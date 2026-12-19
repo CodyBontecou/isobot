@@ -175,6 +175,12 @@ export interface AsoAppConfig {
   /** What to protect or aim for in this app's listing (brand, tone, phrases to keep). */
   notes?: string;
   /**
+   * Phrases the listing must keep wherever the live text has them, enforced in code: a drafted field that drops
+   * one falls back to the live text (listingKeep.ts). Applies to the App Store fields the train writes and, with
+   * `play.mustKeep` added, to the Play listing (which also always keeps PLAY_MUST_KEEP, such as "Wear OS").
+   */
+  mustKeep?: string[];
+  /**
    * off: follow nothing; report: snapshot and weekly report only; propose: also research listing proposals,
    * applied on an owner's ✅; apply: research and apply them without asking. Default propose.
    */
@@ -192,6 +198,8 @@ export interface AsoPlayConfig {
   language?: string;
   /** Play-specific notes for the listing; the App Store notes apply when absent. */
   notes?: string;
+  /** Phrases the Play listing must keep, on top of the app's `mustKeep` and PLAY_MUST_KEEP (listingKeep.ts). */
+  mustKeep?: string[];
   /** As for the App Store; default the App Store's autonomy. */
   autonomy?: "off" | "report" | "propose" | "apply";
 }
@@ -1661,7 +1669,7 @@ export function asoApps(config: RunnerConfig): { owner: string; repo: string; as
     const play = aso.play;
     const autonomy = play?.autonomy ?? aso.autonomy ?? "propose";
     if (play && autonomy !== "off") {
-      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy } });
+      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] } });
     }
     return out;
   });
