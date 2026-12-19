@@ -41,6 +41,37 @@ test("per-repo policy extends protected paths and overrides release", () => {
   assert.deepEqual(policy.release.onMerge, ["make deploy"]);
 });
 
+test("sensitive paths add up from defaults and the repository, and exemptions must name a built-in glob", () => {
+  const config: RunnerConfig = loadConfig();
+  config.defaults.sensitivePaths = ["infra/**"];
+  config.repos["codybontecou/time.md"] = { ...config.repos["codybontecou/time.md"], sensitivePaths: ["db/migrations/**"], sensitiveExempt: ["**/fastlane/**", "signing-settings"] };
+  assert.doesNotThrow(() => validateConfig(config));
+  const policy = policyFor(config, "codybontecou/time.md");
+  assert.deepEqual(policy.sensitivePaths, ["infra/**", "db/migrations/**"]);
+  assert.deepEqual(policy.sensitiveExempt, ["**/fastlane/**", "signing-settings"]);
+  for (const [bad, message] of [
+    [{ sensitiveExempt: ["fastlane/**"] }, /sensitiveExempt: "fastlane\/\*\*" isn't a built-in sensitive glob/],
+    [{ sensitivePaths: ["/etc/**"] }, /must be a path inside the repository/],
+    [{ sensitivePaths: ["../x/**"] }, /must be a path inside the repository/],
+    [{ sensitivePaths: [""] }, /sensitivePaths must be a list of non-empty globs/],
+    [{ sensitivePaths: "db/**" }, /sensitivePaths must be a list/],
+  ] as const) {
+    const next: RunnerConfig = loadConfig();
+    next.repos["codybontecou/time.md"] = { ...next.repos["codybontecou/time.md"], ...(bad as object) };
+    assert.throws(() => validateConfig(next), message);
+  }
+  const defaults: RunnerConfig = loadConfig();
+  defaults.defaults.sensitiveExempt = [".github"];
+  assert.throws(() => validateConfig(defaults), /defaults: sensitiveExempt/);
+});
+
+test("the sensitive label gets a default", () => {
+  const config: RunnerConfig = loadConfig();
+  delete config.labels.sensitive;
+  validateConfig(config);
+  assert.equal(config.labels.sensitive, "isobot:sensitive");
+});
+
 test("merge autonomy without checks is rejected", () => {
   const config: RunnerConfig = loadConfig();
   config.repos["codybontecou/time.md"] = { autonomy: "merge" };

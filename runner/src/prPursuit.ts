@@ -20,7 +20,7 @@ import { pendingWork, type HistoryJob, type Job, type Store } from "./store.js";
  *
  * Rounds come with growing gaps (`PURSUIT_DELAYS_MS`); after the last one, `continue` isn't on offer any more: the
  * judge closes it or hands it to the owner. Gate reasons only the owner can clear (a repository where people merge,
- * the stop label, an untrusted author, protected paths, Prompt Tree turns) are never pursued; a breaker hold waits.
+ * the stop label, an untrusted author, protected or sensitive paths, Prompt Tree turns) are never pursued; a breaker hold waits.
  */
 
 /** Wait after the job last changed before each round; its length is the number of rounds a job gets. */
@@ -38,7 +38,7 @@ const JUDGE_TIMEOUT_MS = 10 * 60_000;
  * (owner's call, 2026-12-16: 20 alarm holds sat parked, vox.md#519/#520/#523 among them).
  */
 const OWNER_ONLY = [
-  /\(human merges\)/, /stop label/, /isn't marked as yours/, /isn't trusted to merge/, /Prompt Tree/, /touches protected paths/, /outside-change checks/, /outside-originated changes don't merge/,
+  /\(human merges\)/, /stop label/, /isn't marked as yours/, /isn't trusted to merge/, /Prompt Tree/, /touches protected paths/, /touches sensitive paths/, /outside-change checks/, /outside-originated changes don't merge/,
   /the issue was closed/, /you sent a note isobot hasn't applied/,
 ];
 /** Gate reasons that pass by themselves: try again later without a round. */

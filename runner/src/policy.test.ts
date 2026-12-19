@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import path from "node:path";
 import { loadConfig, type RepoPolicy } from "./config.js";
-import { evaluateGate, matchesGlob, reviewStopReason, skipMarkers, type GateInput } from "./policy.js";
+import { evaluateGate, matchesGlob, reviewStopReason, sensitiveFiles, SENSITIVE_PATHS, signingChanges, skipMarkers, strayPaths, type GateInput } from "./policy.js";
 import type { Review } from "./builder.js";
 
 const policy: RepoPolicy = {
@@ -75,7 +75,8 @@ test("the default protected paths cover only agent instructions and tooling conf
     ".claude/settings.json", "CLAUDE.md", "apps/web/AGENTS.md", "REVIEW.md", ".mcp.json", ".gitmodules", ".husky/pre-commit",
   ]) assert.ok(isProtected(file), `${file} should be protected`);
   // The owner gave isobot full control of app code on 2026-12-03: auth, sign-in, credentials, purchases, paywalls,
-  // entitlements, privacy, CI and .env merge on the reviewer, security pass and CI alone.
+  // privacy and .env merge on the reviewer, security pass and CI alone. CI, signing, release and deploy config are
+  // sensitive paths since 2026-12-07 (below), not protected ones.
   for (const file of [
     "src/view.swift", "docs/authors.md", "src/github.ts",
     "Sources/AuthManager.swift", "Sync.md/Services/OAuthService.swift", "cloudflare/src/account-auth.ts", "src/auth.ts",
@@ -86,6 +87,69 @@ test("the default protected paths cover only agent instructions and tooling conf
     "app/src/main/AndroidManifest.xml", "App/PrivacyInfo.xcprivacy", "App/App.entitlements", "App/Info.plist",
     ".github/workflows/ci.yml", ".env.example", "worker/wrangler.toml", "db/migrations/0001.sql", "fastlane/Fastfile",
   ]) assert.ok(!isProtected(file), `${file} should not be protected`);
+});
+
+const changed = (...paths: string[]) => ({ files: paths.map(path => ({ path, added: 1, removed: 0, binary: false })) });
+
+test("the built-in sensitive paths cover CI, signing, release and deploy config, and not app code", () => {
+  const isSensitive = (file: string) => sensitiveFiles({}, changed(file)).length > 0;
+  // Real paths from the owner's repositories.
+  for (const file of [
+    ".github/workflows/ci.yml", ".github/dependabot.yml", ".github/CODEOWNERS", ".github/actions/setup/action.yml", ".github/scripts/check-pages-release.py",
+    "fastlane/Fastfile", "apps/android/fastlane/Appfile", "fastlane/.env.example", "InstaReply/fastlane/metadata/en-US/release_notes.txt",
+    "App/App.entitlements", "Voxboard Keyboard/VoxboardKeyboard.entitlements", "ExportOptions.plist", "apps/apple/ExportOptionsUpload.plist",
+    "ExportOptions-macOS.plist", ".asc/ExportOptions.plist", "android/release.jks", "android/key.properties", "certs/dist.p12", "AuthKey_ABC.p8",
+    "worker/wrangler.toml", "wrangler.jsonc", "wrangler.public.jsonc", "marketing/campaign-redirects/wrangler.jsonc",
+    "scripts/release-ios.sh", "desktop/scripts/release-mas.sh", "scripts/deploy-website.sh", "obsidian-plugin/scripts/release.mjs",
+    "apps/android/scripts/upload-google-play-phone-release.sh", "apps/android/scripts/validate-signing-environment.py", "scripts/publish.sh",
+  ]) assert.ok(isSensitive(file), `${file} should be sensitive`);
+  for (const file of [
+    "src/view.swift", "Sources/AuthManager.swift", "App/Info.plist", "app/src/main/AndroidManifest.xml", "IsoMe/Models/ExportOptions.swift",
+    "android/app/build.gradle.kts", "App.xcodeproj/project.pbxproj", "apps/apple/Config/GoogleDrive.Release.xcconfig", "package.json",
+    "scripts/build.sh", "scripts/test_helpers.py", "docs/release.md", "src/github.ts", ".env.example", "CHANGELOG.md",
+  ]) assert.ok(!isSensitive(file), `${file} should not be sensitive`);
+});
+
+test("a repository adds sensitive globs and exempts built-in ones by their exact text", () => {
+  assert.deepEqual(sensitiveFiles({ sensitivePaths: ["db/migrations/**"] }, changed("db/migrations/0001.sql", "src/a.ts")), ["db/migrations/0001.sql"]);
+  assert.deepEqual(sensitiveFiles({ sensitiveExempt: ["**/fastlane/**"] }, changed("fastlane/metadata/en-US/name.txt", ".github/workflows/ci.yml")), [".github/workflows/ci.yml"]);
+  // A glob that isn't the built-in one's exact text exempts nothing (validateConfig rejects it).
+  assert.deepEqual(sensitiveFiles({ sensitiveExempt: ["fastlane/**"] }, changed("fastlane/Fastfile")), ["fastlane/Fastfile"]);
+  assert.ok(SENSITIVE_PATHS.includes(".github/**"));
+});
+
+test("signing settings edited inside build files count; moves, version bumps and code don't", () => {
+  const pbx = "App.xcodeproj/project.pbxproj";
+  assert.deepEqual(signingChanges(patch(pbx, "-\t\t\t\tDEVELOPMENT_TEAM = ABC123;\n+\t\t\t\tDEVELOPMENT_TEAM = XYZ789;")), [pbx]);
+  assert.deepEqual(signingChanges(patch(pbx, "+\t\t\t\tCODE_SIGN_IDENTITY = \"Apple Distribution\";")), [pbx]);
+  assert.deepEqual(signingChanges(patch("android/app/build.gradle.kts", "+            signingConfig = signingConfigs.getByName(\"debug\")")), ["android/app/build.gradle.kts"]);
+  assert.deepEqual(signingChanges(patch("Config/Release.xcconfig", "-PROVISIONING_PROFILE_SPECIFIER = App Store")), ["Config/Release.xcconfig"]);
+  // Moving the same line elsewhere in the file nets out.
+  assert.deepEqual(signingChanges(patch(pbx, "-\t\tDEVELOPMENT_TEAM = ABC123;\n+\tDEVELOPMENT_TEAM = ABC123;")), []);
+  assert.deepEqual(signingChanges(patch(pbx, "-\t\t\t\tMARKETING_VERSION = 1.2;\n+\t\t\t\tMARKETING_VERSION = 1.3;")), []);
+  assert.deepEqual(signingChanges(patch("Sources/Team.swift", "+let DEVELOPMENT_TEAM = \"x\"")), []);
+  // The gate reads them from the diff, unless the repository exempts signing settings.
+  const diff = { ...changed(pbx), signing: [pbx] };
+  assert.deepEqual(sensitiveFiles({}, diff), [pbx]);
+  assert.deepEqual(sensitiveFiles({ sensitiveExempt: ["signing-settings"] }, diff), []);
+});
+
+test("a sensitive change is left to the owner and named once, even when it is also protected", () => {
+  // The test policy protects .github/** itself: one reason, not two.
+  const decision = evaluateGate(input({ diff: { files: [{ path: ".github/workflows/ci.yml", added: 1, removed: 1, binary: false }], changedLines: 2 } }));
+  assert.deepEqual(decision, { merge: false, reasons: ["touches protected paths: .github/workflows/ci.yml"] });
+  const own = { ...policy, protectedPaths: ["**/CLAUDE.md"] };
+  const blocked = evaluateGate(input({ policy: own, diff: { files: [
+    { path: ".github/workflows/ci.yml", added: 1, removed: 1, binary: false },
+    { path: "fastlane/Fastfile", added: 2, removed: 0, binary: false },
+    { path: "src/view.swift", added: 5, removed: 0, binary: false },
+  ], changedLines: 9 } }));
+  assert.equal(blocked.merge, false);
+  assert.deepEqual(blocked.sensitive, [".github/workflows/ci.yml", "fastlane/Fastfile"]);
+  assert.ok(blocked.reasons.includes("touches sensitive paths (CI, signing, release or deploy config): .github/workflows/ci.yml, fastlane/Fastfile"));
+  const both = strayPaths({ ...own, protectedPaths: [".github/**"] }, changed(".github/workflows/ci.yml", "fastlane/Fastfile"));
+  assert.deepEqual(both, { protected: [".github/workflows/ci.yml"], sensitive: ["fastlane/Fastfile"], outside: [] });
+  assert.equal(evaluateGate(input({ policy: own })).sensitive, undefined);
 });
 
 function patch(file: string, lines: string): string {

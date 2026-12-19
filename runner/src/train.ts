@@ -755,7 +755,7 @@ export class ReleaseTrain {
     if (pull.mergeable === false) return land("it conflicts with the default branch");
     const policy = policyFor(this.deps.config, `${owner}/${repo}`);
     const stray = strayPaths(policy, { files: [{ path: train.changelog, added: 0, removed: 0, binary: false }] });
-    if (stray.protected.length || stray.outside.length) return land(`the policy keeps \`${train.changelog}\` out of automatic merges`);
+    if (stray.protected.length || stray.sensitive.length || stray.outside.length) return land(`the policy keeps \`${train.changelog}\` out of automatic merges`);
     if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge") return land("this repository doesn't let isobot merge the owner's work");
     const hold = activeHold(store, owner, repo, now);
     if (hold) return land(`automatic merges here are paused until ${hold.until.slice(0, 10)}`);
