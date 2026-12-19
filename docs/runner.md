@@ -24,7 +24,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    below `minReviewConfidence`, or high risk): the builder gets the reviewer's concerns
    and another round, sharing the same `maxReviewRounds` budget. Changes that could merge
    without you and touch an attack surface get a security pass too. See [review.md](review.md).
-6. The runner pushes and opens a PR with the summary, check results and review.
+6. The runner pushes and opens a PR with the summary, check results and review. The Summary is the builder's
+   first summary, or the [PR description it wrote](#the-builders-pr-description) when it wrote one.
 7. If every gate passes and the repo's autonomy is `merge`, it waits for GitHub
    CI, re-checks the gates, and squash-merges exactly the reviewed commit.
    Otherwise it labels `isobot:review` and explains why. The CI wait is a follow-up
@@ -37,7 +38,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
 
 Add `isobot:stop` at any time to stop. A failed issue gets `isobot:failed` and
 a comment. To retry, reply `retry` (or "try again") in the job's Discord thread or on
-the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again.
+the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again. On a pull request isobot is landing (a job keyed by the PR itself), retry and auto-retry add `isobot:land`
+instead: discovery reads `isobot:ready` on issues only.
 
 ## Setup on a Mac
 
@@ -78,6 +80,7 @@ doesn't propose your whole backlog.
 | `aso <repo> snapshot \| report \| research [--dry-run]` | Read an app's ASO Tracker board, post its weekly rank report now, or draft and measure a listing proposal ([ASO train](aso.md)) |
 | `aso <repo> pending \| approve \| reject \| apply` | Show, approve or dismiss an app's latest listing proposal, or write an approved one to App Store Connect now ([ASO train](aso.md#applying-a-proposal)) |
 | `pricing [<repo \| package>] [status \| snapshot \| decide [--dry-run] \| revert \| pause \| resume]` | Each app's prices, bounds and changes; read the stores now; run a decision now; undo the newest change; or stop and restart decisions ([pricing train](pricing.md)) |
+| `apple-ads [status \| run [--dry-run] \| report \| pause <id> \| enable <id>]` | [Apple Ads](apple-ads.md): campaigns and the cap; make or preview today's changes; the weekly report; pause or enable a campaign (cap-checked) |
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
@@ -91,7 +94,7 @@ doesn't propose your whole backlog.
 dofile(os.getenv("HOME") .. "/dev/isobot/runner/rex/isobot.lua")
 ```
 
-It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds three
+It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds four
 command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 | Action | Does |
@@ -99,6 +102,7 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 | `isobot_queue`, **isobot: Queue** | Opens the "isobot queue" tab (`runner queue --watch`) in the isobot session, or shows it if it's open. ↑/↓ (or j/k, the wheel) select a job; Enter, Space or a click/tap opens its details under it (state, origin, runner, age, attempts, issue and PR links, the error, what it waits for, the issue's first lines, its recent timeline). The issue and an event's text are read as markdown: bold, italic and code show as styles, links show their text (a GitHub issue or PR as `repo#12`) and open on a tap, and a table becomes one line per row, its first cell in bold and each other cell after its column's name, so it fits a phone; again closes them, Esc closes all, ←/→ close or open the selected one. The timeline's lines open the same way, in place: ↓ walks into an open job's events, and Enter, Space, a click or → unfolds everything kept about that event under its line: its exact time (local and UTC), how long after the previous event and before the next, the runner that wrote it and its event id, its typed data field by field (a review's verdict, confidence, risk and every concern, blocker and nit; a gate's reasons; a CI wait) and its whole text, not cut to one line. Enter, a click or ← folds it away again (← once more closes the job). ↑/↓ read through an event taller than the screen before moving on. The timeline shows the last 6 events; its *… N earlier* line opens the job's whole history the same way. The tab reports the runner's state ([Program Status](https://www.superlogical.com/rex/docs/build/program-status)): a spinner while something builds, blocked while paused, an error when the heartbeat stops. What changed between reads is kept until you've looked: a **✦ What changed** list on top (a job new to the queue, one that moved, e.g. *queued → building → failed*, got a PR or left the queue, and the runner pausing, resuming or going quiet), newest first, and a ✦ on each changed job's row; a tap on a change opens its job. The tab's status line names the newest unseen change, so the sidebar says what moved. The tab asks for focus reports: coming to it marks the changes seen, leaving it clears the seen ones (in a terminal without focus reports, a key or tap marks them seen and they go 10 min later); `c` clears them at once |
 | `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), open it in Claude Code, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
+| `isobot_stores`, **isobot: Store Numbers** | Opens the "app stores" tab (`runner stores --watch 300`, runner/src/storesView.ts), or shows it if it's open: every app's App Store and Google Play numbers in one view, read from what the runner already keeps in runner.sqlite (the board's Growth series, `buildMetrics`), so it makes no store calls and reads in well under a second. **Money**: the newest day, 7/30/90 days against the period before, the month so far against the same days last month, the year, Apple MRR with paid and trial counts, Play active subscriptions, and a daily proceeds sparkline. **By app**: proceeds, downloads, subscriptions, trials and MRR per app and store. **Downloads**: page views/visitors, downloads, conversion, installs, removals, sessions, active devices, 30-day trend. **Subscriptions**: active plans and the last 28 days of Apple trial events (conversion, cancels, renewals, refunds). **Months**: both stores per month. Money is USD proceeds after the stores' cut; each store's windows end on its own newest report day, and a comparison is left out when the kept days (120) don't cover it. ↑/↓, wheel, Tab or 1–5 jump to a section, `p` cycles 7/30/90 days, `r` re-reads, `o` opens the board's Growth view. `runner stores --json` prints the same snapshot |
 
 #### Claude Code conversations about a job
 
@@ -498,7 +502,10 @@ that dies, sleeps or is switched off stops renewing, and its lease lapses.
   removes the ready label and comments that `<name>` has it. Approve it again once that build is
   done.
 - Two runners that claim the same approval at the same moment both post a lease, read the
-  issue again, and the earlier comment wins; the other forgets its job.
+  issue again, and the earlier comment wins; the other forgets its job. Each claim names the approval it answers
+  (the `isobot:ready` or `isobot:land` label event, `<!-- isobot:claim-for=… -->`), so a claim that landed before
+  the other runner even read the comments still counts against it (vox.md#406, 2026-12-17: control and the MacBook
+  both took one PR and built it side by side). A live claim for an earlier approval doesn't.
 - Only leases written by the runner's own GitHub account count, so nobody can block builds by
   pasting a marker.
 - **A lapsed claim is taken over.** Every couple of minutes each runner looks for `isobot:building` issues
@@ -689,7 +696,23 @@ the hour resets and carries on by itself.
 - **Temporary problems** (network, GitHub outages, Claude overload) put the
   issue back in the queue with backoff (5 min, 15 min, 45 min, 2 h) and one
   comment; after five attempts it's marked `isobot:failed`.
-- **A failed job** (a timeout, five temporary problems in a row, a builder that changed nothing, a failed gate) is
+- **A builder that changed nothing** ("the builder made no changes") stopped because it lacked information (no
+  repro, no screen, no log), and the same build with the same input ends the same way. Auto-retry leaves it alone until
+  the issue has something new: its title or text edited, or a comment that isn't isobot's own (a reply after isobot's
+  failure report counts). It reads the issue again at most every 30 minutes; `status` and the queue say it "waits for new
+  information". A `retry` comment or `runner retry` still rebuilds it at once.
+- **Every build reads the report's private evidence** (`runner/src/evidence.ts`): the messages of each Discord thread or
+  message the issue or its comments link to (up to three), with their images and a frame sheet of each screen
+  recording (ffmpeg, eight frames), and the TestFlight tester's note a public crash issue leaves out (kept by the crash
+  audit). The text goes into the builder's task under "Private evidence" (people as "Person 1", "Person 2", never
+  their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
+  commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
+  (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **A builder that times out** returns no result, so the runner reads the session's Claude Code transcript
+  (`~/.claude/projects/...`, in the Container for cloud builds) and adds where the time went to the failure: time in
+  tools against time in the model, time per tool, the five longest steps and the step still running
+  (`runner/src/buildTimeline.ts`). `inspect <job>` shows it; the status line keeps only the first line.
+- **A failed job** (a timeout, five temporary problems in a row, a failed gate) is
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
   (`runner/src/autoRetry.ts`, at most two per 15-minute pass). A job queued behind another build of its repository
@@ -714,9 +737,19 @@ the hour resets and carries on by itself.
     comment saying why, until a note of yours sends it back to work.
 
   After the last round, `continue` isn't on offer: it closes or comes to you. Gate reasons only you can clear (a
-  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns, the
-  [alarm](review.md)) are never
-  pursued, and a paused-merges hold waits. `status` and the queue show each PR's next round.
+  repository where people merge, the stop label, an untrusted author, protected paths, Prompt Tree turns) are never
+  pursued, and a paused-merges hold waits. Such a hold leaves one `pursuit` event naming the reason, and `status` and
+  the queue show it ("left to you by PR pursuit: …"); otherwise they show each PR's next round. The
+  [alarm](review.md) is not one of them: the judge takes it. For device tests that fail everywhere (after their
+  retries on fresh devices) it usually sends the builder to fix the tests or their setup; for a collapsed review it
+  continues only with a materially different approach, and otherwise closes the PR (vox.md#519/#520/#523 and about
+  15 collapsed reviews sat parked on the alarm, 2026-12-16).
+  Policy holds are checked again on each pass, so a rule change reaches jobs already parked.
+- **Device tests failing on the environment** (a simulator argent couldn't restart, the relay, no Mac, an install
+  that never ran): when every device test failed and the failures carry those signatures, the [alarm](review.md)
+  doesn't hand the PR to you. The job retries on fresh devices 30 minutes and then 2 hours later, keeping the
+  builder's commit and its attempts, and goes to PR pursuit's judge if the run on fresh devices still has nothing
+  passing after the second retry.
 - **Claude usage limit**: all builds pause until the limit resets (or an hour),
   without using up attempts. `status` shows the pause.
 - **Any temporary problem after the builder committed** keeps that commit: the retry runs checks and review on
@@ -732,6 +765,10 @@ the hour resets and carries on by itself.
   other work and not yet released) makes no changes and says `Already done:` with the commit or code that does it.
   The issue then closes as completed with that explanation, instead of `isobot:failed`. Reopen it and comment
   `retry` if it isn't.
+- **Duplicate**: the task lists the repository's other issues (open, or closed as fixed in the last 30 days). A
+  builder that finds one of them already covers exactly this task makes no changes and says `Duplicate of #n:` with
+  why. The issue then closes as a duplicate of #n, instead of `isobot:failed`. Only a listed issue counts, one that
+  wasn't closed as not planned or a duplicate. See [One problem, one issue](#one-problem-one-issue).
 - **Claude Code signed out**: treated as temporary; `doctor` says so.
 - **Restart, crash or reboot**: launchd restarts the runner, and interrupted builds
   pick up where they were. On startup, before clearing workspaces, the runner commits
@@ -744,7 +781,8 @@ the hour resets and carries on by itself.
   the job's attempts. If the workspace is gone (a reboot cleared it) or the session is,
   the build starts over from the task and the saved commit, or from scratch. A cloud build's work lives in its
   sandbox, which outlives the runner: a runner on a fresh disk (the control Container after a deploy) clones the
-  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. So you can
+  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. A kept commit lives only on the disk it was kept on: if a later deploy replaces that disk before the job
+  restarts, the job revises its PR from the branch (or starts over) and the `interrupted` event says the commit is gone. So you can
   restart the runner to deploy a change without draining the queue first.
 - **Job history**: a builder session that starts without its earlier conversation (a first build after a failure, a
   revision whose session is gone, e.g. a recycled cloud sandbox, or a build another runner took over) gets a brief of
@@ -839,6 +877,28 @@ Every merge gate still applies: runner checks, the reviewer, GitHub CI,
 protected paths and unchanged issue text. `ownerAutonomy: "merge"` needs
 checks, like `autonomy: "merge"`. After an automatic merge, `release.onMerge`
 runs, and `release.onShip` still waits for `isobot:ship`.
+
+## Discord messages
+
+Each triage pass reads new messages in the channels and threads under the categories in
+`discordCategories`. Triage reads them the way a person would, not one line at a time:
+
+- **One person's run of new messages is one item.** A video, then "this started with the latest
+  TestFlight", then "still broken" reach triage together, and every message in it is marked seen.
+- **Context comes along.** Each item carries the messages just before it in that channel (8 at most,
+  from the last 24 hours) or thread (from the last 7 days), oldest first. Replies from the people in
+  the staff allowlist (`ISOBOT_CHAT_USERS`, else `ISOBOT_ALLOWED_USERS`, else the bot's owner) are
+  marked `(developer)`, and mentions read `@developer` or `@member`.
+- **Attachments count.** A message with only a video or screenshot reaches triage as
+  `[attached video: name.mov]`; only messages with neither text nor attachments are skipped.
+  Triage sees the file's name and type, not its contents.
+- **One issue per thread.** When a proposal comes from a thread, the runner keeps its issue
+  (`triage:discord-issue:<thread id>` in the shared cursors). Later follow-ups in that thread carry it as
+  `filedIssue`, so they aren't filed again unless they describe a different problem.
+- **Nobody is left waiting.** Triage also lists every Discord item where someone is waiting on you:
+  a question or report with no reply from you in its context, or someone asking again. The digest
+  shows them under 🙋 **Waiting on you**, with the issue already filed from that thread if there is one,
+  whether or not triage proposed anything.
 
 ## Vox.md notes
 
@@ -949,12 +1009,13 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
    it, and the ship issue closes. On failure the output goes on the ship issue and the work waits
    for the next train.
 
-A repo's first train waits for you to add `isobot:ready` to its ship issue. Later trains don't.
+Every train ships after its hold, a repo's first one included; nothing waits for your approval. Add `isobot:ready` to a
+ship issue to ship it right away, or `isobot:stop` (or close it) to hold it.
 
-A ship issue that waits (a first train's approval, a version still in review) doesn't go stale: at most once an
+A ship issue that waits (a long hold, a version still in review) doesn't go stale: at most once an
 hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
 commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
-hold timer and your `isobot:ready` stay. While a first train waits for you, Discord gets a ⏳ reminder once a day.
+hold timer and your `isobot:ready` stay.
 
 ### TestFlight instead of the App Store
 
@@ -1003,7 +1064,8 @@ Add `production` to a TestFlight train to send its builds to the App Store once 
    goes out once the version is live. Set `"announce": false` where another service already announces App Store
    releases (Health.md, whose iOS releases `asc-webhook-worker` posts).
 
-A repo's first weekly release waits for you to add `isobot:ready` to its release issue. Later ones don't.
+Every weekly release submits after its hold, a repo's first one included. `isobot:ready` on the release issue submits
+it right away; `isobot:stop` or closing it skips the week.
 Only builds uploaded after this shipped are on record, so the first week after deploying passes quietly.
 A failed step leaves the work for next week and says on the issue which step failed; a half-staged version
 may be left in App Store Connect to fix or delete. Pausing, resuming or finishing a phased rollout early is
@@ -1038,7 +1100,7 @@ they don't hurry an App Store train. TestFlight crash reports come from betas an
    does nothing. The issue also links Apple's
    [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
 
-A first train or first App Store release still waits for your `isobot:ready`. With `isobot:stop`, closing the issue,
+Fast-lane trains and releases don't wait for your approval either; `isobot:ready` skips their hold. With `isobot:stop`, closing the issue,
 a failed submission, or a build TestFlight rejects or can't find within 6 hours, the fixes go out with the next
 weekly release. The fast lane doesn't try again on its own. A regular TestFlight build waiting on Beta App Review
 still holds the next regular train, but not a fast-lane upload.
@@ -1143,7 +1205,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
    and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
-   it). A version PR that fails CI is closed and the work waits for the next train. Then the runner dispatches the repo's release workflow (`workflow`, default
+   it). A version PR that fails CI is closed and the work waits for the next train. A merge GitHub refuses because a
+   required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
+   again until the version PR's 2-hour deadline. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
    the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
@@ -1161,7 +1225,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
    `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
 
-The first build and the first production release of each app wait for your `isobot:ready`. The runner's Play key
+Builds and production releases go after their holds, each app's first ones included; `isobot:ready` skips a hold. The runner's Play key
 needs release rights for production (the same as Play rollouts).
 
 ## Content train
@@ -1346,6 +1410,44 @@ What it leaves to builders, as `isobot:ready` + `isobot:auto` issues filed once 
 `runner i18n` shows each repository's last run (missing, translated, dropped, PR); `runner i18n run [owner/repo]`
 runs one now, outside the hours.
 
+## Experiments
+
+With `"experiments": {}` and a repo's `experiments` block, isobot runs that web app's A/B tests on its own (owner
+decision 2026-12-09, ugc.community first). The app owns the test and its decision rule; isobot reads the result and
+acts on it (experiments.ts):
+
+- **Every `everyHours`** (default 6) it fetches `reportUrl` with the bearer token in `tokenEnv`. The report names the
+  running experiment, its metrics per arm and the rule's `recommendation` (`continue`, `stop-keep-control`,
+  `ship-variant`, `none`). While it runs, one line a day goes to Discord.
+- **A decision** (`stop-keep-control` on harm, `ship-variant` at the planned end) becomes one `experiment` issue with
+  the numbers and exactly what to build; with `autoApprove` it builds, merges and deploys like any fix.
+- **The next experiment:** once the report says `ended` and no experiment issue is open, a read-only agent reads the
+  app's experiments doc (`doc`, default docs/experiments.md), past results and the live site, and designs one test.
+  The runner checks it itself before filing: a new kebab-case key ending in `-YYYY-MM`, a page in `pages`, a metric the
+  report measures, and no file under `forbiddenPaths`. A refused or empty design is posted and retried after
+  `designCooldownDays`.
+- **Builds** get `EXPERIMENT_BUILD_RULES` (both arms with `data-exp-show`, control unchanged, 14 days, never prices,
+  privacy, consent, analytics, sign-in, emails or admin).
+- **Errors** (no token, endpoint down) are posted once and shown in `experiments` until it works again.
+
+`experiments sync [owner/repo]` looks now; `experiments` prints each app's last look.
+
+| `experiments` (per repo) | |
+| --- | --- |
+| `site` | the app's host; the design agent may fetch it |
+| `reportUrl` | the JSON report (https) |
+| `tokenEnv` | the runner variable with the report's bearer token |
+| `pages` | page paths a new experiment may change |
+| `forbiddenPaths` | files or directories (ending in `/`) a design may never touch |
+| `doc`, `notes` | the bounds doc and notes for the agent |
+
+| `experiments` (runner) | |
+| --- | --- |
+| `everyHours` | hours between looks per app (6) |
+| `autoApprove` | approve decision and design issues as they're opened (false) |
+| `design` | design new experiments (true) |
+| `designCooldownDays` | days between design attempts (1) |
+
 ## Site audit
 
 With `"siteAudit": {}` and a repo's `siteAudit` block, the runner checks once a week (`weekday`, default Monday,
@@ -1385,18 +1487,45 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    (default 60) per run, in agent calls of `batchSize` (default 20); the rest wait for the next run.
 2. **Decide.** A Claude run (the runner's Claude Code login) reads the batch from a file and the board's review rules
    (`rules`), and may browse the web to check sources. It has no shell and can't write anything. It returns one
-   decision per listing (publish, reject, close or defer) with its fields, its evidence and a confidence. Listing text
-   is untrusted data to it.
+   decision per listing (publish, reject, close, defer or clarify) with its fields, its evidence and a confidence.
+   Listing text is untrusted data to it. A listing that comes back after a clarification carries its
+   `clarification_history`, so a question that was answered isn't asked again.
+   A rejection also carries `rejectionReason`, the brand-facing reason ugc.community emails to the brand (its
+   `docs/job-board.md`, "Rejection email"): written for a plausible brand that could fix the listing or come back,
+   null for spam and scams (they get the generic email). The notes stay private.
 3. **Apply.** Decisions at or above `minConfidence` (default 0.8) are applied with the repo's `apply` command;
    `featuredMinConfidence` (default 0.9) for a paid Featured listing. Rejecting or closing a paid Featured listing is
    never applied, whatever the confidence: rejecting one refunds the brand, so the report flags it (💳) for the owner,
    who decides in the board's admin queue. Leaving a pending listing pending always applies (it changes nothing anyone
    sees). The rest are **held**: nothing changes and the report lists them. The board's own checks still refuse a publish without fresh source and application evidence,
    and a refused decision doesn't stop the others.
-4. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, or
-   listings were left over; a run that only left pending listings pending is quiet.
+4. **Clarify (owner-approved).** A plausible listing that is unclear in a way the brand can fix in the post-job form
+   (a creator-roster signup with no concrete campaign, deliverables or usage that contradict the description, pay that
+   doesn't match the stated cadence, a broken or unrelated application link) gets a `clarify` decision: 1–4
+   `{field, message}` questions, where `field` is a post-job form field name or `general`. Spam, scams and listings that
+   ask creators to pay are still rejected. A clarification is **never applied automatically**, whatever its confidence:
+   the runner posts it to the staff channel as a proposal (the listing, the questions, the email preview) and applies it
+   with the repo's `apply` command only after an owner's 👍 (🚫 dismisses it; an unanswered one expires after 7 days). Reactions aren't polled on a timer: the runner reads them whenever the job already wakes (each job review look, and when a brand reply arrives in inbox triage), and the staff chat can approve or dismiss one at once.
+   To change the questions, tell the staff chat: it proposes `job_clarify` with your wording and sends that on 👍.
+   Each one is recorded as sent unchanged, sent edited or dismissed (`job-clarify:log` in the store), so we can judge
+   later whether auto-sending is safe. `jobReview.clarify` is `"propose"`, the only accepted value; auto-sending
+   (phase 2) is a config change plus a follow-up issue. A paid Featured listing is never clarified by the agent: the
+   report flags it (💳) for the owner like a rejection. After two rounds the reviewer must publish, reject or close.
+5. **Replies by email.** Inbox triage takes a reply on a clarification thread out of the normal triage when its
+   subject or text contains the listing's id (the board's clarification email must carry it); the sender is never trusted.
+   A no-tools Claude run reads the reply as untrusted text and the runner proposes, for the owner's 👍, either the listing
+   field edits it gives (applied as a `defer`: the listing stays pending) or a short reply (a `general` clarification
+   pointing to the "Update your listing" link). A reply can never publish, reject, close or change anything without the
+   owner's 👍, and the board's publish evidence checks still apply to whatever is published later.
+6. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, a
+   clarification was proposed, sent, answered or dismissed, or listings were left over; the report lists clarifications
+   proposed, sent and answered. A run that only left pending listings pending is quiet.
 
 Run one now with `job-review sync [owner/repo]`; `job-review` prints each board's last run.
+
+`jobReview.clarify` (runner-wide) is `"propose"`; nothing else is accepted. The board's `queue` may give each listing
+`clarification_rounds` or a `clarifications` list (the runner also keeps its own record), and its `apply` must accept
+`action: "clarify"` with `questions` (ugc-community#113).
 
 | `jobReview` (per repo) | |
 | --- | --- |
@@ -1420,6 +1549,13 @@ the site with a FILE token once the site serves the file, adds you (`ISOBOT_GSC_
 submits its sitemaps and deletes stale ones. It runs after merges in a site's repository and once a day.
 See [Search Console](search-console.md).
 
+## Apple Ads
+
+With an `"appleAds"` block and the `ISOBOT_APPLE_ADS_*` credentials, the runner manages Apple Ads campaigns within a
+weekly cap ($100 across all apps): it checks the cap hourly and pauses everything on a breach, and once a day pauses
+what spends without installs, cuts bids, adds negative keywords and shifts budget, after a report-only first week.
+New campaigns, custom product pages and keyword sets are only proposed. See [Apple Ads](apple-ads.md).
+
 ## Beta posts
 
 With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
@@ -1430,6 +1566,30 @@ builds and Google Play testing-track releases alike, in the launch post's format
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
 bounds, measures each change by value per first download against the period before it, and undoes one that clearly
 lost money. An owner's 🛑 on a change's post undoes it too. See [Pricing train](pricing.md).
+
+## One problem, one issue
+
+The same bug often reaches isobot more than once: an email and a Discord thread, two threads, a review and a message.
+Each copy used to become its own issue, and the copy waited as a failed or stale job after the other was fixed (of
+51 triage-filed issues from 2026-10-15 to 2026-12-14, at least 5 repeated one already filed). Three places stop
+that (`runner/src/issueHygiene.ts`):
+
+1. **Triage** sees each repository's open issues and those closed as fixed in the last 30 days (cached 10 minutes).
+   A report of a problem that already has an issue goes on that issue as a comment ("Another report of this
+   problem": the source and what the report adds, under the same privacy rules as a new issue) instead of a new
+   issue, and doesn't count against `maxProposalsPerTriage`. A report on a closed issue isn't reopened: a report
+   after a fix most often predates its release. The digest flags it ("reported again after it was closed") so you
+   can reopen it if the fix is out. A GitHub issue someone filed gets a pointer to the existing one and stays open.
+2. **The builder** gets the same list and may stop with `Duplicate of #n:` (see
+   [When things go wrong](#when-things-go-wrong)).
+3. **The issue sweep** (duty `issue-sweep`, every 30 minutes, `issueSweep: false` turns it off): for each issue
+   closed as completed since its last look, it asks a model which open issues isobot's triage filed are the same
+   problem, and closes those at confidence 0.8 or more as duplicates, with a comment that links the fixed issue and
+   says why. One model call per fixed issue that has candidates. The first pass only sets where to start. Results
+   post to Discord (🧹 **Issue sweep**) and the board's events.
+
+Only issues isobot filed are ever closed automatically. Each close starts with `Duplicate of #n` (so GitHub links
+the two) and says why; if it's wrong, reopen the issue and say how it differs.
 
 ## Pull request sweep
 
@@ -1463,7 +1623,9 @@ Add `isobot:land` to a PR (yours, an agent session's, Dependabot's) and isobot t
 PR's own number and continues its branch as a revision: the default branch is merged in, the builder resolves
 conflicts and fixes failing checks without changing the PR's scope, and then the reviewer, protected paths, CI and the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
-issue (Dependabot isn't trusted, so its PRs come back to you checked and reviewed). The PR's description stays its
+issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
+accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
+aren't read as your notes. The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 
@@ -1482,6 +1644,22 @@ that also blocks the keychain. SwiftPM and xcodebuild sandbox package manifests
 themselves, which macOS can't nest, so inside isobot's sandboxes `swift` and
 `xcodebuild` are wrapped to turn that inner sandbox off (the outer one already
 confines the build).
+
+### The builder's PR description
+
+Builders can't edit their PR: there is no `gh` login or GitHub token in the sandbox (local or cloud), and the
+runner rewrites the PR body after every build anyway, so an edit from inside a round would be lost. Instead the
+builder writes the Summary it wants in Markdown to `.git/isobot-pr-description.md` in its workspace. It sits
+inside `.git` (like the evidence folder), so nothing commits it. After each round the runner reads it, and
+when it pushes it puts the latest version in the PR body in place of the builder's first summary, with its own
+credentials. `Closes #N`, screenshots, the later rounds, the runner's checks and the independent review stay the
+runner's. With no file, the Summary is the builder's first summary, as before. A landed PR (someone else's)
+keeps its author's description and ignores the file. The text is trimmed, control characters dropped and cut at
+30,000 characters. The runner reads the file without following links: a symlink, a hard link, a FIFO or a `.git`
+that points elsewhere reads as no file, so a builder can't make the runner post a file the sandbox kept from it.
+A restart keeps the text in the job's checkpoint and puts it back in the recreated workspace. The builder's rules
+(`PR_DESCRIPTION_RULES` in `runner/src/prDescription.ts`) tell it all this (vox.md#469: a builder asked the owner to
+paste a baseline into the PR because it had no `gh`).
 
 Builders don't get your Link payment and identity skills (`create-payment-credential`,
 `financial-insights`, `use-link-identity`): `builder.settings.permissions.deny` blocks
@@ -1517,8 +1695,23 @@ use that:
   own emulators (5554+) are never touched. Checks and the isobot shell see the devices as
   `$ISOBOT_IOS_SIMULATOR` and `$ANDROID_SERIAL` (adb and Gradle read the latter; `$ANDROID_HOME`
   is always set). A device that won't boot retries the job later, keeping the builder's commit,
-  rather than failing the issue. At startup the runner deletes any `isobot-*` simulators,
-  isobot-port emulators and `isobot-job-*` AVDs a crash left behind.
+  rather than failing the issue. A missing template AVD is the Mac's setup, not the change: the job retries in 30
+  minutes, and a Mac serving the [relay](cloud-builds.md#mac-relay) stops offering `android` until the template is
+  back, so the work goes to another Mac or waits. At startup the runner deletes any `isobot-*` simulators,
+  isobot-port emulators and `isobot-job-*` AVDs a crash left behind. When argent is installed,
+  each new simulator gets argent's accessibility settings before its first boot
+  (`argent run boot-device --prepareOnly`). Without them argent "could not verify all pre-boot
+  accessibility settings" and e2e element waits can miss what's on screen.
+- **Installing the app for the runner's e2e run.** `devices.<platform>.install` is a command that
+  builds the change and installs it on `$ISOBOT_IOS_SIMULATOR` or `$ANDROID_SERIAL`. The runner
+  runs it once per platform before it runs the change's e2e tests, so the results don't depend on
+  the builder having left the app installed. Without it, a device replaced after the builder's
+  install, or a revision that built nothing, fails every test at launch. A failed install fails
+  that platform's tests with the install's output, which goes back to the builder:
+
+  ```json
+  "ios": { "deviceType": "iPhone 17", "install": "xcodebuild build -project App.xcodeproj -scheme App -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot -quiet CODE_SIGNING_ALLOWED=NO && xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/isobot/Build/Products/Debug-iphonesimulator/App.app" }
+  ```
 
 ### On demand, slim and budgeted
 
