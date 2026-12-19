@@ -80,6 +80,7 @@ doesn't propose your whole backlog.
 | `aso <repo> snapshot \| report \| research [--dry-run]` | Read an app's ASO Tracker board, post its weekly rank report now, or draft and measure a listing proposal ([ASO train](aso.md)) |
 | `aso <repo> pending \| approve \| reject \| apply` | Show, approve or dismiss an app's latest listing proposal, or write an approved one to App Store Connect now ([ASO train](aso.md#applying-a-proposal)) |
 | `pricing [<repo \| package>] [status \| snapshot \| decide [--dry-run] \| revert \| pause \| resume]` | Each app's prices, bounds and changes; read the stores now; run a decision now; undo the newest change; or stop and restart decisions ([pricing train](pricing.md)) |
+| `apple-ads [status \| run [--dry-run] \| report \| pause <id> \| enable <id>]` | [Apple Ads](apple-ads.md): campaigns and the cap; make or preview today's changes; the weekly report; pause or enable a campaign (cap-checked) |
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
@@ -1476,8 +1477,9 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    (default 60) per run, in agent calls of `batchSize` (default 20); the rest wait for the next run.
 2. **Decide.** A Claude run (the runner's Claude Code login) reads the batch from a file and the board's review rules
    (`rules`), and may browse the web to check sources. It has no shell and can't write anything. It returns one
-   decision per listing (publish, reject, close or defer) with its fields, its evidence and a confidence. Listing text
-   is untrusted data to it.
+   decision per listing (publish, reject, close, defer or clarify) with its fields, its evidence and a confidence.
+   Listing text is untrusted data to it. A listing that comes back after a clarification carries its
+   `clarification_history`, so a question that was answered isn't asked again.
    A rejection also carries `rejectionReason`, the brand-facing reason ugc.community emails to the brand (its
    `docs/job-board.md`, "Rejection email"): written for a plausible brand that could fix the listing or come back,
    null for spam and scams (they get the generic email). The notes stay private.
@@ -1487,10 +1489,33 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    who decides in the board's admin queue. Leaving a pending listing pending always applies (it changes nothing anyone
    sees). The rest are **held**: nothing changes and the report lists them. The board's own checks still refuse a publish without fresh source and application evidence,
    and a refused decision doesn't stop the others.
-4. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, or
-   listings were left over; a run that only left pending listings pending is quiet.
+4. **Clarify (owner-approved).** A plausible listing that is unclear in a way the brand can fix in the post-job form
+   (a creator-roster signup with no concrete campaign, deliverables or usage that contradict the description, pay that
+   doesn't match the stated cadence, a broken or unrelated application link) gets a `clarify` decision: 1–4
+   `{field, message}` questions, where `field` is a post-job form field name or `general`. Spam, scams and listings that
+   ask creators to pay are still rejected. A clarification is **never applied automatically**, whatever its confidence:
+   the runner posts it to the staff channel as a proposal (the listing, the questions, the email preview) and applies it
+   with the repo's `apply` command only after an owner's 👍 (🚫 dismisses it; an unanswered one expires after 7 days). Reactions aren't polled on a timer: the runner reads them whenever the job already wakes (each job review look, and when a brand reply arrives in inbox triage), and the staff chat can approve or dismiss one at once.
+   To change the questions, tell the staff chat: it proposes `job_clarify` with your wording and sends that on 👍.
+   Each one is recorded as sent unchanged, sent edited or dismissed (`job-clarify:log` in the store), so we can judge
+   later whether auto-sending is safe. `jobReview.clarify` is `"propose"`, the only accepted value; auto-sending
+   (phase 2) is a config change plus a follow-up issue. A paid Featured listing is never clarified by the agent: the
+   report flags it (💳) for the owner like a rejection. After two rounds the reviewer must publish, reject or close.
+5. **Replies by email.** Inbox triage takes a reply on a clarification thread out of the normal triage when its
+   subject or text contains the listing's id (the board's clarification email must carry it); the sender is never trusted.
+   A no-tools Claude run reads the reply as untrusted text and the runner proposes, for the owner's 👍, either the listing
+   field edits it gives (applied as a `defer`: the listing stays pending) or a short reply (a `general` clarification
+   pointing to the "Update your listing" link). A reply can never publish, reject, close or change anything without the
+   owner's 👍, and the board's publish evidence checks still apply to whatever is published later.
+6. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, a
+   clarification was proposed, sent, answered or dismissed, or listings were left over; the report lists clarifications
+   proposed, sent and answered. A run that only left pending listings pending is quiet.
 
 Run one now with `job-review sync [owner/repo]`; `job-review` prints each board's last run.
+
+`jobReview.clarify` (runner-wide) is `"propose"`; nothing else is accepted. The board's `queue` may give each listing
+`clarification_rounds` or a `clarifications` list (the runner also keeps its own record), and its `apply` must accept
+`action: "clarify"` with `questions` (ugc-community#113).
 
 | `jobReview` (per repo) | |
 | --- | --- |
@@ -1513,6 +1538,13 @@ With a `"searchConsole"` block, the runner sets up each listed site's Google Sea
 the site with a FILE token once the site serves the file, adds you (`ISOBOT_GSC_OWNER`) as an owner, adds the property,
 submits its sitemaps and deletes stale ones. It runs after merges in a site's repository and once a day.
 See [Search Console](search-console.md).
+
+## Apple Ads
+
+With an `"appleAds"` block and the `ISOBOT_APPLE_ADS_*` credentials, the runner manages Apple Ads campaigns within a
+weekly cap ($100 across all apps): it checks the cap hourly and pauses everything on a breach, and once a day pauses
+what spends without installs, cuts bids, adds negative keywords and shifts budget, after a report-only first week.
+New campaigns, custom product pages and keyword sets are only proposed. See [Apple Ads](apple-ads.md).
 
 ## Beta posts
 
