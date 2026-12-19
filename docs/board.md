@@ -47,7 +47,7 @@ browser ──GitHub sign-in──▶ isobot-board ──RPC──▶ AccountAut
   reads its `notes/`, `ACTIONS.md`, `THEMES.md`, `INBOX-REVIEW.md` and `state/last-summary.md` every 5 minutes and sends
   them only when they changed; the board keeps the latest copy and serves it at `/api/vox`. Following the notebook's own
   rules, `journal/` entries (and actions or review items pointing into it) and every note's place stay on the Mac: the
-  `place:` names are also taken out of all the text, since entries mention them in passing. Raw iCloud captures are never read.
+  values of every location key (`place:`, `address:`, `coordinates:`, …) are also taken out of all the text, since entries mention them in passing. Only the ideas, bugs, goals, theories, history and misc folders are sent; any other folder under `notes/` stays on the Mac and is only counted. The payload is kept under 1 MB (the board's ingest limit is 4 MB): the oldest notes lose their text first, then drop out. Raw iCloud captures are never read.
 - **History for the Summary view**: the board keeps runner events for 400 days, and every issue, PR and job it has
   seen (newest copy), so periods older than a snapshot's 14 days of closed items still count. `/api/summary` returns
   event counts per UTC hour, kind and repo (the browser cuts them into local days), the named events (merges,

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { frontmatter, openReview, parseActions, readNotebook, redactor } from "./voxNotebook.js";
+import { PAYLOAD_BUDGET, frontmatter, openReview, parseActions, readNotebook, redactor } from "./voxNotebook.js";
 
 function notebook(files: Record<string, string>): string {
   const dir = mkdtempSync(path.join(tmpdir(), "vox-notebook-"));
@@ -76,4 +76,34 @@ test("actions carry continuation lines and only link notes that exist", () => {
   assert.deepEqual(openReview("# x\n\n## Later\n\n- no\n"), []);
   assert.deepEqual(openReview("## Open\n\n- **Two things:**\n  - one;\n  - two.\n\n  Which?\n- Next\n"),
     ["**Two things:**\n- one;\n- two.\n\nWhich?", "Next"]);
+});
+
+test("only the known kinds are sent; an unknown folder is counted and kept back", () => {
+  const dir = notebook({
+    "notes/ideas/2026-11-27-a.md": note("kind: idea", "# A\n\nShared."),
+    "notes/personal/2026-11-27-b.md": note("kind: personal", "# B\n\nSecret."),
+  });
+  const vox = readNotebook(dir)!;
+  assert.deepEqual(vox.notes.map(n => n.path), ["notes/ideas/2026-11-27-a.md"]);
+  assert.equal(vox.privateCount, 1);
+  assert.ok(!JSON.stringify(vox).includes("Secret"));
+});
+
+test("every location key's value is redacted, however short", () => {
+  const dir = notebook({
+    "notes/ideas/2026-11-27-a.md": note("kind: idea\naddress: Cabo\ncoordinates: [Vega Baja, PR]", "# A\n\nWent to Cabo and Vega Baja, then PR."),
+  });
+  const all = JSON.stringify(readNotebook(dir));
+  for (const s of ["Cabo", "Vega Baja"]) assert.ok(!all.includes(s), s);
+  assert.ok(!/\bPR\b/.test(all));
+});
+
+test("the payload is trimmed to the byte budget, oldest notes first", () => {
+  const files: Record<string, string> = {};
+  for (let d = 0; d < 150; d++) files[`notes/ideas/2026-11-27-n${String(d).padStart(3, "0")}.md`] = note("kind: idea", `# N${d}\n\n${"x".repeat(11_000)}`);
+  const vox = readNotebook(notebook(files))!;
+  assert.ok(Buffer.byteLength(JSON.stringify(vox)) <= PAYLOAD_BUDGET);
+  assert.ok(vox.notes.length > 0);
+  assert.ok(vox.notes[0].body.length > 0, "newest keeps its text");
+  assert.equal(vox.notes.at(-1)!.body, "");
 });

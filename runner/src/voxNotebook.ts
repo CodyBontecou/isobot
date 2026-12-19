@@ -12,8 +12,12 @@ import path from "node:path";
  */
 
 export const NOTE_KINDS = ["ideas", "bugs", "goals", "theories", "history", "misc"] as const;
-/** Kept out of the board: personal reflection. */
-const PRIVATE_KINDS = new Set(["journal"]);
+/** Only these folders under notes/ reach the board; any other (journal, a future personal kind) is counted and kept back. */
+const SHARED_KINDS = new Set<string>(NOTE_KINDS);
+/** The whole payload stays under this many bytes, so the board's ingest and storage limits never fail the push. */
+export const PAYLOAD_BUDGET = 1_000_000;
+/** Frontmatter keys about location: never sent, and their values are taken out of all text. */
+const LOCATION_KEY = /^(place|location|lat|lon|lng|latitude|longitude|coordinates|address)/i;
 const BODY_LIMIT = 12_000;
 const NOTES_LIMIT = 2_000;
 const TEXT_LIMIT = 4_000;
@@ -75,15 +79,15 @@ export function readNotebook(dir: string, now = new Date()): BoardVox | null {
     }
   }
   const redact = redactor(files.flatMap(f => places(f.text)));
-  const privateCount = files.filter(f => PRIVATE_KINDS.has(f.kind)).length;
-  const notes = files.filter(f => !PRIVATE_KINDS.has(f.kind)).map(f => parseNote(f.rel, f.kind, f.text, f.mtime, redact));
+  const privateCount = files.filter(f => !SHARED_KINDS.has(f.kind)).length;
+  const notes = files.filter(f => SHARED_KINDS.has(f.kind)).map(f => parseNote(f.rel, f.kind, f.text, f.mtime, redact));
   notes.sort((a, b) => (b.captured ?? "").localeCompare(a.captured ?? "") || a.path.localeCompare(b.path));
   const known = new Set(notes.map(n => n.path));
   const read = (name: string) => { try { return readFileSync(path.join(dir, name), "utf8"); } catch { return ""; } };
   const summary = path.join(dir, "state", "last-summary.md");
   let lastRun: BoardVox["lastRun"] = null;
   try { lastRun = { at: statSync(summary).mtime.toISOString(), text: clip(redact(readFileSync(summary, "utf8").trim()), TEXT_LIMIT) }; } catch { /* no runs yet */ }
-  return {
+  const vox: BoardVox = {
     at: now.toISOString(),
     notes,
     actions: parseActions(read("ACTIONS.md"), known).map(a => ({ ...a, text: redact(a.text) })),
@@ -92,6 +96,16 @@ export function readNotebook(dir: string, now = new Date()): BoardVox | null {
     lastRun,
     privateCount,
   };
+  return fitBudget(vox);
+}
+
+/** Trims the oldest notes' bodies, then drops the oldest notes, until the JSON fits PAYLOAD_BUDGET. */
+export function fitBudget(vox: BoardVox, budget = PAYLOAD_BUDGET): BoardVox {
+  const size = () => Buffer.byteLength(JSON.stringify(vox));
+  // Notes are newest first: shrink from the end.
+  for (let i = vox.notes.length - 1; i >= 0 && size() > budget; i--) vox.notes[i].body = "";
+  while (vox.notes.length && size() > budget) vox.notes.pop();
+  return vox;
 }
 
 export function parseNote(rel: string, kind: string, text: string, mtime: Date, redact: (text: string) => string = t => t): VoxNote {
@@ -130,7 +144,7 @@ export function frontmatter(text: string): { meta: Record<string, string | strin
     if (!kv) continue;
     const [, key, value] = kv;
     listKey = null;
-    if (/^(place|location|lat|lon|lng|latitude|longitude|coordinates|address)/i.test(key)) continue;
+    if (LOCATION_KEY.test(key)) continue;
     const v = stripComment(value).trim();
     if (!v) { meta[key] = []; listKey = key; continue; }
     if (v.startsWith("[") && v.endsWith("]")) meta[key] = v.slice(1, -1).split(",").map(s => unquote(s.trim())).filter(Boolean);
@@ -181,10 +195,17 @@ export function parseActions(text: string, known: Set<string>): VoxAction[] {
 /** A Markdown link into journal/. */
 const PRIVATE_LINK = /\]\((?:\.\.\/)*(?:notes\/)?journal\//;
 
-/** The `place:` values in a note's frontmatter. */
+/** The values of every location key in a note's frontmatter (the ones frontmatter() drops). */
 export function places(text: string): string[] {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
-  return [...fm.matchAll(/^(?:place|location):\s*(.+)$/gim)].map(m => unquote(stripComment(m[1]).trim())).filter(p => p.length >= 3);
+  const out: string[] = [];
+  for (const m of fm.matchAll(/^([A-Za-z_][\w-]*):[ \t]*(.*)$/gm)) {
+    if (!LOCATION_KEY.test(m[1])) continue;
+    const v = stripComment(m[2]).trim();
+    const items = v.startsWith("[") && v.endsWith("]") ? v.slice(1, -1).split(",") : [v];
+    out.push(...items.map(i => unquote(i.trim())));
+  }
+  return out.filter(p => p.length >= 2);
 }
 
 /**
