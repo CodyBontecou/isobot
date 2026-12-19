@@ -181,3 +181,18 @@ test("a new or forked conversation gets its own session id; a resume sends only 
   const quiet = claudeTab(inputs({ choice: { kind: "resume", sessionId: MINE, cwd: null, since: "2026-12-04T11:00:00Z" } }));
   assert.deepEqual(quiet.args, ["--resume", MINE], "nothing new: no first message");
 });
+
+test("a builder session kept in the watchdog shows its location and that opening fetches it", () => {
+  const now = new Date("2026-12-04T12:00:00Z");
+  const kept = () => ({ bytes: 204_800, at: "2026-12-04T10:00:00Z" });
+  const [builder] = conversations(job(), [], () => null, now, kept);
+  assert.match(builder.text, /ran in the cloud or was cleaned up, kept in the watchdog \(200 KB, saved 2 h ago\) · fetched here first, then opens a fork/);
+  assert.equal(builder.here, false);
+  assert.deepEqual(builder.fetch, { bytes: 204_800, at: "2026-12-04T10:00:00Z" });
+  const [peer] = conversations(job({ runner: "MacBook-Pro" }), [], () => null, now, kept);
+  assert.match(peer.text, /ran on MacBook-Pro, kept in the watchdog/);
+  const [none] = conversations(job(), [], () => null, now);
+  assert.match(none.text, /not here · opens a new one with its timeline/, "nothing kept: the old fallback");
+  const [local] = conversations(job(), [], id => ({ file: `/x/${id}.jsonl`, modified: now }), now, kept);
+  assert.match(local.text, /opens a fork, the builder's stays/);
+});

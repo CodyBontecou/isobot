@@ -180,6 +180,8 @@ export interface SessionInfo { file: string; modified: Date }
 
 /** A line of the queue's conversation list: what `key` opens (builder, new, or one of your session ids). */
 export interface Conversation {
+  /** A copy of the builder's session kept in the watchdog (sessionStore.ts): opening it fetches it first. */
+  fetch?: { bytes: number; at: string };
   key: string;
   kind: "builder" | "yours" | "new";
   sessionId: string | null;
@@ -198,7 +200,7 @@ interface SessionData { type: "claude_session"; v: 1; sessionId: string; mode: "
  * A job's conversations, newest of yours first, then isobot's builder, then a new one. Yours are the sessions opened
  * from here (logged as claude_session events); `find` says whether this Mac has a session and when it was last written.
  */
-export function conversations(job: Pick<ClaudeJob, "sessionId" | "runner">, events: ClaudeEvent[], find: (sessionId: string) => SessionInfo | null, now: Date): Conversation[] {
+export function conversations(job: Pick<ClaudeJob, "sessionId" | "runner">, events: ClaudeEvent[], find: (sessionId: string) => SessionInfo | null, now: Date, kept: (sessionId: string) => { bytes: number; at: string } | null = () => null): Conversation[] {
   const out: Conversation[] = [];
   const seen = new Set<string>();
   for (const e of events) { // newest first
@@ -217,10 +219,14 @@ export function conversations(job: Pick<ClaudeJob, "sessionId" | "runner">, even
   }
   if (job.sessionId) {
     const info = job.runner ? null : find(job.sessionId);
+    const copy = info ? null : kept(job.sessionId);
+    const where = job.runner ? `on ${job.runner}` : "in the cloud or was cleaned up";
     out.push({
       key: "builder", kind: "builder", sessionId: job.sessionId, here: Boolean(info), lastActive: info?.modified.toISOString() ?? null, cwd: null,
+      ...(copy ? { fetch: copy } : {}),
       text: info ? `isobot's builder · last active ${ago(info.modified.toISOString(), now)} · opens a fork, the builder's stays as it is`
-        : `isobot's builder · ran ${job.runner ? `on ${job.runner}` : "in the cloud or was cleaned up"}, not here · opens a new one with its timeline`,
+        : copy ? `isobot's builder · ran ${where}, kept in the watchdog (${Math.max(1, Math.round(copy.bytes / 1024))} KB, saved ${ago(copy.at, now)}) · fetched here first, then opens a fork`
+        : `isobot's builder · ran ${where}, not here · opens a new one with its timeline`,
     });
   }
   out.push({ key: "new", kind: "new", sessionId: null, here: true, lastActive: null, cwd: null, text: "+ a new conversation, given the issue and the whole timeline" });

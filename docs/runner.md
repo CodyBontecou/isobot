@@ -467,6 +467,13 @@ check, when) and checks the ones that are due on every cycle. So:
 `status` and `inspect` list what's pending and when it's next checked. 🧹 or the stop label ends
 a wait like it ends a build.
 
+<a id="kept-builder-sessions"></a>
+## Kept builder sessions
+
+A builder's Claude Code session lives where the build ran: a cloud Container (gone at its next restart) or the MacBook (reachable while it's on). So the queue could fork it only on the Mac that built it. When a builder or revise step ends, the runner reads its session `.jsonl` (from the Container for cloud builds), redacts it (`redactSession`: `redact()` from `chatTools.ts` plus bearer tokens, private keys, Slack/AWS/Anthropic/Google keys and `*TOKEN=`-style assignments), gzips it and sends it to the watchdog (`POST /session/<token>?job=…&session=…`). It needs `ISOBOT_HEARTBEAT_URL`, like the store mirror, and a deployed watchdog (`npm run watchdog:deploy`). One session per job is kept (the latest); a save also drops sessions older than 60 days. A session over about 6 MB compressed isn't kept, and a failed save is logged as a `session_kept` event, never failing the build. Codex builds (thread ids) have no transcript and aren't kept.
+
+Opening a job's builder (`o` or its line in the queue, `runner claude`) with no local session file fetches the kept copy into `~/.claude/projects/<cwd-slug>/<id>.jsonl` for the directory the tab opens in, then forks it as usual. The line says where it ran, that it's kept in the watchdog (size and age) and that opening fetches it first. Without a kept copy, or when the fetch fails, the builder opens as a new conversation seeded with the issue and timeline, as before. The `o` order doesn't change.
+
 <a id="store-mirror"></a>
 ## Store mirror
 
