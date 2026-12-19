@@ -42,7 +42,7 @@ import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -53,6 +53,7 @@ import { HANDOFF, Notifier } from "./notify.js";
 import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
+import { readNotebook } from "./voxNotebook.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { formatSweep as formatIssueSweep, IssueSweep } from "./issueHygiene.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
@@ -1086,6 +1087,7 @@ async function loop(rt: Runtime): Promise<void> {
     live: () => ({ startedAt, activeJobs: rt.pipeline.activeJobs, manuallyPaused: existsSync(pausedFile(rt.env)), lastTriageAt, lastCycleError }),
     queued: () => rt.store.inState("queued").length,
     metrics: now => buildMetrics(rt.config, rt.store, now),
+    vox: now => readNotebook(voxNotebookDir(rt.config), now),
     act: action => runBoardAction(action, {
       labels: rt.config.labels, repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`), github: rt.github,
       event: (jobId, text) => rt.store.event(jobId, "board_action", text),
