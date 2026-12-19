@@ -91,6 +91,12 @@ export class FakeGitHub implements GitHubApi {
     if (!issue?.labels.includes(label)) return null;
     return this.labelers.get(`${owner}/${repo}#${number}:${label}`) ?? this.login;
   }
+  /** Event ids of approvals, by `owner/repo#n:label`; an approval without one is event 1. */
+  labelEvents = new Map<string, number>();
+  async labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null> {
+    const by = await this.labeledBy(owner, repo, number, label);
+    return by === null ? null : { by, event: this.labelEvents.get(`${owner}/${repo}#${number}:${label}`) ?? 1 };
+  }
   async isPublic(owner: string, repo: string): Promise<boolean> { return this.publicRepos.has(`${owner}/${repo}`); }
   secretAlerts = new Map<string, SecretAlert[]>();
   async secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null> { return this.secretAlerts.get(`${owner}/${repo}`) ?? []; }
@@ -315,7 +321,12 @@ export class FakeRepo implements RepoOps {
   /** Evidence files put in each workspace (evidence.ts). */
   evidence: string[] = [];
   async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> { this.evidence.push(...files.map(f => `${dir}: ${f.name}`)); }
+  /** The builder's PR description file in each workspace (prDescription.ts), by workspace path. */
+  descriptions = new Map<string, string>();
+  async prDescription(dir: string): Promise<string | null> { return this.descriptions.get(dir) ?? null; }
+  async putPrDescription(dir: string, text: string): Promise<void> { this.calls.push(`put description ${dir}`); this.descriptions.set(dir, text); }
   async commitPending(dir: string, message = ""): Promise<void> { this.calls.push(message.startsWith("WIP") ? `wip ${dir}` : "commit"); }
+  async discard(dir: string, sha: string): Promise<void> { this.calls.push(`discard ${sha}`); }
   async capture(): Promise<string> { this.commits++; return `sha${this.commits}`; }
   async ahead(): Promise<number> { return this.changes ? 1 : 0; }
   async diffStat(): Promise<DiffStat> { return this.diff_; }
@@ -328,6 +339,7 @@ export class FakeRepo implements RepoOps {
   async push(sha: string, branch: string): Promise<void> { this.calls.push(`push ${sha} ${branch}`); }
   async fetchBranch(branch: string): Promise<string> { this.calls.push(`fetch ${branch}`); return `pr-head-${branch}`; }
   async mergeBase(a: string, b: string): Promise<string> { this.calls.push(`merge-base ${a} ${b}`); return "base"; }
+  hasCommit?: (sha: string) => Promise<boolean>;
   /** Files `mergeMain` reports as conflicting (none: a clean merge). */
   mainConflicts: string[] = [];
   async mergeMain(_dir: string, sha: string): Promise<string[]> { this.calls.push(`merge-main ${sha}`); return this.mainConflicts; }

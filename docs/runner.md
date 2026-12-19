@@ -24,7 +24,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    below `minReviewConfidence`, or high risk): the builder gets the reviewer's concerns
    and another round, sharing the same `maxReviewRounds` budget. Changes that could merge
    without you and touch an attack surface get a security pass too. See [review.md](review.md).
-6. The runner pushes and opens a PR with the summary, check results and review.
+6. The runner pushes and opens a PR with the summary, check results and review. The Summary is the builder's
+   first summary, or the [PR description it wrote](#the-builders-pr-description) when it wrote one.
 7. If every gate passes and the repo's autonomy is `merge`, it waits for GitHub
    CI, re-checks the gates, and squash-merges exactly the reviewed commit.
    Otherwise it labels `isobot:review` and explains why. The CI wait is a follow-up
@@ -79,6 +80,7 @@ doesn't propose your whole backlog.
 | `aso <repo> snapshot \| report \| research [--dry-run]` | Read an app's ASO Tracker board, post its weekly rank report now, or draft and measure a listing proposal ([ASO train](aso.md)) |
 | `aso <repo> pending \| approve \| reject \| apply` | Show, approve or dismiss an app's latest listing proposal, or write an approved one to App Store Connect now ([ASO train](aso.md#applying-a-proposal)) |
 | `pricing [<repo \| package>] [status \| snapshot \| decide [--dry-run] \| revert \| pause \| resume]` | Each app's prices, bounds and changes; read the stores now; run a decision now; undo the newest change; or stop and restart decisions ([pricing train](pricing.md)) |
+| `apple-ads [status \| run [--dry-run] \| report \| pause <id> \| enable <id>]` | [Apple Ads](apple-ads.md): campaigns and the cap; make or preview today's changes; the weekly report; pause or enable a campaign (cap-checked) |
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
@@ -500,7 +502,10 @@ that dies, sleeps or is switched off stops renewing, and its lease lapses.
   removes the ready label and comments that `<name>` has it. Approve it again once that build is
   done.
 - Two runners that claim the same approval at the same moment both post a lease, read the
-  issue again, and the earlier comment wins; the other forgets its job.
+  issue again, and the earlier comment wins; the other forgets its job. Each claim names the approval it answers
+  (the `isobot:ready` or `isobot:land` label event, `<!-- isobot:claim-for=… -->`), so a claim that landed before
+  the other runner even read the comments still counts against it (vox.md#406, 2026-12-17: control and the MacBook
+  both took one PR and built it side by side). A live claim for an earlier approval doesn't.
 - Only leases written by the runner's own GitHub account count, so nobody can block builds by
   pasting a marker.
 - **A lapsed claim is taken over.** Every couple of minutes each runner looks for `isobot:building` issues
@@ -703,6 +708,10 @@ the hour resets and carries on by itself.
   their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
   commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
   (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **A builder that times out** returns no result, so the runner reads the session's Claude Code transcript
+  (`~/.claude/projects/...`, in the Container for cloud builds) and adds where the time went to the failure: time in
+  tools against time in the model, time per tool, the five longest steps and the step still running
+  (`runner/src/buildTimeline.ts`). `inspect <job>` shows it; the status line keeps only the first line.
 - **A failed job** (a timeout, five temporary problems in a row, a failed gate) is
   retried automatically: while nothing is queued that could start, the leader rebuilds it 1 h, 6 h and 24 h after each failure
   (three retries), with the last error posted as a note so the builder tries a different approach
@@ -772,7 +781,8 @@ the hour resets and carries on by itself.
   the job's attempts. If the workspace is gone (a reboot cleared it) or the session is,
   the build starts over from the task and the saved commit, or from scratch. A cloud build's work lives in its
   sandbox, which outlives the runner: a runner on a fresh disk (the control Container after a deploy) clones the
-  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. So you can
+  repository first and takes the work in. When work can't be kept, the job's `interrupted` event says why. A kept commit lives only on the disk it was kept on: if a later deploy replaces that disk before the job
+  restarts, the job revises its PR from the branch (or starts over) and the `interrupted` event says the commit is gone. So you can
   restart the runner to deploy a change without draining the queue first.
 - **Job history**: a builder session that starts without its earlier conversation (a first build after a failure, a
   revision whose session is gone, e.g. a recycled cloud sandbox, or a build another runner took over) gets a brief of
@@ -1467,8 +1477,9 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    (default 60) per run, in agent calls of `batchSize` (default 20); the rest wait for the next run.
 2. **Decide.** A Claude run (the runner's Claude Code login) reads the batch from a file and the board's review rules
    (`rules`), and may browse the web to check sources. It has no shell and can't write anything. It returns one
-   decision per listing (publish, reject, close or defer) with its fields, its evidence and a confidence. Listing text
-   is untrusted data to it.
+   decision per listing (publish, reject, close, defer or clarify) with its fields, its evidence and a confidence.
+   Listing text is untrusted data to it. A listing that comes back after a clarification carries its
+   `clarification_history`, so a question that was answered isn't asked again.
    A rejection also carries `rejectionReason`, the brand-facing reason ugc.community emails to the brand (its
    `docs/job-board.md`, "Rejection email"): written for a plausible brand that could fix the listing or come back,
    null for spam and scams (they get the generic email). The notes stay private.
@@ -1478,10 +1489,33 @@ they drop off the feed (`runner/src/jobReview.ts`). A failed run is reported and
    who decides in the board's admin queue. Leaving a pending listing pending always applies (it changes nothing anyone
    sees). The rest are **held**: nothing changes and the report lists them. The board's own checks still refuse a publish without fresh source and application evidence,
    and a refused decision doesn't stop the others.
-4. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, or
-   listings were left over; a run that only left pending listings pending is quiet.
+4. **Clarify (owner-approved).** A plausible listing that is unclear in a way the brand can fix in the post-job form
+   (a creator-roster signup with no concrete campaign, deliverables or usage that contradict the description, pay that
+   doesn't match the stated cadence, a broken or unrelated application link) gets a `clarify` decision: 1–4
+   `{field, message}` questions, where `field` is a post-job form field name or `general`. Spam, scams and listings that
+   ask creators to pay are still rejected. A clarification is **never applied automatically**, whatever its confidence:
+   the runner posts it to the staff channel as a proposal (the listing, the questions, the email preview) and applies it
+   with the repo's `apply` command only after an owner's 👍 (🚫 dismisses it; an unanswered one expires after 7 days). Reactions aren't polled on a timer: the runner reads them whenever the job already wakes (each job review look, and when a brand reply arrives in inbox triage), and the staff chat can approve or dismiss one at once.
+   To change the questions, tell the staff chat: it proposes `job_clarify` with your wording and sends that on 👍.
+   Each one is recorded as sent unchanged, sent edited or dismissed (`job-clarify:log` in the store), so we can judge
+   later whether auto-sending is safe. `jobReview.clarify` is `"propose"`, the only accepted value; auto-sending
+   (phase 2) is a config change plus a follow-up issue. A paid Featured listing is never clarified by the agent: the
+   report flags it (💳) for the owner like a rejection. After two rounds the reviewer must publish, reject or close.
+5. **Replies by email.** Inbox triage takes a reply on a clarification thread out of the normal triage when its
+   subject or text contains the listing's id (the board's clarification email must carry it); the sender is never trusted.
+   A no-tools Claude run reads the reply as untrusted text and the runner proposes, for the owner's 👍, either the listing
+   field edits it gives (applied as a `defer`: the listing stays pending) or a short reply (a `general` clarification
+   pointing to the "Update your listing" link). A reply can never publish, reject, close or change anything without the
+   owner's 👍, and the board's publish evidence checks still apply to whatever is published later.
+6. **Report.** 🧾 goes to the staff channel when something was published, rejected, closed, held or refused, a
+   clarification was proposed, sent, answered or dismissed, or listings were left over; the report lists clarifications
+   proposed, sent and answered. A run that only left pending listings pending is quiet.
 
 Run one now with `job-review sync [owner/repo]`; `job-review` prints each board's last run.
+
+`jobReview.clarify` (runner-wide) is `"propose"`; nothing else is accepted. The board's `queue` may give each listing
+`clarification_rounds` or a `clarifications` list (the runner also keeps its own record), and its `apply` must accept
+`action: "clarify"` with `questions` (ugc-community#113).
 
 | `jobReview` (per repo) | |
 | --- | --- |
@@ -1504,6 +1538,13 @@ With a `"searchConsole"` block, the runner sets up each listed site's Google Sea
 the site with a FILE token once the site serves the file, adds you (`ISOBOT_GSC_OWNER`) as an owner, adds the property,
 submits its sitemaps and deletes stale ones. It runs after merges in a site's repository and once a day.
 See [Search Console](search-console.md).
+
+## Apple Ads
+
+With an `"appleAds"` block and the `ISOBOT_APPLE_ADS_*` credentials, the runner manages Apple Ads campaigns within a
+weekly cap ($100 across all apps): it checks the cap hourly and pauses everything on a breach, and once a day pauses
+what spends without installs, cuts bids, adds negative keywords and shifts budget, after a report-only first week.
+New campaigns, custom product pages and keyword sets are only proposed. See [Apple Ads](apple-ads.md).
 
 ## Beta posts
 
@@ -1572,7 +1613,9 @@ Add `isobot:land` to a PR (yours, an agent session's, Dependabot's) and isobot t
 PR's own number and continues its branch as a revision: the default branch is merged in, the builder resolves
 conflicts and fixes failing checks without changing the PR's scope, and then the reviewer, protected paths, CI and the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
-issue (Dependabot isn't trusted, so its PRs come back to you checked and reviewed). The PR's description stays its
+issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
+accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
+aren't read as your notes. The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 
@@ -1591,6 +1634,22 @@ that also blocks the keychain. SwiftPM and xcodebuild sandbox package manifests
 themselves, which macOS can't nest, so inside isobot's sandboxes `swift` and
 `xcodebuild` are wrapped to turn that inner sandbox off (the outer one already
 confines the build).
+
+### The builder's PR description
+
+Builders can't edit their PR: there is no `gh` login or GitHub token in the sandbox (local or cloud), and the
+runner rewrites the PR body after every build anyway, so an edit from inside a round would be lost. Instead the
+builder writes the Summary it wants in Markdown to `.git/isobot-pr-description.md` in its workspace. It sits
+inside `.git` (like the evidence folder), so nothing commits it. After each round the runner reads it, and
+when it pushes it puts the latest version in the PR body in place of the builder's first summary, with its own
+credentials. `Closes #N`, screenshots, the later rounds, the runner's checks and the independent review stay the
+runner's. With no file, the Summary is the builder's first summary, as before. A landed PR (someone else's)
+keeps its author's description and ignores the file. The text is trimmed, control characters dropped and cut at
+30,000 characters. The runner reads the file without following links: a symlink, a hard link, a FIFO or a `.git`
+that points elsewhere reads as no file, so a builder can't make the runner post a file the sandbox kept from it.
+A restart keeps the text in the job's checkpoint and puts it back in the recreated workspace. The builder's rules
+(`PR_DESCRIPTION_RULES` in `runner/src/prDescription.ts`) tell it all this (vox.md#469: a builder asked the owner to
+paste a baseline into the PR because it had no `gh`).
 
 Builders don't get your Link payment and identity skills (`create-payment-credential`,
 `financial-insights`, `use-link-identity`): `builder.settings.permissions.deny` blocks

@@ -92,6 +92,13 @@
       { "property": "sc-domain:isolated.tech", "sitemap": "https://isome.isolated.tech/sitemap.xml" }
     ]
   },
+  "appleAds": {
+    "weeklyCap": 100,
+    "currency": "USD",
+    "autonomy": "report",
+    "reportOnlyDays": 7,
+    "apps": ["6758967337", "6757763969", "6761960794", "6758960270"]
+  },
   "labels": {
     "proposed": "isobot:proposed",
     "ready": "isobot:ready",
@@ -107,6 +114,7 @@
     "hotfix": "isobot:hotfix"
   },
   "trustedAuthors": [],
+  "trustedPrAuthors": ["dependabot[bot]"],
   "discordCategories": {
     "time.md": "codybontecou/time.md",
     "health.md": "codybontecou/health-md",
@@ -617,7 +625,7 @@
         "indexNow": "$HOME/.local/bin/indexnow submit --host vox.isolated.tech --key-dir website --confirm",
         "notes": "Site sources: website-content/; everything in website/ is generated and committed (Cloudflare Pages deploys main). New guide: website-content/guides/<slug>.html, starting with a JSON comment {slug (equal to the filename), title, description, subtitle, eyebrow, requirements, published, modified, image: /screenshots/...}, then body HTML (answer-box, toc nav, h2 ids, relative links like ../other-slug/). Add \"section\": \"compare\" for /compare/. By hand: a card and JSON-LD entry in website-content/pages/blog/index.html, contextual links from related guides and docs, an entry in website-content/llms.txt, and an English campaign in downloads.json (unique, 30 characters max). Then run build_locales.py --extract, translate every new or changed key in all 22 non-English locales/*.json (metadata status requires-human-review, source machine; follow docs/localization-glossary.md; keep app UI labels, URLs, code and placeholders exact), run build_locales.py --sync-campaigns, then npm run website:build && npm run website:check, and commit the generated website/**. Never set VOX_WEBSITE_PILOT. Don't touch the shared nav or footer (that regenerates the privacy pages). App Store links come from downloads.json."
       },
-      "aso": { "appId": "6758967337", "autonomy": "apply", "play": { "packageName": "md.vox.android" } },
+      "aso": { "appId": "6758967337", "autonomy": "apply", "play": { "packageName": "md.vox.android", "notes": "The Play listing must describe the Wear OS app and its watch-face complication: Google rejected the Wear OS release (December 2026) when an earlier rewrite dropped that section. Keep the \"On your Wear OS watch\" section whole." } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
       "siteAudit": {
         "site": "vox.isolated.tech",

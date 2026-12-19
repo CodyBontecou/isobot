@@ -40,6 +40,7 @@ export const DUTIES = {
   artifacts: { what: "claude.ai artifacts for the board" },
   "play-rollout": { what: "Play staged rollouts" },
   "search-console": { what: "Search Console" },
+  "apple-ads": { what: "Apple Ads campaigns within the weekly cap" },
   betas: { what: "beta posts" },
   pricing: { what: "the pricing train" },
   "pr-sweep": { what: "the PR sweep" },

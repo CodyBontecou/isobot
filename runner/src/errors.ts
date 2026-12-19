@@ -19,7 +19,8 @@ export class UsageLimitError extends TransientError {}
 
 const NETWORK = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up|fetch failed|network|Could not resolve host|Connection (reset|timed out|refused)|early EOF|unexpected disconnect|RPC failed|The remote end hung up|Operation timed out|TLS/i;
 const USAGE = /usage limit|hit your limit|limit reached|rate.?limit|too many requests/i;
-const OVERLOADED = /overloaded|529|API Error: 5\d\d|internal server error|service unavailable|bad gateway/i;
+// A bare 529 only: session ids and paths in the message are hex, and "4529" inside a UUID isn't an overload (vox.md#394).
+const OVERLOADED = /overloaded|\b529\b|API Error: 5\d\d|internal server error|service unavailable|bad gateway/i;
 /** git over HTTPS when GitHub throttles or fails (`The requested URL returned error: 429`). */
 const GIT_HTTP = /The requested URL returned error: (429|5\d\d)\b/;
 const AUTH = /not logged in|please run \/login|invalid api key|authentication|OAuth token (has )?expired|credential/i;
