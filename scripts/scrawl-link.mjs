@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 const APPS = {
   healthmd: "Health.md (iOS)",
   isome: "Whereday (iOS)",
+  screentimescrawl: "screentime.md (iOS and Android)",
   syncmd: "GitSync.md (iOS)",
   syncmdscrawl: "GitSync.md (Android)",
   voxboard: "Vox.md (iOS)",

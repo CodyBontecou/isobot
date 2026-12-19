@@ -11,7 +11,8 @@ export type EventData =
   // nits, preExisting and incremental came later still (docs/review.md).
   | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[]; nits?: string[]; preExisting?: string[]; incremental?: boolean; deviceChecks?: number; final?: boolean }
   // The runner ran the change's e2e tests on the job's devices before a review (deviceChecks.ts).
-  | { type: "device_tests"; v: 1; passed: number; failed: string[]; refused: string[] }
+  // `infra` (added later): failed tests whose output reads as the devices or the Mac, not the app (alarm.ts INFRA_SIGNATURES).
+  | { type: "device_tests"; v: 1; passed: number; failed: string[]; refused: string[]; infra?: string[] }
   // Verifiers checked a review's concerns before a builder round (Pipeline.verifyConcerns).
   | { type: "verify"; v: 1; checked: number; rejected: number; verifiers: number }
   // The per-change security pass (prSecurity.ts).
@@ -23,15 +24,24 @@ export type EventData =
   | { type: "pr"; v: 1; number: number; files: number; lines: number }
   | { type: "ci"; v: 1; state: string; waitedMinutes: number }
   | { type: "gate"; v: 1; merge: boolean; reasons: string[] }
+  // The build went badly wrong and stopped spending rounds; the PR went to the owner (alarm.ts).
+  // `retry` (added later): instead of going to the owner, the job was put back for retry `retry` on fresh devices.
+  | { type: "alarm"; v: 1; cause: "environment" | "approach"; reason: string; retry?: number }
   | { type: "blocked"; v: 1; on: string[] }
   // Content the gates refused, closed instead of left for the owner (Pipeline.drop).
   | { type: "dropped"; v: 1; reasons: string[] }
   // The builder found the issue already done on the default branch; it closed as completed (Pipeline.closeAlreadyDone).
   | { type: "already_done"; v: 1 }
+  | { type: "duplicate"; v: 1; of: number }
   // Job devices that stopped mid-job and were booted again before checks (DeviceLease.revive).
   | { type: "devices_revived"; v: 1; devices: string[] }
   // GitHub refused a merge for a race (a required check not reported yet, a base that just moved); isobot waits for CI and tries again (Pipeline.retryRefusedMerge).
   | { type: "merge_retry"; v: 1; pr: number; attempt: number; reason: string }
+  // An outside-originated change tripped the outside-change checks; a second reviewer from another model family judged it (tripwires.ts).
+  | { type: "second_opinion"; v: 1; approve: boolean; model: string; summary: string; concerns: string[]; cost: number | null; tripwires: number }
+  | { type: "second_opinion_failed"; v: 1; attempt: number; reason: string }
+  /** The owner opened a Claude Code conversation about the job from the queue (claudeTab.ts); `sessionId` resumes it. */
+  | { type: "claude_session"; v: 1; sessionId: string; mode: "fork" | "new" | "resume"; cwd: string }
   | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string }
   // One Claude call's usage (budget.ts Budget.record). Its job is in `jobId`, not the event's job, so calls don't crowd the job's timeline.
   | { type: "usage"; v: 1; call: string; engine: "claude"; model: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; costUsd: number; jobId?: string; repo?: string; duty?: string; severity?: string };
@@ -54,12 +64,17 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "pr": return `PR #${data.number} (${data.files} files, ${data.lines} lines)`;
     case "ci": return `CI ${data.state} after ${data.waitedMinutes} min`;
     case "gate": return data.merge ? "gate: merge" : `gate: left to you (${data.reasons.join("; ")})`;
+    case "alarm": return data.retry ? `🔁 environment retry ${data.retry} on fresh devices: ${firstLine(data.reason)}` : `🚨 stopped (${data.cause}): ${firstLine(data.reason)}`;
     case "blocked": return `waiting on ${data.on.join(", ")}`;
     case "dropped": return `dropped: ${data.reasons.join("; ")}`;
     case "already_done": return "already done on the default branch: closed";
+    case "duplicate": return `duplicate of #${data.of}: closed`;
+    case "second_opinion": return `Second reviewer (${data.model}) ${data.approve ? "cleared" : "didn't clear"} the outside-change checks (${data.tripwires} found): ${firstLine(data.summary)}`;
+    case "second_opinion_failed": return `Second reviewer unavailable, try ${data.attempt} (${firstLine(data.reason)})`;
     case "merge_retry": return `GitHub refused merging PR #${data.pr} for now (${firstLine(data.reason)}); retry ${data.attempt}`;
     case "devices_revived": return `devices booted again: ${data.devices.join("; ")}`;
     case "usage": return `${data.call}${data.duty ? ` (${data.duty})` : ""}: ${data.model ?? "claude"}, ${data.inputTokens + data.cacheReadTokens + data.cacheWriteTokens} in / ${data.outputTokens} out, $${data.costUsd.toFixed(2)}`;
+    case "claude_session": return `${data.mode === "resume" ? "you resumed your Claude Code conversation" : data.mode === "fork" ? "you opened the builder's session (forked) in Claude Code" : "you opened a new Claude Code conversation"} in ${data.cwd}`;
     case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
   }
 }

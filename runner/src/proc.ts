@@ -5,6 +5,8 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** Time left out of the timeout (waiting for devices), when the run tracked it itself. */
+  pausedMs?: number;
 }
 
 export interface RunOptions {

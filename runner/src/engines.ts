@@ -1,3 +1,4 @@
+import type { IssueMatch, MatchInput } from "./issueHygiene.js";
 import type { AgentRun, Builder, ConcernVerdict, ReviewInput, ReviseInput, SecurityReview, SecurityReviewInput, TriageInput, VerifyInput } from "./builder.js";
 import { UsageLimitError } from "./errors.js";
 import type { ReleaseNotes, ReleaseNotesInput } from "./launch.js";
@@ -106,6 +107,10 @@ export class RoutedBuilder implements Builder {
 
   triage(input: TriageInput): Promise<TriageResult> {
     return this.route("build", b => b.triage(input));
+  }
+
+  matchIssues(input: MatchInput): Promise<IssueMatch[]> {
+    return this.route("build", async b => b.matchIssues ? b.matchIssues(input) : []);
   }
 
   releaseNotes(input: ReleaseNotesInput): Promise<ReleaseNotes> {

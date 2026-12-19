@@ -120,6 +120,25 @@ test("Pipeline.startQueued: cloud builds don't take the Mac's slots, run one per
   assert.equal(pipeline.localJobs, 1);
 });
 
+test("Pipeline.startQueued: a cloud fix doesn't wait for the same site's content post, but posts and fixes each go one at a time", async () => {
+  const config = testConfig();
+  config.maxConcurrentJobs = 0;
+  config.repos["me/site"] = { ...config.defaults, executor: "cloudflare", content: { site: "site.example", executor: "cloudflare" } } as unknown as typeof config.repos[string];
+  const store = new Store(":memory:");
+  const cloud = {} as unknown as NonNullable<ConstructorParameters<typeof Pipeline>[0]["cloud"]>;
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, cloud } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  store.enqueue("me", "site", 1, "post one", "content");
+  store.enqueue("me", "site", 2, "post two", "content");
+  store.enqueue("me", "site", 3, "fix one");
+  store.enqueue("me", "site", 4, "fix two");
+  const started: number[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(j.number); await new Promise(() => {}); };
+  pipeline.startQueued();
+  assert.deepEqual(started, [1, 3], "one post and one fix run side by side");
+  pipeline.startQueued();
+  assert.deepEqual(started, [1, 3], "the second post and fix wait for their own kind");
+});
+
 test("Pipeline.startQueued: a cloud repository without a sandbox builds as local work", async () => {
   const config = testConfig();
   config.maxConcurrentJobs = 1;

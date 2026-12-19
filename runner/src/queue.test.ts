@@ -81,12 +81,21 @@ test("program status: working while building, blocked when paused, error when do
 test("text view lists each section and fits the width", () => {
   const text = formatQueue(queueSnapshot(inputs([job(1, "building"), job(2, "queued", { title: "x".repeat(200) })], {
     facts: id => id === "me/app#1" ? { origin: "crash", at: "", severity: "high", severityBy: "rule", openedAt: "2026-11-20T12:00:00Z" } : null,
-  })), { width: 60, timeZone: "UTC" });
+  })), { width: 90, timeZone: "UTC" });
   assert.match(text, /^isobot {2}alive \(heartbeat 30s ago\) {2}· 12:00/);
   assert.match(text, /Building \(1\)\n▌ {3}● app#1 +crash +high +14d +Issue 1/);
   assert.match(text, /Queued \(1\)\n {3}1\. app#2 +\? +– +\d+d +x/);
   assert.match(text, /Waiting on CI, review or merge \(0\)\n {2}nothing/);
-  for (const line of text.split("\n")) assert.ok([...line].length <= 60, line);
+  for (const line of text.split("\n")) assert.ok([...line].length <= 90, line);
+});
+
+test("a narrow text view drops the severity column first, then the origin", () => {
+  const jobs = [job(1, "queued", { title: "A title that wants room" })];
+  const facts = () => ({ origin: "github", at: "", severity: "high" as const, severityBy: "rule" as const, openedAt: "2026-11-20T12:00:00Z" });
+  const at = (width: number) => formatQueue(queueSnapshot(inputs(jobs, { facts })), { width, timeZone: "UTC" }).split("\n").find(l => l.includes("app#1"))!;
+  assert.match(at(70), /app#1 +github +\d+d +A title/);
+  assert.doesNotMatch(at(70), /high/);
+  assert.match(at(46), /app#1 +\d+d +A title/, "the title keeps the row while it has 24 columns");
 });
 
 test("every section's columns line up, whatever its marker or queue number", () => {
@@ -137,4 +146,22 @@ test("the header shows the load governor's mode, limit and reason", () => {
   assert.match(head({ mode: "away", limit: 3, ceiling: 4, paused: false, why: "idle 25 min" }), /away · 3\/4 builds \(idle 25 min\)/);
   assert.match(head({ mode: "overloaded", limit: 0, ceiling: 4, paused: true, why: "memory pressure critical" }), /builds paused: memory pressure critical/);
   assert.doesNotMatch(formatQueue(queueSnapshot(inputs([])), { width: 140 }).split("\n")[0], /builds/);
+});
+
+test("a heartbeat read from the watchdog names the runner it came from", () => {
+  const snap = inputs([]);
+  snap.heartbeat = { ...snap.heartbeat!, runner: "mini" };
+  const view = queueSnapshot(snap);
+  assert.equal(view.runner.from, "mini");
+  assert.match(formatQueue(view, { width: 120, color: false }), /alive \(heartbeat 30s ago from mini\)/);
+});
+
+test("this Mac's pause file isn't shown beside another runner's heartbeat", () => {
+  const local = queueSnapshot(inputs([], { paused: true }));
+  assert.equal(local.runner.paused, true);
+  const snap = inputs([], { paused: true });
+  snap.heartbeat = { ...snap.heartbeat!, runner: "mini" };
+  const view = queueSnapshot(snap);
+  assert.equal(view.runner.paused, false);
+  assert.doesNotMatch(formatQueue(view, { width: 120, color: false }), /PAUSED/);
 });

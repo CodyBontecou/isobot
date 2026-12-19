@@ -1,8 +1,9 @@
 /**
  * How bad a queued job's issue is, for the queue view: critical, high, medium or low. Where isobot already wrote it
  * down, that's the answer (ruleSeverity): the security audit's rating, a dependency issue's worst advisory, a crash's
- * reach, the hotfix label. Content posts are low. Anything else is rated once by a small Claude call (builder.ts
- * rateSeverity) and kept with the origin (origin.ts OriginCache).
+ * reach, the hotfix label. Content posts are low. Anything else is rated once, by the decision model when it is
+ * confident (decisions.ts, with OPENROUTER_API_KEY), else by a small Claude call (builder.ts rateSeverity), and kept
+ * with the origin (origin.ts OriginCache).
  */
 export type Severity = "critical" | "high" | "medium" | "low";
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
