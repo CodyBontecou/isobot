@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { queueSnapshot, type QueueInputs, type QueueJob } from "./queue.js";
-import { apply, eventInspector, eventKey, eventRef, fill, MORE_EVENTS, initialState, issueSummary, jobDetails, jobsInOrder, parseInput, render, span, wrap, type Detail, type InspectEvent, type Layout, type TuiState } from "./queueTui.js";
+import { apply, CLAUDE_REF, eventInspector, eventKey, eventRef, fill, MORE_EVENTS, initialState, issueSummary, jobDetails, jobsInOrder, parseInput, render, span, wrap, type Detail, type InspectEvent, type Layout, type TuiState } from "./queueTui.js";
 import type { HistoryJob, JobState } from "./store.js";
 
 const NOW = new Date("2026-12-04T12:00:00Z");
@@ -329,4 +329,35 @@ test("a phone-width queue drops columns, puts titles under their rows and shorte
   assert.match(text[at + 2], /^ {4}details of me\/app#1/, "details sit 4 in, not 8");
   assert.ok(text.at(-1)!.startsWith("short"), "the short footer");
   assert.doesNotMatch(text[0], /heartbeat/, "the header drops its words");
+});
+
+test("o and n open a job in Claude Code from anywhere in it; a conversation line runs on Enter or a click", () => {
+  const j = jobsInOrder(snap([job(1, "pr_open")]))[0];
+  const withConversations = (q: QueueJob): Detail[] => jobDetails(q, {
+    now: NOW, events: [{ at: "2026-12-04T11:58:00Z", text: "review", runner: null, ref: "#11" }], followUps: [], issue: [], lastError: null, attempts: 1, color: false,
+    conversations: [{ key: "abc", text: "you · new, started 1 h ago" }, { key: "builder", text: "isobot's builder" }, { key: "new", text: "+ a new conversation" }],
+  });
+  const screen = render(snap([job(1, "pr_open")]), { ...initialState(), selected: j.id, expanded: new Set([j.id]) }, { width: 100, height: 40, color: false, details: withConversations });
+  const mine = eventKey(j.id, `${CLAUDE_REF}abc`);
+  assert.deepEqual(screen.items, [j.id, mine, eventKey(j.id, `${CLAUDE_REF}builder`), eventKey(j.id, `${CLAUDE_REF}new`), eventKey(j.id, "#11")]);
+  const text = screen.lines.join("\n");
+  assert.match(text, /claude  \(⏎ or click: open in a new tab · o: the first · n: a new one\)/);
+  assert.match(text, /⌁ you · new, started 1 h ago/);
+  const L: Layout = { items: screen.items, hits: screen.hits, page: 10 };
+  const st = (selected: string) => ({ ...screen.state, selected });
+
+  assert.deepEqual(parseInput("on"), [{ type: "key", key: "claude" }, { type: "key", key: "claudeNew" }]);
+  assert.deepEqual(apply(st(j.id), { type: "key", key: "claude" }, L).effect, { claude: j.id, conversation: "best", focus: null });
+  assert.deepEqual(apply(st(eventKey(j.id, "#11")), { type: "key", key: "claude" }, L).effect, { claude: j.id, conversation: "best", focus: "#11" }, "an event: put first");
+  assert.deepEqual(apply(st(mine), { type: "key", key: "claude" }, L).effect, { claude: j.id, conversation: "abc", focus: null });
+  assert.deepEqual(apply(st(mine), { type: "key", key: "claudeNew" }, L).effect, { claude: j.id, conversation: "new", focus: null });
+  const entered = apply(st(mine), { type: "key", key: "toggle" }, L);
+  assert.deepEqual(entered.effect, { claude: j.id, conversation: "abc", focus: null });
+  assert.ok(!entered.state.expanded.has(mine), "it runs, it doesn't unfold");
+  const row = screen.lines.findIndex(l => l.includes("isobot's builder"));
+  const clicked = apply(st(j.id), { type: "click", row, column: 12 }, L);
+  assert.deepEqual(clicked.effect, { claude: j.id, conversation: "builder", focus: null });
+  assert.equal(clicked.state.selected, eventKey(j.id, `${CLAUDE_REF}builder`));
+  assert.equal(apply({ ...screen.state, selected: "req:x" }, { type: "key", key: "claude" }, L).effect, null, "not on a file request");
+  assert.equal(render(snap([job(1, "pr_open")]), screen.state, { width: 100, height: 40, color: false, details: withConversations, status: "opened app#1" }).lines.at(-1), "opened app#1");
 });

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  CLOSE_MIN_CONFIDENCE, holdKind, nextPursuitAt, parseVerdict, PURSUIT_DELAYS_MS, PURSUIT_PER_PASS, pursuePrs, pursuitLedger, settle,
+  CLOSE_MIN_CONFIDENCE, holdKind, nextPursuitAt, parseVerdict, PURSUIT_DELAYS_MS, PURSUIT_PER_PASS, PURSUIT_RULES, pursuePrs, pursuitLedger, pursuitLine, settle,
   type PursuitVerdict,
 } from "./prPursuit.js";
+import { ALARM_GATE_PREFIX } from "./alarm.js";
 import { Store } from "./store.js";
 
 const HOUR = 3_600_000;
@@ -123,11 +124,73 @@ test("someone else's PR is never closed: a close goes to the owner", async () =>
 test("only while idle, only the leader, a few per pass, and repos that can't merge alone are skipped", async () => {
   const { deps, store } = setup();
   for (let n = 10; n < 10 + PURSUIT_PER_PASS + 2; n++) held(store, n, "the reviewer requested changes");
-  const t = after(store.get("o/r#10")!.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  // From the last job written: on a slow machine the held jobs' timestamps differ by a few ms (flaked on CI).
+  const t = after(store.get(`o/r#${10 + PURSUIT_PER_PASS + 1}`)!.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
   assert.deepEqual((await pursuePrs({ ...deps, leading: false }, t)).continued, []);
   assert.deepEqual((await pursuePrs({ ...deps, canMerge: () => false }, t)).continued, []);
   store.enqueue("o", "r", 99, "Queued work");
   assert.deepEqual((await pursuePrs(deps, t)).continued, [], "queued work goes first");
   store.update("o/r#99", { state: "merged" });
   assert.equal((await pursuePrs(deps, t)).continued.length, PURSUIT_PER_PASS);
+});
+
+test("a job queued behind its repository's build doesn't hold pursuit back", async () => {
+  const { deps, store } = setup();
+  const job = held(store, 20, "the reviewer requested changes");
+  const t = after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  store.enqueue("o", "busy", 1, "Building");
+  store.update("o/busy#1", { state: "building" });
+  store.enqueue("o", "busy", 2, "Waits for the repository's build");
+  assert.deepEqual((await pursuePrs(deps, t)).continued, ["o/r#20"]);
+});
+
+const ENV_ALARM = `${ALARM_GATE_PREFIX}: every device test failed in the run on fresh devices (1 test, ios-lifetime.yaml): when nothing passes, the test setup or the devices are likely broken, not just the change`;
+const APPROACH_ALARM = `${ALARM_GATE_PREFIX}: the reviewer's confidence fell to 0.20: more rounds of the same approach aren't working`;
+
+test("both kinds of alarm go to the judge, which is told how to treat each", async () => {
+  assert.equal(holdKind(["runner checks failed", ENV_ALARM]), null);
+  assert.equal(holdKind(["the reviewer requested changes", APPROACH_ALARM]), null);
+  const { deps, store, prompts, log } = setup({ 21: { action: "close", closeKind: "cant_do", confidence: 0.9 } });
+  held(store, 20, `runner checks failed; ${ENV_ALARM}`);
+  const job = held(store, 21, `the reviewer requested changes; ${APPROACH_ALARM}`);
+  const result = await pursuePrs(deps, after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1));
+  assert.deepEqual(result.continued, ["o/r#20"]);
+  assert.deepEqual(result.closed, ["o/r#21"]);
+  assert.match(prompts[0], /every device test failed/);
+  assert.match(PURSUIT_RULES, /every device test failed/);
+  assert.match(PURSUIT_RULES, /the reviewer's confidence fell.*materially different approach/, "the rules cover a collapsed review");
+  assert.ok(log.some(l => l.startsWith("note 20:")));
+  assert.ok(log.includes("closePull 121"));
+});
+
+test("a policy hold says why, once, and shows it in the status line", async () => {
+  const { deps, store, prompts } = setup();
+  const job = held(store, 24, 'repository autonomy is "pr" (human merges)');
+  const t = after(job.updatedAt, PURSUIT_DELAYS_MS[0] + 1);
+  await pursuePrs(deps, t);
+  await pursuePrs(deps, after(t.toISOString(), HOUR));
+  assert.equal(prompts.length, 0, "no judge call");
+  const events = store.historyEvents("o/r#24", 20).filter(e => e.kind === "pursuit");
+  assert.equal(events.length, 1);
+  assert.match(events[0].detail ?? "", /^left to the owner \(policy\): repository autonomy is "pr" \(human merges\)/);
+  assert.match(pursuitLine(store, store.get("o/r#24")!) ?? "", /^left to you by PR pursuit: repository autonomy is "pr" \(human merges\); a note sends it back to work$/);
+});
+
+test("a policy hold saved before the rule changed is looked at again", async () => {
+  const { deps, store } = setup();
+  const job = held(store, 22, `runner checks failed; ${ENV_ALARM}`);
+  // As the old code saved it: no `policy`, `at` older than the hold.
+  store.setCursor("pursuit:o/r:22", JSON.stringify({ rounds: 1, at: "2000-01-01T00:00:00.000Z", heldAt: job.updatedAt }));
+  assert.equal(nextPursuitAt(job, pursuitLedger(store, "o/r#22")), null);
+  const result = await pursuePrs(deps, after(job.updatedAt, PURSUIT_DELAYS_MS[1] + 1));
+  assert.deepEqual(result.continued, ["o/r#22"]);
+  assert.equal(pursuitLedger(store, "o/r#22").rounds, 2);
+});
+
+test("a judge's hold isn't looked at again until the job changes", async () => {
+  const { deps, store, prompts } = setup();
+  const job = held(store, 23, `runner checks failed; ${ENV_ALARM}`);
+  store.setCursor("pursuit:o/r:23", JSON.stringify({ rounds: 1, at: after(job.updatedAt, HOUR).toISOString(), heldAt: job.updatedAt }));
+  await pursuePrs(deps, after(job.updatedAt, 30 * 24 * HOUR));
+  assert.equal(prompts.length, 0);
 });

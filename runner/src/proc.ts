@@ -5,6 +5,8 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** Time left out of the timeout (waiting for devices), when the run tracked it itself. */
+  pausedMs?: number;
 }
 
 export interface RunOptions {
@@ -208,14 +210,6 @@ export function workerEnv(extra: Record<string, string | undefined> = {}, base: 
   Object.assign(env, gitIdentity);
   for (const [key, value] of Object.entries(extra)) if (value !== undefined) env[key] = value;
   return env;
-}
-
-/** Wrangler's credentials for the job review's own commands, from runner.env; none on a Mac that uses its login. */
-export function jobReviewCloudflareEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
-  return {
-    CLOUDFLARE_API_TOKEN: env.ISOBOT_JOB_REVIEW_CLOUDFLARE_API_TOKEN || undefined,
-    CLOUDFLARE_ACCOUNT_ID: env.ISOBOT_JOB_REVIEW_CLOUDFLARE_ACCOUNT_ID || undefined,
-  };
 }
 
 export function tail(text: string, bytes = 6000): string {

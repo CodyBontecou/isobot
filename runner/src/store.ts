@@ -87,6 +87,18 @@ export interface PeerHistoryRow extends HistoryRow {
 /** A job as any runner last saw it: `runner` is the peer it came from, or null for this Mac's own. */
 export type HistoryJob = Job & { runner: string | null };
 
+/**
+ * Queued work that idle-only duties (auto-retry, PR pursuit) should step aside for. A blocked job waits on its
+ * dependencies, and a queued one whose repository already builds a job of its kind waits on that build (cloud builds
+ * run one content and one issue job per repository): neither would start sooner, so neither keeps every other
+ * repository's retries and pursuits waiting.
+ */
+export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }): HistoryJob[] {
+  const lane = (job: HistoryJob) => `${job.owner}/${job.repo} ${job.kind === "content" ? "content" : "issue"}`.toLowerCase();
+  const building = new Set(store.historyInState("building").map(lane));
+  return store.historyInState("queued").filter(job => !building.has(lane(job)));
+}
+
 /** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */
 export function latestPerJob(jobs: HistoryJob[]): HistoryJob[] {
   const best = new Map<string, HistoryJob>();
@@ -757,6 +769,28 @@ export class Store {
   clearFollowUp(jobId: string, kind?: string): void {
     if (kind) this.db.prepare("DELETE FROM followups WHERE job_id = ? AND kind = ?").run(jobId, kind);
     else this.db.prepare("DELETE FROM followups WHERE job_id = ?").run(jobId);
+  }
+
+  /**
+   * Makes another runner's copy of a job this runner's own (Pipeline.adoptAwayPrs), in `state`, updated now so it's
+   * the latest copy in the shared history. Replaces any older copy of its own.
+   */
+  adoptPeerJob(job: Job, state: JobState): Job {
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO jobs (id, owner, repo, number, title, state, branch, pr_number, session_id, attempts, last_error, not_before, revising, kind, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state, branch = excluded.branch, pr_number = excluded.pr_number,
+        session_id = NULL, attempts = excluded.attempts, last_error = excluded.last_error, not_before = NULL, revising = 0, kind = excluded.kind,
+        created_at = excluded.created_at, updated_at = excluded.updated_at`)
+      .run(job.id, job.owner, job.repo, job.number, job.title, state, job.branch, job.prNumber, job.attempts, job.lastError, job.kind, job.createdAt, now);
+    return this.get(job.id)!;
+  }
+
+  /** Whether another runner took this job over from `runnerId` (its "took over from" claim event) at or after `sinceIso`. */
+  takenOverBy(jobId: string, runnerId: string, sinceIso: string): string | null {
+    const row = this.db.prepare("SELECT runner FROM peer_events WHERE job_id = ? AND kind = 'claim' AND detail = ? AND at >= ? ORDER BY at DESC LIMIT 1")
+      .get(jobId, `took over from ${runnerId}`, sinceIso) as { runner: string } | undefined;
+    return row?.runner ?? null;
   }
 
   /** Forgets a job that was never really ours (another runner won the claim). */

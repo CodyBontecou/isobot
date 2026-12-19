@@ -67,6 +67,11 @@ instructions:
 3. For a proposal, builders get isobot's own vetted spec, not the reporter's
    text. Issues by anyone other than you (or `trustedAuthors`) can be built but
    never merge without you, and an issue edited mid-build loses auto-merge.
+   Work that started as someone else's words and merges without you passes the
+   outside-change checks: fixed code flags new hosts, dependencies, permissions,
+   CI, sign-in or purchase code and code that runs code, and a second reviewer
+   from another model family must clear those from the diff and isobot's spec
+   alone, with a daily cap per repository ([review.md](review.md#changes-that-came-from-outside)).
 4. Builders work in a throwaway clone with a scrubbed environment: no GitHub,
    Pi, email or API credentials, no global git config (credential helpers), no
    `gh` login. Shell commands run in Claude Code's sandbox, which can write only

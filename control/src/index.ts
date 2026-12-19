@@ -16,17 +16,22 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { decideStart, PLANNED_STOP, type RunnerState, started } from "./lifecycle.js";
+import { decideStart, PLANNED_STOP, runnerEnv, runnerFiles, type RunnerState, started } from "./lifecycle.js";
 
 interface Env {
   CONTROL: DurableObjectNamespace<ControlRunner>;
   CONTROL_API_TOKEN: string;
   RUNNER_ENV: string;
   RUNNER_FILES?: string;
-  /** Optional extra runner.env lines, appended to RUNNER_ENV: add a secret without rewriting the whole env. */
-  RUNNER_ENV_EXTRA?: string;
+  /**
+   * Optional lines appended to RUNNER_ENV, and key files merged into RUNNER_FILES: any secret named RUNNER_ENV_<NAME>
+   * or RUNNER_FILES_<NAME> (RUNNER_ENV_EXTRA, RUNNER_ENV_GITHUB_APP, RUNNER_FILES_GITHUB_APP). A secret can't be read
+   * back, so adding to RUNNER_ENV means retyping all of it; these take keys on their own. Later names win.
+   */
+  [extra: `RUNNER_ENV_${string}` | `RUNNER_FILES_${string}`]: string | undefined;
   INSTANCE_TYPE?: string;
 }
+
 
 /** Long, because the cron keeps it up; the timeout only matters if the cron stops. */
 const INACTIVITY_MS = 15 * 60_000;
@@ -160,16 +165,14 @@ export class ControlRunner extends DurableObject<Env> {
 
   private async start(reason: string): Promise<void> {
     const state = this.state();
+    const files = runnerFiles(this.env as unknown as Env & Record<string, unknown>);
+    if (files.skipped.length) console.error(`[control] skipped key files that aren't a JSON object: ${files.skipped.join(", ")}`);
     this.container.start({
       image: this.container.images.runner,
       instance: (this.env.INSTANCE_TYPE ?? "standard-2") as ContainerStartupOptions["instance"],
       // The runner talks to GitHub, Discord, the Workers, IMAP (not HTTP) and the model APIs itself.
       enableInternet: true,
-      env: {
-        RUNNER_ENV: this.env.RUNNER_ENV,
-        ...(this.env.RUNNER_ENV_EXTRA ? { RUNNER_ENV_EXTRA: this.env.RUNNER_ENV_EXTRA } : {}),
-        ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}),
-      },
+      env: { RUNNER_ENV: runnerEnv(this.env as unknown as Env & Record<string, unknown>), ...(files.json ? { RUNNER_FILES: files.json } : {}) },
       labels: { app: "isobot", role: "control" },
     });
     await this.container.setInactivityTimeout(INACTIVITY_MS);
