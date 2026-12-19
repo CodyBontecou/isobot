@@ -93,7 +93,7 @@ test("merged website content never rides the release train", async () => {
   assert.equal(t.github.issues.size, 0);
 });
 
-test("the first train waits for the owner's ready label, then ships, tags and reports", async () => {
+test("the first train holds like any other, goes at once on the owner's ready label, then ships, tags and reports", async () => {
   const t = setup();
   t.merged(85, "Lock screen capture fix");
   t.merged(86, "One-tap recording");
@@ -101,12 +101,13 @@ test("the first train waits for the owner's ready label, then ships, tags and re
   const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
   assert.ok(ship, "a ship issue announces the version");
   assert.match(ship.body, /#85 Lock screen capture fix \(PR #185\)/);
-  assert.match(ship.body, /first release train, so it waits for you/);
-  assert.match(t.posted[0], /First train, so it waits for `isobot:ready`/);
+  assert.match(ship.body, /Ships 60 minutes after this issue was opened[\s\S]*`isobot:ready` to ship it right away/);
+  assert.doesNotMatch(ship.body, /waits for you/, "the first train doesn't wait for the owner");
+  assert.match(t.posted[0], /Ships in 60 min unless `isobot:stop`/);
 
-  t.advance(120);
+  t.advance(30);
   await t.run();
-  assert.equal(t.commands.length, 0, "no ship without the owner's approval on the first train");
+  assert.equal(t.commands.length, 0, "nothing ships during the hold");
 
   await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
   await t.run();
@@ -122,12 +123,13 @@ test("the first train waits for the owner's ready label, then ships, tags and re
 
 test("a waiting train is brought up to date with main and new work before it ships", async () => {
   const t = setup();
+  t.config.repos[REPO].train!.holdMinutes = 24 * 60;
   t.merged(85, "Lock screen capture fix");
   await t.run();
   const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
   assert.match(ship.body, /from `abc123def456`/);
 
-  // Days pass waiting for approval; more work merges and main moves on.
+  // Time passes in a long hold; more work merges and main moves on.
   t.merged(86, "One-tap recording");
   t.moveHead("fedcba9876543210");
   t.app.status = { version: "3.0.1", state: "READY_FOR_DISTRIBUTION" };
@@ -141,7 +143,7 @@ test("a waiting train is brought up to date with main and new work before it shi
   assert.match(refreshed.body, /from `fedcba987654`/);
   assert.match(refreshed.body, /#85 Lock screen capture fix/);
   assert.match(refreshed.body, /#86 One-tap recording/);
-  assert.match(refreshed.body, /first release train, so it waits for you/);
+  assert.match(refreshed.body, /Ships 1440 minutes after this issue was opened/);
   assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /Brought up to date: 3\.0\.2 now ships `fedcba987654` with 2 changes \(1 merged since/);
 
   // Nothing new: no second rewrite.
@@ -156,26 +158,6 @@ test("a waiting train is brought up to date with main and new work before it shi
   assert.match(t.commands[0], /--version '3\.0\.2'/);
   assert.deepEqual(t.tags, ["v3.0.2@fedcba9876543210"], "ships the refreshed commit, not the announced one");
   assert.equal(t.store.get(`${REPO}#86`)!.state, "shipped");
-});
-
-test("a first train waiting for approval reminds the owner once a day", async () => {
-  const t = setup();
-  t.merged(85, "Lock screen capture fix");
-  await t.run();
-  const before = t.posted.length;
-  t.advance(23 * 60);
-  await t.run();
-  assert.equal(t.posted.length, before, "no reminder inside the first day");
-  t.advance(61);
-  await t.run();
-  assert.equal(t.posted.length, before + 1);
-  assert.match(t.posted.at(-1)!, /⏳ \*\*codybontecou\/vox.md 3\.0\.1\*\* has waited 1 day for you: .*`isobot:ready`/);
-  t.advance(60);
-  await t.run();
-  assert.equal(t.posted.length, before + 1, "at most one reminder a day");
-  t.advance(24 * 60);
-  await t.run();
-  assert.match(t.posted.at(-1)!, /has waited 2 days/);
 });
 
 test("later trains ship on their own after the hold, at most once per interval", async () => {

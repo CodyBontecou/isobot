@@ -3,9 +3,10 @@
 # stay in the `main` lane on the Macs, and Apple checks reach a Mac through the relay.
 FROM node:26-bookworm-slim
 # bubblewrap + socat: Claude Code's sandbox on Linux, which the runner's agents (triage, chat, reviews) require.
+# ffmpeg: frames from a reporter's screen recording, for the builder (runner/src/evidence.ts).
 RUN apt-get update \
   && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep python3 util-linux procps curl \
-     bubblewrap socat jq \
+     bubblewrap socat jq ffmpeg \
   && rm -rf /var/lib/apt/lists/*
 # Keep these versions in step with sandbox/Dockerfile.
 RUN npm install --global @anthropic-ai/claude-code@2.1.318 @openai/codex@0.167.0 pnpm@11.29.0

@@ -42,7 +42,38 @@ export function started(state: RunnerState, now: number, reason: string): Runner
   };
 }
 
-/** The container's runner.env: RUNNER_ENV, then RUNNER_ENV_EXTRA (keys added on their own) when set. Later lines win. */
-export function runnerEnv(env: { RUNNER_ENV: string; RUNNER_ENV_EXTRA?: string }): string {
-  return [env.RUNNER_ENV, env.RUNNER_ENV_EXTRA].filter(part => part?.trim()).join("\n");
+/**
+ * The Worker's secrets named `<prefix>_<NAME>` (RUNNER_ENV_EXTRA, RUNNER_ENV_GITHUB_APP, …), sorted by name. A secret
+ * can't be read back, so each group of keys added later gets its own secret instead of a retyped RUNNER_ENV.
+ */
+function extras(env: Record<string, unknown>, prefix: string): [string, string][] {
+  return Object.entries(env)
+    .filter((entry): entry is [string, string] => entry[0].startsWith(`${prefix}_`) && typeof entry[1] === "string")
+    .sort(([a], [b]) => a.localeCompare(b));
+}
+
+/** The container's runner.env: RUNNER_ENV, then every RUNNER_ENV_<NAME> secret by name. Later lines win. */
+export function runnerEnv(env: { RUNNER_ENV: string } & Record<string, unknown>): string {
+  return [env.RUNNER_ENV, ...extras(env, "RUNNER_ENV").map(([, text]) => text)].filter(part => part?.trim()).join("\n");
+}
+
+/**
+ * The container's key files: RUNNER_FILES merged with every RUNNER_FILES_<NAME> secret (each JSON
+ * {"<path under $HOME>": "<base64>"}; later names win a path). One that isn't a JSON object is skipped and named in
+ * `skipped`, so a bad extra can't keep the runner from starting; boot.mjs still checks every path.
+ */
+export function runnerFiles(env: { RUNNER_FILES?: string } & Record<string, unknown>): { json?: string; skipped: string[] } {
+  const parts: [string, string][] = [...(env.RUNNER_FILES?.trim() ? [["RUNNER_FILES", env.RUNNER_FILES] as [string, string]] : []), ...extras(env, "RUNNER_FILES")];
+  const merged: Record<string, unknown> = {};
+  const skipped: string[] = [];
+  for (const [name, text] of parts) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+      Object.assign(merged, parsed);
+    } catch {
+      skipped.push(name);
+    }
+  }
+  return { json: Object.keys(merged).length ? JSON.stringify(merged) : undefined, skipped };
 }
