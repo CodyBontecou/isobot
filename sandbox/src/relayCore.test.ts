@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_TIMEOUT_MS, grantKey, MAX_TIMEOUT_MS, needsOf, parseGrantRequest, parseCaps, parseFromAgent, parseInput, pickAgent, queueReason, type AgentInfo, relayRoute } from "./relayCore.js";
+import { DEFAULT_TIMEOUT_MS, grantKey, MAX_SETUP_MS, MAX_TIMEOUT_MS, needsOf, parseGrantRequest, parseCaps, parseFromAgent, parseInput, pickAgent, queueReason, type AgentInfo, relayRoute } from "./relayCore.js";
 
 const sha = (c: string) => c.repeat(40);
 const mac = (id: string, caps: AgentInfo["caps"], slots = 1, busy = 0): AgentInfo => ({ id, caps, slots, busy });
@@ -48,6 +48,17 @@ test("agent messages are parsed defensively", () => {
     { t: "done", id: "x", result: { exitCode: 0, timedOut: false, output: "ok", notes: ["booted"] } });
   assert.equal(parseFromAgent("not json"), null);
   assert.equal(parseFromAgent(JSON.stringify({ t: "task" })), null);
+});
+
+test("a Mac's setup time is kept, capped, and dropped when it isn't a positive number", () => {
+  const setup = (setupMs: unknown) => {
+    const message = parseFromAgent(JSON.stringify({ t: "done", id: "x", result: { exitCode: 0, output: "", setupMs } }));
+    return message?.t === "done" ? message.result.setupMs : "unparsed";
+  };
+  assert.equal(setup(606_000.4), 606_000);
+  assert.equal(setup(10 * 60 * 60_000), MAX_SETUP_MS);
+  assert.equal(setup(-5), undefined);
+  assert.equal(setup("600"), undefined);
 });
 
 test("relay paths: the Mac's socket and downloads vs the runner's calls (/relay/agents is the runner's)", () => {
