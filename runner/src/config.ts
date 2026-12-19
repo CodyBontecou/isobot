@@ -1,3 +1,5 @@
+import type { I18nLimits } from "./i18n.js";
+import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
 import type { ScrawlConfig } from "./scrawl.js";
 import type { TreeConfig } from "./tree.js";
@@ -5,8 +7,11 @@ import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
+import { cloudDutyErrors } from "./duties.js";
+import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
 
@@ -67,6 +72,10 @@ export interface RepoPolicy {
   pricing?: PricingAppConfig;
   /** The weekly site consistency audit (siteAudit.ts): the marketing site against the app. Needs the runner-wide `siteAudit`. */
   siteAudit?: SiteAuditConfig;
+  /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
+  jobReview?: JobReviewConfig;
+  /** The app's A/B experiments, run by isobot (experiments.ts). Needs the runner-wide `experiments`. */
+  experiments?: ExperimentsConfig;
   /**
    * Beta posts (betas.ts): every TestFlight build and Google Play testing-track release reaching testers is
    * posted in the app's Discord channel. Needs the runner-wide `betas`. Most fields default from `train` and `aso`.
@@ -83,6 +92,27 @@ export interface RepoPolicy {
    * checks must run on Linux.
    */
   executor?: Executor;
+  /**
+   * Cloud builds of this repository get the Mac relay's `shell` and `device` tools: commands that need Xcode,
+   * a simulator or an emulator run on a connected Mac (relayAgent.ts, docs/cloud-builds.md). `devices` says
+   * which job devices the builder may ask for there. Default false.
+   */
+  macRelay?: boolean;
+  /**
+   * Cloud builds of this repository may ask the owner for a path on their Mac (`request_files`). The owner's
+   * helper asks in Discord and shares a filtered, read-only copy for that job only (docs/owner-helper.md).
+   * Default false.
+   */
+  ownerGrants?: boolean;
+  /**
+   * Where a cloud build's runner checks run: "sandbox" (the job's Linux Container, the default) or "mac" (a Mac
+   * through the relay, in a checkout of the sandbox's commit, with the job's devices). Needs `macRelay`.
+   */
+  checksOn?: "sandbox" | "mac";
+  /** The coding engine that builds this repository's jobs, in place of `builder.engine` (docs/engines.md). */
+  engine?: EngineName;
+  /** The engine that reviews them (review, verify, security pass), in place of `builder.reviewer`. */
+  reviewer?: EngineName;
 }
 
 export type Executor = "local" | "cloudflare";
@@ -119,8 +149,10 @@ export interface ContentConfig {
    * `{ "workflow": "website-publish.yml" }` (its successful push runs on the default branch) or
    * `{ "environment": "Production" }` (GitHub deployments, as Vercel makes). Without it, a page answering
    * 200 counts as live, which a refreshed page always does.
+   * `{ "release": true }`: the site deploys only through the repository's own `release.onMerge` (no GitHub
+   * signal). Content jobs then keep those commands, and publishing waits until the job's release passed.
    */
-  deploy?: DeploySignal;
+  deploy?: DeploySignal | { release: true };
   /** House rules for writing on this site: where posts go, frontmatter, CTAs, translations. */
   notes: string;
   /** off: research nothing; pr: build and leave the merge to you; merge: merge when every gate passes. Default merge. */
@@ -143,6 +175,12 @@ export interface AsoAppConfig {
   /** What to protect or aim for in this app's listing (brand, tone, phrases to keep). */
   notes?: string;
   /**
+   * Phrases the listing must keep wherever the live text has them, enforced in code: a drafted field that drops
+   * one falls back to the live text (listingKeep.ts). Applies to the App Store fields the train writes and, with
+   * `play.mustKeep` added, to the Play listing (which also always keeps PLAY_MUST_KEEP, such as "Wear OS").
+   */
+  mustKeep?: string[];
+  /**
    * off: follow nothing; report: snapshot and weekly report only; propose: also research listing proposals,
    * applied on an owner's ✅; apply: research and apply them without asking. Default propose.
    */
@@ -160,6 +198,8 @@ export interface AsoPlayConfig {
   language?: string;
   /** Play-specific notes for the listing; the App Store notes apply when absent. */
   notes?: string;
+  /** Phrases the Play listing must keep, on top of the app's `mustKeep` and PLAY_MUST_KEEP (listingKeep.ts). */
+  mustKeep?: string[];
   /** As for the App Store; default the App Store's autonomy. */
   autonomy?: "off" | "report" | "propose" | "apply";
 }
@@ -268,6 +308,84 @@ export interface SiteAuditLimits {
   repos?: string[];
 }
 
+/** A web app whose A/B experiments isobot runs (experiments.ts, docs/experiments.md). */
+export interface ExperimentsConfig {
+  /** The app's host, e.g. ugc.community. The design agent may fetch it. */
+  site: string;
+  /** The report endpoint: JSON with the running experiment, its metrics and the rule's `recommendation`. */
+  reportUrl: string;
+  /** The runner environment variable holding the report's bearer token. */
+  tokenEnv: string;
+  /** Page paths a new experiment may change (its exposurePath), as the app's analytics stores them. */
+  pages: string[];
+  /** Files or directories (ending in /) a new experiment may never change. */
+  forbiddenPaths?: string[];
+  /** The app's experiments doc with the bounds. Default docs/experiments.md. */
+  doc?: string;
+  /** What the design agent should know. */
+  notes?: string;
+}
+
+export interface ExperimentsLimits {
+  /** Hours between looks per repository. Default 6. */
+  everyHours?: number;
+  /** True: decision and new-experiment issues are approved as they're opened (isobot:ready + isobot:auto). Default false. */
+  autoApprove?: boolean;
+  /** False: never design new experiments, only act on running ones. Default true. */
+  design?: boolean;
+  /** Days between design attempts when the agent proposes nothing or its design is refused. Default 1. */
+  designCooldownDays?: number;
+  /** Repositories, owner/repo. Default every repository with an `experiments` block. */
+  repos?: string[];
+}
+
+/** A job board whose listings the runner reviews on a schedule (jobReview.ts). Commands run in a fresh checkout of main. */
+export interface JobReviewConfig {
+  /** The board's host, e.g. ugc.community, for reports. */
+  site: string;
+  /** Run first, in order, e.g. `pnpm install --frozen-lockfile`. */
+  setup?: string[];
+  /** Imports new listings before the queue is read. A failure is reported but doesn't stop the review. */
+  sync?: string;
+  /** Prints the review queue as JSON: `{ jobs, campaigns, limit }`. */
+  queue: string;
+  /** Applies decisions from the file path appended to it, printing a `{ id, saved, error? }` line per decision. */
+  apply: string;
+  /** Where the board's review rules live in the repository, for the agent to read. */
+  rules?: string;
+  /** What the agent should know about this board. */
+  notes?: string;
+  /**
+   * Names of runner environment variables passed to this board's commands, which otherwise get the scrubbed
+   * environment. For credentials the board's tools read from the environment, e.g. `CLOUDFLARE_API_TOKEN` and
+   * `CLOUDFLARE_ACCOUNT_ID` for Wrangler where there is no Wrangler login (the control container). A name that
+   * isn't set on this runner is left out, so a Mac's own login still applies.
+   */
+  env?: string[];
+}
+
+export interface JobReviewLimits {
+  /** Hours between runs per repository. Default 12. */
+  everyHours?: number;
+  /** Publish, reject and close decisions below this confidence are held and reported instead of applied. Default 0.8. */
+  minConfidence?: number;
+  /** The bar for a paid Featured listing, whose rejection refunds the brand. Default 0.9. */
+  featuredMinConfidence?: number;
+  /** Listings per agent call. Default 20. */
+  batchSize?: number;
+  /** Listings per run; the rest wait for the next run. Default 60. */
+  maxPerRun?: number;
+  /** Published external listings are rechecked once their last review is this old (they drop off after 7). Default 3. */
+  refreshAfterDays?: number;
+  /** Repositories to review, owner/repo. Default every repository with a `jobReview` block. */
+  repos?: string[];
+  /**
+   * What happens to a clarification the reviewer wants to send a brand. "propose" (the only value for now): it is posted
+   * to the staff channel and sent only after the owner's 👍. Auto-sending is a later phase, a config change plus a follow-up.
+   */
+  clarify?: "propose";
+}
+
 export interface SecurityLimits {
   /** True: security issues are approved as they're opened (isobot:ready + isobot:auto). Default false (isobot:proposed). */
   autoApprove?: boolean;
@@ -323,6 +441,33 @@ export interface SearchConsoleConfig {
   removeSitemaps?: { property: string; sitemap: string; repo?: string }[];
 }
 
+/** Apple Ads (Search Ads) management (appleAds.ts, docs/apple-ads.md). Credentials live in runner.env. */
+export interface AppleAdsConfig {
+  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the org, together. The owner sets it. */
+  weeklyCap: number;
+  /** The org's currency, which budgets and the cap are in. Default "USD". */
+  currency?: string;
+  /** "report": read, report and enforce the cap only. "auto": also pause, cut bids and budgets, add negative keywords
+   * and shift budget, after a first report-only week. "off": nothing. Default "report". */
+  autonomy?: "off" | "report" | "auto";
+  /** Days of report-only before "auto" acts, counted from the first successful read. Default 7. */
+  reportOnlyDays?: number;
+  /** App Store ids whose campaigns isobot manages (a subset of appStore.apps). Default every app in appStore.apps. */
+  apps?: string[];
+  /** Days of data each decision looks at. Default 14. */
+  lookbackDays?: number;
+  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 20. */
+  pauseAfterSpend?: number;
+  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 5. */
+  negativeAfterSpend?: number;
+  /** Above this estimated cost per paying user a keyword's bid is cut by a quarter. Default 40. */
+  maxCostPerPayingUser?: number;
+  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 5. */
+  maxCostPerInstall?: number;
+  /** Changes made in one daily pass at most. Default 20. */
+  maxChangesPerDay?: number;
+}
+
 export interface PlayRolloutLimits {
   /** Rollout fractions in order, ending at 1 (everyone). Default [0.2, 0.5, 1]. */
   stages?: number[];
@@ -358,7 +503,7 @@ export interface AsoLimits {
 
 /** Runner-wide limits for the content train. */
 export interface ContentLimits {
-  /** Content builds at once, so app work isn't starved. Default 1. */
+  /** Content builds at once on this Mac, so app work isn't starved. Default 1. Cloud content builds (`executor: "cloudflare"`) don't count: they run one per site, under maxCloudJobs. */
   maxConcurrentJobs?: number;
   /** OpenSEO credits one research run may spend. Default 100. */
   maxCreditsPerRun?: number;
@@ -368,6 +513,11 @@ export interface ContentLimits {
   minCreditsRemaining?: number;
   /** Local weekday (0 = Sunday) for each site's weekly search report; null for none. Default 1 (Monday). */
   reportWeekday?: number | null;
+  /**
+   * Local weekday for each site's weekly AI visibility audit; null for none. Default 1 (Monday). It reads the
+   * answers OpenSEO's own weekly schedule collected (set per project in OpenSEO, Sundays), so keep it after that.
+   */
+  aiVisibilityWeekday?: number | null;
   /** Local hours research may start, [from, to). Default [6, 22]. */
   hours?: [number, number];
 }
@@ -545,14 +695,44 @@ export interface DeviceBudgetConfig {
 
 export interface RunnerConfig {
   pollSeconds: number;
+  /**
+   * Minutes between triage passes. A pass with nothing new only polls the sources (no Claude call), so a short
+   * interval mostly costs API polling; it decides how long a bug report waits before it becomes an issue.
+   */
   triageMinutes: number;
+  /**
+   * Leader duties the `cloud` lane leads (duties.ts, docs/runner.md#lanes): the control container while it's up,
+   * otherwise whichever Mac holds that lane. Everything else stays in `main`. Applies without a restart.
+   */
+  cloudDuties?: string[];
   maxConcurrentJobs: number;
+  /**
+   * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one content and one issue job per
+   * repository at a time. They run
+   * in their own Containers, so they don't take maxConcurrentJobs or the governor's slots. A cost backstop. Default 8.
+   */
+  maxCloudJobs?: number;
+  /**
+   * Load governor (governor.ts): maxConcurrentJobs becomes the ceiling, reached while nobody uses the Mac; fewer
+   * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
+   */
+  governor?: Partial<GovernorConfig> | false;
+  /** The i18n train (i18n.ts): nightly translations of every app and site into `languages`; off without it. */
+  i18n?: I18nLimits;
   /** Runner-wide device slots; see DeviceBudgetConfig. */
   deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
   maxProposalsPerTriage: number;
   builder: {
-    kind: "claude";
+    /** The default build engine (legacy name; `engine` wins). */
+    kind: EngineName;
+    /** The coding engine for builds: "claude" (Claude Code) or "codex" (Codex CLI). Default `kind`. */
+    engine?: EngineName;
+    /** The engine for reviews, verification and the security pass. Default the build engine. A different one gives a second opinion. */
+    reviewer?: EngineName;
+    /** Codex settings; Codex is only offered as an engine (and fallback) when this block is present. */
+    codex?: { model?: string; effort?: "low" | "medium" | "high" | "xhigh" };
+    /** Claude Code's model. */
     model?: string;
     timeoutMinutes: number;
     /** Limit for content-train jobs, which translate the new page into every site locale; defaults to timeoutMinutes. */
@@ -566,6 +746,11 @@ export interface RunnerConfig {
   labels: Labels;
   /** GitHub logins (besides the token's owner) whose issues may merge without a human. */
   trustedAuthors?: string[];
+  /**
+   * GitHub logins (e.g. `dependabot[bot]`) whose own pull requests, once you add `isobot:land`, may merge without you
+   * after every gate passes. Narrower than `trustedAuthors`: they can't approve work and their comments aren't your notes.
+   */
+  trustedPrAuthors?: string[];
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
   /** The owner's Vox.md captures, posted by a Vox HTTP preset to one Pi conversation. */
@@ -588,18 +773,28 @@ export interface RunnerConfig {
   security?: SecurityLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
   siteAudit?: SiteAuditLimits;
+  /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
+  jobReview?: JobReviewLimits;
+  /** The experiments duty (experiments.ts); per-app settings live in each repo's `experiments`. Off without this block. */
+  experiments?: ExperimentsLimits;
   /** How changes are reviewed and how merged ones are watched (docs/review.md). On with defaults without this block. */
   review?: ReviewConfig;
+  /** Changes that came from outside (tripwires.ts, docs/review.md): the second reviewer and the daily cap. On with defaults. */
+  outside?: OutsideConfig;
   /** The Play rollout train (playRollout.ts): staged production rollouts move forward on their own. Off without this block. */
   playRollout?: PlayRolloutLimits;
   /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps. Off without this block. */
   searchConsole?: SearchConsoleConfig;
+  /** Apple Ads (appleAds.ts): campaigns managed within a weekly cap. Off without this block and the runner.env credentials. */
+  appleAds?: AppleAdsConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
   prSweep?: PrSweepConfig;
+  /** The issue sweep (issueHygiene.ts): false turns it off. Default on. */
+  issueSweep?: boolean;
   /** The board's Artifacts view, kept current from claude.ai (artifacts.ts). Off without this block. */
   artifacts?: ArtifactsConfig;
   /** Scrawl captures from the owner's phones become ready issues (scrawl.ts, docs/scrawl.md). Off without this block. */
@@ -623,6 +818,8 @@ export interface HandoffConfig {
   workspace?: string;
   /** Working directory for those tabs, and for a repo with no local checkout. Default ~/dev. "~/" is expanded. */
   cwd?: string;
+  /** Rex session (by label) where the board's "Open in Claude Code" opens its tabs (claudeTab.ts). Default "isobot". */
+  rexSession?: string;
 }
 
 export interface AutoApproveConfig {
@@ -660,6 +857,11 @@ export interface ReviewConfig {
   verifiers?: number;
   /** Reviews that see the whole change; later rounds see only what changed since the previous review. */
   fullReviewRounds?: number;
+  /**
+   * Device rounds per build (deviceChecks.ts): the builder turns the reviewer's device checks into argent e2e tests on
+   * its job devices, and the runner runs them before the next review. 0 turns them off (checks then go to you).
+   */
+  deviceRounds?: number;
   /** The per-change security pass (prSecurity.ts) on changes that could merge without you. */
   security?: "auto" | "always" | "off";
   /** Findings of the security pass at or above this keep the merge to you until fixed. */
@@ -686,8 +888,21 @@ export interface ReviewConfig {
   evalCleanCases?: number;
 }
 
+export interface OutsideConfig {
+  /** The second reviewer's OpenRouter model, from another family than the builder's. */
+  reviewModel?: string;
+  /** Outside-originated changes isobot merges on its own per repository in 24 hours; more wait for the window. 0: none merge on their own. */
+  mergesPerDay?: number;
+}
+
+export const OUTSIDE_DEFAULTS: Required<OutsideConfig> = { reviewModel: "openai/gpt-6.2-sol", mergesPerDay: 3 };
+
+export function outsideLimits(config: Pick<RunnerConfig, "outside">): Required<OutsideConfig> {
+  return { ...OUTSIDE_DEFAULTS, ...config.outside };
+}
+
 export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
-  verifiers: 1, fullReviewRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true, autoApproveFollowUps: true,
+  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true, autoApproveFollowUps: true,
   watchDays: 14, holdDays: 7, badMergeLabel: "isobot:bad-merge", evalEveryDays: 7, evalMaxCases: 16, evalCleanCases: 8,
 };
 
@@ -721,20 +936,26 @@ export interface Labels {
 /**
  * primary: every duty, on its own. builder: builds only. auto: builds, and leads (every duty) while it holds
  * the watchdog's lease, so several Macs share the work and any of them can be switched off (leader.ts).
+ * control: the always-on control container on Cloudflare (docs/control.md). It leads only the `cloud` lane (the
+ * duties in `cloudDuties`), takes it back whenever it's up, and builds only with ISOBOT_BUILDS=on.
  */
-export type RunnerRole = "primary" | "builder" | "auto";
+export type RunnerRole = "primary" | "builder" | "auto" | "control";
 
 export function runnerRole(value: string | undefined): RunnerRole {
   const role = value?.trim().toLowerCase() || "primary";
   if (role === "primary" || role === "all") return "primary";
   if (role === "builder" || role === "builds") return "builder";
   if (role === "auto" || role === "shared") return "auto";
-  throw new Error(`ISOBOT_RUNNER_ROLE must be "primary", "builder" or "auto", not "${value}"`);
+  if (role === "control" || role === "cloud") return "control";
+  throw new Error(`ISOBOT_RUNNER_ROLE must be "primary", "builder", "auto" or "control", not "${value}"`);
 }
 
 export interface Environment {
   home: string;
-  githubToken: string;
+  /** ISOBOT_GITHUB_APP_DIR + ISOBOT_OWNER_LOGIN (a GitHub App), else ISOBOT_GITHUB_TOKEN: how the runner reaches GitHub. */
+  githubAuth: GitHubAuth;
+  /** OPENROUTER_API_KEY: the decision model (decisions.ts). Without it nothing asks Jev. Never passed to builders. */
+  openrouterKey?: string;
   piUrl?: string;
   piToken?: string;
   discordWebhookUrl?: string;
@@ -747,6 +968,9 @@ export interface Environment {
   /** Mailboxes to triage, from ISOBOT_IMAP_* and ISOBOT_IMAP_*_2 … _9. */
   imap: ImapAccount[];
   claudeBin: string;
+  /** The Codex CLI (ISOBOT_CODEX_BIN) and isobot's own CODEX_HOME with its ChatGPT login (ISOBOT_CODEX_HOME, default <home>/codex). */
+  codexBin: string;
+  codexHome: string;
   /** Dead-man's-switch URL pinged after each healthy cycle, so an outside service notices a dead runner. */
   heartbeatUrl?: string;
   /** This runner's name in claim leases (ISOBOT_RUNNER_ID, else the host name), so two runners never build one issue. */
@@ -760,6 +984,12 @@ export interface Environment {
   /** auto role: this Mac takes the lead back whenever it's up (ISOBOT_LEADER_PREFERRED=1, for the always-on one). */
   leaderPreferred: boolean;
   /**
+   * ISOBOT_BUILDS: whether this runner claims and starts new builds (on by default; off by default for the control
+   * role). Off, it still sees the jobs it already has through CI, merge and release, then builds nothing more:
+   * how a Mac hands building to the control container (docs/control.md, "Phase 4").
+   */
+  builds: boolean;
+  /**
    * This Mac's own limits, over the shared config's (applyRunnerLimits): ISOBOT_MAX_CONCURRENT_JOBS,
    * ISOBOT_DEVICES_IOS and ISOBOT_DEVICES_ANDROID. A laptop you also work on can take fewer jobs and devices.
    */
@@ -768,10 +998,17 @@ export interface Environment {
   pauseOnBattery: boolean;
   /** The isobot-sandbox Worker for cloud builds (`executor: "cloudflare"`), from ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN. */
   sandbox?: { url: string; token: string };
+  /**
+   * This Mac as a relay agent for cloud builds (relayAgent.ts), from ISOBOT_RELAY_AGENT_TOKEN (and
+   * ISOBOT_RELAY_SLOTS, default 1). Needs `sandbox`: the relay lives in the same Worker.
+   */
+  relay?: { url: string; token: string; slots: number };
   /** The isobot board Worker (bot.isolated.tech), from ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN. */
   board?: { url: string; token: string };
   /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
   gscOwner?: string;
+  /** Apple Ads API credentials (ISOBOT_APPLE_ADS_*), when the client id is set. */
+  appleAds?: { clientId: string; teamId: string; keyId: string; orgId: string; keyPath: string };
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -789,7 +1026,7 @@ export function loadConfig(file = process.env.ISOBOT_RUNNER_CONFIG ?? path.join(
  * restart: which repositories it serves and their policies. Everything else (budgets, sources, trains' limits,
  * the builder) is wired into objects at startup and needs a restart.
  */
-const LIVE_SECTIONS = ["repos", "defaults"] as const satisfies readonly (keyof RunnerConfig)[];
+const LIVE_SECTIONS = ["repos", "defaults", "cloudDuties"] as const satisfies readonly (keyof RunnerConfig)[];
 
 /** What startup decides from the live sections; when this changes, the new config needs a restart after all. */
 function startupFacts(config: RunnerConfig): string {
@@ -844,12 +1081,59 @@ function validateSearchConsole(config: RunnerConfig, fail: (message: string) => 
   }
 }
 
+function validateAppleAds(config: RunnerConfig, fail: (message: string) => never): void {
+  const a = config.appleAds!;
+  if (!(typeof a.weeklyCap === "number" && a.weeklyCap > 0 && a.weeklyCap <= 10_000)) fail("appleAds.weeklyCap must be the weekly cap, more than 0 (and at most 10000)");
+  if (a.currency !== undefined && !/^[A-Z]{3}$/.test(a.currency)) fail("appleAds.currency must be a three-letter currency code like USD");
+  if (a.autonomy !== undefined && !["off", "report", "auto"].includes(a.autonomy)) fail("appleAds.autonomy must be off, report or auto");
+  if (a.reportOnlyDays !== undefined && !(Number.isInteger(a.reportOnlyDays) && a.reportOnlyDays >= 0 && a.reportOnlyDays <= 60)) fail("appleAds.reportOnlyDays must be 0-60");
+  if (a.apps !== undefined && !Array.isArray(a.apps)) fail("appleAds.apps must be a list of App Store ids");
+  if (!config.appStore) fail("appleAds needs appStore.apps (the apps whose campaigns it manages)");
+  for (const id of a.apps ?? []) if (!config.appStore?.apps?.[id]) fail(`appleAds.apps: ${id} isn't in appStore.apps`);
+  if (a.lookbackDays !== undefined && !(Number.isInteger(a.lookbackDays) && a.lookbackDays >= 7 && a.lookbackDays <= 90)) fail("appleAds.lookbackDays must be 7-90");
+  for (const key of ["pauseAfterSpend", "negativeAfterSpend", "maxCostPerPayingUser", "maxCostPerInstall"] as const) {
+    const v = a[key];
+    if (v !== undefined && !(typeof v === "number" && v > 0)) fail(`appleAds.${key} must be more than 0`);
+  }
+  if (a.maxChangesPerDay !== undefined && !(Number.isInteger(a.maxChangesPerDay) && a.maxChangesPerDay >= 0 && a.maxChangesPerDay <= 200)) fail("appleAds.maxChangesPerDay must be 0-200");
+}
+
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
-  if (!(config.triageMinutes >= 5)) fail("triageMinutes must be at least 5");
+  if (!(config.triageMinutes >= 1)) fail("triageMinutes must be at least 1");
+  for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
-  if (config.builder?.kind !== "claude") fail("builder.kind must be \"claude\"");
+  if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
+  if (config.i18n !== undefined) {
+    const t = config.i18n;
+    if (!Array.isArray(t.languages) || !t.languages.every(l => typeof l === "string" && /^[a-z]{2,3}(-[A-Z][a-z]{3}|-[A-Z]{2})?$/.test(l))) fail("i18n.languages must be a list of codes like de, pt-BR, zh-Hans");
+    if (t.repos !== undefined && !(Array.isArray(t.repos) && t.repos.every(r => /^[^/\s]+\/[^/\s]+$/.test(r)))) fail("i18n.repos must be owner/repo names");
+    for (const key of ["chunkSize", "chunksPerRun", "concurrency"] as const) {
+      if (t[key] !== undefined && !(Number.isInteger(t[key]) && t[key]! >= 1 && t[key]! <= 500)) fail(`i18n.${key} must be 1-500`);
+    }
+    if (t.hours !== undefined && !(Array.isArray(t.hours) && t.hours.length === 2 && t.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("i18n.hours must be [from, to] hours");
+  }
+  if (config.governor !== undefined && config.governor !== false) {
+    const g = config.governor;
+    if (typeof g !== "object" || g === null) fail("governor must be an object or false");
+    for (const key of ["working", "remote", "gaming"] as const) {
+      if (g[key] !== undefined && !(Number.isInteger(g[key]) && g[key]! >= 0 && g[key]! <= 8)) fail(`governor.${key} must be 0-8`);
+    }
+    for (const key of ["idleMinutes", "minFreePercent", "minDiskGB", "rampMinutes"] as const) {
+      if (g[key] !== undefined && !(typeof g[key] === "number" && g[key]! >= 0)) fail(`governor.${key} must be a number ≥ 0`);
+    }
+    if (g.games !== undefined && !(Array.isArray(g.games) && g.games.every(x => typeof x === "string"))) fail("governor.games must be a list of app names");
+  }
+  const engine = (where: string, value: unknown) => {
+    if (value !== undefined && !(ENGINE_NAMES as unknown[]).includes(value)) fail(`${where} must be one of ${ENGINE_NAMES.join(", ")}`);
+  };
+  engine("builder.kind", config.builder?.kind);
+  engine("builder.engine", config.builder?.engine);
+  engine("builder.reviewer", config.builder?.reviewer);
+  if (config.builder?.codex?.effort !== undefined && !["low", "medium", "high", "xhigh"].includes(config.builder.codex.effort)) fail("builder.codex.effort must be low, medium, high or xhigh");
+  const usesCodex = (e?: EngineName) => e === "codex";
+  if ((usesCodex(config.builder?.kind) || usesCodex(config.builder?.engine) || usesCodex(config.builder?.reviewer)) && !config.builder.codex) fail("builder: add a `codex` block (it may be empty) to use the codex engine");
   if (config.deviceBudget) {
     const b = config.deviceBudget;
     for (const key of ["ios", "android"] as const) {
@@ -959,17 +1243,61 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("siteAudit.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]?.siteAudit) fail(`siteAudit.repos: ${r} has no siteAudit block in repos`);
   }
+  if (config.jobReview) {
+    const c = config.jobReview;
+    const between = (v: unknown, min: number, max: number, whole = false) => v === undefined || (typeof v === "number" && v >= min && v <= max && (!whole || Number.isInteger(v)));
+    if (!between(c.everyHours, 1, 168)) fail("jobReview.everyHours must be 1-168");
+    if (!between(c.minConfidence, 0, 1)) fail("jobReview.minConfidence must be 0-1");
+    if (!between(c.featuredMinConfidence, 0, 1)) fail("jobReview.featuredMinConfidence must be 0-1");
+    if (!between(c.batchSize, 1, 50, true)) fail("jobReview.batchSize must be 1-50");
+    if (!between(c.maxPerRun, 1, 100, true)) fail("jobReview.maxPerRun must be 1-100");
+    if (!between(c.refreshAfterDays, 1, 6)) fail("jobReview.refreshAfterDays must be 1-6 (listings drop off after 7)");
+    if (c.clarify !== undefined && c.clarify !== "propose") fail('jobReview.clarify must be "propose" (the owner approves every clarification)');
+    for (const r of c.repos ?? []) if (!config.repos[r]?.jobReview) fail(`jobReview.repos: ${r} has no jobReview block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const j = policy.jobReview;
+    if (!j) continue;
+    if (typeof j.site !== "string" || !j.site || /[/:]/.test(j.site)) fail(`${name}: jobReview.site must be a bare host, e.g. example.com`);
+    if (typeof j.queue !== "string" || !j.queue.trim()) fail(`${name}: jobReview.queue must be the command that prints the review queue`);
+    if (typeof j.apply !== "string" || !j.apply.trim()) fail(`${name}: jobReview.apply must be the command that applies a decisions file`);
+    if (j.setup !== undefined && !(Array.isArray(j.setup) && j.setup.every(c => typeof c === "string" && c.trim()))) fail(`${name}: jobReview.setup must be a list of commands`);
+    if (j.env !== undefined && !(Array.isArray(j.env) && j.env.every(k => typeof k === "string" && /^[A-Z][A-Z0-9_]*$/.test(k)))) fail(`${name}: jobReview.env must be a list of environment variable names`);
+  }
+  if (config.experiments) {
+    const c = config.experiments;
+    if (c.everyHours !== undefined && !(typeof c.everyHours === "number" && c.everyHours >= 1 && c.everyHours <= 168)) fail("experiments.everyHours must be 1-168");
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("experiments.autoApprove must be true or false");
+    if (c.design !== undefined && typeof c.design !== "boolean") fail("experiments.design must be true or false");
+    if (c.designCooldownDays !== undefined && !(typeof c.designCooldownDays === "number" && c.designCooldownDays >= 0 && c.designCooldownDays <= 60)) fail("experiments.designCooldownDays must be 0-60");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.experiments) fail(`experiments.repos: ${r} has no experiments block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const e = policy.experiments;
+    if (!e) continue;
+    if (typeof e.site !== "string" || !e.site || /[/:]/.test(e.site)) fail(`${name}: experiments.site must be a bare host, e.g. example.com`);
+    if (typeof e.reportUrl !== "string" || !/^https:\/\//.test(e.reportUrl)) fail(`${name}: experiments.reportUrl must be an https URL`);
+    if (typeof e.tokenEnv !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(e.tokenEnv)) fail(`${name}: experiments.tokenEnv must be an environment variable name`);
+    if (!Array.isArray(e.pages) || !e.pages.length || !e.pages.every(p => typeof p === "string" && p.startsWith("/"))) fail(`${name}: experiments.pages must list page paths starting with /`);
+    if (e.forbiddenPaths !== undefined && !(Array.isArray(e.forbiddenPaths) && e.forbiddenPaths.every(p => typeof p === "string" && p))) fail(`${name}: experiments.forbiddenPaths must be a list of paths`);
+  }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;
     if (!s) continue;
     if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
     if (!Array.isArray(s.paths) || !s.paths.length) fail(`${name}: siteAudit.paths must list where the site's source lives`);
   }
+  if (config.outside) {
+    const o = config.outside;
+    if (o.reviewModel !== undefined && !(typeof o.reviewModel === "string" && /^[\w.-]+\/[\w.:-]+$/.test(o.reviewModel))) fail("outside.reviewModel must be an OpenRouter model id, e.g. openai/gpt-6.2-sol");
+    if (o.mergesPerDay !== undefined && !(Number.isInteger(o.mergesPerDay) && o.mergesPerDay >= 0 && o.mergesPerDay <= 50)) fail("outside.mergesPerDay must be 0-50");
+  }
   if (config.review) {
     const r = config.review;
     const whole = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
     if (!whole(r.verifiers, 0, 5)) fail("review.verifiers must be 0-5");
     if (!whole(r.fullReviewRounds, 1, 10)) fail("review.fullReviewRounds must be 1-10");
+    if (!whole(r.deviceRounds, 0, 5)) fail("review.deviceRounds must be 0-5");
     if (r.security !== undefined && !["auto", "always", "off"].includes(r.security)) fail("review.security must be auto, always or off");
     if (r.securityMinSeverity !== undefined && !["critical", "high", "medium"].includes(r.securityMinSeverity)) fail("review.securityMinSeverity must be critical, high or medium");
     if (r.fileFollowUps !== undefined && typeof r.fileFollowUps !== "boolean") fail("review.fileFollowUps must be true or false");
@@ -981,6 +1309,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(r.evalMaxCases, 1, 100)) fail("review.evalMaxCases must be 1-100");
     if (!whole(r.evalCleanCases, 0, 100)) fail("review.evalCleanCases must be 0-100");
   }
+  if (config.issueSweep !== undefined && typeof config.issueSweep !== "boolean") fail("issueSweep must be true or false");
   if (config.prSweep) {
     const s = config.prSweep;
     if (s.enabled !== undefined && typeof s.enabled !== "boolean") fail("prSweep.enabled must be true or false");
@@ -1002,7 +1331,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.handoff) {
     const h = config.handoff;
     if (h.enabled !== undefined && typeof h.enabled !== "boolean") fail("handoff.enabled must be true or false");
-    for (const key of ["herdrBin", "workspace", "cwd"] as const) {
+    for (const key of ["herdrBin", "workspace", "cwd", "rexSession"] as const) {
       if (h[key] !== undefined && (typeof h[key] !== "string" || !h[key])) fail(`handoff.${key} must be a non-empty string`);
     }
   }
@@ -1022,6 +1351,7 @@ export function validateConfig(config: RunnerConfig): void {
     positive(c.maxCreditsPerDay, "maxCreditsPerDay");
     if (c.minCreditsRemaining !== undefined && !(Number.isInteger(c.minCreditsRemaining) && c.minCreditsRemaining >= 0)) fail("content.minCreditsRemaining must be 0 or more");
     if (c.reportWeekday !== undefined && c.reportWeekday !== null && !(Number.isInteger(c.reportWeekday) && c.reportWeekday >= 0 && c.reportWeekday <= 6)) fail("content.reportWeekday must be 0-6 or null");
+    if (c.aiVisibilityWeekday !== undefined && c.aiVisibilityWeekday !== null && !(Number.isInteger(c.aiVisibilityWeekday) && c.aiVisibilityWeekday >= 0 && c.aiVisibilityWeekday <= 6)) fail("content.aiVisibilityWeekday must be 0-6 or null");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && c.hours[0] < c.hours[1])) {
       fail("content.hours must be [from, to) local hours with from < to");
     }
@@ -1142,6 +1472,12 @@ export function validateConfig(config: RunnerConfig): void {
     for (const [where, executor] of [[name, policy.executor], [`${name}: content`, policy.content?.executor]] as const) {
       if (executor !== undefined && executor !== "local" && executor !== "cloudflare") fail(`${where}: executor must be "local" or "cloudflare"`);
     }
+    if (policy.checksOn !== undefined && policy.checksOn !== "sandbox" && policy.checksOn !== "mac") fail(`${name}: checksOn must be "sandbox" or "mac"`);
+    if (policy.checksOn === "mac" && !policy.macRelay) fail(`${name}: checksOn "mac" needs macRelay: true`);
+    for (const [where, value] of [[`${name}: engine`, policy.engine], [`${name}: reviewer`, policy.reviewer]] as const) {
+      engine(where, value);
+      if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
+    }
     if (policy.devices) {
       const d = policy.devices;
       if (d.ios && !d.ios.deviceType?.trim()) fail(`${name}: devices.ios.deviceType is required (e.g. "iPhone 17")`);
@@ -1149,6 +1485,7 @@ export function validateConfig(config: RunnerConfig): void {
       if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);
       for (const p of ["ios", "android"] as const) {
         if (d[p]?.checks !== undefined && typeof d[p]!.checks !== "boolean") fail(`${name}: devices.${p}.checks must be true or false`);
+        if (d[p]?.install !== undefined && (typeof d[p]!.install !== "string" || !d[p]!.install!.trim())) fail(`${name}: devices.${p}.install must be a non-empty command`);
       }
     }
     if (policy.content) {
@@ -1162,9 +1499,11 @@ export function validateConfig(config: RunnerConfig): void {
       if ((c.autonomy ?? "merge") === "merge" && !(c.checks?.length)) fail(`${name}: content.checks must build the site before content merges automatically`);
       if (!c.notes?.trim()) fail(`${name}: content.notes must tell the builder how this site's content works`);
       if (c.deploy !== undefined) {
-        const d = c.deploy as { workflow?: unknown; environment?: unknown };
+        const d = c.deploy as { workflow?: unknown; environment?: unknown; release?: unknown };
         const named = (v: unknown) => typeof v === "string" && /^[\w./ -]{1,100}$/.test(v);
-        if (named(d.workflow) === named(d.environment) || Object.keys(d).length !== 1) fail(`${name}: content.deploy must be { "workflow": "<file>.yml" } or { "environment": "<name>" }`);
+        const kinds = [named(d.workflow), named(d.environment), d.release === true].filter(Boolean).length;
+        if (kinds !== 1 || Object.keys(d).length !== 1) fail(`${name}: content.deploy must be { "workflow": "<file>.yml" }, { "environment": "<name>" } or { "release": true }`);
+        if (d.release === true && !policy.release.onMerge.length) fail(`${name}: content.deploy { "release": true } needs release.onMerge commands that deploy the site`);
       }
     }
     if (policy.aso) {
@@ -1196,6 +1535,7 @@ export function validateConfig(config: RunnerConfig): void {
     void partial;
   }
   if (config.searchConsole) validateSearchConsole(config, fail);
+  if (config.appleAds) validateAppleAds(config, fail);
 }
 
 export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
@@ -1243,9 +1583,14 @@ export function contentPolicy(policy: RepoPolicy): RepoPolicy {
     allowedPaths: content.allowedPaths,
     minReviewConfidence: content.minReviewConfidence ?? CONTENT_MIN_REVIEW_CONFIDENCE,
     requireCi: content.requireCi ?? false,
-    release: { onMerge: [], onShip: [] },
+    // A site that only deploys through the repo's own release (deploy: { release: true }) keeps its onMerge;
+    // every other site deploys from its own CI, and content never ships.
+    release: content.deploy && "release" in content.deploy
+      ? { onMerge: policy.release.onMerge, onShip: [], replaySafe: policy.release.replaySafe } : { onMerge: [], onShip: [] },
     notes: content.notes,
     executor: content.executor ?? "local",
+    // Site checks are Linux builds: they stay in the sandbox even where the app's checks need a Mac.
+    checksOn: "sandbox",
     // Walkthroughs are verified, and screenshotted, on the app's own simulator or emulator.
     train: undefined,
   };
@@ -1308,6 +1653,16 @@ function discordBot(env: NodeJS.ProcessEnv): Environment["discordBot"] {
   return { token, channelId };
 }
 
+function relayEnv(env: NodeJS.ProcessEnv): Environment["relay"] {
+  const token = env.ISOBOT_RELAY_AGENT_TOKEN?.trim();
+  if (!token) return undefined;
+  const sandbox = sandboxEnv(env);
+  if (!sandbox) throw new Error("ISOBOT_RELAY_AGENT_TOKEN needs ISOBOT_SANDBOX_URL: the relay is part of the sandbox Worker");
+  const slots = Number.parseInt(env.ISOBOT_RELAY_SLOTS ?? "1", 10);
+  if (!(slots >= 1 && slots <= 8)) throw new Error("ISOBOT_RELAY_SLOTS must be 1-8");
+  return { url: `${sandbox.url.replace(/^https:/, "wss:")}/relay/agent`, token, slots };
+}
+
 function sandboxEnv(env: NodeJS.ProcessEnv): Environment["sandbox"] {
   const url = env.ISOBOT_SANDBOX_URL?.trim();
   const token = env.ISOBOT_SANDBOX_TOKEN?.trim();
@@ -1332,10 +1687,17 @@ export function asoApps(config: RunnerConfig): { owner: string; repo: string; as
     const play = aso.play;
     const autonomy = play?.autonomy ?? aso.autonomy ?? "propose";
     if (play && autonomy !== "off") {
-      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy } });
+      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] } });
     }
     return out;
   });
+}
+
+/** Which engine builds and which reviews `repo`'s jobs: the repository's own choice, else builder.engine/reviewer. */
+export function engineChoice(config: RunnerConfig, repo: string): EngineChoice {
+  const policy = policyFor(config, repo);
+  const build = policy.engine ?? config.builder.engine ?? config.builder.kind ?? "claude";
+  return { build, review: policy.reviewer ?? config.builder.reviewer ?? build };
 }
 
 /** Repos with app or content builds on Cloudflare (`executor: "cloudflare"`). */
@@ -1346,9 +1708,25 @@ export function cloudRepos(config: RunnerConfig): string[] {
   });
 }
 
+/**
+ * A GitHub App (ISOBOT_GITHUB_APP_DIR: a folder with app.json and private-key.pem) acting for ISOBOT_OWNER_LOGIN,
+ * with its own rate limit; else the owner's own token (ISOBOT_GITHUB_TOKEN), as before.
+ */
+export function githubAuthFrom(env: NodeJS.ProcessEnv): GitHubAuth {
+  const appDir = env.ISOBOT_GITHUB_APP_DIR?.trim();
+  if (appDir) {
+    const owner = env.ISOBOT_OWNER_LOGIN?.trim();
+    if (!owner) throw new Error("ISOBOT_GITHUB_APP_DIR needs ISOBOT_OWNER_LOGIN: the GitHub account whose approvals isobot follows");
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(owner)) throw new Error(`ISOBOT_OWNER_LOGIN "${owner}" isn't a GitHub login`);
+    return loadGitHubApp(appDir, owner);
+  }
+  const token = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
+  if (!token) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required, or ISOBOT_GITHUB_APP_DIR with ISOBOT_OWNER_LOGIN");
+  return tokenAuth(token);
+}
+
 export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environment {
-  const githubToken = env.ISOBOT_GITHUB_TOKEN ?? env.GITHUB_TOKEN;
-  if (!githubToken) throw new Error("ISOBOT_GITHUB_TOKEN (or GITHUB_TOKEN) is required");
+  const githubAuth = githubAuthFrom(env);
   const piUrl = env.ISOBOT_PI_URL;
   if (piUrl && !/^https:\/\//.test(piUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(`${piUrl}/`)) {
     throw new Error("ISOBOT_PI_URL must use HTTPS");
@@ -1356,13 +1734,19 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   const heartbeatUrl = env.ISOBOT_HEARTBEAT_URL?.trim() || undefined;
   if (heartbeatUrl && !/^https:\/\//.test(heartbeatUrl)) throw new Error("ISOBOT_HEARTBEAT_URL must use HTTPS");
   // The lease lives in the watchdog, at the heartbeat's address.
-  if (runnerRole(env.ISOBOT_RUNNER_ROLE) === "auto" && !/\/ping\/[^/]+\/?$/.test(heartbeatUrl ?? "")) {
-    throw new Error("ISOBOT_RUNNER_ROLE=auto needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog");
+  const role = runnerRole(env.ISOBOT_RUNNER_ROLE);
+  if ((role === "auto" || role === "control") && !/\/ping\/[^/]+\/?$/.test(heartbeatUrl ?? "")) {
+    throw new Error(`ISOBOT_RUNNER_ROLE=${role} needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog`);
   }
+  const buildsSetting = env.ISOBOT_BUILDS?.trim().toLowerCase();
+  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on" or "off", not "${env.ISOBOT_BUILDS}"`);
+  const builds = buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control";
   const imap = imapAccounts(env);
+  const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
-    home: env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot"),
-    githubToken,
+    home,
+    githubAuth,
+    openrouterKey: env.OPENROUTER_API_KEY?.trim() || undefined,
     piUrl: piUrl?.replace(/\/$/, ""),
     piToken: env.ISOBOT_PI_TOKEN,
     discordWebhookUrl: env.ISOBOT_DISCORD_WEBHOOK_URL,
@@ -1371,9 +1755,12 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     jobUrl: env.ISOBOT_JOB_URL,
     imap,
     claudeBin: env.ISOBOT_CLAUDE_BIN ?? "claude",
+    codexBin: env.ISOBOT_CODEX_BIN ?? "codex",
+    codexHome: env.ISOBOT_CODEX_HOME?.trim() || path.join(home, "codex"),
     heartbeatUrl,
     runnerId: (env.ISOBOT_RUNNER_ID?.trim() || hostname().split(".")[0] || "runner").replace(/[^\w.-]+/g, "-"),
-    role: runnerRole(env.ISOBOT_RUNNER_ROLE),
+    role,
+    builds,
     leaderPreferred: /^(1|true|yes)$/i.test(env.ISOBOT_LEADER_PREFERRED?.trim() ?? ""),
     limits: {
       maxConcurrentJobs: envLimit(env, "ISOBOT_MAX_CONCURRENT_JOBS", 1, 8),
@@ -1382,9 +1769,23 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     },
     pauseOnBattery: /^(1|true|yes)$/i.test(env.ISOBOT_PAUSE_ON_BATTERY?.trim() ?? ""),
     sandbox: sandboxEnv(env),
+    relay: relayEnv(env),
     board: boardEnv(env),
     gscOwner: env.ISOBOT_GSC_OWNER?.trim() || undefined,
+    appleAds: appleAdsEnv(env),
   };
+}
+
+/** Apple Ads API credentials: all four ids, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
+function appleAdsEnv(env: NodeJS.ProcessEnv): Environment["appleAds"] {
+  const get = (name: string) => env[`ISOBOT_APPLE_ADS_${name}`]?.trim() || "";
+  const clientId = get("CLIENT_ID");
+  if (!clientId) return undefined;
+  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), orgId = get("ORG_ID");
+  if (!teamId || !keyId || !orgId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID, ISOBOT_APPLE_ADS_KEY_ID and ISOBOT_APPLE_ADS_ORG_ID");
+  if (!/^\d+$/.test(orgId)) throw new Error("ISOBOT_APPLE_ADS_ORG_ID must be the org's numeric id");
+  const keyPath = (get("KEY") || "~/.config/isobot/apple-ads.pem").replace(/^~(?=\/)/, homedir());
+  return { clientId, teamId, keyId, orgId, keyPath };
 }
 
 function envLimit(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {

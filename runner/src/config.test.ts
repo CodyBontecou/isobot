@@ -8,10 +8,18 @@ test("the shipped config is valid and lets every app repo merge behind its check
   assert.ok(repos.length >= 7);
   for (const { owner, repo } of repos) {
     const policy = policyFor(config, `${owner}/${repo}`);
+    assert.ok(policy.checks.length > 0);
+    // Tether has no tests and no GitHub CI: the runner's build checks are its only gate, so it merges only the
+    // owner's own work and never anyone else's.
+    if (`${owner}/${repo}` === "isolated-tech/tether") {
+      assert.equal(policy.autonomy, "pr");
+      assert.equal(policy.ownerAutonomy, "merge");
+      assert.equal(policy.requireCi, false);
+      continue;
+    }
     // isobot itself merges only the owner's own work (isobot:auto added by the owner); anything else waits for them.
     assert.equal(policy.autonomy, repo === "isobot" ? "pr" : "merge");
     if (repo === "isobot") assert.equal(policy.ownerAutonomy, "merge");
-    assert.ok(policy.checks.length > 0);
     assert.ok(policy.requireCi);
   }
   assert.equal(config.discordCategories["gitsync.md"], "codybontecou/GitSync.md");
@@ -107,7 +115,8 @@ test("vox config is validated", () => {
 test("App Store config is validated", () => {
   const config = loadConfig();
   assert.equal(config.appStore?.apps["6758960270"], "codybontecou/GitSync.md");
-  const ok = { ...config, appStore: { apps: { "123456": "codybontecou/vox.md" }, countries: ["us"] } } as RunnerConfig;
+  // appleAds names apps of the shipped list, which this replaces.
+  const ok = { ...config, appleAds: undefined, appStore: { apps: { "123456": "codybontecou/vox.md" }, countries: ["us"] } } as RunnerConfig;
   assert.doesNotThrow(() => validateConfig(ok));
   assert.throws(() => validateConfig({ ...ok, appStore: { apps: {}, countries: ["us"] } }), /at least one app/);
   assert.throws(() => validateConfig({ ...ok, appStore: { apps: { "vox": "codybontecou/vox.md" }, countries: ["us"] } }), /numeric App Store id/);
@@ -188,4 +197,32 @@ test("the review block is validated and fills in its defaults", async () => {
     assert.throws(() => validateConfig({ ...config, review: bad as never }), /review\./);
   }
   assert.ok(policyFor(config, "codybontecou/time.md").protectedPaths.includes("**/REVIEW.md"));
+});
+
+test("cloudDuties: known duties only, never one that needs a Mac, and moving one applies without a restart", () => {
+  const config = loadConfig();
+  const next = structuredClone(config);
+  next.cloudDuties = ["outcomes", "auto-retry"];
+  assert.doesNotThrow(() => validateConfig(next));
+  assert.equal(configChange(config, next), "live");
+  applyLiveConfig(config, next);
+  assert.deepEqual(config.cloudDuties, ["outcomes", "auto-retry"]);
+  next.cloudDuties = ["aso"];
+  assert.throws(() => validateConfig(next), /"aso" needs a Mac/);
+  next.cloudDuties = ["trains"];
+  assert.throws(() => validateConfig(next), /xcodebuild/);
+  next.cloudDuties = ["triage-ish"];
+  assert.throws(() => validateConfig(next), /unknown duty "triage-ish"/);
+});
+
+test("the control role leads with the watchdog's lease and builds only when told to", () => {
+  const base = { ISOBOT_GITHUB_TOKEN: "t", ISOBOT_HEARTBEAT_URL: "https://w.example/ping/abc" };
+  const control = loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control" });
+  assert.equal(control.role, "control");
+  assert.equal(control.builds, false);
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control", ISOBOT_BUILDS: "on" }).builds, true);
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto" }).builds, true);
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "off" }).builds, false);
+  assert.throws(() => loadEnvironment({ ...base, ISOBOT_BUILDS: "sometimes" }), /ISOBOT_BUILDS/);
+  assert.throws(() => loadEnvironment({ ISOBOT_GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "control" }), /needs ISOBOT_HEARTBEAT_URL/);
 });

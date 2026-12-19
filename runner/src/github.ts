@@ -2,8 +2,16 @@ import { Octokit } from "@octokit/rest";
 import { closesIssue, itemSource, type BoardItem } from "./dashboard.js";
 import type { PullDetails } from "./chatTools.js";
 import type { Labels } from "./config.js";
+import { tokenAuth, type GitHubAuth } from "./githubApp.js";
 import { RUNNER_MARKER } from "./notes.js";
 import type { SweepRepoData } from "./prSweep.js";
+
+/**
+ * GitHub merge refusals that clear up on their own: a required check that hasn't reported (or finished) for the
+ * commit yet, though every run isobot saw was green, or another PR merging into the base the same moment.
+ * GitHub words it per check ("… check "CI" is queued") or as a count ("3 of 6 required status checks are in progress").
+ */
+export const MERGE_RACE = /required status checks?\b.*\b((is|are) (in progress|queued|expected|pending|waiting)|have not succeeded)|base branch was modified/i;
 
 export interface Issue {
   owner: string;
@@ -15,7 +23,18 @@ export interface Issue {
   state: "open" | "closed";
   url: string;
   author: string;
+  /** When it was opened (ISO), when GitHub said. */
+  createdAt?: string;
+  /** When it was closed (ISO), for a closed issue. */
+  closedAt?: string;
+  /** Why it was closed: completed, not_planned, duplicate (GitHub's state_reason). */
+  stateReason?: string;
+  /** True when this "issue" is a pull request (GitHub's issues API returns both). */
+  pullRequest?: boolean;
 }
+
+/** GitHub's issue close reasons. "duplicate" is newer than the Octokit types; closeIssue falls back to not_planned where it's refused. */
+export type CloseReason = "completed" | "not_planned" | "duplicate";
 
 export interface PullRequest {
   number: number;
@@ -95,12 +114,22 @@ export interface SecretAlert { number: number; type: string; url: string; public
 export interface GitHubApi {
   /** Login of the token's owner: the identity isobot acts as, and a trusted author. */
   viewer(): Promise<string>;
+  /**
+   * Every account that is isobot's own: the token's login, and with a GitHub App also the owner it acts for. Today's
+   * single-token setup is one account playing both parts (the owner approves; the runner writes leases and proposals).
+   */
+  identities(): Promise<string[]>;
   defaultBranch(owner: string, repo: string): Promise<string>;
   issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]>;
   /** Numbers of the issues and PRs in the repository with a comment created or edited at or after `since` (ISO time). */
   commentedSince(owner: string, repo: string, since: string): Promise<Set<number>>;
   /** Who most recently added `label` to the issue, or null if no such event exists. */
   labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null>;
+  /**
+   * The most recent event that added `label`: who added it and the event's id. Two runners that answer one approval
+   * read the same id, which is how their claims find each other (Pipeline.claim).
+   */
+  labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null>;
   isPublic(owner: string, repo: string): Promise<boolean>;
   /** Open secret-scanning alerts (never the secret itself); null when the repository has secret scanning off. */
   secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null>;
@@ -110,6 +139,8 @@ export interface GitHubApi {
   /** PRs merged at or after `since` (ISO time), newest first: the last 100 closed PRs, so a few days' worth at most. */
   mergedPulls?(owner: string, repo: string, since: string): Promise<MergedPull[]>;
   openIssues(owner: string, repo: string, since?: string): Promise<Issue[]>;
+  /** Open and closed issues (no PRs) updated since `since`, newest first, at most `limit`. */
+  recentIssues(owner: string, repo: string, since: string, limit?: number): Promise<Issue[]>;
   issue(owner: string, repo: string, number: number): Promise<Issue>;
   addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void>;
   removeLabel(owner: string, repo: string, number: number, label: string): Promise<void>;
@@ -118,7 +149,7 @@ export interface GitHubApi {
   /** Rewrites a runner comment (claim lease renewals). */
   updateComment(owner: string, repo: string, commentId: number, body: string): Promise<void>;
   createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue>;
-  closeIssue(owner: string, repo: string, number: number, reason?: "completed" | "not_planned"): Promise<void>;
+  closeIssue(owner: string, repo: string, number: number, reason?: CloseReason): Promise<void>;
   /** Rewrites an issue's title and body. */
   editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void>;
   findPull(owner: string, repo: string, branch: string): Promise<PullRequest | null>;
@@ -128,6 +159,8 @@ export interface GitHubApi {
   /** Closes a PR without merging it. */
   closePull(owner: string, repo: string, number: number): Promise<void>;
   ciState(owner: string, repo: string, sha: string): Promise<CiState>;
+  /** Each check run and commit status on a commit with its result, for the final review. Optional for fakes. */
+  ciJobs?(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]>;
   merge(owner: string, repo: string, number: number, sha: string, title: string): Promise<string>;
   ensureLabels(owner: string, repo: string, labels: Labels): Promise<void>;
   /** The commit the site's newest successful production deploy shipped, or null when there is none. */
@@ -147,6 +180,8 @@ export interface GitHubApi {
   pullFiles?(owner: string, repo: string, number: number): Promise<string[]>;
   /** A file at a ref. */
   fileAt?(owner: string, repo: string, ref: string, file: string): Promise<Buffer>;
+  /** Every file path in the tree at a ref (i18n.ts finds string resources with it). */
+  treePaths?(owner: string, repo: string, ref: string): Promise<string[]>;
   /** Creates `branch` from `base` (a SHA) with one commit that writes `files`; returns the commit's SHA. */
   commitFiles?(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string>;
 }
@@ -156,6 +191,21 @@ export type DeploySignal = { workflow: string; environment?: never } | { environ
 
 type HookOptions = { method?: string; headers?: Record<string, string> } & Record<string, unknown>;
 
+/** Whether `login` is one of isobot's own accounts (GitHubApi.identities): the owner, or the app acting for them. */
+export async function isOwnLogin(github: Pick<GitHubApi, "identities">, login: string): Promise<boolean> {
+  return (await github.identities()).some(own => own.toLowerCase() === login.toLowerCase());
+}
+
+/** The account a request is about, for picking a GitHub App installation's token: its owner/org parameter or URL. */
+export function requestOwner(options: HookOptions): string | undefined {
+  for (const key of ["owner", "org", "username"] as const) {
+    const value = options[key];
+    if (typeof value === "string" && value) return value;
+  }
+  const match = /\/(?:repos|orgs|users)\/([^/{?]+)/.exec(String(options.url ?? ""));
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
 /** Responses kept for conditional requests (polling touches a few hundred URLs). */
 const MAX_CACHED_RESPONSES = 1000;
 /** Larger responses (a big paginated page) are fetched in full each time rather than kept in memory. */
@@ -163,6 +213,12 @@ const MAX_CACHED_BYTES = 2_000_000;
 
 export class GitHub implements GitHubApi {
   private octokit: Octokit;
+  private auth: GitHubAuth;
+  /**
+   * Repository id → owner. GitHub links a list's later pages as /repositories/<id>/..., without the owner, so the
+   * owner of the first page's request is noted from its Link header and the next pages get the same account's token.
+   */
+  private repositoryOwners = new Map<string, string>();
   private branches = new Map<string, string>();
   private visibility = new Map<string, boolean>();
 
@@ -177,13 +233,14 @@ export class GitHub implements GitHubApi {
   private counts = { sent: 0, notModified: 0, since: Date.now(), routes: new Map<string, number>() };
 
   constructor(
-    private token: string,
+    auth: string | GitHubAuth,
     sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms)),
     /** For tests: the fetch Octokit uses. */
     fetchImpl?: typeof fetch,
   ) {
+    this.auth = typeof auth === "string" ? tokenAuth(auth) : auth;
     this.octokit = new Octokit({
-      auth: token, userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
+      userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
       // Octokit logs every non-2xx answer as an error, 304s included: those are the cache working, not failures.
       log: { debug: () => {}, info: () => {}, warn: console.warn, error: (message: string, ...rest: unknown[]) => { if (!/ - 304 with id /.test(String(message))) console.error(message, ...rest); } },
     });
@@ -192,6 +249,14 @@ export class GitHub implements GitHubApi {
     this.octokit.hook.wrap("request", async (send, raw) => {
       const request = send as unknown as Send;
       const options = raw as unknown as HookOptions;
+      // Each request carries the token for the account it's about (a GitHub App has one installation per account).
+      const owner = requestOwner(options) ?? this.repositoryOwners.get(/\/repositories\/(\d+)\//.exec(String(options.url ?? ""))?.[1] ?? "");
+      options.headers = { ...options.headers, authorization: `token ${await this.auth.token(owner)}` };
+      const learn = (response: unknown) => {
+        const link = (response as { headers?: Record<string, string> }).headers?.link;
+        if (!owner || !link) return;
+        for (const match of link.matchAll(/\/repositories\/(\d+)\//g)) this.repositoryOwners.set(match[1], owner);
+      };
       const method = String(options.method ?? "GET").toUpperCase();
       const route = `${method} ${String(options.url ?? "")}`;
       this.count(route);
@@ -206,6 +271,7 @@ export class GitHub implements GitHubApi {
       }
       try {
         const response = await retrying(request, options);
+        learn(response);
         const etag = (response as { headers?: Record<string, string> }).headers?.etag;
         if (etag && JSON.stringify((response as { data?: unknown }).data ?? "").length <= MAX_CACHED_BYTES) {
           this.etags.set(key, { etag, response });
@@ -216,6 +282,7 @@ export class GitHub implements GitHubApi {
         if ((error as { status?: number }).status === 304 && cached) {
           this.counts.notModified++;
           this.uncount(route);
+          learn(cached.response);
           return cached.response as never;
         }
         throw error;
@@ -232,7 +299,9 @@ export class GitHub implements GitHubApi {
           const status = (error as { status?: number }).status;
           const headers = ((error as { response?: { headers?: Record<string, string> } }).response?.headers) ?? {};
           const rateLimited = status === 429 || (status === 403 && (headers["x-ratelimit-remaining"] === "0" || Boolean(headers["retry-after"])));
-          const retryable = rateLimited || (idempotent && (status === undefined || status >= 500));
+          // A name that didn't resolve means nothing reached GitHub, so even a write is safe to send again.
+          const unsent = isDnsFailure(error);
+          const retryable = rateLimited || unsent || (idempotent && (status === undefined || status >= 500));
           if (!retryable || attempt >= 3) throw error;
           const reset = Number(headers["x-ratelimit-reset"]) * 1000 - Date.now();
           const wait = Number(headers["retry-after"]) * 1000 || (Number.isFinite(reset) && reset > 0 ? reset : 2000 * 3 ** attempt);
@@ -266,9 +335,13 @@ export class GitHub implements GitHubApi {
   }
 
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
+    return (await this.labeled(owner, repo, number, label))?.by ?? null;
+  }
+
+  async labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null> {
     const events = await this.octokit.paginate(this.octokit.issues.listEvents, { owner, repo, issue_number: number, per_page: 100 });
     const match = events.filter(e => e.event === "labeled" && (e as { label?: { name?: string } }).label?.name?.toLowerCase() === label.toLowerCase()).at(-1);
-    return match?.actor?.login ?? null;
+    return match ? { by: match.actor?.login ?? null, event: match.id } : null;
   }
 
   async secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null> {
@@ -300,8 +373,15 @@ export class GitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> {
+    // A GitHub App's installation token can't ask who it is (GET /user): the app knows its bot's login.
+    if (this.auth.login) return this.auth.login;
     const { data } = await this.octokit.users.getAuthenticated();
     return data.login;
+  }
+
+  async identities(): Promise<string[]> {
+    const viewer = await this.viewer();
+    return this.auth.ownerLogin && this.auth.ownerLogin.toLowerCase() !== viewer.toLowerCase() ? [this.auth.ownerLogin, viewer] : [viewer];
   }
 
   async issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]> {
@@ -346,6 +426,17 @@ export class GitHub implements GitHubApi {
     return data.filter(item => !item.pull_request).map(item => toIssue(owner, repo, item));
   }
 
+  async recentIssues(owner: string, repo: string, since: string, limit = 300): Promise<Issue[]> {
+    const out: Issue[] = [];
+    for await (const page of this.octokit.paginate.iterator(this.octokit.issues.listForRepo, {
+      owner, repo, state: "all", per_page: 100, sort: "updated", direction: "desc", since,
+    })) {
+      for (const item of page.data) if (!item.pull_request) out.push(toIssue(owner, repo, item));
+      if (out.length >= limit) break;
+    }
+    return out.slice(0, limit);
+  }
+
   async issue(owner: string, repo: string, number: number): Promise<Issue> {
     const { data } = await this.octokit.issues.get({ owner, repo, issue_number: number });
     return toIssue(owner, repo, data);
@@ -379,8 +470,13 @@ export class GitHub implements GitHubApi {
     return data.html_url;
   }
 
-  async closeIssue(owner: string, repo: string, number: number, reason: "completed" | "not_planned" = "completed"): Promise<void> {
-    await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason });
+  async closeIssue(owner: string, repo: string, number: number, reason: CloseReason = "completed"): Promise<void> {
+    try {
+      await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason as "completed" });
+    } catch (error) {
+      if (reason !== "duplicate" || (error as { status?: number }).status !== 422) throw error;
+      await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: "not_planned" });
+    }
   }
 
   async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
@@ -408,10 +504,15 @@ export class GitHub implements GitHubApi {
   }
 
   /** A file's bytes at a commit (e.g. a capture on the isobot/media branch), read with the runner's token. */
+  async treePaths(owner: string, repo: string, ref: string): Promise<string[]> {
+    const { data } = await this.octokit.git.getTree({ owner, repo, tree_sha: ref, recursive: "true" });
+    return data.tree.filter(entry => entry.type === "blob" && entry.path).map(entry => entry.path!);
+  }
+
   async fileAt(owner: string, repo: string, ref: string, file: string): Promise<Buffer> {
     const route = `https://api.github.com/repos/${owner}/${repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
     const response = await fetch(route, {
-      headers: { Authorization: `Bearer ${this.token}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
+      headers: { Authorization: `Bearer ${await this.auth.token(owner)}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) {
@@ -509,6 +610,17 @@ export class GitHub implements GitHubApi {
       runs.map(run => ({ status: run.status, conclusion: run.conclusion })),
       statuses.data.statuses.map(status => status.state),
     );
+  }
+
+  async ciJobs(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]> {
+    const [runs, statuses] = await Promise.all([
+      this.octokit.paginate(this.octokit.checks.listForRef, { owner, repo, ref: sha, per_page: 100 }),
+      this.octokit.repos.getCombinedStatusForRef({ owner, repo, ref: sha }),
+    ]);
+    return [
+      ...runs.map(run => ({ name: run.name, conclusion: run.conclusion ?? run.status })),
+      ...statuses.data.statuses.map(status => ({ name: status.context, conclusion: status.state })),
+    ];
   }
 
   async latestDeploy(owner: string, repo: string, deploy: DeploySignal): Promise<string | null> {
@@ -681,16 +793,30 @@ export function combineCi(runs: { status: string; conclusion: string | null }[],
 
 function toIssue(owner: string, repo: string, item: {
   number: number; title: string; body?: string | null; html_url: string; state: string;
-  labels: (string | { name?: string })[]; user: { login: string } | null;
+  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string; pull_request?: unknown;
+  closed_at?: string | null; state_reason?: string | null;
 }): Issue {
   return {
     owner, repo, number: item.number, title: item.title, body: item.body ?? "", url: item.html_url,
     state: item.state as "open" | "closed",
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
+    ...(item.created_at ? { createdAt: item.created_at } : {}),
+    ...(item.closed_at ? { closedAt: item.closed_at } : {}),
+    ...(item.state_reason ? { stateReason: item.state_reason } : {}),
+    ...(item.pull_request ? { pullRequest: true } : {}),
   };
 }
 
 function toRun(run: { id: number; display_title?: string; name?: string | null; status: string | null; conclusion: string | null; head_sha: string; html_url: string; created_at: string }): WorkflowRun {
   return { id: run.id, name: run.display_title ?? run.name ?? "", status: run.status ?? "", conclusion: run.conclusion, headSha: run.head_sha, url: run.html_url, createdAt: run.created_at };
+}
+
+/** A request that failed looking up GitHub's address (ENOTFOUND, EAI_AGAIN), anywhere in its cause chain. */
+export function isDnsFailure(error: unknown): boolean {
+  for (let e = error as { code?: unknown; message?: unknown; cause?: unknown } | undefined, depth = 0; e && depth < 5; e = e.cause as typeof e, depth++) {
+    if (e.code === "ENOTFOUND" || e.code === "EAI_AGAIN") return true;
+    if (typeof e.message === "string" && /\b(ENOTFOUND|EAI_AGAIN)\b|getaddrinfo/.test(e.message)) return true;
+  }
+  return false;
 }
