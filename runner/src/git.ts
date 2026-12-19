@@ -2,10 +2,16 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { GitHubAuth } from "./githubApp.js";
 import { removeDerivedData } from "./cleanup.js";
+import { readPrDescriptionFile, writePrDescriptionFile } from "./prDescription.js";
 import { signingChanges, skipMarkers } from "./policy.js";
 import { tripwires, type Tripwire } from "./tripwires.js";
+import { isTransient } from "./errors.js";
 import { run, workerEnv, type RunResult } from "./proc.js";
+
+/** What GitHub (or any git remote) says when asked for a commit it hasn't got. */
+const MISSING_COMMIT = /not our ref|couldn't find remote ref|unadvertised object|no such remote ref|bad object/i;
 
 export interface DiffStat {
   files: { path: string; added: number; removed: number; binary: boolean }[];
@@ -41,7 +47,8 @@ export class Repo {
     private home: string,
     readonly owner: string,
     readonly repo: string,
-    private token: string,
+    /** A fixed token, or a GitHub App whose token for this repository's owner is fetched for each command. */
+    private auth: string | GitHubAuth,
     /** Overridable for tests (a local bare repository). */
     readonly remote = `https://github.com/${owner}/${repo}.git`,
     private workRoot = path.join(home, "work"),
@@ -49,17 +56,19 @@ export class Repo {
     this.barePath = path.join(home, "repos", owner, `${repo}.git`);
   }
 
-  private authArgs(): string[] {
-    const basic = Buffer.from(`x-access-token:${this.token}`).toString("base64");
+  private authArgs(token: string): string[] {
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
     return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
   }
 
   private async git(args: string[], cwd: string, auth = false, input?: string): Promise<RunResult> {
-    const result = await run("git", [...SAFE, ...(auth ? this.authArgs() : []), ...args], {
+    const token = auth ? (typeof this.auth === "string" ? this.auth : await this.auth.token(this.owner)) : "";
+    const result = await run("git", [...SAFE, ...(auth ? this.authArgs(token) : []), ...args], {
       cwd, env: workerEnv({ GIT_CONFIG_NOSYSTEM: "1" }), timeoutMs: 15 * 60_000, input,
     });
     if (result.code !== 0) {
-      const message = (result.stderr || result.stdout).replaceAll(this.token, "***").trim();
+      const output = result.stderr || result.stdout;
+      const message = (token ? output.replaceAll(token, "***") : output).trim();
       throw new Error(`git ${args[0]} failed: ${message.slice(-1500)}`);
     }
     return result;
@@ -108,6 +117,22 @@ export class Repo {
     return (await this.git(["merge-base", a, b], this.barePath)).stdout.trim();
   }
 
+  /** Private evidence for the builder (evidence.ts): inside `.git`, so it is never committed. */
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> {
+    const target = path.join(dir, ".git", "isobot-evidence");
+    mkdirSync(target, { recursive: true });
+    for (const file of files) writeFileSync(path.join(target, path.basename(file.name)), file.data);
+  }
+
+  /** The builder's PR description (prDescription.ts): read without following links the builder may have planted. */
+  async prDescription(dir: string): Promise<string | null> {
+    return readPrDescriptionFile(dir);
+  }
+
+  async putPrDescription(dir: string, text: string): Promise<void> {
+    writePrDescriptionFile(dir, text);
+  }
+
   workspacePath(name: string): string {
     return path.join(this.workRoot, this.owner, this.repo, name.replaceAll("/", "__"));
   }
@@ -138,6 +163,22 @@ export class Repo {
       const has = await run("git", [...SAFE, "cat-file", "-e", `${sha}^{commit}`], { cwd: this.barePath, env: workerEnv() });
       if (has.code !== 0) await this.git(["fetch", "--quiet", "--no-tags", "origin", sha], this.barePath, true);
     });
+  }
+
+  /**
+   * Whether the bare clone has `sha` (see ensureCommit), fetched from GitHub when it's there. False when GitHub doesn't
+   * have it either (a commit kept on a disk that's gone); a network failure is thrown, so it's retried, not lost.
+   */
+  async hasCommit(sha: string): Promise<boolean> {
+    try {
+      await this.ensureCommit(sha);
+      return true;
+    } catch (error) {
+      // GitHub saying it hasn't got the commit comes as "git fetch failed", which reads as a network failure.
+      if (MISSING_COMMIT.test((error as Error).message)) return false;
+      if (isTransient(error)) throw error;
+      return false;
+    }
   }
 
   /** Fetches one commit from GitHub into the bare clone (e.g. the base a relay snapshot assumes). */
@@ -217,6 +258,11 @@ export class Repo {
     if (!status.stdout.trim()) return;
     await this.git(["add", "-A"], dir);
     await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
+  }
+
+  async discard(dir: string, sha: string): Promise<void> {
+    await this.git(["reset", "--hard", "--quiet", sha], dir);
+    await this.git(["clean", "-fdq"], dir);
   }
 
   /** Copies the workspace's HEAD into the runner's bare clone and returns that commit. */
