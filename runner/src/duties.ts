@@ -28,6 +28,7 @@ export const DUTIES = {
   content: { what: "the content train" },
   aso: { what: "the ASO train and its approvals", mac: "reads ranks with the ASO Tracker app (macOS, ~/dev/aso-tool)" },
   scrawl: { what: "Scrawl captures", mac: "bundles with the scrawl binary, which only exists for macOS" },
+  feedback: { what: "client feedback: proposed issues, answers and status sync" },
   handoff: { what: "the 💻 handoff into Herdr and the board's Open in Claude Code", mac: "opens conversations in Herdr and Rex on the owner's Mac" },
   analytics: { what: "App Store, sales and Play numbers" },
   crashes: { what: "the crash audit" },

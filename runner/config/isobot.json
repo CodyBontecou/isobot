@@ -234,6 +234,12 @@
       "com.thumble.android": "isolated-tech/Thumble"
     }
   },
+  "feedback": {
+    "pollSeconds": 60,
+    "projects": {
+      "bline": "CodyBontecou/bline"
+    }
+  },
   "tree": {
     "enabled": true,
     "pollSeconds": 15
@@ -768,6 +774,17 @@
         }
       },
       "notes": "Thumble: a phone gamepad for World of Warcraft (ConsolePort). npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
+    },
+    "CodyBontecou/bline": {
+      "autonomy": "pr",
+      "requireCi": false,
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm run typecheck",
+        "npm test",
+        "npm ci --prefix web --no-audit --no-fund && npm --prefix web run typecheck && npm --prefix web test"
+      ],
+      "notes": "B Line: a client's private operations app (Cloudflare Worker + Pages, React/Vite UI in web/). Its issues come from the client's isobot feedback widget and start proposed; the owner approves each one. Under the client's contract no personal data may go into AI tools: never put real names, emails, phone numbers, addresses or customer records in code, tests, fixtures, screenshots or PRs; use synthetic data (discovery/synthetic). Nothing deploys on merge: the owner deploys B Line himself."
     }
   }
 }

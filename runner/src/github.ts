@@ -27,8 +27,8 @@ export interface Issue {
   createdAt?: string;
   /** When it was closed (ISO), for a closed issue. */
   closedAt?: string;
-  /** Why it was closed: completed, not_planned, duplicate (GitHub's state_reason). */
-  stateReason?: string;
+  /** Why it was closed: completed, not_planned, duplicate or reopened (GitHub's state_reason). */
+  stateReason?: string | null;
   /** True when this "issue" is a pull request (GitHub's issues API returns both). */
   pullRequest?: boolean;
 }

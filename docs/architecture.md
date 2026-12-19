@@ -11,6 +11,7 @@ released change. This page is the target design; keep new work consistent with i
  Email   ─┤              never acts on message text
  Vox/you ─┤                                                        │
  Scrawl  ─┤ (phone captures → ready issues, docs/scrawl.md)       │
+ Clients ─┤ (feedback widget → proposed issues, docs/feedback.md) │
  Prompt  ─┘ (Tree app turns → tree PRs, docs/prompt-tree.md)      │
                                                                    ▼
  You ◀── Discord/issue updates ◀── Release ◀── Gates ◀── Build (runner, Mac)
