@@ -1,4 +1,3 @@
-import { ALARM_GATE_PREFIX } from "./alarm.js";
 import type { AgentJsonInput } from "./builder.js";
 import type { Issue } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -33,10 +32,14 @@ export const CLOSE_MIN_CONFIDENCE = 0.8;
 const LEDGER = "pursuit:";
 const JUDGE_TIMEOUT_MS = 10 * 60_000;
 
-/** Gate reasons no revision can clear: the owner's call by policy. Jobs held by one are left alone. */
+/**
+ * Gate reasons no revision can clear: the owner's call by policy. Jobs held by one are left alone. The alarm isn't one:
+ * the judge takes it, sending the builder to fix broken tests or try a different approach, or closing the PR
+ * (owner's call, 2026-12-16: 20 alarm holds sat parked, vox.md#519/#520/#523 among them).
+ */
 const OWNER_ONLY = [
   /\(human merges\)/, /stop label/, /isn't marked as yours/, /isn't trusted to merge/, /Prompt Tree/, /touches protected paths/, /outside-change checks/, /outside-originated changes don't merge/,
-  /the issue was closed/, /you sent a note isobot hasn't applied/, new RegExp(ALARM_GATE_PREFIX),
+  /the issue was closed/, /you sent a note isobot hasn't applied/,
 ];
 /** Gate reasons that pass by themselves: try again later without a round. */
 const WAITS = [/automatic merges in this repository are paused/];
@@ -60,6 +63,19 @@ export interface PursuitLedger {
   at: string;
   /** Set when the judge handed it to the owner: the job's updatedAt then. It isn't judged again until it changes. */
   heldAt?: string;
+  /** The hold came from a policy gate reason, not the judge: checked again on every pass, since the policy can change. */
+  policy?: boolean;
+  /** Why it was left to the owner, for `status` and the queue. */
+  why?: string;
+}
+
+/**
+ * Whether the hold came from a policy reason rather than the judge. Entries from before `policy` was kept: the judge
+ * saves `at` (now) after the job's updatedAt, a policy hold leaves `at` older than it.
+ */
+export function policyHold(entry: PursuitLedger): boolean {
+  if (!entry.heldAt) return false;
+  return entry.policy ?? !(entry.at && entry.at > entry.heldAt);
 }
 
 export interface PursuitDeps {
@@ -152,6 +168,8 @@ Choose one action:
 - "owner": only the owner can settle it: it needs their physical device, their own data or accounts, money or credentials, or a product decision only they can make. Not for doubts more work could settle, and not for checks a simulator, emulator or test could run.
 
 Rules:
+- "something looks badly wrong: every device test failed…" means the device tests failed even after retries on fresh devices. That is usually the tests or their setup (a stale selector, a flow the change altered, a step the simulator or emulator can't do, such as a real store purchase), not a call only the owner can make. Prefer "continue" with instructions to read the failing tests' output, find whether the app or the test is wrong, and fix that (rewrite or replace a test that can't pass on a simulator, e.g. with a StoreKit test or a unit test). Choose "owner" only when the check truly needs the owner's real device or account.
+- "something looks badly wrong: the reviewer's confidence fell…" means the review collapsed: more rounds of the same approach won't work. Choose "continue" only if a materially different approach has a real chance; the instructions must name it and say what the builder drops, and a round that only repeats the earlier approach is wasted. If no such approach exists, or one was already tried and collapsed too, choose "close" (cant_do, wont_do or unsafe). A bug users hit deserves a new approach more than a nice-to-have feature does. Choose "owner" only when the way forward is a product decision only the owner can make.
 - Judge from the history: rounds already spent, whether the reviewer's confidence and concerns are moving, the same blocker coming back, what the builder said it tried.
 - Prefer "continue" while there's a concrete next step with a real chance of passing the gate. Prefer "close" when rounds keep failing the same way, or the issue asks for something isobot shouldn't do.
 - confidence: how sure you are. A close is only acted on at ${CLOSE_MIN_CONFIDENCE} or above.
@@ -228,17 +246,29 @@ export async function pursuePrs(deps: PursuitDeps, now = new Date()): Promise<Pu
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
   for (const job of candidates) {
     if (result.continued.length + result.closed.length + result.owner.length >= PURSUIT_PER_PASS) break;
-    const entry = pursuitLedger(store, job.id);
+    const saved = pursuitLedger(store, job.id);
+    // A policy hold is looked at again: the reason may no longer be owner-only (a rule changed). A judge's hold isn't.
+    const recheck = saved.heldAt === job.updatedAt && policyHold(saved);
+    const entry: PursuitLedger = recheck ? { rounds: saved.rounds, at: saved.at } : saved;
     const due = nextPursuitAt(job, entry);
     if (!due || due > now) continue;
     const reasons = lastGateReasons(store, job.id) ?? (job.lastError ? [job.lastError.split("\n")[0]] : []);
     const hold = holdKind(reasons);
     if (hold === "wait") continue;
     if (hold === "owner") {
-      // Policy keeps it with the owner: don't judge it again until the job changes.
-      saveLedger(store, job.id, { ...entry, heldAt: job.updatedAt });
+      // Policy keeps it with the owner: don't judge it again until the job changes, and say why, once.
+      const why = ownerReason(reasons);
+      if (recheck) {
+        // Holds saved before `why` was kept get it now, without a second event.
+        if (!saved.why) saveLedger(store, job.id, { ...saved, policy: true, why });
+        continue;
+      }
+      saveLedger(store, job.id, { ...entry, heldAt: job.updatedAt, policy: true, why });
+      store.event(job.id, "pursuit", `left to the owner (policy): ${why}`.slice(0, 1000));
       continue;
     }
+    // Held for the issue (closed, stop label), not a gate reason: as before, only a change to the job reopens it.
+    if (recheck && saved.why?.startsWith("the issue")) continue;
     let issue: Pick<Issue, "state" | "title" | "body" | "labels" | "url">;
     try {
       issue = await github.issue(job.owner, job.repo, job.number);
@@ -247,7 +277,9 @@ export async function pursuePrs(deps: PursuitDeps, now = new Date()): Promise<Pu
       continue;
     }
     if (issue.state === "closed" || issue.labels.some(l => l.toLowerCase() === deps.labels.stop.toLowerCase())) {
-      saveLedger(store, job.id, { ...entry, heldAt: job.updatedAt });
+      const why = issue.state === "closed" ? "the issue was closed" : `the issue has the ${deps.labels.stop} label`;
+      if (!recheck) store.event(job.id, "pursuit", `left to the owner (policy): ${why}`);
+      saveLedger(store, job.id, { ...entry, heldAt: job.updatedAt, policy: true, why });
       continue;
     }
     const lastRound = entry.rounds >= PURSUIT_DELAYS_MS.length;
@@ -291,7 +323,7 @@ export async function pursuePrs(deps: PursuitDeps, now = new Date()): Promise<Pu
       } else {
         await github.comment(job.owner, job.repo, job.number,
           `🙋 isobot can't take PR #${job.prNumber} further without you${entry.rounds ? ` (after ${entry.rounds} pursuit round${entry.rounds === 1 ? "" : "s"})` : ""}: ${verdict.reason}\n\nReply here to send it back to work, or close it.`);
-        saveLedger(store, job.id, { ...entry, at: now.toISOString(), heldAt: job.updatedAt });
+        saveLedger(store, job.id, { ...entry, at: now.toISOString(), heldAt: job.updatedAt, policy: false, why: verdict.reason.slice(0, 200) });
         store.event(job.id, "pursuit", `left to the owner (${mark}): ${verdict.reason}`.slice(0, 1000));
         result.owner.push(job.id);
       }
@@ -302,12 +334,22 @@ export async function pursuePrs(deps: PursuitDeps, now = new Date()): Promise<Pu
   return result;
 }
 
+/** The owner-only gate reasons that held the job, for the ledger and its event. */
+function ownerReason(reasons: string[]): string {
+  return reasons.filter(r => OWNER_ONLY.some(p => p.test(r))).join("; ").slice(0, 300);
+}
+
+function shorten(text: string, max = 90): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
 /** One line per job for `status`: when it's pursued next, or why it isn't. */
 export function pursuitLine(store: Store, job: Job): string | null {
   if (job.state !== "pr_open") return null;
   const entry = pursuitLedger(store, job.id);
   const next = nextPursuitAt(job, entry);
-  if (!next) return "left to you by PR pursuit; a note sends it back to work";
+  if (!next) return `left to you by PR pursuit${entry.why ? `: ${shorten(entry.why)}` : ""}; a note sends it back to work`;
   const left = entry.rounds >= PURSUIT_DELAYS_MS.length ? "last call: close or you" : `round ${entry.rounds + 1} of ${PURSUIT_DELAYS_MS.length}`;
   return `PR pursuit ${left} after ${next.toISOString().slice(0, 16).replace("T", " ")} UTC (when idle)`;
 }

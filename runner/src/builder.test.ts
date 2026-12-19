@@ -91,6 +91,25 @@ test("builder sessions are named up front, and resuming keeps the name", async (
   assert.match(calls, /--session-id 22222222-2222-2222-2222-222222222222/);
 });
 
+test("a revision whose session is gone starts a fresh one, even behind the untrusted-workspace warning (vox.md#394)", async () => {
+  const calls: string[][] = [];
+  const builder = new ClaudeCodeBuilder(testConfig().builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
+    settings: {},
+    exec: async (_command, args) => {
+      calls.push(args);
+      if (args.includes("--resume")) {
+        return { code: 1, stdout: "", timedOut: false, stderr: "Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog, or set projects[\"/workspace/vox-md-isobot-385-vox-md-show-embedded-audio-playe-7d8a4d8810\"].hasTrustDialogAccepted.\nNo conversation found with session ID: 7660c51f-25c9-4529-a76d-59fd7ee06b05" };
+      }
+      return { code: 0, stdout: JSON.stringify({ type: "result", subtype: "success", session_id: "fresh", result: "done" }), stderr: "", timedOut: false };
+    },
+  });
+  const run = await builder.revise({ cwd: "/workspace/job", sessionId: "7660c51f-25c9-4529-a76d-59fd7ee06b05", newSessionId: "22222222-2222-2222-2222-222222222222", task: "T", feedback: "F" });
+  assert.equal(run.summary, "done");
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].includes("--session-id"));
+  assert.ok(!calls[1].includes("--resume"));
+});
+
 test("a resumed revision without its session restarts from the task and the branch's work", () => {
   assert.equal(revisePrompt({ sessionId: "s", task: "T", feedback: "", resumed: true }), RESUME_PROMPT);
   assert.match(revisePrompt({ sessionId: null, task: "T", feedback: "", resumed: true }), /^T\n\n## Interrupted\n.*committed on this branch/);
@@ -158,4 +177,34 @@ test("the reviewer hears GitHub CI is coming before it, and gets its jobs and th
   assert.match(passed, /confidence 0\.78 \(risk medium\)[\s\S]*Needs the e2e run/);
   assert.match(passed, /Its blockers:\n- Check sign-in/);
   assert.match(passed, /Decide each earlier blocker again/);
+});
+
+test("a timed-out builder says where the time went, from its session transcript", async () => {
+  const read: string[] = [];
+  const t = (m: number) => new Date(Date.now() - (60 - m) * 60_000).toISOString();
+  const transcript = [
+    JSON.stringify({ type: "assistant", timestamp: t(0), message: { content: [{ type: "tool_use", id: "x", name: "mcp__isobot__shell", input: { command: "./gradlew :app:installDebug" } }] } }),
+    JSON.stringify({ type: "user", timestamp: t(45), message: { content: [{ type: "tool_result", tool_use_id: "x", content: "ok" }] } }),
+  ].join("\n");
+  const builder = new ClaudeCodeBuilder(testConfig().builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
+    settings: {},
+    exec: async () => ({ code: null, stdout: "", stderr: "", timedOut: true }),
+    readTranscript: async (cwd, id) => { read.push(`${cwd} ${id}`); return transcript; },
+  });
+  await assert.rejects(builder.implement({ cwd: "/workspace/job", task: "Do it", sessionId: "sess-1" }), (error: Error) => {
+    const [first, ...rest] = error.message.split("\n");
+    assert.match(first, /^Claude Code timed out after \d+ minutes$/);
+    assert.match(rest.join("\n"), /45\.0 min: isobot shell: \.\/gradlew :app:installDebug/);
+    return true;
+  });
+  assert.deepEqual(read, ["/workspace/job sess-1"]);
+});
+
+test("a timeout without a readable transcript keeps the plain message", async () => {
+  const builder = new ClaudeCodeBuilder(testConfig().builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
+    settings: {},
+    exec: async () => ({ code: null, stdout: "", stderr: "", timedOut: true }),
+    readTranscript: async () => { throw new Error("gone"); },
+  });
+  await assert.rejects(builder.implement({ cwd: "/workspace/job", task: "Do it", sessionId: "sess-1" }), /^Error: Claude Code timed out after \d+ minutes$/);
 });

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { itemSource } from "./dashboard.js";
 import { SITE_AUDIT_MARKER } from "./siteAudit.js";
+import { EXPERIMENT_MARKER } from "./experiments.js";
 import { isSeverity, ruleSeverity, type Severity } from "./severity.js";
 
 /**
@@ -38,6 +39,7 @@ export function issueOrigin(issue: OriginIssue, owner: string): string {
   if (/^Pre-existing problems noticed while reviewing #\d+/.test(issue.title)) return "isobot";
   if (body.includes(I18N_MARKER)) return "i18n";
   if (body.includes(SITE_AUDIT_MARKER) || labels.includes("site-audit")) return "site audit";
+  if (body.includes(EXPERIMENT_MARKER)) return "experiment";
   if (body.includes("<!-- isobot:scrawl ")) return "scrawl";
   if (body.includes("<!-- isobot:tree ")) return "tree";
   if (/^SEO:/i.test(issue.title) || /\(Search Console\)\s*$/.test(issue.title)) return "seo";
