@@ -87,6 +87,18 @@ export interface PeerHistoryRow extends HistoryRow {
 /** A job as any runner last saw it: `runner` is the peer it came from, or null for this Mac's own. */
 export type HistoryJob = Job & { runner: string | null };
 
+/**
+ * Queued work that idle-only duties (auto-retry, PR pursuit) should step aside for. A blocked job waits on its
+ * dependencies, and a queued one whose repository already builds a job of its kind waits on that build (cloud builds
+ * run one content and one issue job per repository): neither would start sooner, so neither keeps every other
+ * repository's retries and pursuits waiting.
+ */
+export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }): HistoryJob[] {
+  const lane = (job: HistoryJob) => `${job.owner}/${job.repo} ${job.kind === "content" ? "content" : "issue"}`.toLowerCase();
+  const building = new Set(store.historyInState("building").map(lane));
+  return store.historyInState("queued").filter(job => !building.has(lane(job)));
+}
+
 /** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */
 export function latestPerJob(jobs: HistoryJob[]): HistoryJob[] {
   const best = new Map<string, HistoryJob>();
@@ -247,6 +259,17 @@ export class Store {
       );
       INSERT OR IGNORE INTO mirror_state (id, journaling) VALUES (1, 0);
       ${MIRROR_TABLES.map(mirrorTriggers).join("\n")}
+    `);
+    // Shadow answers from a decision model (decisions.ts, docs/runner.md#decision-model): one row per question set
+    // asked about a subject (a job's severity, a triage item, one auto-retry), with the decision isobot actually
+    // went by beside it (`baseline`). Kept on this Mac only: not mirrored, not shared, never sent to the board.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS decisions (
+        kind TEXT NOT NULL, subject TEXT NOT NULL, job_id TEXT, at TEXT NOT NULL,
+        model TEXT, answers TEXT, error TEXT, cost REAL, latency_ms INTEGER,
+        baseline TEXT, baseline_at TEXT,
+        PRIMARY KEY (kind, subject)
+      );
     `);
   }
 
@@ -572,7 +595,7 @@ export class Store {
     return [...local, ...peers].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
   }
 
-  /** One job's events on every runner, newest first, with their row ids and typed data (the queue's event inspector). */
+  /** One job's events on every runner, newest first, with their row ids and typed data (what an open event shows in the queue). */
   historyEventRecords(jobId: string, limit = 500): { id: number; at: string; kind: string; detail: string | null; data: EventData | null; runner: string | null }[] {
     const local = (this.db.prepare("SELECT id, at, kind, detail, data FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as { id: number; at: string; kind: string; detail: string | null; data: string | null }[])
       .map(row => ({ ...row, data: parseData(row.data), runner: null as string | null }));
@@ -748,6 +771,28 @@ export class Store {
     else this.db.prepare("DELETE FROM followups WHERE job_id = ?").run(jobId);
   }
 
+  /**
+   * Makes another runner's copy of a job this runner's own (Pipeline.adoptAwayPrs), in `state`, updated now so it's
+   * the latest copy in the shared history. Replaces any older copy of its own.
+   */
+  adoptPeerJob(job: Job, state: JobState): Job {
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO jobs (id, owner, repo, number, title, state, branch, pr_number, session_id, attempts, last_error, not_before, revising, kind, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state, branch = excluded.branch, pr_number = excluded.pr_number,
+        session_id = NULL, attempts = excluded.attempts, last_error = excluded.last_error, not_before = NULL, revising = 0, kind = excluded.kind,
+        created_at = excluded.created_at, updated_at = excluded.updated_at`)
+      .run(job.id, job.owner, job.repo, job.number, job.title, state, job.branch, job.prNumber, job.attempts, job.lastError, job.kind, job.createdAt, now);
+    return this.get(job.id)!;
+  }
+
+  /** Whether another runner took this job over from `runnerId` (its "took over from" claim event) at or after `sinceIso`. */
+  takenOverBy(jobId: string, runnerId: string, sinceIso: string): string | null {
+    const row = this.db.prepare("SELECT runner FROM peer_events WHERE job_id = ? AND kind = 'claim' AND detail = ? AND at >= ? ORDER BY at DESC LIMIT 1")
+      .get(jobId, `took over from ${runnerId}`, sinceIso) as { runner: string } | undefined;
+    return row?.runner ?? null;
+  }
+
   /** Forgets a job that was never really ours (another runner won the claim). */
   forget(id: string): void {
     this.db.prepare("DELETE FROM jobs WHERE id = ?").run(id);
@@ -822,9 +867,63 @@ export class Store {
     return Boolean(this.db.prepare("SELECT 1 FROM seen WHERE source = ? AND item = ?").get(source, item));
   }
 
+  /** Stores a decision model's answers (or why there are none) about a subject; the baseline beside it is kept. */
+  recordDecision(kind: DecisionKind, subject: string, fields: { jobId?: string | null; model?: string | null; answers?: unknown; error?: string | null; cost?: number | null; latencyMs?: number | null }, now = new Date()): void {
+    this.db.prepare(`INSERT INTO decisions (kind, subject, job_id, at, model, answers, error, cost, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (kind, subject) DO UPDATE SET job_id = coalesce(excluded.job_id, decisions.job_id), at = excluded.at, model = excluded.model,
+        answers = excluded.answers, error = excluded.error, cost = excluded.cost, latency_ms = excluded.latency_ms`)
+      .run(kind, subject, fields.jobId ?? null, now.toISOString(), fields.model ?? null, fields.answers === undefined || fields.answers === null ? null : JSON.stringify(fields.answers),
+        fields.error ? fields.error.slice(0, 500) : null, fields.cost ?? null, fields.latencyMs ?? null);
+  }
+
+  /** Stores what isobot actually decided about a subject (Claude's triage, Haiku's severity), beside the model's answers. */
+  recordDecisionBaseline(kind: DecisionKind, subject: string, baseline: unknown, jobId: string | null = null, now = new Date()): void {
+    this.db.prepare(`INSERT INTO decisions (kind, subject, job_id, at, baseline, baseline_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (kind, subject) DO UPDATE SET baseline = excluded.baseline, baseline_at = excluded.baseline_at, job_id = coalesce(excluded.job_id, decisions.job_id)`)
+      .run(kind, subject, jobId, now.toISOString(), JSON.stringify(baseline), now.toISOString());
+  }
+
+  /** Whether the model already answered about this subject (a failed attempt doesn't count). */
+  hasDecision(kind: DecisionKind, subject: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM decisions WHERE kind = ? AND subject = ? AND answers IS NOT NULL").get(kind, subject));
+  }
+
+  /** Stored decision rows of one kind, oldest first, optionally only those since `sinceIso`. */
+  decisionRows(kind: DecisionKind, sinceIso = ""): DecisionRow[] {
+    const rows = this.db.prepare("SELECT * FROM decisions WHERE kind = ? AND at >= ? ORDER BY at").all(kind, sinceIso) as {
+      kind: DecisionKind; subject: string; job_id: string | null; at: string; model: string | null; answers: string | null; error: string | null;
+      cost: number | null; latency_ms: number | null; baseline: string | null; baseline_at: string | null;
+    }[];
+    const parse = (text: string | null): unknown => {
+      if (text === null) return null;
+      try { return JSON.parse(text); } catch { return null; }
+    };
+    return rows.map(row => ({
+      kind: row.kind, subject: row.subject, jobId: row.job_id, at: row.at, model: row.model, answers: parse(row.answers),
+      error: row.error, cost: row.cost, latencyMs: row.latency_ms, baseline: parse(row.baseline), baselineAt: row.baseline_at,
+    }));
+  }
+
   close(): void {
     this.db.close();
   }
+}
+
+/** What a decision row is about: a job's severity, a triage item, or one automatic retry of a job. */
+export type DecisionKind = "severity" | "triage" | "retry";
+
+export interface DecisionRow {
+  kind: DecisionKind;
+  subject: string;
+  jobId: string | null;
+  at: string;
+  model: string | null;
+  answers: unknown;
+  error: string | null;
+  cost: number | null;
+  latencyMs: number | null;
+  baseline: unknown;
+  baselineAt: string | null;
 }
 
 export interface StoredEvent {

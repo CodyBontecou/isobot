@@ -39,7 +39,7 @@ export interface QueueJob {
   /** How bad it is (severity.ts), or null while it isn't rated yet. */
   severity: Severity | null;
   /** "rule" when isobot wrote it down, "claude" when a model rated it; with the model's reason. */
-  severityBy: "rule" | "claude" | null;
+  severityBy: "rule" | "claude" | "jev" | null;
   severityWhy: string | null;
   /** When the GitHub issue was opened, or the job's creation when that isn't known yet. */
   openedAt: string;
@@ -58,6 +58,8 @@ export interface QueueSnapshot {
     pausedUntil: string | null;
     /** The load governor's last decision on this Mac (governor.ts), when it's on. */
     governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
+    /** Whose heartbeat this is when it isn't this Mac's runner's (ops.ts shownHeartbeat). */
+    from?: string;
   };
   /** Every section is in priority order (byPriority): most severe first, then the oldest issue. */
   building: QueueJob[];
@@ -86,6 +88,8 @@ export interface QueueInputs {
   followUps: FollowUp[];
   /** The auto-retry line for a failed job (autoRetry.ts autoRetryLine), or null. */
   retryLine: (job: HistoryJob) => string | null;
+  /** The PR pursuit line for a held PR (prPursuit.ts pursuitLine), or null. */
+  pursuitLine?: (job: HistoryJob) => string | null;
   /** What's known about a job's issue (origin.ts OriginCache), or null when nothing is yet. */
   facts?: (jobId: string) => IssueFacts | null;
 }
@@ -124,16 +128,20 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
     runner: {
       alive: age !== null && age * 1000 < input.aliveMs,
       heartbeatAgeSeconds: age,
-      paused: input.paused,
+      // This Mac's pause file belongs to its own runner. When the heartbeat is another runner's (the leader's, from
+      // the watchdog: this Mac's runner is off), that pause isn't isobot's: a paused runner hands the lead on, so the
+      // one that pings isn't paused.
+      paused: input.paused && !heartbeat?.runner,
       pausedUntil: input.pausedUntil,
       ...(heartbeat?.governor ? { governor: heartbeat.governor } : {}),
+      ...(heartbeat?.runner ? { from: heartbeat.runner } : {}),
     },
     building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
     queued: byPriority([
       ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : null)),
       ...later.map(job => toJob(job, "queued", `retry after ${clock(job.notBefore!)}${job.lastError ? `: ${firstLine(job.lastError)}` : ""}`)),
     ].map((job, i) => ({ ...job, position: i + 1 }))),
-    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", waitingNote(job, follow.get(job.id), now)))),
+    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", [waitingNote(job, follow.get(job.id), now), input.pursuitLine?.(job)].filter(Boolean).join(" · ") || null))),
     failed: byPriority(of("failed").filter(job => job.updatedAt >= failedSince)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null))),
@@ -206,7 +214,12 @@ export interface FormatOptions {
   timeZone?: string;
   /** Jobs whose details are open (queueTui.ts); their rows get ▾. */
   expanded?: ReadonlySet<string>;
+  /** Jobs that changed since the owner last looked (queueChanges.ts); their rows get a ✦ where ▾ goes. */
+  changed?: ReadonlySet<string>;
 }
+
+/** Below this many columns (a phone) the queue goes compact: a short header, and fewer columns or a title line. */
+export const NARROW = 80;
 
 /** One line of the queue view; a job's row and its note line carry its id. */
 export interface QueueLine {
@@ -227,19 +240,23 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const lines: QueueLine[] = [];
   const time = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: options.timeZone });
   const fit = (line: string) => cut(line, width);
+  const narrow = width < NARROW;
 
   const r = snap.runner;
-  const health = r.heartbeatAgeSeconds === null ? style.color(31, "no heartbeat (not running?)", color)
-    : r.alive ? style.color(32, `alive`, color) + style.dim(` (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color)
-    : style.color(31, `STALE (heartbeat ${r.heartbeatAgeSeconds}s ago)`, color);
+  // Narrow, the header keeps the facts and drops the words around them, so it fits a phone.
+  const from = r.from ? (narrow ? ` @${r.from}` : ` from ${r.from}`) : "";
+  const health = r.heartbeatAgeSeconds === null ? style.color(31, narrow ? "no heartbeat" : "no heartbeat (not running?)", color)
+    : r.alive ? style.color(32, `alive`, color) + style.dim(narrow ? ` ${r.heartbeatAgeSeconds}s${from}` : ` (heartbeat ${r.heartbeatAgeSeconds}s ago${from})`, color)
+    : style.color(31, narrow ? `STALE ${r.heartbeatAgeSeconds}s${from}` : `STALE (heartbeat ${r.heartbeatAgeSeconds}s ago${from})`, color);
   const g = r.governor;
   // The load governor: how many builds this Mac allows now and why ("away · 3/4 builds").
-  const load = g ? (g.paused ? style.color(31, `builds paused: ${g.why}`, color)
-    : style.color(g.mode === "away" ? 32 : g.mode === "strained" || g.mode === "busy" ? 33 : 36, `${g.mode} · ${g.limit}/${g.ceiling} builds`, color) + style.dim(` (${g.why})`, color)) : "";
-  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", load].filter(Boolean);
+  const load = g ? (g.paused ? style.color(31, narrow ? "builds paused" : `builds paused: ${g.why}`, color)
+    : style.color(g.mode === "away" ? 32 : g.mode === "strained" || g.mode === "busy" ? 33 : 36, narrow ? `${g.mode} ${g.limit}/${g.ceiling}` : `${g.mode} · ${g.limit}/${g.ceiling} builds`, color) + (narrow ? "" : style.dim(` (${g.why})`, color))) : "";
+  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, narrow ? `paused to ${time(r.pausedUntil)}` : `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", load].filter(Boolean);
   lines.push({ kind: "header", text: fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`) });
 
-  const section = (title: string, code: number, jobs: QueueJob[], line: (job: QueueJob, i: number) => string, empty: string) => {
+  // A row is its columns, then its title (with PR and runner).
+  const section = (title: string, code: number, jobs: QueueJob[], line: (job: QueueJob, i: number) => [string, string], empty: string) => {
     lines.push({ kind: "blank", text: "" });
     lines.push({ kind: "title", text: fit(style.bold(style.color(code, `${title} (${jobs.length})`, color), color)) });
     if (!jobs.length) lines.push({ kind: "empty", text: style.dim(`  ${empty}`, color) });
@@ -252,8 +269,16 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
         const label = group === "unrated" ? "not rated yet" : group;
         lines.push({ kind: "group", text: fit(`  ${tint(job.severity, `── ${label} (${count})`)}`) });
       }
-      lines.push({ kind: "row", jobId: job.id, text: fit(line(job, i)) });
-      if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`        ↳ ${job.note}`, color)) });
+      const [first, title] = line(job, i);
+      if (titleLine) {
+        // The title on a line of its own under the row, part of the row: it highlights and opens with it.
+        lines.push({ kind: "row", jobId: job.id, text: fit(first) });
+        // An open job shows its whole title, wrapped; the others keep to one line.
+        const pieces = options.expanded?.has(job.id) ? wordWrap(job.title, width - 7) : [title];
+        if (pieces.length > 1) pieces[pieces.length - 1] += title.slice(job.title.length);
+        for (const piece of pieces) lines.push({ kind: "row", jobId: job.id, text: fit(`      ${piece}`) });
+      } else lines.push({ kind: "row", jobId: job.id, text: fit(`${first}  ${title}`) });
+      if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`${narrow ? "      " : "        "}↳ ${job.note}`, color)) });
     });
   };
   const who = (job: QueueJob) => job.runner ? style.dim(` @${job.runner}`, color) : "";
@@ -261,7 +286,8 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const all = [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
   const refWidth = Math.max(8, ...all.map(job => shortRef(job).length));
   const originWidth = Math.min(11, Math.max(6, ...all.map(job => (job.origin ?? "?").length)));
-  // The lead: a bar in the severity's colour, ▾ when the details are open, then the marker or queue position.
+  // The lead: a bar in the severity's colour, ▾ when the details are open (✦ when it changed since you looked), then the
+  // marker or queue position.
   const tint = (severity: Severity | null, text: string) => {
     if (!color) return text;
     if (severity === "critical") return `${ESC}1;31m${text}${ESC}22;39m`;
@@ -270,19 +296,48 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
     if (severity === "low") return style.color(32, text, true);
     return style.dim(text, true);
   };
-  const lead = (job: QueueJob, mark: string) => `${job.severity ? tint(job.severity, "▌") : " "}${options.expanded?.has(job.id) ? "▾" : " "}${mark.padStart(3)} `;
+  const flag = (job: QueueJob) => options.expanded?.has(job.id) ? "▾" : options.changed?.has(job.id) ? (color ? `${ESC}1;93m✦${ESC}22;39m` : "✦") : " ";
+  const lead = (job: QueueJob, mark: string) => `${job.severity ? tint(job.severity, "▌") : " "}${flag(job)}${mark.padStart(3)} `;
   const now = new Date(snap.at);
   const ageWidth = Math.max(3, ...all.map(job => ageDays(job.openedAt, now).length));
   const sev = (job: QueueJob) => job.severity === "low" ? style.dim("low".padEnd(8), color) : tint(job.severity, (job.severity ?? "–").padEnd(8));
+  // As the screen narrows, columns give way so the title keeps room: first severity (the bar and the dividers show it),
+  // then the origin; when even that leaves the title too little, it goes on a line of its own under the row.
+  const leadWidth = 6;
+  const columnsWidth = (sevOn: boolean, originOn: boolean) => refWidth + (originOn ? 2 + originWidth : 0) + (sevOn ? 2 + 8 : 0) + 1 + ageWidth;
+  const minTitle = 24;
+  const showSev = width - leadWidth - columnsWidth(true, true) - 2 >= 40;
+  const inline = width - leadWidth - columnsWidth(false, false) - 2 >= minTitle;
+  const showOrigin = showSev || !inline || width - leadWidth - columnsWidth(false, true) - 2 >= minTitle;
+  const titleLine = !inline;
   // repo#n · origin · severity · age (days since the issue was opened) · title
-  const name = (job: QueueJob) => `${shortRef(job).padEnd(refWidth)}  ${style.color(33, (job.origin ?? "?").slice(0, originWidth).padEnd(originWidth), color)}  ${sev(job)} ${style.dim(ageDays(job.openedAt, now).padStart(ageWidth), color)}`;
+  const name = (job: QueueJob) => [
+    shortRef(job).padEnd(refWidth),
+    ...(showOrigin ? [`  ${style.color(33, (job.origin ?? "?").slice(0, originWidth).padEnd(originWidth), color)}`] : []),
+    ...(showSev ? [`  ${sev(job)}`] : []),
+    ` ${style.dim(ageDays(job.openedAt, now).padStart(ageWidth), color)}`,
+  ].join("");
   const pr = (job: QueueJob) => job.prNumber ? style.dim(`  PR #${job.prNumber}`, color) : "";
 
-  section("Building", 36, snap.building, job => `${lead(job, "●")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
-  section("Queued", 34, snap.queued, job => `${lead(job, `${job.position ?? "?"}.`)}${name(job)}  ${job.title}${who(job)}`, "empty");
-  section("Failed, last 48 h", 31, snap.failed, job => `${lead(job, "✗")}${name(job)}  ${job.title}${who(job)}`, "nothing");
-  section("Waiting on CI, review or merge", 35, snap.waiting, job => `${lead(job, "◌")}${name(job)}  ${job.title}${pr(job)}${who(job)}`, "nothing");
+  section("Building", 36, snap.building, job => [`${lead(job, "●")}${name(job)}`, `${job.title}${pr(job)}${who(job)}`], "nothing");
+  section("Queued", 34, snap.queued, job => [`${lead(job, `${job.position ?? "?"}.`)}${name(job)}`, `${job.title}${who(job)}`], "empty");
+  section("Failed, last 48 h", 31, snap.failed, job => [`${lead(job, "✗")}${name(job)}`, `${job.title}${who(job)}`], "nothing");
+  section("Waiting on CI, review or merge", 35, snap.waiting, job => [`${lead(job, "◌")}${name(job)}`, `${job.title}${pr(job)}${who(job)}`], "nothing");
   return lines;
+}
+
+/** Word-wraps plain text to `width` columns (a word longer than that is split). */
+function wordWrap(text: string, width: number): string[] {
+  const out: string[] = [];
+  let rest = text.trim();
+  while (rest.length > width) {
+    let at = rest.lastIndexOf(" ", width);
+    if (at < width / 2) at = width;
+    out.push(rest.slice(0, at).trimEnd());
+    rest = rest.slice(at).trimStart();
+  }
+  if (rest) out.push(rest);
+  return out.length ? out : [""];
 }
 
 /** `repo#n` without the owner, the way people say it. */

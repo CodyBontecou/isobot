@@ -46,22 +46,48 @@ Connect's API, so it can move once `asc` has a credentials file in the container
 
 ## What a duty needs in the container
 
+Since 2026-12-05 every duty that doesn't need a Mac is in `cloudDuties`, except `content` (below).
+
 | Duty | Needs, in `RUNNER_ENV` / `RUNNER_FILES` |
 | --- | --- |
 | `auto-retry`, `pr-sweep`, `outcomes` | nothing beyond the base (GitHub token, Claude token for the review eval) |
-| `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file |
-| `security` | `osv-scanner` and `gitleaks` in the image (not there yet) |
-| `site-audit`, `content` | Claude; `content` also OpenSEO and `indexnow` for two sites |
-| `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude |
-| `chat`, `board` | Discord bot token, board URL/token; chat's App Store tools need `asc` credentials |
-| `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` with a credentials file (the Mac keeps its key in the keychain) and the Google key |
+| `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file (`.config/isobot/play-isobot-aso.json`) |
+| `security` | `osv-scanner` and `gitleaks`, in the image (pinned to the Macs' versions) |
+| `site-audit` | Claude |
+| `experiments` | Claude; each app's report token (ugc.community: `UGC_EXPERIMENTS_TOKEN`, in `RUNNER_ENV_EXTRA`) |
+| `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude, `asc` for App Store reviews |
+| `chat`, `board` | Discord bot token, chat channel, board URL/token; chat's App Store tools need `asc` |
+| `analytics`, `crashes`, `betas`, `pricing`, `production` | `asc` (in the image) with `.asc/config.json` + `.asc/keys/AuthKey.p8` as files and `ASC_BYPASS_KEYCHAIN=1`; `ASC_VENDOR_NUMBER`; the Google key |
 | `artifacts` | the Claude OAuth token |
-| `tree` | Prompt Tree keeps markers in `tree/`, which a fresh disk loses: move it after those are in the store |
+| `tree` | Pi URL/token. Its claim markers are store cursors (`tree:intake:*`), so they come back with the store mirror |
+| `content` | **stays on a Mac for now**: its research and publish steps use the OpenSEO MCP, which logs in only by OAuth through Claude Code's keychain (no API key) |
+
+`.config/isobot` is on the agents' deny list (`defaultDenyPaths`), like `.asc`, so builders and agents can't read
+these key files.
 
 The base `RUNNER_ENV`: `ISOBOT_GITHUB_TOKEN`, `ISOBOT_HEARTBEAT_URL` (the watchdog, for the lease and the store
 mirror), `CLAUDE_CODE_OAUTH_TOKEN`, `ISOBOT_DISCORD_BOT_TOKEN` and `ISOBOT_DISCORD_CHANNEL_ID` (job cards and
 handover messages), and for builds `ISOBOT_SANDBOX_URL` and `ISOBOT_SANDBOX_TOKEN`. `boot.mjs` fixes the role
 (`control`), the runner id (`control` unless set) and `ISOBOT_STORE_MIRROR=1`.
+
+A secret can't be read back, so adding a key to `RUNNER_ENV` means retyping all of it. Put single keys in the optional
+`RUNNER_ENV_EXTRA` secret instead; its lines go after `RUNNER_ENV`'s (later lines win):
+`printf 'OPENROUTER_API_KEY=…\n' | npx wrangler secret put RUNNER_ENV_EXTRA`, then `POST /restart/<token>`. The
+container has `OPENROUTER_API_KEY` this way (the decision model and the second reviewer for outside changes).
+It also has `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` this way (a D1-only token), for ugc-community's job
+review: the container has no Wrangler login, and a board's `jobReview.env` names are the only runner variables its
+commands see past the scrubbed environment. `RUNNER_ENV_EXTRA` is one secret, so `secret put` replaces all of it:
+write every key it should hold each time.
+
+Any secret named `RUNNER_ENV_<NAME>` works the same way (appended after `RUNNER_ENV`, in name order), and
+`RUNNER_FILES_<NAME>` secrets are merged into `RUNNER_FILES` (later names win a path; one that isn't a JSON object
+is skipped and logged). So a new group of keys gets its own secrets and nothing else is retyped. The GitHub App
+(isobot's own rate limit, see `runner/runner.env.example`) uses them:
+
+- `RUNNER_ENV_GITHUB_APP`: `ISOBOT_GITHUB_APP_DIR=/home/isobot/.config/isobot/github-apps/isobot` and
+  `ISOBOT_OWNER_LOGIN=CodyBontecou`.
+- `RUNNER_FILES_GITHUB_APP`: `app.json` and `private-key.pem` under `.config/isobot/github-apps/isobot/`
+  (`.config/isobot` is on the agents' deny list).
 
 The container holds these credentials itself, unlike a build sandbox, whose Worker adds them on the way out. The
 runner's agents and builders still get a scrubbed environment and Claude Code's sandbox (bubblewrap on Linux),
@@ -104,7 +130,10 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
 1. Add `ISOBOT_BUILDS=on` to the container's `RUNNER_ENV` and redeploy. It claims approved issues beside the Macs
    (claim leases keep them apart). Its cloud builds run Apple checks through the relay like any other.
 2. Set `ISOBOT_BUILDS=off` in each Mac's runner.env and restart them. They finish the jobs they have, then only
-   lead `main` and serve the relay.
+   lead `main` and serve the relay. A job of theirs that needs a build again (a note on a PR waiting for you,
+   `runner verify`) is handed off: the Mac labels the issue `isobot:building`, lets its claim lapse and stops
+   renewing it, and a runner that builds takes it over on its next pass, continuing the same PR branch. The Mac
+   drops its copy once the new claim shows up.
 3. To go back, flip the two settings again.
 
 ## Restarts and updates
@@ -120,4 +149,7 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
 - The container doesn't self-update (`selfUpdate` is off for the control role): a merge reaches it through the
   deploy workflow.
 - Its disk is gone after a restart. The store comes back from the mirror; bare clones and work folders are
-  rebuilt as jobs need them, and cloud builds that were running resume in their own sandboxes.
+  rebuilt as jobs need them, and cloud builds that were running resume in their own sandboxes: the restarted
+  runner clones the repository (or fetches the commit the workspace started from) before it takes each sandbox's
+  work in, so a deploy mid-build costs the build a few minutes, not its progress. If work is lost anyway, the job's
+  `interrupted` event in `inspect` or the queue says why (the Container's log doesn't survive the restart).
