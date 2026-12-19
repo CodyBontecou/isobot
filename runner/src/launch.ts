@@ -134,6 +134,31 @@ export function mediaRefs(body: string, owner: string, repo: string): MediaRef[]
   return refs.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "image" ? -1 : 1));
 }
 
+function role(ref: MediaRef): "before" | "after" | null {
+  const label = path.parse(ref.name).name.replace(/^\d+[-_ .]*/, "").toLowerCase();
+  return /^before([-_ .]|$)/.test(label) ? "before" : /^after([-_ .]|$)/.test(label) ? "after" : null;
+}
+
+/**
+ * What one change contributes to the launch post: a Before / After pair of images when its captures include both
+ * (the builder names them `01-before-x.png`, `02-after-x.png`), else the single best capture, "after" shots first
+ * (a lone "before" shot is never shown as if it were the result). Videos are never paired.
+ */
+export function launchCaptures(refs: MediaRef[]): { ref: MediaRef; label?: "Before" | "After" }[] {
+  const images = refs.filter(r => r.kind === "image");
+  const before = images.filter(r => role(r) === "before");
+  const after = images.filter(r => role(r) === "after");
+  if (before.length && after.length) {
+    const stem = (r: MediaRef) => path.parse(r.name).name.replace(/^\d+[-_ .]*(before|after)[-_ .]*/i, "").toLowerCase();
+    const b = before[0];
+    // Prefer the "after" of the same screen when the builder captured several.
+    const a = after.find(r => stem(r) === stem(b)) ?? after[0];
+    return [{ ref: b, label: "Before" }, { ref: a, label: "After" }];
+  }
+  const pick = after[0] ?? refs.find(r => role(r) !== "before");
+  return pick ? [{ ref: pick }] : [];
+}
+
 /** For the model: a PR description without the markup and media links that only matter on GitHub. */
 export function summaryText(body: string): string {
   return body

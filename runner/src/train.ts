@@ -6,7 +6,7 @@ import { CRASH_MARKER } from "./crashes.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
 import { strayPaths } from "./policy.js";
-import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { cleanNotes, fallbackNotes, launchMessage, launchCaptures, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
 import { Store, type Job } from "./store.js";
@@ -844,7 +844,7 @@ export class ReleaseTrain {
       `the launch post is in <#${train.launch.channelId}>.`);
   }
 
-  /** One capture per change (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
+  /** One capture per change, or a Before / After pair for UI changes (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
   private async launchMedia(owner: string, repo: string, launch: Launch): Promise<UploadFile[]> {
     const { pullBody, fileAt } = this.deps;
     if (!pullBody || !fileAt) return [];
@@ -854,13 +854,19 @@ export class ReleaseTrain {
       if (!job.prNumber || files.length >= 10) continue;
       try {
         const refs = mediaRefs(await pullBody(owner, repo, job.prNumber), owner, repo);
-        for (const ref of refs) {
+        const captures = launchCaptures(refs);
+        // A Before / After pair goes out together or not at all; alone, "After" is today's single capture.
+        const loaded: UploadFile[] = [];
+        let size = 0;
+        for (const { ref, label } of captures) {
           const data = await fileAt(owner, repo, ref.ref, ref.path);
-          if (data.length > DISCORD_MAX_BYTES || total + data.length > LAUNCH_MAX_BYTES) continue;
-          files.push({ name: `${job.number}-${ref.name}`, data, description: captionFor(ref.name) });
-          total += data.length;
-          break;
+          loaded.push({ name: `${job.number}${label ? `-${label.toLowerCase()}` : ""}-${ref.name}`, data, description: label ? `${label}: ${captionFor(ref.name)}` : captionFor(ref.name) });
+          size += data.length;
         }
+        let kept = loaded;
+        if (loaded.length === 2 && (loaded.some(f => f.data.length > DISCORD_MAX_BYTES) || total + size > LAUNCH_MAX_BYTES || files.length + 2 > 10)) kept = loaded.slice(1);
+        kept = kept.filter(f => f.data.length <= DISCORD_MAX_BYTES && total + f.data.length <= LAUNCH_MAX_BYTES && files.length < 10);
+        for (const file of kept) { files.push(file); total += file.data.length; }
       } catch (error) {
         console.warn(`[train] ${owner}/${repo}#${job.number}: launch capture skipped: ${(error as Error).message}`);
       }
