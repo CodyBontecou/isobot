@@ -115,6 +115,7 @@
     "hotfix": "isobot:hotfix"
   },
   "trustedAuthors": [],
+  "trustedPrAuthors": ["dependabot[bot]"],
   "discordCategories": {
     "time.md": "codybontecou/time.md",
     "health.md": "codybontecou/health-md",

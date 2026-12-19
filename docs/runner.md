@@ -1619,7 +1619,9 @@ Add `isobot:land` to a PR (yours, an agent session's, Dependabot's) and isobot t
 PR's own number and continues its branch as a revision: the default branch is merged in, the builder resolves
 conflicts and fixes failing checks without changing the PR's scope, and then the reviewer, protected paths, CI and the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
-issue (Dependabot isn't trusted, so its PRs come back to you checked and reviewed). The PR's description stays its
+issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
+accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
+aren't read as your notes. The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 

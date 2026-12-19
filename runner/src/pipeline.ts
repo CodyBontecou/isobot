@@ -989,6 +989,11 @@ export class Pipeline {
     return isOneOf(login, [...viewer, ...(this.deps.config.trustedAuthors ?? [])]);
   }
 
+  /** Whether work written by `login` may merge without you: trusted accounts, plus `trustedPrAuthors` (e.g. Dependabot). */
+  private async isTrustedAuthor(login: string): Promise<boolean> {
+    return isOneOf(login, this.deps.config.trustedPrAuthors ?? []) || await this.isTrusted(login);
+  }
+
   /** Builds the task text from the issue, preferring isobot's own vetted proposal over a reporter's raw text. */
   async taskFor(issue: Issue): Promise<TaskSource> {
     const viewer = await this.ownLogins();
@@ -1023,7 +1028,7 @@ export class Pipeline {
     // A stranger's issue that isobot's own proposal replaced, and that isobot itself approved as small,
     // builds from the vetted proposal, so it may go as far as the owner's own work.
     const vetted = Boolean(proposal) && await this.ownerOriginated(issue);
-    return { task, trusted: vetted || await this.isTrusted(issue.author), author: issue.author, fingerprint };
+    return { task, trusted: vetted || await this.isTrustedAuthor(issue.author), author: issue.author, fingerprint };
   }
 
   /**
@@ -1719,7 +1724,7 @@ export class Pipeline {
     const kept = context.audited ? context.review.blockers ?? [] : [];
     if (kept.length) decision.reasons.push(`the final review, after CI, left ${kept.length === 1 ? "a question" : `${kept.length} questions`} for you`);
     // Outside-originated work: checked last, only when nothing else holds it, so the second reviewer is asked once.
-    const outside = outsideOrigin(current, itemSource(current.body, current.labels.map(l => l.toLowerCase())).kind, await this.isTrusted(current.author));
+    const outside = outsideOrigin(current, itemSource(current.body, current.labels.map(l => l.toLowerCase())).kind, await this.isTrustedAuthor(current.author));
     let defer: GateDecision["defer"];
     if (outside && decision.reasons.length === 0 && effective.autonomy === "merge") {
       const verdict = await this.outsideCheck(job, policy, context, current, outside);
