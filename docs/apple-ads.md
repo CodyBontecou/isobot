@@ -99,7 +99,7 @@ Without the credentials, Apple Ads is off.
 "appleAds": {
   "weeklyCap": 100,
   "currency": "USD",
-  "autonomy": "auto",
+  "autonomy": "report",
   "reportOnlyDays": 7,
   "apps": ["6758967337", "6757763969", "6761960794", "6758960270"]
 }
