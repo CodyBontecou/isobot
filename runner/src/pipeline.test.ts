@@ -1409,6 +1409,45 @@ test("the PR summary describes the change, not the last fix round", async () => 
   assert.match(body, /## Summary\n\nAdded the feature and tests\.\n\n<details><summary>Later rounds \(1\)<\/summary>\n\n\*\*Check fix 1:\*\* Fixed\./);
 });
 
+test("the builder's PR description file becomes the PR's Summary, with the runner's sections kept (vox.md#469)", async () => {
+  const { github, builder, repo, store, pipeline } = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; });
+  const implement = builder.implement.bind(builder);
+  builder.implement = async input => {
+    repo.descriptions.set(input.cwd, "**Baseline**\n\n| | native | fallback |\n|---|---|---|\n| Leakage | 0% | 0% |");
+    return implement(input);
+  };
+  github.add(OWNER, NAME, 45, "Take a baseline", ["isobot:ready"]);
+  await cycle(pipeline);
+  const body = github.pulls.get(100)!.body;
+  assert.match(body, /^Closes #45\n\n## Summary\n\n\*\*Baseline\*\*\n\n\| \| native \| fallback \|/);
+  assert.doesNotMatch(body, /## Summary\n\nAdded the feature and tests\./, "the file replaces the final message as the Summary");
+  assert.match(body, /## Runner checks/);
+  assert.match(body, /## Independent review/);
+  assert.ok(store.events(`${REPO}#45`).some(e => e.kind === "pr_description"));
+});
+
+test("the builder's PR description as it stands after the last round is the one used", async () => {
+  const failing: CheckReport = { configured: true, passed: false, results: [{ command: "make test", ok: false, output: "1 failing" }] };
+  const { github, builder, repo, pipeline } = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; }, [failing]);
+  const revise = builder.revise.bind(builder);
+  builder.revise = async input => {
+    repo.descriptions.set("/tmp/wt/isobot/46-repair-duplicates", "Second draft, after the fix.");
+    return revise(input);
+  };
+  github.add(OWNER, NAME, 46, "Repair duplicates", ["isobot:ready"]);
+  await cycle(pipeline);
+  const body = github.pulls.get(100)!.body;
+  assert.match(body, /## Summary\n\nSecond draft, after the fix\./);
+  assert.match(body, /Later rounds \(1\)[\s\S]*\*\*Check fix 1:\*\* Fixed\./, "later rounds still show");
+});
+
+test("without a description file the PR's Summary is the builder's first summary, as before", async () => {
+  const { github, pipeline } = setup();
+  github.add(OWNER, NAME, 47, "Thing", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(github.pulls.get(100)!.body, /## Summary\n\nAdded the feature and tests\./);
+});
+
 /** The same store, GitHub, builder and repo with a new Pipeline: what the runner has after a restart. */
 function restarted(t: ReturnType<typeof setup>) {
   return new Pipeline({
@@ -1456,6 +1495,26 @@ test("a restart mid-build keeps the builder's work and resumes its session where
   assert.equal(t.store.get(id)!.state, "pr_open");
   assert.equal(t.store.cursor(`checkpoint:${id}`), "", "the checkpoint is used once");
   assert.ok(media);
+});
+
+test("a restart mid-build keeps the builder's PR description and puts it back in the new workspace", async () => {
+  const t = setup(config => { config.repos[REPO] = { autonomy: "pr", checks: ["make test"] }; });
+  t.github.add(OWNER, NAME, 53, "Long build", ["isobot:ready"]);
+  t.builder.implement = async input => {
+    t.repo.descriptions.set(input.cwd, "What the PR should say.");
+    t.pipeline.beginShutdown();
+    throw new Error("Claude Code exited 143 without a result");
+  };
+  await cycle(t.pipeline);
+  const branch = "isobot/53-long-build";
+  t.repo.leftBehind.add(branch);
+  const next = restarted(t);
+  await next.recover();
+  // A local resume starts from a fresh clone: the file is gone from the workspace.
+  t.repo.descriptions.clear();
+  await Promise.all(next.startQueued());
+  assert.ok(t.repo.calls.includes(`put description /tmp/wt/${branch}`), "the kept description goes back for the resumed builder");
+  assert.match(t.github.pulls.get(100)!.body, /## Summary\n\nWhat the PR should say\./);
 });
 
 test("a restart during checks runs them again on the builder's work without rerunning the builder", async () => {

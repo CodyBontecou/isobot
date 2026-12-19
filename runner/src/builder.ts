@@ -1,8 +1,9 @@
 import type { TranslateInput, Translation } from "./i18n.js";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sessionOfArgs, summarizeTranscript, transcriptPath } from "./buildTimeline.js";
 import type { RunnerConfig } from "./config.js";
 import { serveDevices, type SocketDevices } from "./deviceSocket.js";
 import { BUILDER_WAIT_MS, type EnsureOptions, type Platform } from "./devices.js";
@@ -11,6 +12,7 @@ import { classifyModelFailure, TransientError } from "./errors.js";
 import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { PauseClock, run, tail, workerEnv, type RunOptions, type RunResult } from "./proc.js";
 import { MATCH_RULES, MATCH_SCHEMA, matchPrompt, parseMatches, type IssueMatch, type MatchInput, type RelatedIssue } from "./issueHygiene.js";
+import { PR_DESCRIPTION_RULES } from "./prDescription.js";
 import { parseSecurityReview, PR_SECURITY_SCHEMA, prSecurityRules } from "./prSecurity.js";
 
 /** Runs one Claude Code process: locally (proc.run), or in a cloud build sandbox (cloud.ts). */
@@ -29,6 +31,12 @@ export interface BuilderOptions {
    * relayTools). Returns the MCP server to start and the rules that explain it, or null for none.
    */
   sessionTools?: SessionTools;
+  /**
+   * A session's Claude Code transcript (JSONL), or null. A builder that times out returns nothing, so the runner
+   * reads its transcript to say where the time went (buildTimeline.ts). Default: the local
+   * ~/.claude/projects file; a cloud build reads it from the Container.
+   */
+  readTranscript?: (cwd: string, sessionId: string) => Promise<string | null>;
 }
 
 export interface AgentRun {
@@ -281,6 +289,7 @@ Rules:
 - If the task is ambiguous, unsafe or impossible, make no changes and explain why in your final message.
 - If the task is already done on this branch (e.g. the bug is already fixed and only waits for a release), make no changes and start your final message with "Already done:" followed by the commit, file and line that do it, and how you confirmed it (a test that passes, the code path you traced).
 - If the task lists other issues and one of them already covers exactly this task (the same problem, which one fix resolves), make no changes and start your final message with "Duplicate of #N:" followed by why they are the same. Use it only for a listed issue, and not for one that is merely related.
+${PR_DESCRIPTION_RULES}
 - Finish with a short summary: what changed, how you verified it, and anything a reviewer should check.`;
 
 /** An MCP server a builder session starts, as `isobot` (its tools are mcp__isobot__*). */
@@ -748,7 +757,8 @@ export class ClaudeCodeBuilder implements Builder {
     });
     if (result.timedOut) {
       const waited = Math.round((result.pausedMs ?? pauses?.pausedMs() ?? 0) / 60_000);
-      throw new Error(`Claude Code timed out after ${Math.round(timeoutMs / 60_000)} minutes${waited ? ` (plus ${waited} waiting for devices)` : ""}`);
+      const timeline = await this.timeline(cwd, sessionOfArgs(args));
+      throw new Error(`Claude Code timed out after ${Math.round(timeoutMs / 60_000)} minutes${waited ? ` (plus ${waited} waiting for devices)` : ""}${timeline ? `\n\n${timeline}` : ""}`);
     }
     const parsed = parseResult(result.stdout);
     if (!parsed) throw classifyModelFailure(`Claude Code exited ${result.code} without a result: ${tail(result.stderr || result.stdout, 1500)}`);
@@ -758,6 +768,19 @@ export class ClaudeCodeBuilder implements Builder {
       if (failure instanceof TransientError) throw failure;
     }
     return parsed;
+  }
+
+  /** Where a timed-out session's time went, or null when its transcript can't be read. Never throws. */
+  private async timeline(cwd: string, sessionId: string | null): Promise<string | null> {
+    if (!sessionId) return null;
+    try {
+      const read = this.options.readTranscript
+        ?? (async (dir: string, id: string) => readFileSync(transcriptPath(homedir(), dir, id), "utf8"));
+      const text = await Promise.race([read(cwd, sessionId), new Promise<null>(r => setTimeout(() => r(null), 20_000).unref())]);
+      return text ? summarizeTranscript(text) : null;
+    } catch {
+      return null;
+    }
   }
 
   private agentRun(result: CliResult): AgentRun {
