@@ -237,7 +237,9 @@ export function planBudget(input: { limits: Limits | null; spend: SpendSample[];
   if (u === null || !Number.isFinite(resetMs)) {
     return { ...off("the week is under Anthropic's first usage warning (no figure given)"), mode: "open" };
   }
-  const hoursLeft = Math.max(0, (resetMs - now.getTime()) / 3600_000);
+  // A week that has already reset: the figure is last week's, and the next reading is due.
+  if (resetMs <= now.getTime()) return off(`the last reading's week reset at ${limits.weekly.resetAt}; waiting for a new one`);
+  const hoursLeft = (resetMs - now.getTime()) / 3600_000;
   const base = { at, utilization: u, resetAt: limits.weekly.resetAt!, hoursLeft };
   // The owner's past use is already in `u`; what they'll still want is their share of the time left.
   const available = 1 - u - s.ownerShare * Math.min(1, hoursLeft / 168);

@@ -120,6 +120,26 @@ test("planBudget holds nothing without a fresh reading, a figure, or enough hist
   assert.match(learning.why, /learning/);
 });
 
+test("planBudget holds nothing once the read week has reset", () => {
+  const plan = planBudget({ limits: limits(0.95, { resetAt: new Date(NOW.getTime() - HOUR).toISOString() }), spend: history(), now: NOW });
+  assert.equal(plan.mode, "off");
+  assert.ok(Object.values(plan.open).every(Boolean));
+});
+
+test("planBudget never holds critical work, even when the week is spent", () => {
+  const plan = planBudget({ limits: limits(1), spend: history(), now: NOW });
+  assert.equal(plan.mode, "reserving");
+  assert.equal(plan.open.critical, true);
+  assert.equal(new Budget({ store: new Store(":memory:"), now: () => NOW }).allows("critical"), true);
+});
+
+test("planBudget starts reserving only once 12 h of history exist", () => {
+  // Today's jobs plus a first sample `hoursAgo` back; the older days are left out.
+  const spanning = (hoursAgo: number): SpendSample[] => history(NOW, 1).concat([{ at: new Date(NOW.getTime() - hoursAgo * HOUR).toISOString(), costUsd: 1, cls: "low", jobId: "first" }]);
+  assert.equal(planBudget({ limits: limits(0.78), spend: spanning(11), now: NOW }).mode, "open");
+  assert.equal(planBudget({ limits: limits(0.78), spend: spanning(13), now: NOW }).mode, "reserving");
+});
+
 test("planBudget falls back to last week's ratio while this week has little tracked use", () => {
   const spend = history().filter(x => Date.parse(x.at) < Date.parse(RESET) - 7 * 24 * HOUR);
   assert.equal(planBudget({ limits: limits(0.78), spend, now: NOW }).mode, "open", "no ratio yet");
