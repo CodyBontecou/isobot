@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
 import { ReleaseTrain } from "./train.js";
@@ -12,14 +13,19 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { Experiments, fetchReportJson } from "./experiments.js";
+import { I18nTrain, type I18nDeps } from "./i18n.js";
+import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
 import { PlayRollout, planText } from "./playRollout.js";
+import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
+import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
 import type { CheckReport } from "./policy.js";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -31,11 +37,16 @@ import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
-import { CloudRepo, HttpSandboxApi, remoteChecks, remoteExec } from "./cloud.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, LIVE_ROOT, loadConfig, loadEnvironment, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript } from "./cloud.js";
+import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
+import { CodexBuilder } from "./codex.js";
+import { EngineLimits, RoutedBuilder } from "./engines.js";
+import type { Builder } from "./builder.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
+import { VERIFY_NOTE } from "./deviceChecks.js";
 import { Handoff, HandoffWatch } from "./handoff.js";
 import { Herdr } from "./herdr.js";
 import { HANDOFF, Notifier } from "./notify.js";
@@ -43,17 +54,34 @@ import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
-import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine } from "./autoRetry.js";
+import { formatSweep as formatIssueSweep, IssueSweep } from "./issueHygiene.js";
+import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
+import { PURSUIT_DELAYS_MS, pursuePrs, pursuitLine } from "./prPursuit.js";
+import { Decisions, decisionReport, formatDecisionReport, lastBuildSummary, severityRater } from "./decisions.js";
+import { jevDecider } from "./jev.js";
+import { openRouterSecondOpinion } from "./tripwires.js";
 import { HISTORY_SYNC_MS, HistorySync, httpHistory } from "./history.js";
-import { runBoardAction } from "./boardActions.js";
+import { mirrorDoctorLine, restoreStoreOnStart, startStoreMirror, storeMirrorCommand, STORE_MIRROR_FLUSH_MS } from "./storeMirror.js";
+import { BOARD_ACTIONS, runBoardAction, type BoardActionKind } from "./boardActions.js";
+import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from "./queue.js";
+import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
+import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
+import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
+import { describeEvent } from "./events.js";
+import { MacActions } from "./macActions.js";
+import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
+import { OriginCache } from "./origin.js";
+import { Priorities } from "./priority.js";
+import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
-import { httpCoordinator, Leadership, RENEW_MS } from "./leader.js";
-import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, writeHeartbeat } from "./ops.js";
-import { killAllChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
+import { type Duty, DUTIES, laneOf } from "./duties.js";
+import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
+import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
+import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
-import { sandboxProfile } from "./sandbox.js";
+import { sandboxed, sandboxProfile, runnerSecretPaths } from "./sandbox.js";
 import { ensureShims } from "./shims.js";
-import { hasDevices, localDevices, PLATFORMS, type LocalDevices } from "./devices.js";
+import { hasDevices, localDevices, PLATFORMS, type DeviceBudget, type LocalDevices } from "./devices.js";
 import { removeDerivedData } from "./cleanup.js";
 import { Store } from "./store.js";
 import { explainGrants } from "./grants.js";
@@ -77,11 +105,21 @@ interface Runtime {
   store: Store;
   github: GitHub;
   pipeline: Pipeline;
+  /** The decision model's live severity and shadow answers (decisions.ts); null without OPENROUTER_API_KEY. */
+  decisions: Decisions | null;
+  /** Severities of queued work, so it starts in priority order (priority.ts). */
+  priorities: Priorities;
+  /** How many builds this Mac runs right now (governor.ts); null when off. */
+  governor: Governor | null;
+  /** The job device slots; the governor gives the ceiling only while the Mac is idle (deviceSlots). */
+  deviceBudget: DeviceBudget;
   sources: Source[];
   builder: ClaudeCodeBuilder;
   notifier: Notifier;
   checks: (cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }) => Promise<CheckReport>;
   devices: LocalDevices;
+  /** This Mac's end of the relay for cloud builds (relayAgent.ts); null without ISOBOT_RELAY_AGENT_TOKEN. */
+  relayAgent: RelayAgent | null;
   repoFor: (owner: string, repo: string) => Repo;
   train: ReleaseTrain;
   /** Weekly App Store releases of soaked TestFlight builds (production.ts). */
@@ -104,14 +142,24 @@ interface Runtime {
   crashes: CrashAudit;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
+  /** The nightly i18n train (i18n.ts); off without config.i18n. */
+  i18n: I18nTrain;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
+  experiments: Experiments;
+  /** The job board review (jobReview.ts); off without config.jobReview. */
+  jobReview: JobReview;
   /** What happens to merged isobot work: reverts, bad-merge labels, security findings; the merge breaker (outcomes.ts). */
   outcomes: MergeOutcomes;
   /** Replays the reviewer on past PRs (reviewEval.ts). */
   reviewEval: ReviewEval;
   /** Staged Play production rollouts moved forward on their own (playRollout.ts); null without config.playRollout. */
   playRollout: PlayRollout | null;
+  /** Search Console reconcile (searchConsole.ts): verify sites, submit and remove sitemaps; off without config.searchConsole. */
+  searchConsole: SearchConsole;
+  /** Apple Ads within the weekly cap (appleAds.ts); off without config.appleAds and the ISOBOT_APPLE_ADS_* credentials. */
+  appleAds: AppleAds;
   /** Merged work built for Google Play and promoted to production (playTrain.ts); null without a Google key. */
   playTrain: PlayTrain | null;
   /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
@@ -120,6 +168,8 @@ interface Runtime {
   pricing: PricingTrain;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
+  /** Open isobot-filed issues that duplicate one just fixed, closed (issueHygiene.ts); on unless issueSweep is false. */
+  issueSweep: IssueSweep;
   /** The board's Artifacts view, listed from claude.ai every few hours (artifacts.ts); off without config.artifacts. */
   artifacts: ArtifactSync;
   /** Runner secrets and state, for settings that keep agents out of them. */
@@ -149,13 +199,26 @@ function cloudExecutor(config: RunnerConfig, env: Environment, repoFor: (owner: 
   if (!env.sandbox) return undefined;
   const api = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
   const deny = ((config.builder.settings?.permissions as { deny?: string[] } | undefined)?.deny) ?? [];
+  const relayPolicy = (repo: string) => {
+    const policy = policyFor(config, repo);
+    return { macRelay: policy.macRelay, ownerGrants: policy.ownerGrants, platforms: PLATFORMS.filter(p => Boolean(policy.devices?.[p])) };
+  };
+  const sessionTools = relayTools(api, env.sandbox.url, relayPolicy);
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: [], noWrite: [] }, "claude", undefined, undefined, {
-    exec: remoteExec(api), settings: { permissions: { deny } },
+    exec: remoteExec(api), settings: { permissions: { deny } }, readTranscript: remoteTranscript(api),
+    // Repositories with `macRelay` reach Xcode and devices on a Mac through the relay (docs/cloud-builds.md).
+    sessionTools,
   });
+  // Codex in the Container uses an OpenAI API key the sandbox Worker adds (docs/engines.md).
+  const codex = config.builder.codex
+    ? new CodexBuilder(config.builder, { model: config.builder.codex.model, effort: config.builder.codex.effort, exec: remoteExec(api), sessionTools })
+    : undefined;
   return {
+    codex,
     repo: (owner: string, repo: string) => new CloudRepo(repoFor(owner, repo), api),
     builder,
-    checks: (cwd: string, commands: string[], options: { timeoutMs?: number; env?: Record<string, string> }) => remoteChecks(api, cwd, commands, options),
+    // checksOn "mac" repositories run their checks on a Mac through the relay (docs/cloud-builds.md).
+    checks: relayChecks(api, env.sandbox.url, relayPolicy),
   };
 }
 
@@ -167,10 +230,9 @@ function runtime(): Runtime {
   // Builders don't see the global git config (credential helpers); give them its identity only.
   setGitIdentity(process.env.ISOBOT_GIT_NAME ?? globalGit("user.name"), process.env.ISOBOT_GIT_EMAIL ?? globalGit("user.email"));
   const store = new Store(path.join(env.home, "runner.sqlite"));
-  const github = new GitHub(env.githubToken);
+  const github = new GitHub(env.githubAuth);
   // Builders and checks may read the shared clones (workspaces borrow their objects) but not secrets or state.
-  const secrets = ["runner.env", "runner.sqlite", "runner.sqlite-wal", "runner.sqlite-shm", "logs", "runner.lock", "paused", "heartbeat.json", "webhooks"]
-    .map(entry => path.join(env.home, entry)).concat(path.resolve(process.cwd(), ".env.runner"));
+  const secrets = runnerSecretPaths(env.home, process.env, process.cwd());
   // Builders and checks also stay out of the staff chat's files (the owner's uploads and checkouts).
   const builderSecrets = [...secrets, path.join(env.home, "chat")];
   const shimDir = ensureShims(env.home);
@@ -182,10 +244,12 @@ function runtime(): Runtime {
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
   const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool);
-  const devices = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget).devices;
+  const local = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget);
+  const devices = local.devices;
+  const deviceBudget = local.budget;
   const handoff = handoffEnabled(config, env) ? new HandoffWatch(store) : undefined;
-  const leadership = env.role === "auto"
-    ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, preferred: env.leaderPreferred })
+  const leadership = env.role === "auto" || env.role === "control"
+    ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, lanes: leaderLanes(env) })
     : undefined;
   const notifier = new Notifier({
     webhookUrl: env.discordWebhookUrl, bot: env.discordBot, store, jobUrl: env.jobUrl, handoff,
@@ -197,7 +261,28 @@ function runtime(): Runtime {
     sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
-  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubToken);
+  const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubAuth);
+  const relayAgent = env.relay ? new RelayAgent({
+    url: env.relay.url, token: env.relay.token, id: env.runnerId, slots: env.relay.slots, devices,
+    // Re-read on every connect and every few minutes: a template AVD deleted (or restored) on this Mac changes
+    // whether it can take Android work (relayAgent.ts relayCaps).
+    caps: () => relayCaps(devices, relayAndroidTemplates(configuredRepos(config).map(r => policyFor(config, `${r.owner}/${r.repo}`)))),
+    repoFor: async fullName => {
+      const policy = policyFor(config, fullName);
+      if (!policy.macRelay || !configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === fullName.toLowerCase())) return null;
+      const [owner, name] = fullName.split("/");
+      return { repo: repoFor(owner, name), defaultBranch: await github.defaultBranch(owner, name), devices: policy.devices };
+    },
+    download: async (job, head) => {
+      const response = await fetch(`${env.sandbox!.url}/relay/agent/bundles/${job}/${head}`, { headers: { authorization: `Bearer ${env.relay!.token}` }, signal: AbortSignal.timeout(5 * 60_000) });
+      if (!response.ok) throw new Error(`the relay has no snapshot ${head.slice(0, 12)} for ${job} (HTTP ${response.status})`);
+      return Buffer.from(await response.arrayBuffer());
+    },
+    // Builder-written code, so the same confinement as checks and a local builder's shell tool.
+    run: (cwd, command, extra, timeoutMs) => run(...sandboxed(command, sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite })), {
+      cwd, timeoutMs, env: workerEnv({ PATH: `${shimDir}:${process.env.PATH ?? ""}`, ...extra }),
+    }),
+  }) : null;
   // Prompt Tree (docs/prompt-tree.md): whichever runner builds a tree turn reports it back to its node.
   const treeReporter = env.piUrl && env.piToken
     ? new TreeReporter({
@@ -205,11 +290,88 @@ function runtime(): Runtime {
         diff: config.tree?.claudeDiffs === false ? undefined : input => builder.treeDiff(input),
       })
     : null;
-  const pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role,
-    leading: leadership ? () => leadership.leading : undefined, cloud: cloudExecutor(config, env, repoFor), trees: treeReporter ?? undefined });
+  // Codex on this Mac: the owner's ChatGPT plan from isobot's own CODEX_HOME, the whole agent inside the check sandbox.
+  const localCodex = config.builder.codex ? new CodexBuilder(config.builder, {
+    bin: env.codexBin, model: config.builder.codex.model, effort: config.builder.codex.effort,
+    local: {
+      codexHome: env.codexHome, shellTool: { ...shellTool, configDir: mcpDir }, shimDir,
+      profileFor: (cwd, codexHome) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: [...extraWrite, codexHome] }),
+    },
+  }) : undefined;
+  const cloud = cloudExecutor(config, env, repoFor);
+  // Whether this Mac's isobot Codex is signed in, asked at most every 5 minutes.
+  let localReady: { ok: boolean; at: number } | null = null;
+  const localCodexReady = async (): Promise<boolean> => {
+    if (localReady && Date.now() - localReady.at < 5 * 60_000) return localReady.ok;
+    const status = await run(env.codexBin, ["login", "status"], { cwd: env.home, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: env.codexHome } }).catch(() => null);
+    localReady = { ok: Boolean(status && status.code === 0 && /logged in/i.test(`${status.stdout}\n${status.stderr}`)), at: Date.now() };
+    return localReady.ok;
+  };
+  // Whether the Worker can run Codex (a ChatGPT login or an OpenAI API key), asked at most every 5 minutes.
+  let codexReady: { ok: boolean; at: number } | null = null;
+  const cloudCodexReady = async (): Promise<boolean> => {
+    if (codexReady && Date.now() - codexReady.at < 5 * 60_000) return codexReady.ok;
+    const status = env.sandbox ? await new HttpSandboxApi(env.sandbox.url, env.sandbox.token).codexLogin().catch(() => null) : null;
+    codexReady = { ok: Boolean(status && ((status.signedIn && !status.lastError) || status.apiKey)), at: Date.now() };
+    return codexReady.ok;
+  };
+  // Usage limits differ by where an engine runs (this Mac's login vs the Worker's), so they're kept apart.
+  const limits = { local: new EngineLimits(), remote: new EngineLimits() };
+  const builderFor = (job: { id: string; owner: string; repo: string }, remote: boolean): Builder => new RoutedBuilder({
+    builders: remote ? { claude: cloud?.builder, codex: cloud?.codex } : { claude: builder, codex: localCodex },
+    choice: engineChoice(config, `${job.owner}/${job.repo}`),
+    limits: remote ? limits.remote : limits.local,
+    // Codex runs on the owner's ChatGPT plan on the Macs and, through the Worker's login, in the cloud too: OpenAI
+    // allows that for private automation only. (The Worker refuses public repositories as well.)
+    gate: async engine => {
+      if (engine !== "codex") return null;
+      if (await github.isPublic(job.owner, job.repo).catch(() => true)) return "Codex on the ChatGPT plan builds only private repositories";
+      if (remote && cloud && !(await cloudCodexReady())) return "the cloud has no Codex login (npm run runner -- codex-cloud-login)";
+      if (!remote && !(await localCodexReady())) return `this Mac's isobot Codex isn't signed in (CODEX_HOME="${env.codexHome}" codex login --device-auth)`;
+      return null;
+    },
+    onNote: message => store.event(job.id, "engine", message),
+  });
+  // The decision model (decisions.ts): only with OPENROUTER_API_KEY in runner.env; without it nothing asks Jev.
+  const jev = jevDecider(env.openrouterKey);
+  const decisions = jev ? new Decisions(store, jev) : null;
+  // Queued work starts in priority order (priority.ts): severities kept with the queue view's (origin.ts).
+  const priorities = new Priorities(OriginCache.in(env.home, config.labels.hotfix),
+    job => github.issue(job.owner, job.repo, job.number),
+    severityRater(decisions, input => builder.rateSeverity(input)));
+  // The governor measures how a Mac is being used; the control container isn't one.
+  const governor = env.role === "control" || config.governor === false || /^(0|false|no|off)$/i.test(process.env.ISOBOT_GOVERNOR?.trim() ?? "")
+    ? null : new Governor(config.maxConcurrentJobs, { ...GOVERNOR_DEFAULTS, ...(config.governor ?? {}) });
+  // A report's private sources for the builder: Discord threads it links to (with their images and recordings) and
+  // TestFlight tester notes a public issue leaves out (evidence.ts).
+  const evidence: EvidenceDeps = {
+    store,
+    discord: env.discordBot ? new DiscordApi(env.discordBot.token) : null,
+    download: (url, maxBytes) => downloadCapped(url, maxBytes),
+    frames: ffmpegFrames,
+  };
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence,
+    slots: governor ? (local: number): number => governor.slots(local) : undefined,
+    startOrder: jobs => priorities.order(jobs),
+    leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
+    // Owner grants approved after their build moved on revise the job (docs/owner-helper.md).
+    ...(env.sandbox ? (() => {
+      const relay = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
+      return { lateGrants: () => relay.lateGrants(), consumeGrant: (id: string) => relay.consumeGrant(id) };
+    })() : {}),
+    // Outside-originated changes that trip the outside-change checks (tripwires.ts); without a key they go to the owner.
+    secondOpinion: openRouterSecondOpinion(env.openrouterKey, outsideLimits(config).reviewModel) ?? undefined,
+    // searchConsole is set up below; merges only happen once the runner runs.
+    onMerged: (owner, repo) => searchConsole.merged(owner, repo) });
   const labels = Object.values(config.labels);
   const sources: Source[] = [new GitHubSource(github, () => configuredRepos(config), labels)];
-  if (env.piUrl && env.piToken) sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories)));
+  if (env.piUrl && env.piToken) {
+    // The developer's ids, so triage can tell their replies from the people waiting on one. Asked once, retried after a failure.
+    const staffDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+    let staff: Promise<Set<string>> | null = null;
+    sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories), fetch,
+      () => staffDiscord ? (staff ??= chatAllowlist(staffDiscord).catch(error => { staff = null; throw error; })) : Promise.resolve(new Set())));
+  }
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
   if (config.appStore) sources.push(new AppStoreSource(config.appStore));
@@ -337,10 +499,42 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const i18n = new I18nTrain({
+    config, store, notify: async text => { await notifier.discord(text); },
+    github: github as unknown as I18nDeps["github"],
+    repos: () => configuredRepos(config).map(r => `${r.owner}/${r.repo}`),
+    translate: input => builder.translate(input),
+  });
   const siteAudit = new SiteAudit({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
+  });
+  const experiments = new Experiments({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+    fetchReport: fetchReportJson,
+    env: name => process.env[name],
+  });
+  const jobReview = new JobReview({
+    config, store, github, repo: repoFor,
+    // The board's own commands, with the Mac's Wrangler login (HOME passes through workerEnv), plus the
+    // board's `env` names from the runner's environment (the container's Cloudflare token, where there's no login).
+    sh: (command, cwd, timeoutMs, names) =>
+      sh(command, { cwd, env: workerEnv(Object.fromEntries(names.map(k => [k, process.env[k]]))), timeoutMs, maxBytes: 64 * 1024 * 1024 }),
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+    // Clarifications to brands are proposals in the staff channel, applied only after an owner's 👍 (jobReview.ts).
+    post: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
+    approvals: env.discordBot ? (() => {
+      const api = new DiscordApi(env.discordBot.token);
+      let owners: Promise<Set<string>> | null = null;
+      return {
+        reactors: (channelId: string, messageId: string, emoji: string) => api.reactors(channelId, messageId, emoji),
+        owners: () => (owners ??= chatAllowlist(api).catch(error => { owners = null; throw error; })),
+      };
+    })() : undefined,
   });
   const reviewEval = new ReviewEval({
     config, store, github, builder, repo: repoFor,
@@ -354,6 +548,18 @@ function runtime(): Runtime {
   const playRollout = googleAuth && config.playRollout
     ? new PlayRollout({ config, store, google: googleAuth, notify: text => notifier.discord(text) })
     : null;
+  const searchConsoleKey = (config.searchConsole?.googleKey ?? config.aso?.googleKey ?? "~/.config/isobot/play-isobot-aso.json").replace(/^~(?=\/)/, homedir());
+  const searchConsole = new SearchConsole({
+    config, store, github,
+    google: googleAuth && !config.searchConsole?.googleKey ? googleAuth : new GoogleAuth(searchConsoleKey),
+    fetch: url => fetch(url, { signal: AbortSignal.timeout(30_000) }),
+    owner: env.gscOwner,
+  });
+  const appleAds = new AppleAds({
+    config, store,
+    api: env.appleAds ? new AppleAdsApi(env.appleAds, (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(60_000) }) as never) : null,
+    notify: text => notifier.discord(text),
+  });
   const playTrain = googleAuth
     ? new PlayTrain({
       config, store, github, notifier, google: googleAuth,
@@ -373,6 +579,7 @@ function runtime(): Runtime {
   const aso = new AsoTrain({
     config, store, github, notifier, repo: repoFor, tracker: asoClient(config, env.home),
     agent: input => builder.agentJson(input), analytics,
+    appleAds,
     play: googleAuth && playPackages().length ? new PlayPublisher(googleAuth) : undefined,
     playAnalytics: playAnalytics ?? undefined,
     // Only the staff chat's allowlist may approve; a failed lookup is retried on the next poll.
@@ -402,6 +609,10 @@ function runtime(): Runtime {
       const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 600_000, maxBytes: 16 * 1024 * 1024 });
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
     },
+  });
+  const issueSweep = new IssueSweep({
+    github, store, repos: () => configuredRepos(config),
+    match: input => builder.matchIssues ? builder.matchIssues(input) : Promise.resolve([]),
   });
   const prSweep = new PrSweep({
     config: config.prSweep, landLabel: config.labels.land, github, store,
@@ -467,7 +678,11 @@ function runtime(): Runtime {
   // Turns the owner sends from the Prompt Tree app: their own, so their issues start ready like an @isobot ticket.
   const tree = env.piUrl && env.piToken && config.tree?.enabled === true
     ? new TreeIntake({
-        config: config.tree, piUrl: env.piUrl, piToken: env.piToken, home: env.home, runnerId: env.runnerId,
+        config: config.tree, piUrl: env.piUrl, piToken: env.piToken, runnerId: env.runnerId,
+        markers: {
+          get: key => store.cursor(key), set: (key, value) => store.setCursor(key, value),
+          delete: key => store.deleteCursor(key), list: prefix => store.cursorsWithPrefix(prefix),
+        },
         labels: [config.labels.ready, config.labels.auto],
         knowsRepo: repo => configuredRepos(config).some(r => `${r.owner}/${r.repo}`.toLowerCase() === repo.toLowerCase()),
         createIssue: (owner, repo, title, body, labels) => github.createIssue(owner, repo, title, body, labels),
@@ -478,7 +693,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, github, pipeline, sources, builder, notifier, checks, devices, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, siteAudit, outcomes, reviewEval, playRollout, playTrain, betas, pricing, prSweep, artifacts, scrawl, feedback, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, prSweep, issueSweep, artifacts, scrawl, feedback, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -511,6 +726,65 @@ function asoClient(config: RunnerConfig, home: string): AsoClient {
   };
 }
 
+/** Claude Code's projects directory, where every session on this Mac is kept. */
+function claudeProjects(): string {
+  return path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects");
+}
+
+/** A job's Claude Code conversations (claudeTab.ts conversations), with session files looked up on this Mac. */
+function jobConversations(rt: Runtime, jobId: string, find: (id: string) => SessionInfo | null = id => sessionInfo(id, claudeProjects())): Conversation[] {
+  const job = rt.store.historyJob(jobId);
+  // An issue isobot hasn't built has no builder, but conversations you opened on it still count.
+  return conversations(job ?? { sessionId: null, runner: null }, rt.store.historyEventRecords(jobId), find, new Date());
+}
+
+/**
+ * Opens one of a job's conversations (or an issue isobot hasn't built) in a new Rex tab with Claude Code (claudeTab.ts).
+ * `which`: a conversation's key (builder, new, or one of your session ids), or "best" (bestConversation). `ref` is an
+ * event to put first in a new one; `session` is the Rex session (by id or label) for callers outside a Rex terminal.
+ * Logs a claude_session event so the conversation shows in the job's list and can be resumed. Returns a line.
+ */
+async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: string; number: number },
+  options: { which?: string; ref?: string | null; print?: boolean; session?: string; client?: string; focus?: boolean; via?: string } = {}): Promise<string> {
+  const jobId = Store.jobId(issueRef.owner, issueRef.repo, issueRef.number);
+  const which = options.which ?? "best";
+  const found = rt.store.historyJob(jobId);
+  const list = jobConversations(rt, jobId);
+  const picked = which === "best" ? bestConversation(list) : list.find(c => c.key === which);
+  if (!picked) throw new Error(`${jobId} has no conversation ${which}`);
+  const choice = choiceFor(picked);
+  if (!choice) throw new Error(`that conversation isn't on this Mac (${picked.text.split(" · ").at(-1)})`);
+  const issue = choice.kind === "resume" && found ? { error: "not read for a resume" }
+    : await rt.github.issue(issueRef.owner, issueRef.repo, issueRef.number).catch(error => ({ error: (error as Error).message.split("\n")[0] }));
+  if (!found && "error" in issue && choice.kind !== "resume") throw new Error(`${issueRef.owner}/${issueRef.repo}#${issueRef.number}: ${issue.error}`);
+  const job = found ?? {
+    id: jobId, owner: issueRef.owner, repo: issueRef.repo, number: issueRef.number, title: "error" in issue ? "" : issue.title, state: null,
+    branch: null, prNumber: null, sessionId: null, attempts: 0, lastError: null, revising: false, runner: null,
+  };
+  const workspace = job.branch ? rt.repoFor(job.owner, job.repo).workspacePath(job.branch) : null;
+  const dev = path.join(homedir(), "dev");
+  const checkout = [job.repo, job.repo.toLowerCase()].map(r => path.join(dev, r)).find(dir => existsSync(path.join(dir, ".git"))) ?? null;
+  const tab = claudeTab({
+    job: { ...job, ref: `${job.owner}/${job.repo}#${job.number}` },
+    issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
+    prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
+    issue, events: rt.store.historyEventRecords(jobId), focus: options.ref ?? null,
+    followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
+    describe: e => describeEvent(e.kind, e.detail, e.data),
+    // A peer's builder session lives on that Mac.
+    sessionFile: job.runner ? null : sessionInfo(job.sessionId, claudeProjects())?.file ?? null,
+    workspace: workspace && existsSync(path.join(workspace, ".git")) ? workspace : null,
+    checkout, fallbackCwd: existsSync(dev) ? dev : homedir(), now: new Date(),
+    choice, newSessionId: randomUUID(),
+  });
+  if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
+  await openRexTab(tab, { session: options.session, client: options.client, focus: options.focus });
+  if (tab.sessionId) {
+    rt.store.event(jobId, "opened_in_claude", options.via ? `from ${options.via}: ${tab.summary}` : tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
+  }
+  return tab.summary;
+}
+
 /** `owner/repo#12`, or `repo#12` for a configured repository. */
 function resolveIssue(config: RunnerConfig, target: string): { owner: string; repo: string; number: number } | null {
   const match = /^(?:([\w.-]+)\/)?([\w.-]+)#(\d+)$/.exec(target);
@@ -526,6 +800,7 @@ function lowerKeys(map: Record<string, string>): Record<string, string> {
 }
 
 const pausedFile = (env: Environment) => path.join(env.home, "paused");
+
 
 function acquireLock(env: Environment): void {
   const file = path.join(env.home, "runner.lock");
@@ -555,8 +830,14 @@ const ANALYTICS_EVERY_MS = 5 * 60_000;
 const OUTCOMES_LOOK_MS = 30 * 60_000;
 /** How often the security audit looks; inside its night hours it audits one repository per look. */
 const SECURITY_EVERY_MS = 20 * 60_000;
+/** How often the i18n train looks: it follows its open PRs, and in its night hours runs one repository per look. */
+const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
+const EXPERIMENTS_LOOK_MS = 15 * 60_000;
+/** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
+const JOB_REVIEW_LOOK_MS = 10 * 60_000;
 /** How often the crash audit looks; it reads the stores at most every 6 hours itself. */
 const CRASHES_EVERY_MS = 30 * 60_000;
 /** How often the loop asks the artifact sync whether it's due (it lists every artifacts.everyHours itself). */
@@ -565,6 +846,17 @@ const ARTIFACTS_RETRY_MS = 30 * 60_000;
 const PR_SWEEP_POLL_MS = 10 * 60_000;
 /** How often the leader retries failed jobs while idle (autoRetry.ts); each job waits its own backoff. */
 const AUTO_RETRY_EVERY_MS = 15 * 60_000;
+/** How often the leader looks for issues closed as fixed, to close their open duplicates (issueHygiene.ts). */
+const ISSUE_SWEEP_EVERY_MS = 30 * 60_000;
+/** Whether a job's repository can merge without the owner at all: PR pursuit only works on those. */
+function canMergeAlone(config: RunnerConfig, job: { owner: string; repo: string }): boolean {
+  const policy = policyFor(config, `${job.owner}/${job.repo}`);
+  return policy.autonomy === "merge" || policy.ownerAutonomy === "merge";
+}
+/** How often the leader looks for PRs a runner that's away left behind (pipeline.adoptAwayPrs()). */
+const ADOPT_AWAY_EVERY_MS = 30 * 60_000;
+/** How often the leader looks for held PRs to pursue while idle (prPursuit.ts); each job waits its own gap. */
+const PURSUIT_EVERY_MS = 15 * 60_000;
 /** How often the pricing train looks: reactions, outcomes, decisions (it reads store prices every 6 hours itself). */
 const PRICING_EVERY_MS = 15 * 60_000;
 
@@ -573,6 +865,8 @@ const HUNG_CYCLE_MS = 2 * 60 * 60_000;
 
 async function loop(rt: Runtime): Promise<void> {
   acquireLock(rt.env);
+  // Store mirror (storeMirror.ts): keeps a copy of runner.sqlite in the watchdog while ISOBOT_STORE_MIRROR is on.
+  const storeMirror = startStoreMirror(rt.store, rt.env);
   // Nothing is running yet: workspaces left behind are interrupted builds. Keep their work, then clear them.
   await rt.pipeline.recover();
   rmSync(path.join(rt.env.home, "work"), { recursive: true, force: true });
@@ -592,12 +886,14 @@ async function loop(rt: Runtime): Promise<void> {
     stopping = true;
     console.log(`[runner] ${signal}: stopping; interrupted builds pick up where they were on the next start`);
     rt.pipeline.beginShutdown();
+    void rt.relayAgent?.stop();
     shuttingDown = true;
     killAllChildren();
     // Stopped for good (not a self-update restart, which is back within the lease): hand the lead on now.
-    const handing = rt.leadership?.leading && signal !== "self-update";
+    const handing = rt.leadership?.leadingAny && signal !== "self-update";
     if (handing) void rt.leadership!.stepDown().then(() => console.log("[leader] handed the lead on"));
-    setTimeout(() => process.exit(0), handing ? 8000 : 2000).unref();
+    // The store mirror sends the last writes (shutdown's included) before the process goes.
+    setTimeout(() => void (storeMirror?.flush(STORE_MIRROR_FLUSH_MS) ?? Promise.resolve()).finally(() => process.exit(0)), handing ? 8000 : 2000).unref();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -615,8 +911,14 @@ async function loop(rt: Runtime): Promise<void> {
   let crashesRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
+  let lastI18n = 0;
+  let i18nRunning = false;
   let lastSiteAudit = 0;
   let siteAuditRunning = false;
+  let lastExperiments = 0;
+  let experimentsRunning = false;
+  let lastJobReview = 0;
+  let jobReviewRunning = false;
   let lastOutcomes = 0;
   let outcomesRunning = false;
   let lastRollout = 0;
@@ -634,12 +936,28 @@ async function loop(rt: Runtime): Promise<void> {
   let prSweepRunning = false;
   let autoRetryRunning = false;
   let lastAutoRetry = 0;
+  let lastIssueSweep = 0;
+  let issueSweepRunning = false;
+  let pursuitRunning = false;
+  let lastPursuit = 0;
+  let adoptAwayRunning = false;
+  let lastAdoptAway = 0;
+  // Who was seen when, for adoptAwayPrs: only with a watchdog to ask.
+  const awayStatus = watchdogStatus(rt.env.heartbeatUrl);
   let artifactsRunning = false;
   let lastArtifactsTry = 0;
+  let lastSearchConsole = 0;
+  let searchConsoleRunning = false;
+  let lastAppleAds = 0;
+  let appleAdsRunning = false;
   let cycleStartedAt: number | null = null;
   let trainTicking = false;
-  /** Whether this runner does the leader's duties now: a primary always, an auto runner while it holds the lease. */
-  const leads = () => rt.env.role === "primary" || Boolean(rt.leadership?.leading);
+  /**
+   * Whether this runner does `duty` now: a primary always; an auto or control runner while it holds the lease of
+   * the duty's lane (duties.ts). With no duty: whether it leads anything (heartbeat).
+   */
+  const leads = (duty?: Duty) => rt.env.role === "primary"
+    || Boolean(duty ? rt.leadership?.leads(laneOf(duty, rt.config.cloudDuties)) : rt.leadership?.leadingAny);
   if (rt.env.heartbeatUrl) {
     const url = rt.env.heartbeatUrl;
     // Its own timer, so a long release step inside a cycle doesn't silence it; a hung cycle still does.
@@ -656,18 +974,41 @@ async function loop(rt: Runtime): Promise<void> {
   let boardChat: BoardChat | null = null;
   let handoff: Handoff | null = null;
   let stopBoardActions: (() => void) | null = null;
-  const startLeaderServices = async () => {
-    chat ??= await startChat(rt, live).catch(error => { console.warn(`[chat] not started: ${(error as Error).message}`); return null; });
-    boardChat ??= await startBoardChat(rt, live).catch(error => { console.warn(`[boardchat] not started: ${(error as Error).message}`); return null; });
-    handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
-    stopBoardActions ??= board?.start() ?? null;
+  let stopMacActions: (() => void) | null = null;
+  // Each service runs while this runner leads its duty's lane; `fresh` restarts the ones it keeps, so after a
+  // takeover the chat reads the state the last leader left rather than what it held before.
+  const startLeaderServices = async (fresh = false) => {
+    if (fresh) stopLeaderServices();
+    if (leads("chat")) {
+      chat ??= await startChat(rt, live).catch(error => { console.warn(`[chat] not started: ${(error as Error).message}`); return null; });
+      boardChat ??= await startBoardChat(rt, live).catch(error => { console.warn(`[boardchat] not started: ${(error as Error).message}`); return null; });
+    } else {
+      chat?.stop();
+      boardChat?.stop();
+      chat = boardChat = null;
+    }
+    if (leads("handoff")) {
+      handoff ??= await startHandoff(rt).catch(error => { console.warn(`[handoff] not started: ${(error as Error).message}`); return null; });
+      stopMacActions ??= startMacActions(rt);
+    } else {
+      handoff?.stop();
+      stopMacActions?.();
+      handoff = null;
+      stopMacActions = null;
+    }
+    if (leads("board")) stopBoardActions ??= board?.start() ?? null;
+    else {
+      stopBoardActions?.();
+      stopBoardActions = null;
+    }
   };
   const stopLeaderServices = () => {
     chat?.stop();
     boardChat?.stop();
     handoff?.stop();
     stopBoardActions?.();
-    chat = boardChat = handoff = stopBoardActions = null;
+    stopMacActions?.();
+    chat = boardChat = handoff = stopBoardActions = stopMacActions = null;
   };
   process.once("exit", stopLeaderServices);
   const startedAt = new Date().toISOString();
@@ -684,6 +1025,10 @@ async function loop(rt: Runtime): Promise<void> {
         `${sites.map(s => s.repo).join(", ")}; research ${from}:00–${to}:00`));
       if (weekday !== null) items.push({ id: "content-report", name: "Search report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, from).toISOString(), running: false, detail: "Search Console report per site" });
+      const aiWeekday = limits?.aiVisibilityWeekday === undefined ? 1 : limits.aiVisibilityWeekday;
+      if (aiWeekday !== null) items.push({ id: "content-ai", name: "AI visibility audit", cadence: `weekly, ${WEEKDAYS[aiWeekday]}`,
+        lastAt: null, nextAt: nextWeeklyAt(now, aiWeekday, from).toISOString(), running: false,
+        detail: "ChatGPT, Gemini, AI Mode answers per site (OpenSEO collects them Sundays)" });
     }
     const apps = asoApps(rt.config);
     if (apps.length) {
@@ -710,10 +1055,24 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    if (rt.experiments.enabled()) items.push(every("experiments", "Experiments", EXPERIMENTS_LOOK_MS, lastExperiments, experimentsRunning,
+      `${rt.experiments.repos().map(r => r.split("/")[1]).join(", ")}: A/B results every ${rt.experiments.limits.everyHours} h, decisions by the app's rule, new tests when one ends`));
+    if (rt.jobReview.enabled()) {
+      const repos = rt.jobReview.repos();
+      const runs = repos.map(r => rt.jobReview.snapshot(r)?.at).filter((v): v is string => !!v).map(Date.parse);
+      items.push({ id: "job-review", name: "Job board review", cadence: `every ${rt.jobReview.limits.everyHours} h`,
+        lastAt: runs.length ? new Date(Math.max(...runs)).toISOString() : null, running: jobReviewRunning,
+        nextAt: jobReviewRunning ? null : repos.map(r => rt.jobReview.nextAt(r)).sort()[0] ?? null,
+        detail: `${repos.map(r => policyFor(rt.config, r).jobReview?.site ?? r).join(", ")}: listings decided by an agent; publish/reject at confidence ${rt.jobReview.limits.minConfidence}+ (Featured ${rt.jobReview.limits.featuredMinConfidence}+)` });
+    }
     items.push(every("outcomes", "Merge outcomes", OUTCOMES_LOOK_MS, lastOutcomes, outcomesRunning,
       "watches isobot's merges for reverts, the bad-merge label and security findings; replays the reviewer when its rules change"));
     if (rt.playRollout?.enabled()) items.push(every("play-rollout", "Play rollouts", CRASHES_EVERY_MS, lastRollout, rolloutRunning,
       `${rt.playRollout.apps().length} Play apps; production checked every 3 h`));
+    if (rt.searchConsole.enabled()) items.push(every("search-console", "Search Console", SEARCH_CONSOLE_POLL_MS, lastSearchConsole, searchConsoleRunning,
+      "verifies sites, submits and removes sitemaps from the config; after merges and a daily sweep"));
+    if (rt.appleAds.enabled()) items.push(every("apple-ads", "Apple Ads", APPLE_ADS_POLL_MS, lastAppleAds, appleAdsRunning,
+      `${rt.appleAds.apps().length} apps; ${rt.config.appleAds!.weeklyCap}/week cap checked hourly, changes once a day`));
     if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
       `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
     if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
@@ -726,7 +1085,11 @@ async function loop(rt: Runtime): Promise<void> {
     }
     items.push(every("auto-retry", "Auto-retry", AUTO_RETRY_EVERY_MS, lastAutoRetry, autoRetryRunning,
       `failed jobs with an open issue, while nothing is queued: ${AUTO_RETRY_DELAYS_MS.length} retries, ${AUTO_RETRY_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} after each failure`));
-    if (rt.artifacts.enabled() && leads()) {
+    if (rt.config.issueSweep !== false) items.push(every("issue-sweep", "Issue sweep", ISSUE_SWEEP_EVERY_MS, lastIssueSweep, issueSweepRunning,
+      "issues closed as fixed: open issues isobot filed for the same problem are closed as duplicates"));
+    items.push(every("pr-pursuit", "PR pursuit", PURSUIT_EVERY_MS, lastPursuit, pursuitRunning,
+      `PRs the gate left to you, while nothing is queued: a judge sends each back to work or closes it, ${PURSUIT_DELAYS_MS.length} rounds, ${PURSUIT_DELAYS_MS.map(ms => `${ms / 3_600_000} h`).join(" / ")} apart`));
+    if (rt.artifacts.enabled() && leads("artifacts")) {
       const last = rt.artifacts.lastAt();
       items.push({ id: "artifacts", name: "Artifacts", cadence: `every ${rt.artifacts.everyMs() / 3_600_000} h`, lastAt: last,
         nextAt: artifactsRunning ? null : last ? new Date(Date.parse(last) + rt.artifacts.everyMs()).toISOString() : now.toISOString(), running: artifactsRunning,
@@ -773,7 +1136,8 @@ async function loop(rt: Runtime): Promise<void> {
   }) : null;
   // Merged isobot changes reach this runner: pulled, built, deployed, then a restart once idle. A config change
   // that only touches repos and defaults applies in place instead (configChange).
-  const selfUpdate = rt.config.selfUpdate ? new SelfUpdate({
+  // The control container doesn't update itself: a merge deploys a new image (docs/control.md).
+  const selfUpdate = rt.config.selfUpdate && rt.env.role !== "control" ? new SelfUpdate({
     root: LIVE_ROOT, config: rt.config.selfUpdate, notify: text => rt.notifier.discord(text, [], { handoff: false }),
     reloadConfig: () => {
       let next: RunnerConfig;
@@ -795,8 +1159,8 @@ async function loop(rt: Runtime): Promise<void> {
   const leadership = rt.leadership;
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
-    leadership.idle = () => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !siteAuditRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !scrawlRunning && !feedbackRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+    leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !feedbackRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -804,18 +1168,19 @@ async function loop(rt: Runtime): Promise<void> {
       if (renewing || stopping) return;
       renewing = true;
       try {
-        const change = await leadership.tick();
-        if (change?.kind === "gained") {
-          // Fresh services, so the chat reads the state the last leader left rather than what it held before.
-          stopLeaderServices();
-          await startLeaderServices();
-          if (rt.env.heartbeatUrl) void pingHeartbeat(rt.env.heartbeatUrl);
-          if (change.from) await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over from \`${change.from}\`: triage, chat, the board and the trains run here now`, [], { handoff: false }).catch(() => null);
-        } else if (change) {
-          stopLeaderServices();
-          if (change.kind === "yielded") {
-            await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed the lead to \`${change.to}\``
-              : `⏸️ \`${rt.env.runnerId}\` is paused and handed the lead on`, [], { handoff: false }).catch(() => null);
+        const changes = await leadership.tick();
+        const gained = changes.some(change => change.kind === "gained");
+        // Services follow their lanes: started where a lane was gained (fresh), stopped where one was lost.
+        if (changes.length) await startLeaderServices(gained);
+        else await startLeaderServices();
+        if (gained && rt.env.heartbeatUrl) void pingHeartbeat(rt.env.heartbeatUrl);
+        for (const change of changes) {
+          const lane = change.lane === "main" ? "" : ` the ${change.lane} lane`;
+          if (change.kind === "gained" && change.from) {
+            await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over${lane} from \`${change.from}\`: ${laneDuties(rt.config.cloudDuties, change.lane)} run here now`, [], { handoff: false }).catch(() => null);
+          } else if (change.kind === "yielded") {
+            await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed${lane || " the lead"} to \`${change.to}\``
+              : `⏸️ \`${rt.env.runnerId}\` is paused and handed${lane || " the lead"} on`, [], { handoff: false }).catch(() => null);
           }
         }
       } catch (error) {
@@ -828,11 +1193,17 @@ async function loop(rt: Runtime): Promise<void> {
     setInterval(() => void renew(), RENEW_MS).unref();
   }
   const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
+    : rt.env.role === "control" ? ` (control: ${leadership?.leads("cloud") ? "leads" : "waiting for"} the cloud lane${rt.env.builds ? ", builds" : ""})`
     : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
   await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
+  // Cloud builds' Xcode and device commands, on any runner with a relay token (builders included).
+  rt.relayAgent?.start();
   // Claims renew on their own clock too, so a long pass of the loop (a big triage, a slow GitHub) never lets
   // another runner take over a job this one is still working on.
   setInterval(() => void rt.pipeline.renewLeases().catch(error => console.warn(`[lease] ${(error as Error).message}`)), 60_000).unref();
+  // A PR waiting for CI is checked on its own clock too, so it merges seconds after CI passes, not at the next pass of
+  // the loop (pollSeconds). Does nothing while no PR waits for CI.
+  setInterval(() => void rt.pipeline.ciFollowUps().catch(error => console.warn(`[follow-up] ${(error as Error).message}`)), 5_000).unref();
   // Every runner shares its job history with the others through the watchdog (history.ts), on its own clock.
   if (rt.env.heartbeatUrl) {
     const history = new HistorySync({ client: httpHistory(rt.env.heartbeatUrl), store: rt.store, runnerId: rt.env.runnerId });
@@ -853,13 +1224,28 @@ async function loop(rt: Runtime): Promise<void> {
       treePolling = true;
       void (async () => {
         await rt.treeReporter?.flush();
-        if (rt.tree && leads() && !existsSync(pausedFile(rt.env))) await rt.tree.poll();
+        if (rt.tree && leads("tree") && !existsSync(pausedFile(rt.env))) await rt.tree.poll();
       })().catch(error => console.warn(`[tree] poll failed: ${(error as Error).message}`))
         .finally(() => { treePolling = false; });
     }, (rt.config.tree?.pollSeconds ?? 15) * 1000).unref();
   }
   let lastAdopt = 0;
   let wasOnBattery = false;
+  // The load governor reads the Mac every 15 s: pauses running builds while it's overloaded, lowers their priority
+  // while someone uses it, and sets how many may run (startQueued below).
+  let governed: GovernorState | null = null;
+  const govern = () => {
+    if (!rt.governor) return;
+    const before = governed;
+    governed = rt.governor.tick();
+    const g = governed;
+    backgroundChildren(g.background);
+    for (const p of PLATFORMS) rt.deviceBudget.setLimit(p, deviceSlots(g.mode, rt.deviceBudget.ceiling[p]));
+    if (pauseChildren(g.pause)) console.log(g.pause ? `[governor] pausing running builds: ${g.why}` : "[governor] resuming builds");
+    if (!before || before.mode !== g.mode || before.limit !== g.limit) console.log(`[governor] ${g.mode}: ${g.limit}/${g.ceiling} builds (${g.why})`);
+  };
+  govern();
+  if (rt.governor) setInterval(govern, 15_000).unref();
   while (!stopping) {
     const manuallyPaused = existsSync(pausedFile(rt.env));
     if (!manuallyPaused) {
@@ -869,64 +1255,75 @@ async function loop(rt: Runtime): Promise<void> {
         const battery = rt.env.pauseOnBattery && onBattery();
         if (battery !== wasOnBattery) console.log(battery ? "[runner] on battery: taking no new work" : "[runner] on power again");
         wasOnBattery = battery;
-        if (!battery) await rt.pipeline.discover();
+        // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
+        const building = !battery && rt.env.builds;
+        if (building) await rt.pipeline.discover();
+        // A runner that doesn't build hands its jobs that need a build to the ones that do.
+        if (!rt.env.builds) {
+          const given = await rt.pipeline.handOffQueued().catch(error => { console.warn(`[lease] hand-off: ${(error as Error).message}`); return []; });
+          if (given.length) console.log(`[runner] handed off to a runner that builds: ${given.join(", ")}`);
+        }
         // Another Mac's lapsed claims (it slept or was switched off mid-job): every runner with room takes them over.
-        if (!battery && !selfUpdate?.pending && Date.now() - lastAdopt > ADOPT_EVERY_MS) {
+        if (building && !selfUpdate?.pending && Date.now() - lastAdopt > ADOPT_EVERY_MS) {
           lastAdopt = Date.now();
           await rt.pipeline.adoptLapsed();
         }
         // A built update waiting to restart: let running builds finish, start no new ones.
-        if (!selfUpdate?.pending && !battery) rt.pipeline.startQueued();
+        if (!selfUpdate?.pending && building) {
+          // Rate what's runnable first (rules, else a small model call, within a budget), so the most severe starts first.
+          await rt.priorities.prepare(rt.store.runnable()).catch(error => console.warn(`[priority] ${(error as Error).message}`));
+          rt.pipeline.startQueued();
+        }
         await rt.pipeline.followUp();
         await rt.pipeline.cleanUp();
         // Everything below runs once across all runners: on the primary, or the auto runner that leads.
-        if (leads()) {
+        if (leads("trains") || leads("production") || leads("play-train")) {
           trainTicking = true;
           try {
-            await rt.train.tick();
-            await rt.production.tick();
-            await rt.playTrain?.tick();
+            if (leads("trains")) await rt.train.tick();
+            if (leads("production")) await rt.production.tick();
+            if (leads("play-train")) await rt.playTrain?.tick();
           } finally {
             trainTicking = false;
           }
         }
         lastCycleError = null;
-        if (leads() && !contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
+        if (leads("content") && !contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
           lastContent = Date.now();
           contentRunning = true;
           // Research takes minutes: like triage it runs beside the cycle, one pass at a time.
           void rt.content.tick().catch(error => console.warn(`[content] failed: ${(error as Error).message}`))
             .finally(() => { contentRunning = false; });
         }
-        if (leads() && !asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
+        if (leads("aso") && !asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
           lastAso = Date.now();
           asoRunning = true;
           // Reading boards and research take minutes: beside the cycle, one pass at a time.
           void rt.aso.tick().catch(error => console.warn(`[aso] failed: ${(error as Error).message}`))
             .finally(() => { asoRunning = false; });
         }
-        if (leads() && rt.scrawl && !scrawlRunning && Date.now() - lastScrawl > (rt.config.scrawl?.pollSeconds ?? 60) * 1000) {
+        if (leads("scrawl") && rt.scrawl && !scrawlRunning && Date.now() - lastScrawl > (rt.config.scrawl?.pollSeconds ?? 60) * 1000) {
           lastScrawl = Date.now();
           scrawlRunning = true;
           // Building a bundle transcribes the narration, which takes a moment: beside the cycle, one pass at a time.
           void rt.scrawl.poll().catch(error => console.warn(`[scrawl] poll failed: ${(error as Error).message}`))
             .finally(() => { scrawlRunning = false; });
         }
-        if (leads() && rt.feedback && !feedbackRunning && Date.now() - lastFeedback > (rt.config.feedback?.pollSeconds ?? 60) * 1000) {
+        if (leads("feedback") && rt.feedback && !feedbackRunning && Date.now() - lastFeedback > (rt.config.feedback?.pollSeconds ?? 60) * 1000) {
           lastFeedback = Date.now();
           feedbackRunning = true;
           // Answering a question runs Claude for a minute or two: beside the cycle, one pass at a time.
           void rt.feedback.poll().catch(error => console.warn(`[feedback] poll failed: ${(error as Error).message}`))
             .finally(() => { feedbackRunning = false; });
         }
-        if (leads() && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
+        if (leads("aso") && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
           lastAsoPoll = Date.now();
           asoPolling = true;
           // Owners' ✅ on proposals, and approved listings waiting for an editable version.
           void rt.aso.poll().catch(error => console.warn(`[aso] poll failed: ${(error as Error).message}`))
             .finally(() => { asoPolling = false; });
         }
-        if (leads() && !analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
+        if (leads("analytics") && !analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
           lastAnalytics = Date.now();
           analyticsRunning = true;
           // Downloads take a while on a first backfill: beside the cycle, one pass at a time.
@@ -937,7 +1334,7 @@ async function loop(rt: Runtime): Promise<void> {
             if (rt.playAnalytics) await rt.playAnalytics.tick().catch(error => console.warn(`[play-analytics] failed: ${(error as Error).message}`));
           })().finally(() => { analyticsRunning = false; });
         }
-        if (leads() && !crashesRunning && Date.now() - lastCrashes > CRASHES_EVERY_MS && rt.crashes.enabled()) {
+        if (leads("crashes") && !crashesRunning && Date.now() - lastCrashes > CRASHES_EVERY_MS && rt.crashes.enabled()) {
           lastCrashes = Date.now();
           crashesRunning = true;
           // Beside the cycle, one pass at a time; a source's failure is kept for the check-in, not thrown.
@@ -945,7 +1342,7 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[crashes] failed: ${(error as Error).message}`))
             .finally(() => { crashesRunning = false; });
         }
-        if (leads() && !securityRunning && Date.now() - lastSecurity > SECURITY_EVERY_MS && rt.security.enabled()) {
+        if (leads("security") && !securityRunning && Date.now() - lastSecurity > SECURITY_EVERY_MS && rt.security.enabled()) {
           lastSecurity = Date.now();
           securityRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
@@ -953,7 +1350,15 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
         }
-        if (leads() && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
+        if (leads("i18n") && !i18nRunning && Date.now() - lastI18n > I18N_EVERY_MS && rt.i18n.enabled()) {
+          lastI18n = Date.now();
+          i18nRunning = true;
+          // Beside the cycle: follows open i18n PRs, and at night translates one repository per look.
+          void rt.i18n.tick().then(({ repo, pr }) => { if (repo) console.log(`[i18n] ${repo}: ${pr ? `opened #${pr}` : "nothing to open"}`); })
+            .catch(error => console.warn(`[i18n] failed: ${(error as Error).message}`))
+            .finally(() => { i18nRunning = false; });
+        }
+        if (leads("site-audit") && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
           lastSiteAudit = Date.now();
           siteAuditRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
@@ -961,7 +1366,23 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
         }
-        if (leads() && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
+        if (leads("experiments") && !experimentsRunning && Date.now() - lastExperiments > EXPERIMENTS_LOOK_MS && rt.experiments.enabled()) {
+          lastExperiments = Date.now();
+          experimentsRunning = true;
+          // Beside the cycle, one app per look when it's due; a failure is posted once and retried next period.
+          void rt.experiments.tick().then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[experiments] ${repo}: ${snapshot.key} ${snapshot.action}${snapshot.filed.length ? `, opened ${snapshot.filed.join(" ")}` : ""}`); })
+            .catch(error => console.warn(`[experiments] failed: ${(error as Error).message}`))
+            .finally(() => { experimentsRunning = false; });
+        }
+        if (leads("job-review") && !jobReviewRunning && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
+          lastJobReview = Date.now();
+          jobReviewRunning = true;
+          // Beside the cycle, one repository per look when it's due; a failure is reported and retried in an hour.
+          void rt.jobReview.tick().then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[job-review] ${repo}: ${snapshot.applied.length} applied, ${snapshot.held.length} held, ${snapshot.failed.length} refused`); })
+            .catch(error => console.warn(`[job-review] failed: ${(error as Error).message}`))
+            .finally(() => { jobReviewRunning = false; });
+        }
+        if (leads("outcomes") && !outcomesRunning && Date.now() - lastOutcomes > OUTCOMES_LOOK_MS) {
           lastOutcomes = Date.now();
           outcomesRunning = true;
           // Beside the cycle: the watcher reads GitHub every 6 h itself; an eval (one review per case) only runs when due.
@@ -975,7 +1396,7 @@ async function loop(rt: Runtime): Promise<void> {
           })().catch(error => console.warn(`[outcomes] failed: ${(error as Error).message}`))
             .finally(() => { outcomesRunning = false; });
         }
-        if (leads() && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
+        if (leads("artifacts") && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
           lastArtifactsTry = Date.now();
           artifactsRunning = true;
           // Lists at most every artifacts.everyHours itself; a failure is logged and tried again half an hour later.
@@ -983,14 +1404,28 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[artifacts] failed: ${(error as Error).message}`))
             .finally(() => { artifactsRunning = false; });
         }
-        if (leads() && !rolloutRunning && Date.now() - lastRollout > CRASHES_EVERY_MS && rt.playRollout?.enabled()) {
+        if (leads("play-rollout") && !rolloutRunning && Date.now() - lastRollout > CRASHES_EVERY_MS && rt.playRollout?.enabled()) {
           lastRollout = Date.now();
           rolloutRunning = true;
           // Reads Play at most every 3 hours itself; a failure is posted once and retried, never thrown.
           void rt.playRollout.tick().catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
             .finally(() => { rolloutRunning = false; });
         }
-        if (leads() && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
+        if (leads("search-console") && !searchConsoleRunning && Date.now() - lastSearchConsole > SEARCH_CONSOLE_POLL_MS && rt.searchConsole.enabled()) {
+          lastSearchConsole = Date.now();
+          searchConsoleRunning = true;
+          // Does nothing until a merge or the daily sweep is due; each entry's error is logged inside, never thrown.
+          void rt.searchConsole.tick().catch(error => console.warn(`[search-console] failed: ${(error as Error).message}`))
+            .finally(() => { searchConsoleRunning = false; });
+        }
+        if (leads("apple-ads") && !appleAdsRunning && Date.now() - lastAppleAds > APPLE_ADS_POLL_MS && rt.appleAds.enabled()) {
+          lastAppleAds = Date.now();
+          appleAdsRunning = true;
+          // The cap check every pass, decisions once a day; errors are logged inside.
+          void rt.appleAds.tick().catch(error => console.warn(`[apple-ads] failed: ${(error as Error).message}`))
+            .finally(() => { appleAdsRunning = false; });
+        }
+        if (leads("betas") && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
           lastBetas = Date.now();
           betasRunning = true;
           // Each store's read failure is posted once and retried next pass; a failed post is retried, never thrown.
@@ -998,14 +1433,14 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
             .finally(() => { betasRunning = false; });
         }
-        if (leads() && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
+        if (leads("pricing") && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
           lastPricing = Date.now();
           pricingRunning = true;
           // Each app's failures are posted once and retried next pass; at most one decision run per pass.
           void rt.pricing.tick().catch(error => console.warn(`[pricing] failed: ${(error as Error).message}`))
             .finally(() => { pricingRunning = false; });
         }
-        if (leads() && !prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
+        if (leads("pr-sweep") && !prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
           lastPrPoll = Date.now();
           prSweepRunning = true;
           // A few GraphQL reads per repo; beside the cycle, one pass at a time. It never merges or pushes.
@@ -1014,18 +1449,58 @@ async function loop(rt: Runtime): Promise<void> {
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
         }
+        if (leads("issue-sweep") && rt.config.issueSweep !== false && !issueSweepRunning && Date.now() - lastIssueSweep > ISSUE_SWEEP_EVERY_MS) {
+          lastIssueSweep = Date.now();
+          issueSweepRunning = true;
+          // One model call per newly fixed issue that has open isobot-filed candidates; closes only isobot's own issues.
+          void rt.issueSweep.tick().then(async closes => {
+            if (closes.length) {
+              console.log(`[issue-sweep] closed ${closes.map(c => `${c.repo}#${c.number} (dup of #${c.of})`).join(", ")}`);
+              await rt.notifier.discord(formatIssueSweep(closes));
+            }
+          }).catch(error => console.warn(`[issue-sweep] failed: ${(error as Error).message}`))
+            .finally(() => { issueSweepRunning = false; });
+        }
         // Every runner closes its own resolved jobs; only the leader retries, across every runner's history.
         if (!autoRetryRunning && !rt.store.pausedUntil() && Date.now() - lastAutoRetry > AUTO_RETRY_EVERY_MS) {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, github: rt.github, leading: leads(), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n) }).then(result => {
+          void autoRetry({ store: rt.store, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
+            // Shadow only (decisions.ts): Jev's guess at how the retry goes, kept for `runner decisions`.
+            shadow: rt.decisions ? (job, attempt) => rt.decisions!.retryShadow(job, attempt, lastBuildSummary(rt.store, job.id)) : undefined }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
             for (const line of result.skipped) console.warn(`[auto-retry] skipped ${line}`);
           }).catch(error => console.warn(`[auto-retry] failed: ${(error as Error).message}`))
             .finally(() => { autoRetryRunning = false; });
         }
-        if (leads() && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
+        // PRs an away runner left (its Mac off for half a day): the leader brings them up to date or takes them over.
+        if (leads("pr-pursuit") && awayStatus && !adoptAwayRunning && Date.now() - lastAdoptAway > ADOPT_AWAY_EVERY_MS) {
+          lastAdoptAway = Date.now();
+          adoptAwayRunning = true;
+          void awayStatus().then(status => rt.pipeline.adoptAwayPrs(Object.fromEntries(Object.entries(status.runners).map(([id, seen]) => [id, seen.at]))))
+            .then(result => {
+              if (result.adopted.length || result.reconciled.length) console.log(`[adopt-away] took over ${result.adopted.join(", ") || "none"}; brought up to date ${result.reconciled.join(", ") || "none"}`);
+            }).catch(error => console.warn(`[adopt-away] failed: ${(error as Error).message}`))
+            .finally(() => { adoptAwayRunning = false; });
+        }
+        // Held PRs go back to work or close; nothing waits on the owner that a judge can settle (prPursuit.ts).
+        if (leads("pr-pursuit") && !pursuitRunning && !rt.store.pausedUntil() && Date.now() - lastPursuit > PURSUIT_EVERY_MS) {
+          lastPursuit = Date.now();
+          pursuitRunning = true;
+          void pursuePrs({
+            store: rt.store, github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
+            labels: { review: rt.config.labels.review, stop: rt.config.labels.stop },
+            canMerge: job => canMergeAlone(rt.config, job),
+          }).then(result => {
+            if (result.continued.length || result.closed.length || result.owner.length) {
+              console.log(`[pr-pursuit] continued ${result.continued.join(", ") || "none"}; closed ${result.closed.join(", ") || "none"}; left to you ${result.owner.join(", ") || "none"}`);
+            }
+            for (const line of result.skipped) console.warn(`[pr-pursuit] skipped ${line}`);
+          }).catch(error => console.warn(`[pr-pursuit] failed: ${(error as Error).message}`))
+            .finally(() => { pursuitRunning = false; });
+        }
+        if (leads("triage") && !triageRunning && Date.now() - lastTriage > rt.config.triageMinutes * 60_000) {
           lastTriage = Date.now();
           triageRunning = true;
           // Triage runs in the background so a slow pass never delays builds; one pass at a time.
@@ -1051,7 +1526,7 @@ async function loop(rt: Runtime): Promise<void> {
       // git and builds take a while: beside the cycle. It reports its own failures.
       void selfUpdate.tick().finally(() => { selfUpdating = false; });
     }
-    if (selfUpdate?.readyToRestart(rt.pipeline.activeJobs.length, runningChildren())) {
+    if (selfUpdate?.readyToRestart(rt.pipeline.activeJobs.length + rt.pipeline.releasing.length, runningChildren())) {
       await rt.notifier.discord(`♻️ isobot restarting into ${selfUpdate.pending!.sha.slice(0, 10)}`, [], { handoff: false }).catch(() => null);
       // launchd (KeepAlive) starts the new build.
       shutdown("self-update");
@@ -1064,19 +1539,40 @@ async function loop(rt: Runtime): Promise<void> {
         at: new Date().toISOString(), pid: process.pid, activeJobs: rt.pipeline.activeJobs,
         queued: rt.store.inState("queued").length, buildsPausedUntil: rt.store.pausedUntil(),
         manuallyPaused, lastTriageAt, lastCycleError,
+        ...governorBeat(governed as GovernorState | null),
       });
     } catch (error) {
       console.warn("[runner] heartbeat failed:", (error as Error).message);
     }
-    if (leads()) board?.tick();
+    if (leads("board")) board?.tick();
     await sleep(rt.config.pollSeconds * 1000);
   }
+}
+
+/**
+ * The lanes a runner asks for (docs/runner.md#lanes). A Mac (auto) asks for both: `main`, preferred on the always-on
+ * Mac, and `cloud` as a fallback for when the control container is down. The control container asks only for
+ * `cloud`, preferred, so it takes that lane back whenever it's up and never leads what only a Mac can do.
+ */
+export function leaderLanes(env: Pick<Environment, "role" | "leaderPreferred">): LaneOptions[] {
+  if (env.role === "control") return [{ lane: "cloud", preferred: true }];
+  return [{ lane: "main", preferred: env.leaderPreferred }, { lane: "cloud", preferred: false }];
+}
+
+/** "triage, chat, …": the duties a lane leads under this config, for Discord. */
+export function laneDuties(cloudDuties: readonly string[] | undefined, lane: "main" | "cloud"): string {
+  const names = (Object.keys(DUTIES) as Duty[]).filter(duty => laneOf(duty, cloudDuties) === lane);
+  return names.length ? names.join(", ") : "nothing yet";
+}
+
+function governorBeat(g: GovernorState | null): { governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string } } {
+  return g ? { governor: { mode: g.mode, limit: g.limit, ceiling: g.ceiling, paused: g.pause, why: g.why } } : {};
 }
 
 /** Herdr handoff: needs the bot (to add and read 💻) and the Herdr CLI; config can switch it off. */
 function handoffEnabled(config: RunnerConfig, env: Environment): boolean {
   // A builder's 💻 would open a tab in the Herdr on its own machine, not the one you're at.
-  if (env.role === "builder" || !env.discordBot || config.handoff?.enabled === false) return false;
+  if (env.role === "builder" || env.role === "control" || !env.discordBot || config.handoff?.enabled === false) return false;
   return Boolean(onPath(config.handoff?.herdrBin ?? "herdr"));
 }
 
@@ -1087,6 +1583,19 @@ function onPath(bin: string): string | null {
 }
 
 /** Polls for 💻 on isobot's messages and opens the conversation in the owner's Herdr. */
+/** The board's Mac-only actions ("Open in Claude Code"), polled by the runner leading the handoff duty (macActions.ts). */
+function startMacActions(rt: Runtime): (() => void) | null {
+  if (rt.env.role === "builder" || rt.env.role === "control" || !rt.env.board) return null;
+  const session = rt.config.handoff?.rexSession ?? "isobot";
+  const actions = new MacActions({
+    url: rt.env.board.url, token: rt.env.board.token,
+    repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`),
+    claude: (issue, by) => openJobInClaude(rt, issue, { session, via: `the board${by ? ` by @${by}` : ""}` }),
+  });
+  console.log(`[mac-actions] the board's "Open in Claude Code" opens tabs in Rex session "${session}"`);
+  return actions.start();
+}
+
 async function startHandoff(rt: Runtime): Promise<Handoff | null> {
   if (!rt.handoff || !rt.env.discordBot) return null;
   const discord = new DiscordApi(rt.env.discordBot.token);
@@ -1118,13 +1627,15 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
   return {
     config: rt.config, store: rt.store, github: rt.github, home: rt.env.home, chatDir, live,
     // Checkouts go under the chat's directory, the only place its Read tool can reach.
-    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubToken, undefined, path.join(chatDir, "checkouts")),
+    repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubAuth, undefined, path.join(chatDir, "checkouts")),
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
+    jobReview: rt.jobReview.enabled() ? rt.jobReview : undefined,
     crashes: rt.crashes.enabled() ? rt.crashes : undefined,
     security: rt.security.enabled() ? rt.security : undefined,
     playRatings: rt.playAnalytics ?? undefined,
+    searchConsole: rt.searchConsole.enabled() ? rt.searchConsole : undefined,
     ...(discord ? { discord: { api: discord.api, guildId: discord.guildId, webhookDir: path.join(rt.env.home, "webhooks") } } : {}),
     asc: async (args, { readOnly }) => {
       const result = await run("asc", args, {
@@ -1192,9 +1703,9 @@ async function startBoardChat(rt: Runtime, live: () => LiveStatus): Promise<Boar
 }
 
 /** `cloud-smoke`: every cloud-build step for real, against a throwaway clone and branch. Nothing is pushed. */
-async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean): Promise<boolean> {
+async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: boolean, engine: "claude" | "codex" = "claude"): Promise<boolean> {
   const home = mkdtempSync(path.join(tmpdir(), "isobot-cloud-smoke-"));
-  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubToken))!;
+  const cloud = cloudExecutor(rt.config, rt.env, (o, r) => new Repo(home, o, r, rt.env.githubAuth))!;
   const repo = cloud.repo(owner, name);
   const branch = `isobot/smoke-${Date.now()}`;
   const step = (label: string) => console.log(`[cloud-smoke] ${new Date().toISOString().slice(11, 19)} ${label}`);
@@ -1203,8 +1714,10 @@ async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: 
     const main = await repo.sync(await rt.github.defaultBranch(owner, name));
     step(`creating the sandbox workspace for ${branch}`);
     const dir = await repo.createWorkspace(branch, main);
-    step("running Claude Code in the sandbox");
-    const run = await cloud.builder.implement({
+    const builder = engine === "codex" ? cloud.codex : cloud.builder;
+    if (!builder) throw new Error("Codex isn't set up: add a builder.codex block to the config");
+    step(`running ${engine === "codex" ? "Codex" : "Claude Code"} in the sandbox`);
+    const run = await builder.implement({
       cwd: dir, sessionId: randomUUID(),
       task: "This is a smoke test of isobot's cloud builds. Create a file named ISOBOT_SMOKE.md at the repository root containing exactly the line `cloud build smoke test`, commit it, and reply with a one-sentence summary. Change nothing else.",
     });
@@ -1232,6 +1745,37 @@ async function cloudSmoke(rt: Runtime, owner: string, name: string, withChecks: 
   }
 }
 
+/**
+ * `codex-cloud-login`: a ChatGPT login of its own for cloud Codex. It's made in a folder nothing else uses, handed
+ * to the Worker, renewed once there (which also proves renewal works and leaves the copy here stale), and deleted
+ * here: one login, one holder (OpenAI's rule for ChatGPT-plan automation).
+ */
+async function codexCloudLogin(rt: Runtime): Promise<boolean> {
+  if (!rt.env.sandbox) { console.error("Set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN first"); return false; }
+  const api = new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token);
+  const home = path.join(rt.env.home, "codex-cloud");
+  const file = path.join(home, "auth.json");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (!existsSync(file)) {
+    console.log("Sign in with the ChatGPT account whose plan cloud builds should use. This makes a login just for the Worker; your own Codex stays signed in.\n");
+    const login = spawnSync(rt.env.codexBin, ["login", "--device-auth"], { stdio: "inherit", env: { ...process.env, CODEX_HOME: home } });
+    if (login.status !== 0 || !existsSync(file)) { console.error("The sign-in didn't finish; nothing was sent."); return false; }
+  }
+  try {
+    const stored = await api.storeCodexLogin(JSON.parse(readFileSync(file, "utf8")));
+    console.log(`Stored in the Worker: account ${stored.accountId}${stored.plan ? ` (${stored.plan})` : ""}.`);
+    const renewed = await api.renewCodexLogin();
+    console.log(`Renewed by the Worker: token valid until ${renewed.expiresAt}. It renews it from now on.`);
+    return true;
+  } catch (error) {
+    console.error(`Couldn't hand the login over: ${(error as Error).message}`);
+    return false;
+  } finally {
+    // Whatever happened, this copy is either stale (renewed in the Worker) or not to be used by two holders.
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
 async function doctor(rt: Runtime): Promise<boolean> {
   let ok = true;
   const report = (good: boolean, label: string, detail = "") => {
@@ -1240,11 +1784,29 @@ async function doctor(rt: Runtime): Promise<boolean> {
   };
   report(true, `Runner \`${rt.env.runnerId}\``, rt.env.role === "builder"
     ? "builder: builds approved issues only (no triage, chat, board, handoff, trains or store reads)"
-    : rt.env.role === "auto" ? `auto: builds, and every duty while it holds the watchdog's lease${rt.env.leaderPreferred ? " (preferred: takes the lead back when it's up)" : ""}`
+    : rt.env.role === "auto" ? `auto: ${rt.env.builds ? "builds, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
+    : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds ? " and builds" : ", no builds"}`
     : "primary: every duty");
+  if (rt.env.role === "control") {
+    // Claude Code's sandbox (failIfUnavailable) needs bubblewrap with user namespaces on Linux; without it every
+    // agent call (triage, chat, reviews) fails, so say so up front.
+    const bwrap = await run("bwrap", ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-all", "true"], { cwd: rt.env.home, timeoutMs: 15_000 })
+      .catch(error => ({ code: 1, stdout: "", stderr: String(error), timedOut: false }));
+    report(bwrap.code === 0, "Claude Code's Linux sandbox (bubblewrap)", bwrap.code === 0 ? "" : bwrap.stderr.slice(0, 200));
+    report(/^(1|true|yes)$/i.test(process.env.ISOBOT_STORE_MIRROR ?? ""), "Store mirror on", "a fresh Container starts from the mirrored store");
+    report(true, "Cloud lane", `cloudDuties: ${rt.config.cloudDuties?.length ? rt.config.cloudDuties.join(", ") : "none yet: this runner idles until a duty moves"}`);
+  }
   const auth = await run(rt.env.claudeBin, ["auth", "status"], { cwd: rt.env.home, timeoutMs: 30_000 }).catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
   const method = /"authMethod":\s*"([^"]+)"/.exec(auth.stdout)?.[1];
   report(auth.code === 0 && /"loggedIn":\s*true/.test(auth.stdout), "Claude Code signed in", method ? `auth method ${method}` : auth.stdout.slice(0, 200));
+  if (rt.config.builder.codex) {
+    const codex = await run(rt.env.codexBin, ["login", "status"], { cwd: rt.env.home, timeoutMs: 30_000, env: { ...process.env, CODEX_HOME: rt.env.codexHome } })
+      .catch(error => ({ code: 1, stdout: String(error), stderr: "", timedOut: false }));
+    const said = `${codex.stdout}\n${codex.stderr}`.trim();
+    // Optional: without it, this Mac's Codex steps go to Claude (and Codex never builds public repositories anyway).
+    if (codex.code === 0 && /logged in/i.test(said)) report(true, "Codex signed in (this Mac)", `${said.split("\n")[0]} (CODEX_HOME ${rt.env.codexHome})`);
+    else console.log(`ℹ️  This Mac's isobot Codex isn't signed in, so its Codex steps go to Claude. To use it (private repositories only): CODEX_HOME="${rt.env.codexHome}" ${rt.env.codexBin} login --device-auth`);
+  }
   const cloud = cloudRepos(rt.config);
   if (cloud.length && !rt.env.sandbox) report(false, `Cloud builds for ${cloud.join(", ")}`, "set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN");
   else if (rt.env.sandbox) {
@@ -1254,7 +1816,24 @@ async function doctor(rt: Runtime): Promise<boolean> {
       ? `${rt.env.sandbox.url}; builds there: ${cloud.join(", ") || "none yet (set executor: \"cloudflare\")"}`
       : health?.ok ? (authed as Error).message : `${rt.env.sandbox.url} unreachable`);
     await health?.body?.cancel();
+    const relayed = Object.keys(rt.config.repos).filter(repo => policyFor(rt.config, repo).macRelay);
+    const codexLogin = await new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token).codexLogin().catch((error: Error) => error);
+    if (codexLogin instanceof Error) report(false, "Cloud Codex login", codexLogin.message);
+    else if (codexLogin.signedIn) report(!codexLogin.lastError, "Cloud Codex on your ChatGPT plan", `account ${codexLogin.accountId}${codexLogin.plan ? ` (${codexLogin.plan})` : ""}; renewed ${codexLogin.lastRefresh}${codexLogin.lastError ? `; ${codexLogin.lastError}` : ""}`);
+    else if (rt.config.builder.codex) console.log("ℹ️  Cloud Codex has no ChatGPT login (npm run runner -- codex-cloud-login); cloud Codex steps go to Claude.");
+    if (relayed.length || rt.env.relay) {
+      const agents = await new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token).relayAgents().catch((error: Error) => error);
+      report(Array.isArray(agents) && (agents.length > 0 || !relayed.length), "Mac relay", Array.isArray(agents)
+        ? `${agents.length ? agents.map(a => `${a.id} (${a.caps.join(", ")}; ${a.busy}/${a.slots} busy)`).join(", ") : "no Mac connected"}; this Mac ${rt.env.relay ? `serves it (${rt.env.relay.slots} at once)` : "doesn't (set ISOBOT_RELAY_AGENT_TOKEN)"}; repos: ${relayed.join(", ") || "none yet (set macRelay)"}`
+        : agents.message);
+    }
   }
+  console.log(rt.decisions
+    ? "ℹ️  Jev (OPENROUTER_API_KEY): rates severities it is sure of and shadows triage and auto-retry; `decisions` reports agreement."
+    : "ℹ️  Jev is off (no OPENROUTER_API_KEY in runner.env): Haiku rates every severity, as before.");
+  console.log(rt.env.openrouterKey
+    ? `ℹ️  Outside-originated changes that trip the outside-change checks get a second review from ${outsideLimits(rt.config).reviewModel}; up to ${outsideLimits(rt.config).mergesPerDay} merge on their own per repository a day.`
+    : "⚠️  No OPENROUTER_API_KEY: outside-originated changes that trip the outside-change checks go to you instead of a second reviewer.");
   if (process.env.ANTHROPIC_API_KEY) console.log("ℹ️  ANTHROPIC_API_KEY is set in the runner's environment; builders never receive it, so they use the subscription login.");
   for (const { owner, repo } of configuredRepos(rt.config)) {
     try {
@@ -1306,7 +1885,8 @@ async function doctor(rt: Runtime): Promise<boolean> {
     report(Array.isArray(herdr), `Herdr handoff (${HANDOFF} on isobot's messages)`,
       Array.isArray(herdr) ? `${herdr.length} workspace(s); give the bot Manage Messages so a tap resets itself` : `${herdr.message} (is Herdr running?)`);
   } else console.log(`➖ Herdr handoff off (needs the Discord bot and the herdr CLI; handoff.enabled false switches it off)`);
-  report(existsSync("/usr/bin/sandbox-exec"), "Check sandbox (sandbox-exec) available");
+  // Local checks run under sandbox-exec; the control container has none and runs every check in a build sandbox.
+  if (process.platform === "darwin") report(existsSync("/usr/bin/sandbox-exec"), "Check sandbox (sandbox-exec) available");
   if (rt.env.heartbeatUrl) {
     const pinged = await pingHeartbeat(rt.env.heartbeatUrl);
     report(pinged, "External heartbeat (ISOBOT_HEARTBEAT_URL)", pinged ? "pinged" : "the ping failed; check the URL");
@@ -1315,10 +1895,24 @@ async function doctor(rt: Runtime): Promise<boolean> {
   const age = heartbeatAge(beat);
   if (age === null) console.log("➖ Runner heartbeat: none yet (service not started?)");
   else report(age < rt.config.pollSeconds * 3000, "Runner heartbeat", `${Math.round(age / 1000)}s ago${beat?.lastCycleError ? `, last error: ${beat.lastCycleError.slice(0, 120)}` : ""}`);
+  const mirror = mirrorDoctorLine(rt.store);
+  if (mirror.good === null) console.log(`➖ ${mirror.label}`);
+  else report(mirror.good, mirror.label, mirror.detail);
   const pausedUntil = rt.store.pausedUntil();
   if (pausedUntil) console.log(`⏸  Builds paused until ${pausedUntil} (Claude usage limit)`);
   console.log(`➖ State: ${rt.env.home}${existsSync(pausedFile(rt.env)) ? " (PAUSED)" : ""}`);
   return ok;
+}
+
+/** The watchdog's status (who leads, its last healthy ping), when ISOBOT_HEARTBEAT_URL points at one; else null. */
+function watchdogStatus(heartbeatUrl: string | undefined): (() => ReturnType<ReturnType<typeof httpCoordinator>["status"]>) | null {
+  if (!heartbeatUrl) return null;
+  try {
+    const coordinator = httpCoordinator(heartbeatUrl);
+    return () => coordinator.status();
+  } catch {
+    return null; // a plain dead-man's switch (healthchecks.io…) has no status to read
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1330,27 +1924,54 @@ const HELP = `isobot runner
   run                 Loop forever: claim approved issues, build, review, merge, release, triage
   once                Claim and build whatever is approved right now, then exit
   triage              Run one triage pass over Discord, GitHub and email, then exit
+  decisions [--days n] [--json]
+                      How the decision model (Jev, with OPENROUTER_API_KEY) agrees with isobot: severities it decided
+                      or left to Haiku, its shadow triage answers against Claude's, and its auto-retry guesses against
+                      how the retries went (docs/runner.md#decision-model)
   status              Show recent jobs
+  stores [--json | --watch [seconds]]
+                      App Store and Google Play money, downloads and subscriptions from the numbers the runner already
+                      keeps (no store calls). --watch is a full-screen view that re-reads every 300 s by default
+                      (Rex: "isobot: Store Numbers", runner/rex/isobot.lua)
+  queue [--json | --watch [seconds]]
+                      What's building, queued (in the order it starts them), waiting on CI or review, and failed
+                      lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
+                      a job, Enter or a click shows its details, and it reports the runner's state to the terminal
+                      tab (Rex, see runner/rex/isobot.lua); it rates unrated jobs' severity with a small model
+                      in the background (--no-rate: don't); --json is for scripts
+  job <approve | stop | retry | dismiss> <repo#n>
+                      Approve, stop, build again or dismiss an issue, like the buttons on the board
   setup               Create the isobot labels in every configured repository
   doctor              Check Claude Code, GitHub, Pi and optional sources
   shared [status | seed]
                       auto role: who leads and which runners the watchdog has seen (status, the default), or
                       load the watchdog's empty shared copy from this Mac's state (seed; once, on the Mac that
                       has been primary)
+  store-mirror [status | seed | restore]
+                      The copy of runner.sqlite in the watchdog (ISOBOT_STORE_MIRROR): what waits to be sent and
+                      what the watchdog has (status), send every row now (seed), or fill a new, empty store from it
+                      (restore; the runner does that itself at start)
   pause | resume      Stop or restart new work (running builds finish)
   drain [minutes]     Pause and wait (default 15 min) for running builds to finish; exits 3 if some still run
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
+  claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]
+                      Open a job in Claude Code in a new Rex tab: your last conversation about it, else isobot's
+                      builder session forked, else a new one given the issue and the whole timeline. --list shows them.
+                      The Rex app it's run from (--client, else the terminal's) goes to the new tab
+  verify <repo#n>...  Re-check open PRs left for you: device checks become e2e tests the runner runs on test devices
   retry <repo#n> [note] Build an issue again (a failed or finished job, or a new one); the note goes to the builder
   inspect [repo#n] [--follow] [--json]
                       Timeline of what isobot did, across jobs or for one, and what it will check next
   grants [repo]       Who may approve, stop, merge, chat and hand off, and each repo's merge rules
   release <repo#n>    Run a merged job's release.onMerge again (one a restart interrupted, or that failed)
-  cloud-smoke <repo> [--checks]
-                      One real build in a Cloudflare build sandbox: clone, Claude Code, optionally the
+  codex-cloud-login   Sign cloud Codex in to your ChatGPT plan: a login of its own, handed to the sandbox
+                      Worker, which is from then on its only holder (docs/engines.md)
+  cloud-smoke <repo> [--checks] [--codex]
+                      One real build in a Cloudflare build sandbox: clone, Claude Code (or Codex), optionally the
                       site's content checks, and the commit back into a throwaway clone. Never pushes
-  content <repo> research [--dry-run] | report
+  content <repo> research [--dry-run] | report | ai
                       Run a site's content research now (files an issue; --dry-run prints the brief instead)
                       or its weekly search report
   aso <repo | package> snapshot | report | research [--dry-run]
@@ -1376,6 +1997,13 @@ const HELP = `isobot runner
   play rollout [run | resume <package>]
                       Print what the Play rollout train would do with each staged production rollout (default),
                       do it now (run), or resume a rollout it halted, accepting the crashes it halted for (resume)
+  search-console [run]
+                      Print each Search Console entry and whether it's done (default), or reconcile every entry
+                      now, like the daily sweep (run): verify sites, add the owner, submit and remove sitemaps
+  apple-ads [status | run [--dry-run] | report | pause <campaign id> | enable <campaign id>]
+                      Print the mode, the cap and each campaign (default); check the cap and make today's changes
+                      now (run; --dry-run prints them and changes nothing); print the weekly report (report); or
+                      pause or enable a campaign (enable checks the cap first)
   betas [run]
                       Print each app's newest TestFlight and Google Play testing build and whether it would be
                       posted (default), or read the stores and post new betas in each app's Discord channel now (run)
@@ -1389,16 +2017,29 @@ const HELP = `isobot runner
   review-eval [run [max] | cases]
                       The reviewer's last eval score (default), replay the reviewer on the stored cases now (run),
                       or list the cases: bad merges it must block and clean ones it must let through (cases)
+  i18n [status | run [owner/repo] | resume owner/repo]
+                     The i18n train: what each repo is missing; "run" translates one repo now and opens its PR
   security [sync [owner/repo] | checkin | show <id>]
                       Audit the next repository not audited today, or the one named, now (sync), print the
                       check-in's security section (checkin, the default), or print a finding's private details (show)
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
-                      last audit (checkin, the default)`;
+                      last audit (checkin, the default)
+  experiments [sync [owner/repo] | checkin]
+                      Read the next app's experiment report now and act on it (sync), or print each app's last
+                      look (checkin, the default)
+  job-review [sync [owner/repo] | checkin]
+                      Review the job board queue now (sync; the first board, or the one named), or print each
+                      board's last review (checkin, the default)`;
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
   if (command === "help" || command === "--help") return console.log(HELP);
+  // A new disk (a container's) gets its store back from the watchdog before anything opens it (storeMirror.ts).
+  if (command === "run") {
+    loadEnvFiles();
+    await restoreStoreOnStart(loadEnvironment());
+  }
   const rt = runtime();
   switch (command) {
     case "run":
@@ -1408,6 +2049,7 @@ async function main(): Promise<void> {
       await rt.pipeline.recover();
       const claimed = await rt.pipeline.discover();
       console.log(`[once] claimed ${claimed.length} issue(s)`);
+      await rt.priorities.prepare(rt.store.runnable()).catch(error => console.warn(`[priority] ${(error as Error).message}`));
       await Promise.all(rt.pipeline.startQueued());
       await rt.pipeline.followUp();
       await rt.pipeline.settled();
@@ -1417,22 +2059,175 @@ async function main(): Promise<void> {
     case "triage": {
       acquireLock(rt.env);
       const report = await triage(rt);
+      await rt.decisions?.settled();
       console.log(JSON.stringify(report, null, 2));
       return;
     }
+    case "decisions": {
+      const args = process.argv.slice(3);
+      const at = args.indexOf("--days");
+      const days = at === -1 ? null : Number(args[at + 1]);
+      if (days !== null && !(days > 0 && days <= 3650)) { console.error("Usage: decisions [--days n] [--json]"); process.exitCode = 2; return; }
+      const report = decisionReport(rt.store, {
+        sinceIso: days ? new Date(Date.now() - days * 86_400_000).toISOString() : "",
+        retriesOf: id => ledger(rt.store, id).count,
+      });
+      if (!rt.decisions) console.error("ℹ️  OPENROUTER_API_KEY isn't set in runner.env, so nothing asks Jev; this is what was stored before.\n");
+      console.log(args.includes("--json") ? JSON.stringify(report, null, 1) : formatDecisionReport(report));
+      return;
+    }
     case "status": {
-      const beat = readHeartbeat(rt.env.home);
+      const beat = await shownHeartbeat(readHeartbeat(rt.env.home), rt.config.pollSeconds * 3000, watchdogStatus(rt.env.heartbeatUrl));
       const age = heartbeatAge(beat);
       console.log(age === null ? "runner: no heartbeat (not running?)"
-        : `runner: ${age < rt.config.pollSeconds * 3000 ? "alive" : "STALE"} (heartbeat ${Math.round(age / 1000)}s ago)` +
+        : `runner: ${age < rt.config.pollSeconds * 3000 ? "alive" : "STALE"} (heartbeat ${Math.round(age / 1000)}s ago${beat!.runner ? ` from ${beat!.runner}` : ""})` +
           `${beat!.activeJobs.length ? `, building ${beat!.activeJobs.join(", ")}` : ""}${beat!.queued ? `, ${beat!.queued} queued` : ""}` +
           `${beat!.manuallyPaused ? ", PAUSED" : ""}${rt.store.pausedUntil() ? `, usage-limit pause until ${rt.store.pausedUntil()}` : ""}`);
       // Every runner's jobs (history.ts); another Mac's are marked @runner.
       for (const job of rt.store.history(30)) {
-        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}${job.runner ? ` @${job.runner}` : ""}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}`);
+        console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}${job.runner ? ` @${job.runner}` : ""}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}${pursuitLine(rt.store, job) ? `\n      ↻ ${pursuitLine(rt.store, job)}` : ""}`);
       }
       const pending = followUpLines(rt.store.followUps());
       if (pending.length) console.log(`\nFollow-ups:\n${pending.map(line => `  ${line}`).join("\n")}`);
+      return;
+    }
+    case "stores": {
+      const args = process.argv.slice(3);
+      const read = () => storesSnapshot(buildMetrics(rt.config, rt.store));
+      if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));
+      const watch = args.indexOf("--watch");
+      if (watch === -1) {
+        const snap = read();
+        const color = Boolean(process.stdout.isTTY);
+        return console.log([header(snap, { period: 30, color }), "", ...storesLines(snap, { width: process.stdout.columns ?? 120, period: 30, color }).lines].join("\n"));
+      }
+      const seconds = Number(args[watch + 1] ?? 300);
+      if (!(seconds >= 5 && seconds <= 3600)) throw new Error("Usage: stores --watch [seconds, 5-3600]");
+      const board = `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/?view=growth`;
+      return runStoresTui({
+        read, seconds,
+        // In Rex, `rex open` opens it on the device whose app shows the tab; elsewhere, on this Mac.
+        open: async () => {
+          const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", board], { timeout: 15_000 }).status === 0 : false;
+          if (!viaRex) spawnSync("/usr/bin/open", [board], { timeout: 15_000 });
+        },
+      });
+    }
+    case "queue": {
+      const args = process.argv.slice(3);
+      const origins = OriginCache.in(rt.env.home, rt.config.labels.hotfix);
+      const lookup = (job: { owner: string; repo: string; number: number }) => rt.github.issue(job.owner, job.repo, job.number);
+      // A Mac whose own runner is off (the MacBook) shows the leader's heartbeat from the watchdog, read at most every 20 s.
+      const watchdog = watchdogStatus(rt.env.heartbeatUrl);
+      let remote: { at: number; status: Promise<Awaited<ReturnType<NonNullable<typeof watchdog>>>> } | null = null;
+      const cachedWatchdog = watchdog && (() => {
+        if (!remote || Date.now() - remote.at > 20_000) remote = { at: Date.now(), status: watchdog() };
+        return remote.status;
+      });
+      const shown = () => {
+        const failedSince = new Date(Date.now() - FAILED_WINDOW_MS).toISOString();
+        return rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed")
+          .filter(job => job.state !== "failed" || job.updatedAt >= failedSince);
+      };
+      const snapshot = async (): Promise<QueueSnapshot> => {
+        const now = new Date();
+        const jobs = shown();
+        // Each issue's origin, open date and rule-based severity are read from GitHub once, then kept (origin.ts).
+        origins.load();
+        await origins.fill(jobs, lookup);
+        origins.save();
+        return queueSnapshot({
+          now, heartbeat: await shownHeartbeat(readHeartbeat(rt.env.home), rt.config.pollSeconds * 3000, cachedWatchdog, now.getTime()), aliveMs: rt.config.pollSeconds * 3000,
+          paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
+          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), pursuitLine: job => job.kind === "issue" && canMergeAlone(rt.config, job) ? pursuitLine(rt.store, job) : null, facts: id => origins.facts(id),
+        });
+      };
+      if (args.includes("--json")) return console.log(JSON.stringify(await snapshot(), null, 2));
+      const watch = args.indexOf("--watch");
+      if (watch === -1) return console.log(formatQueue(await snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
+      const seconds = Number(args[watch + 1] ?? 5);
+      if (!(seconds >= 1 && seconds <= 600)) throw new Error("Usage: queue --watch [seconds, 1-600]");
+      // The open tab rates what no rule could (severity.ts), two small model calls at a time, in the background; the
+      // palette and --json only read what's kept. One pass at a time; each rating shows on the next refresh.
+      let rating = false;
+      const rateInBackground = () => {
+        if (rating || args.includes("--no-rate")) return;
+        rating = true;
+        void origins.rate(shown(), lookup, severityRater(rt.decisions, input => rt.builder.rateSeverity(input)))
+          .catch(() => 0).finally(() => { rating = false; });
+      };
+      // Each expanded job's issue description, read once per run.
+      const issues = new Map<string, string[] | "loading" | { error: string }>();
+      // File requests from cloud builders (owner grants, docs/owner-helper.md): answered here, in the owner's account.
+      const owner = ownerGrantsFromEnv();
+      // Session files are looked up at most every few seconds per job: details are drawn on every key.
+      const sessionCache = new Map<string, { at: number; info: SessionInfo | null }>();
+      const cachedSession = (id: string) => {
+        const hit = sessionCache.get(id);
+        if (hit && Date.now() - hit.at < 5000) return hit.info;
+        const info = sessionInfo(id, claudeProjects());
+        sessionCache.set(id, { at: Date.now(), info });
+        return info;
+      };
+      return runQueueTui({
+        onClaude: (job, conversation, focus) => {
+          const [owner, repo] = job.repo.split("/");
+          return openJobInClaude(rt, { owner, repo, number: job.number }, { which: conversation, ref: focus });
+        },
+        ...(owner ? { requests: { read: () => owner.open(), approve: id => owner.approve(id), deny: id => owner.deny(id) } } : {}),
+        snapshot: async () => {
+          const snap = await snapshot();
+          rateInBackground();
+          return snap;
+        },
+        seconds,
+        onExpand: (job, redraw) => {
+          // Read once; a read that failed is tried again the next time the job is opened.
+          const known = issues.get(job.id);
+          if (known === "loading" || Array.isArray(known)) return;
+          issues.set(job.id, "loading");
+          const [owner, name] = job.repo.split("/");
+          rt.github.issue(owner, name, job.number)
+            .then(issue => issues.set(job.id, issueSummary(issue.body)))
+            .catch(error => issues.set(job.id, { error: (error as Error).message.split("\n")[0] }))
+            .finally(redraw);
+        },
+        details: (job, all) => {
+          const local = rt.store.historyJob(job.id);
+          const events = rt.store.historyEventRecords(job.id);
+          return jobDetails(job, {
+            now: new Date(),
+            events: (all ? events : events.slice(0, 6)).map(e => ({ at: e.at, text: describeEvent(e.kind, e.detail, null), runner: e.runner, ref: eventRef(e) })),
+            totalEvents: events.length,
+            showingAll: all && events.length > 6,
+            followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
+            issue: issues.get(job.id) ?? "loading",
+            lastError: local?.lastError ?? null,
+            attempts: local?.attempts ?? 0,
+            conversations: jobConversations(rt, job.id, cachedSession),
+          });
+        },
+        inspect: (job, ref, width) => eventInspector(job, rt.store.historyEventRecords(job.id), ref, {
+          now: new Date(), width,
+        }),
+      });
+    }
+    case "job": {
+      const [kind, target] = process.argv.slice(3);
+      const ref = target && resolveIssue(rt.config, target);
+      if (!(BOARD_ACTIONS as readonly string[]).includes(kind) || !ref) {
+        console.error(`Usage: job <${BOARD_ACTIONS.join(" | ")}> <owner/repo#n | repo#n>`);
+        process.exitCode = 2;
+        return;
+      }
+      const result = await runBoardAction(
+        { id: randomUUID(), kind: kind as BoardActionKind, repo: `${ref.owner}/${ref.repo}`, number: ref.number, by: "", via: "the terminal" },
+        {
+          labels: rt.config.labels, repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`), github: rt.github,
+          event: (jobId, text) => rt.store.event(jobId, "board_action", text),
+        });
+      console.log(result.text);
+      if (!result.ok) process.exitCode = 1;
       return;
     }
     case "shared": {
@@ -1443,14 +2238,21 @@ async function main(): Promise<void> {
         return console.log(`seeded the shared copy with ${rows} row(s) from ${rt.env.runnerId}`);
       }
       const status = await coordinator.status();
-      const lease = status.lease && status.lease.until > Date.now() ? status.lease : null;
-      console.log(lease ? `leader: ${lease.holder} (epoch ${lease.epoch}${lease.yieldTo ? `, handing over to ${lease.yieldTo}` : ""})` : "leader: none");
+      const leases = status.leases ?? { main: status.lease };
+      for (const lane of ["main", "cloud"] as const) {
+        const held = leases[lane] && leases[lane]!.until > Date.now() ? leases[lane]! : null;
+        console.log(`${lane} lane: ${held ? `${held.holder} (epoch ${held.epoch}${held.yieldTo ? `, handing over to ${held.yieldTo}` : ""})` : "no leader"}`
+          + ` — ${laneDuties(rt.config.cloudDuties, lane)}`);
+      }
       console.log(`shared state: version ${status.version}${status.version === 0 ? " (empty: run `shared seed` on the Mac that has been primary)" : ""}`);
       for (const [id, seen] of Object.entries(status.runners)) {
-        console.log(`  ${id.padEnd(12)} last seen ${Math.round((Date.now() - seen.at) / 1000)}s ago${seen.preferred ? ", preferred" : ""}${seen.leading ? ", leading" : ""}`);
+        console.log(`  ${id.padEnd(12)} last seen ${Math.round((Date.now() - seen.at) / 1000)}s ago${seen.preferred ? ", preferred" : ""}${seen.lanes?.length ? `, leads ${seen.lanes.join(" + ")}` : seen.leading ? ", leading" : ""}`);
       }
       return;
     }
+    case "store-mirror":
+      process.exitCode = await storeMirrorCommand(process.argv[3], rt.store, rt.env);
+      return;
     case "setup":
       for (const { owner, repo } of configuredRepos(rt.config)) {
         await rt.github.ensureLabels(owner, repo, rt.config.labels);
@@ -1537,6 +2339,28 @@ async function main(): Promise<void> {
       console.log(`noted on ${url}${job ? ` (job is ${job.state.replace("_", " ")}; the runner picks it up on its next pass)` : " (no isobot job for this issue yet)"}`);
       return;
     }
+    case "verify": {
+      // A PR left for the owner before device rounds existed: a note queues a revision, whose review lists device
+      // checks that then go back to the builder as e2e tests (deviceChecks.ts).
+      const targets = process.argv.slice(3);
+      const refs = targets.map(t => resolveIssue(rt.config, t));
+      if (!refs.length || refs.some(r => !r)) {
+        console.error("Usage: verify <owner/repo#n | repo#n>...");
+        process.exitCode = 2;
+        return;
+      }
+      for (const ref of refs) {
+        const job = rt.store.get(Store.jobId(ref!.owner, ref!.repo, ref!.number));
+        if (!job || !job.prNumber || !["pr_open", "awaiting_ci"].includes(job.state)) {
+          console.error(`${ref!.owner}/${ref!.repo}#${ref!.number}: no open isobot PR to verify (job is ${job?.state ?? "missing"})`);
+          process.exitCode = 1;
+          continue;
+        }
+        const url = await rt.github.note(ref!.owner, ref!.repo, ref!.number, `${VERIFY_NOTE}\n\n${TERMINAL_MARKER}`);
+        console.log(`noted on ${url}; the runner revises PR #${job.prNumber} on its next pass`);
+      }
+      return;
+    }
     case "retry": {
       const [target, ...words] = process.argv.slice(3);
       const ref = target && resolveIssue(rt.config, target);
@@ -1551,6 +2375,26 @@ async function main(): Promise<void> {
       }
       console.log(result.message);
       if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    case "claude": {
+      const args = process.argv.slice(3);
+      const valued = ["--session", "--client", "--resume"];
+      const target = args.find((a, i) => !a.startsWith("--") && !valued.includes(args[i - 1]));
+      const ref = target ? resolveIssue(rt.config, target) : null;
+      if (!ref) {
+        console.error("Usage: claude <owner/repo#n | repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]");
+        process.exitCode = 2;
+        return;
+      }
+      const jobId = Store.jobId(ref.owner, ref.repo, ref.number);
+      const value = (flag: string) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
+      if (args.includes("--list")) {
+        for (const c of jobConversations(rt, jobId)) console.log(`${c.key.padEnd(36)}  ${c.text}`);
+        return;
+      }
+      const which = args.includes("--new") ? "new" : args.includes("--builder") ? "builder" : value("--resume") ?? "best";
+      console.log(await openJobInClaude(rt, ref, { which, print: args.includes("--print"), session: value("--session"), client: value("--client") }));
       return;
     }
     case "inspect": {
@@ -1574,7 +2418,7 @@ async function main(): Promise<void> {
       const chatEnv = process.env.ISOBOT_CHAT_USERS ? "ISOBOT_CHAT_USERS" : process.env.ISOBOT_ALLOWED_USERS ? "ISOBOT_ALLOWED_USERS" : null;
       const ids = (process.env.ISOBOT_CHAT_USERS || process.env.ISOBOT_ALLOWED_USERS || "").split(",").map(s => s.trim()).filter(Boolean);
       console.log(explainGrants({
-        config: rt.config, viewer: await rt.github.viewer(), runnerId: rt.env.runnerId,
+        config: rt.config, viewer: await rt.github.identities(), runnerId: rt.env.runnerId,
         chatUsers: { ids, source: chatEnv ?? "The Discord bot's owner (ISOBOT_CHAT_USERS and ISOBOT_ALLOWED_USERS are unset)" },
         repo: ref ? `${ref.owner}/${ref.repo}` : target,
       }));
@@ -1593,26 +2437,31 @@ async function main(): Promise<void> {
       if (!result.ok) process.exitCode = 1;
       return;
     }
+    case "codex-cloud-login": {
+      process.exitCode = await codexCloudLogin(rt) ? 0 : 1;
+      return;
+    }
     case "cloud-smoke": {
-      const [target, flag] = process.argv.slice(3);
+      const [target, ...flags] = process.argv.slice(3);
       const ref = target && resolveIssue(rt.config, `${target}#1`);
       if (!ref || !rt.env.sandbox) {
-        console.error(ref ? "Set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN first" : "Usage: cloud-smoke <owner/repo | repo> [--checks]");
+        console.error(ref ? "Set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN first" : "Usage: cloud-smoke <owner/repo | repo> [--checks] [--codex]");
         process.exitCode = 2;
         return;
       }
-      process.exitCode = await cloudSmoke(rt, ref.owner, ref.repo, flag === "--checks") ? 0 : 1;
+      process.exitCode = await cloudSmoke(rt, ref.owner, ref.repo, flags.includes("--checks"), flags.includes("--codex") ? "codex" : "claude") ? 0 : 1;
       return;
     }
     case "content": {
       const [target, what, flag] = process.argv.slice(3);
       const site = contentRepos(rt.config).find(s => target && [s.repo, `${s.owner}/${s.repo}`, s.content.site].some(n => n.toLowerCase() === target.toLowerCase()));
-      if (!site || !["research", "report"].includes(what)) {
-        console.error(`Usage: content <${contentRepos(rt.config).map(s => s.repo).join(" | ") || "repo"}> research [--dry-run] | report`);
+      if (!site || !["research", "report", "ai"].includes(what)) {
+        console.error(`Usage: content <${contentRepos(rt.config).map(s => s.repo).join(" | ") || "repo"}> research [--dry-run] | report | ai`);
         process.exitCode = 2;
         return;
       }
       if (what === "report") console.log(await rt.content.report(site, true) ?? "(no report)");
+      else if (what === "ai") console.log(JSON.stringify(await rt.content.aiVisibility(site, true), null, 2));
       else console.log(JSON.stringify(await rt.content.maybeResearch(site, true, flag === "--dry-run"), null, 2));
       return;
     }
@@ -1687,6 +2536,28 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ last: rt.reviewEval.last(), cases: rt.reviewEval.cases().length }, null, 1));
       return;
     }
+    case "i18n": {
+      const [what = "status", repo] = process.argv.slice(3);
+      if (!rt.i18n.enabled()) { console.error("The i18n train is off: add \"i18n\": { \"languages\": [...] } to the runner config."); process.exitCode = 2; return; }
+      if (what === "resume") {
+        if (!repo) { console.error("usage: i18n resume owner/repo"); process.exitCode = 2; return; }
+        rt.i18n.resume(repo);
+        console.log(`${repo}: the i18n train opens PRs for it again`);
+        return;
+      }
+      if (what === "run") {
+        const { repo: done, pr } = await rt.i18n.tick(true, repo);
+        console.log(done ? `${done}: ${pr ? `opened PR #${pr}` : "nothing to open"}` : "nothing to run (an i18n PR is still open, or no such repo)");
+        if (done) console.log(JSON.stringify(rt.i18n.report(done)));
+        return;
+      }
+      for (const r of rt.i18n.repos()) {
+        const rep = rt.i18n.report(r);
+        const err = rt.store.cursor(`i18n:error:${r.toLowerCase()}`);
+        console.log(`${r}: ${rep ? `${rep.at.slice(0, 16)} missing ${rep.missing}, translated ${rep.translated}, dropped ${rep.dropped}${rep.pr ? `, PR #${rep.pr}` : ""}` : "not run yet"}${rt.i18n.paused(r) ? "  PAUSED (PRs kept failing CI)" : ""}${err ? `  (error: ${err})` : ""}`);
+      }
+      return;
+    }
     case "security": {
       const [what = "checkin", arg] = process.argv.slice(3);
       if (!rt.security.enabled()) {
@@ -1723,6 +2594,84 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "experiments": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.experiments.enabled()) {
+        console.error("Experiments are off: add \"experiments\": {} to the runner config and an experiments block to each repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, snapshot } = await rt.experiments.tick(true, arg);
+        console.log(!repo ? "Nothing to look at." : snapshot ? JSON.stringify(snapshot, null, 1) : `Couldn't read ${repo}'s report (see the check-in).`);
+      }
+      const { lines, flags } = rt.experiments.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no experiment looks recorded: run `experiments sync`)");
+      return;
+    }
+    case "job-review": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.jobReview.enabled()) {
+        console.error("The job review is off: add \"jobReview\": {} to the runner config and a jobReview block to the board's repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, snapshot } = await rt.jobReview.tick(true, arg);
+        console.log(!repo ? "Nothing to review." : snapshot ? (rt.jobReview.report(repo, snapshot) ?? `Reviewed ${repo}; nothing changed.`) : `Review of ${repo} failed: ${rt.jobReview.errors()[repo.toLowerCase()] ?? "see the log"}`);
+        if (repo && snapshot) console.log(JSON.stringify(snapshot, null, 1));
+      }
+      const { lines, flags } = rt.jobReview.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no job reviews recorded: run `job-review sync`)");
+      return;
+    }
+    case "search-console": {
+      if (!rt.searchConsole.enabled()) {
+        console.error("The Search Console reconcile is off: add a \"searchConsole\" block with sites or removeSitemaps to the runner config (docs/search-console.md).");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] === "run") {
+        const { changes, waiting, errors } = await rt.searchConsole.tick(true);
+        console.log([...changes, ...waiting.map(s => `${s}: waiting for verification file`), ...errors.map(e => `error: ${e}`)].join("\n") || "Nothing to change.");
+        if (errors.length) process.exitCode = 1;
+        return;
+      }
+      for (const line of rt.searchConsole.status()) console.log(line);
+      return;
+    }
+    case "apple-ads": {
+      if (!rt.appleAds.enabled()) {
+        console.error("Apple Ads is off: add an \"appleAds\" block with weeklyCap to the runner config and the ISOBOT_APPLE_ADS_* credentials to runner.env (docs/apple-ads.md).");
+        process.exitCode = 2;
+        return;
+      }
+      const sub = process.argv[3] ?? "status";
+      if (sub === "run") {
+        const dryRun = process.argv.includes("--dry-run");
+        const r = await rt.appleAds.tick(true, dryRun);
+        const lines = [...(r.breached ? ["Cap breached."] : []), ...r.changes, ...r.held.map(h => `${dryRun ? "would" : "held"}: ${h}`), ...r.errors.map(e => `error: ${e}`)];
+        console.log(lines.join("\n") || "Nothing to change.");
+        if (r.errors.length) process.exitCode = 1;
+        return;
+      }
+      if (sub === "report") {
+        for (const app of rt.appleAds.apps()) console.log(rt.appleAds.weekLine(app.adamId) ?? `${app.repo}: no week yet (run \`apple-ads run\`)`, "\n");
+        return;
+      }
+      if (sub === "pause" || sub === "enable") {
+        const id = Number(process.argv[4]);
+        if (!Number.isInteger(id) || id <= 0) {
+          console.error(`Usage: apple-ads ${sub} <campaign id>`);
+          process.exitCode = 2;
+          return;
+        }
+        console.log(sub === "pause" ? await rt.appleAds.pause(id) : await rt.appleAds.enable(id));
+        return;
+      }
+      for (const line of await rt.appleAds.status()) console.log(line);
       return;
     }
     case "betas": {
@@ -1875,3 +2824,14 @@ main().catch(error => {
   console.error("[runner] fatal:", error instanceof Error ? error.message : error);
   process.exit(1);
 });
+
+/** The owner's side of owner grants, when ~/Library/Application Support/isobot-owner/owner.env is set up. */
+function ownerGrantsFromEnv(): OwnerGrants | null {
+  const dir = process.env.ISOBOT_OWNER_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot-owner");
+  try {
+    const config = ownerConfig(parseEnvFile(readFileSync(path.join(dir, "owner.env"), "utf8")), homedir());
+    return config ? new OwnerGrants(config) : null;
+  } catch {
+    return null;
+  }
+}

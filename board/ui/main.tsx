@@ -2,7 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, Bot, CalendarClock, CalendarRange, CircleDot, CircleX, ExternalLink, GitMerge, GitPullRequest,
-  Check, Hammer, Shapes, Inbox, KanbanSquare, LayoutDashboard, ListChecks, LogOut, Pause, RefreshCw, RotateCcw, ShieldCheck, Square, Trash2, TrendingUp, X,
+  Check, Hammer, Shapes, Inbox, KanbanSquare, LayoutDashboard, ListChecks, LogOut, Pause, RefreshCw, RotateCcw, ShieldCheck, Square, SquareTerminal, Trash2, TrendingUp, X,
 } from 'lucide-react';
 import {
   ATTENTION, Chip, Empty, getJson, ItemRow, JobLink, Labels, labelTone, prNeedsYou, refAttrs, rel, full, SearchBox, Section, short,
@@ -163,7 +163,7 @@ function App() {
   if (!session.authenticated) return <SignIn configured={session.oauthConfigured !== false} />;
 
   const actions = mergeActions(board?.actions ?? [], sent);
-  const act = async (item: BoardItem, kind: ActionKind) => {
+  const act = async (item: TaskRef, kind: ActionKind) => {
     const response = await fetch('/api/actions', {
       method: 'POST', credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-Token': session.csrfToken ?? '' },
@@ -260,7 +260,7 @@ function App() {
         goAgents={() => setParams({ view: 'agents', state: '', q: '', source: '', app: '', period: '', date: '' })} />
       {!dockOpen ? <AgentFab agent={agent} open={() => openThread(agent.active)} /> : null}
 
-      {params.job && runner ? <JobPane id={params.job} runner={runner} items={board?.github?.items ?? []} now={now} close={() => setParams({ job: '' })} /> : null}
+      {params.job && runner ? <JobPane id={params.job} runner={runner} items={board?.github?.items ?? []} actions={actions} act={act} now={now} close={() => setParams({ job: '' })} /> : null}
     </div>
     </FocusProvider>
   );
@@ -416,7 +416,7 @@ function Stat({ label, value, icon, tone, onClick }: { label: string; value: num
 
 // ---------- tasks (the label queue as a board) ----------
 
-function Tasks({ items, jobs, actions, act, now, open }: { items: BoardItem[]; jobs: Job[]; actions: BoardAction[]; act: (item: BoardItem, kind: ActionKind) => Promise<void>; now: number; open: (id: string) => void }) {
+function Tasks({ items, jobs, actions, act, now, open }: { items: BoardItem[]; jobs: Job[]; actions: BoardAction[]; act: (item: TaskRef, kind: ActionKind) => Promise<void>; now: number; open: (id: string) => void }) {
   const weekAgo = now - 7 * 86_400_000;
   const done = jobs.filter(j => ['merged', 'released', 'shipped'].includes(j.state) && Date.parse(j.updatedAt) > weekAgo);
   return (
@@ -467,7 +467,11 @@ const ACTION_LABEL: Record<ActionKind, { label: string; doing: string; icon: Rea
   retry: { label: 'Retry', doing: 'Queuing a retry', icon: <RotateCcw size={13} /> },
   stop: { label: 'Stop', doing: 'Stopping', icon: <Square size={12} /> },
   dismiss: { label: 'Dismiss', doing: 'Dismissing', icon: <Trash2 size={13} />, tone: 'danger' },
+  claude: { label: 'Claude', doing: 'Opening Claude', icon: <SquareTerminal size={13} /> },
 };
+
+/** What an action is about: an issue, by its repository and number. */
+type TaskRef = { repo: string; number: number };
 
 /**
  * What can be done to a task from its labels, the same rules the runner applies (runner/src/boardActions.ts):
@@ -482,7 +486,7 @@ function taskActions(labels: string[]): ActionKind[] {
   else if (!inFlight && has('failed')) list.push('retry');
   else if (!inFlight) list.push('approve');
   if (!has('stop') && (has('ready') || has('building'))) list.push('stop');
-  list.push('dismiss');
+  list.push('claude', 'dismiss');
   return list;
 }
 
@@ -492,11 +496,13 @@ function mergeActions(board: BoardAction[], sent: BoardAction[]): BoardAction[] 
   return [...sent.filter(a => !ids.has(a.id)), ...board].sort((a, b) => b.at.localeCompare(a.at));
 }
 
-function lastAction(actions: BoardAction[], item: BoardItem): BoardAction | undefined {
+function lastAction(actions: BoardAction[], item: TaskRef): BoardAction | undefined {
   return actions.find(a => a.repo.toLowerCase() === item.repo.toLowerCase() && a.number === item.number);
 }
 
-function TaskActions({ item, last, act, now }: { item: BoardItem; last?: BoardAction; act: (item: BoardItem, kind: ActionKind) => Promise<void>; now: number }) {
+const CLAUDE_HINT = "Open it in Claude Code in a new Rex tab on your Mac: the builder's session if the Mac has it, else a new one given the issue and its timeline";
+
+function TaskActions({ item, last, act, now }: { item: BoardItem; last?: BoardAction; act: (item: TaskRef, kind: ActionKind) => Promise<void>; now: number }) {
   const [busy, setBusy] = useState<ActionKind | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [error, setError] = useState('');
@@ -529,13 +535,38 @@ function TaskActions({ item, last, act, now }: { item: BoardItem; last?: BoardAc
           const asking = kind === 'dismiss' && confirm;
           return (
             <button key={kind} className={`task-action ${meta.tone ?? ''} ${asking ? 'confirm' : ''}`} disabled={busy !== null}
-              title={kind === 'dismiss' ? 'Close the issue as not planned and clean up what isobot made' : undefined}
+              title={kind === 'dismiss' ? 'Close the issue as not planned and clean up what isobot made' : kind === 'claude' ? CLAUDE_HINT : undefined}
               onClick={() => void run(kind)}>
               {busy === kind ? <span className="spinner small" /> : meta.icon} {asking ? 'Close it?' : meta.label}
             </button>
           );
         })}
       </div>
+    </>
+  );
+}
+
+/** The side pane's "Open in Claude Code", with how the last click went. */
+function OpenInClaude({ task, actions, act, now }: { task: TaskRef; actions: BoardAction[]; act: (item: TaskRef, kind: ActionKind) => Promise<void>; now: number }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const last = actions.find(a => a.kind === 'claude' && a.repo.toLowerCase() === task.repo.toLowerCase() && a.number === task.number);
+  const pending = last?.state === 'pending';
+  const recent = last?.doneAt && now - Date.parse(last.doneAt) < 10 * 60_000 ? last : undefined;
+  const run = async () => {
+    setBusy(true);
+    setError('');
+    try { await act(task, 'claude'); } catch (err) { setError((err as Error).message); } finally { setBusy(false); }
+  };
+  return (
+    <>
+      <button className="button" disabled={busy || pending} title={CLAUDE_HINT} onClick={() => void run()}>
+        {busy || pending ? <span className="spinner small" /> : <SquareTerminal size={12} />} {pending ? 'Opening on your Mac…' : 'Open in Claude Code'}
+      </button>
+      {error ? <span className="task-status bad"><CircleX size={12} /> {error}</span>
+        : recent && !pending ? <span className={`task-status ${recent.state === 'failed' ? 'bad' : 'ok'}`} title={full(recent.doneAt)}>
+          {recent.state === 'failed' ? <CircleX size={12} /> : <Check size={12} />} {recent.result ?? (recent.state === 'failed' ? 'Failed' : 'Opened')}
+        </span> : null}
     </>
   );
 }
@@ -677,7 +708,9 @@ function Jobs({ jobs, q, setQ, now, open }: { jobs: Job[]; q: string; setQ: (q: 
 
 // ---------- job pane ----------
 
-function JobPane({ id, runner, items, now, close }: { id: string; runner: RunnerState; items: BoardItem[]; now: number; close: () => void }) {
+function JobPane({ id, runner, items, actions, act, now, close }: {
+  id: string; runner: RunnerState; items: BoardItem[]; actions: BoardAction[]; act: (item: TaskRef, kind: ActionKind) => Promise<void>; now: number; close: () => void;
+}) {
   const [events, setEvents] = useState<BoardEvent[] | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -712,6 +745,7 @@ function JobPane({ id, runner, items, now, close }: { id: string; runner: Runner
           {job ? <span className="meta">{job.kind} · attempt {job.attempts} · updated {rel(job.updatedAt, now)}</span> : null}
           <a className="button" href={`https://github.com/${repo}/issues/${number}`} target="_blank" rel="noreferrer">Issue <ExternalLink size={12} /></a>
           {job?.prNumber ? <a className="button" href={`https://github.com/${repo}/pull/${job.prNumber}`} target="_blank" rel="noreferrer">PR #{job.prNumber} <ExternalLink size={12} /></a> : null}
+          <OpenInClaude task={{ repo: job ? `${job.owner}/${job.repo}` : issue?.repo ?? repo, number: Number(number) }} actions={actions} act={act} now={now} />
         </div>
         {issue ? <div className="pane-labels"><SourceChip item={issue} link /><Labels labels={issue.labels} /></div> : null}
         {job?.lastError ? <div className="banner bad"><CircleX size={14} /> {job.lastError}</div> : null}

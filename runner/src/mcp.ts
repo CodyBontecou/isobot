@@ -22,6 +22,8 @@ export interface ShellToolConfig {
   maxTimeoutMs: number;
   /** The runner's device socket (deviceSocket.ts) for this job; unset when the repo has no devices. */
   devicesSocket?: string;
+  /** The agent itself runs under `profile` already (a local Codex builder): run commands directly. */
+  unwrapped?: boolean;
 }
 
 export const SHELL_TOOL = "shell";
@@ -123,7 +125,9 @@ export async function handle(config: ShellToolConfig, request: Request): Promise
         notes = answer.notes;
       }
       try {
-        const result = await run(...sandboxed(args.command, config.profile), { cwd: config.cwd, env, timeoutMs });
+        const result = config.unwrapped
+          ? await run("/bin/sh", ["-c", args.command], { cwd: config.cwd, env, timeoutMs })
+          : await run(...sandboxed(args.command, config.profile), { cwd: config.cwd, env, timeoutMs });
         const output = tail(`${result.stdout}\n${result.stderr}`.trim(), 12_000);
         const status = result.timedOut ? `timed out after ${Math.round(timeoutMs / 60_000)} min` : `exit ${result.code}`;
         return text(`${notes.length ? `${notes.join("\n")}\n` : ""}${status}\n${output}`, result.timedOut || result.code !== 0);

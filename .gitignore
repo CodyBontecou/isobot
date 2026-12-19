@@ -24,3 +24,4 @@ board/public/assets/
 .env.scrawl
 .env.tree
 .env.feedback
+.perf/

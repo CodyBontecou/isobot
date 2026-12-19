@@ -3,12 +3,15 @@ import { readFileSync } from "node:fs";
 
 /**
  * Google APIs with a service account key (a JSON key file from Google Cloud), for the ASO train's Play listings
- * (Android Publisher) and Play Console's bulk reports (Cloud Storage). The key file stays on disk; only its
+ * (Android Publisher), Play Console's bulk reports (Cloud Storage) and Search Console. The key file stays on disk; only its
  * path is in the config, and the private key never leaves this process.
  */
 
 export const PUBLISHER_SCOPE = "https://www.googleapis.com/auth/androidpublisher";
 export const STORAGE_SCOPE = "https://www.googleapis.com/auth/devstorage.read_only";
+/** Search Console (properties and sitemaps) and Site Verification, for the Search Console reconcile (searchConsole.ts). */
+export const WEBMASTERS_SCOPE = "https://www.googleapis.com/auth/webmasters";
+export const SITE_VERIFICATION_SCOPE = "https://www.googleapis.com/auth/siteverification";
 
 export type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => Promise<{
   ok: boolean; status: number; text(): Promise<string>; arrayBuffer(): Promise<ArrayBuffer>;
