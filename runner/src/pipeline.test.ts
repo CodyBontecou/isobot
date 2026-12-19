@@ -479,6 +479,27 @@ test("isobot:land added by someone the runner doesn't trust is refused", async (
   assert.match(github.commentsFor(OWNER, NAME, 51).at(-1)!, /added by @stranger/);
 });
 
+test("a Dependabot PR you land merges on its own when Dependabot is in trustedPrAuthors, and is left to you otherwise", async () => {
+  for (const trusted of [true, false]) {
+    const { github, pipeline } = setup(config => {
+      config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+      config.trustedPrAuthors = trusted ? ["dependabot[bot]"] : [];
+    });
+    github.addPull(OWNER, NAME, 54, "Bump vite from 8.3.5 to 8.4.4", "dependabot/npm_and_yarn/vite-8.4.4", ["isobot:land"], "Bumps vite.", "dependabot[bot]");
+    await cycle(pipeline);
+    assert.deepEqual(github.merged, trusted ? [54] : [], trusted ? "trusted: merged" : "untrusted: left to the owner");
+    if (!trusted) assert.match(github.commentsFor(OWNER, NAME, 54).at(-1)!, /dependabot\[bot\]/);
+  }
+});
+
+test("trustedPrAuthors can't approve work: their isobot:land is refused", async () => {
+  const { github, pipeline, store } = setup(config => { config.trustedPrAuthors = ["dependabot[bot]"]; });
+  github.addPull(OWNER, NAME, 55, "Bump deps", "dependabot/npm/y", ["isobot:land"], "", "dependabot[bot]");
+  github.labelers.set(`${OWNER}/${NAME}#55:isobot:land`, "dependabot[bot]");
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#55"), null);
+});
+
 test("isobot:land on a fork's PR is refused: its branch isn't in this repository", async () => {
   const { github, pipeline, store } = setup();
   github.addPull(OWNER, NAME, 52, "Typo", "patch-1", ["isobot:land"], "Fix", "owner", "someone/time.md");
