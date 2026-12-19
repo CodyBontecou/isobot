@@ -5,6 +5,7 @@ import { Notifier } from "./notify.js";
 import { highestName, PlayTrain, playKey, prFromMessage, touches, type PlayBuild } from "./playTrain.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
+import { changelogEntry } from "./playTrain.js";
 
 const REPO = "codybontecou/whereday";
 const [OWNER, NAME] = REPO.split("/");
@@ -299,6 +300,22 @@ test("each repo's Play train ships that repo's own Play app", async () => {
 
 const GRADLE = "android {\n    defaultConfig {\n        versionCode = 41\n        versionName = \"2.0.6\"\n    }\n}\n";
 const CHANGELOG = "# Changelog\n\n## [2.0.6] - 2026-11-20\n\n### Fixed\n- Old fix.\n";
+
+test("with a Play-only marker, purchase notes are marked and the store-free build keeps a note of its own", () => {
+  const notes = (items: { kind: "new" | "fixed" | "improved"; text: string; purchase?: boolean }[]) => ({ headline: "", whatsNew: "", items });
+  const mixed = changelogEntry(CHANGELOG, "2.0.7", "2026-12-10", notes([
+    { kind: "new", text: "You can now buy Lifetime outright instead of starting the trial." },
+    { kind: "new", text: "Plan options are clearer.", purchase: true },
+    { kind: "fixed", text: "Exports no longer stall." },
+  ]), "<!-- play -->");
+  assert.match(mixed, /### Added\n- You can now buy Lifetime outright instead of starting the trial\. <!-- play -->\n- Plan options are clearer\. <!-- play -->\n\n### Fixed\n- Exports no longer stall\.\n\n## \[2\.0\.6\]/);
+
+  const onlyPurchases = changelogEntry(CHANGELOG, "2.0.7", "2026-12-10", notes([{ kind: "fixed", text: "Restore Purchase works again." }]), "<!-- play -->");
+  assert.match(onlyPurchases, /### Changed\n- Bug fixes and improvements\.\n\n### Fixed\n- Restore Purchase works again\. <!-- play -->/, "an entry with nothing for F-Droid still has a note");
+
+  // No store-free build: nothing to mark.
+  assert.doesNotMatch(changelogEntry(CHANGELOG, "2.0.7", "2026-12-10", notes([{ kind: "new", text: "Buy Lifetime outright.", purchase: true }])), /<!--/);
+});
 
 test("with bump, a version PR merges once CI is green, then the build starts from it", async () => {
   const t = setup({ bump: { gradle: "android/app/build.gradle.kts", changelog: "android/CHANGELOG.android.md", json: [{ path: "android/scope.json", name: "release.name", code: "release.code" }] } });
