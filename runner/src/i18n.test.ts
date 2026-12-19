@@ -123,7 +123,7 @@ test("findResources skips build output and docs", () => {
   assert.deepEqual(found.json, [{ dir: "website/locales", source: "website/locales/en.json", names: ["de", "pt-BR"] }]);
 });
 
-function fakes(files: Record<string, string>, translate: (input: TranslateInput) => Translation[], limits: { chunksPerRun?: number } = {}) {
+function fakes(files: Record<string, string>, translate: (input: TranslateInput) => Translation[], limits: { chunksPerRun?: number } = {}, gate?: I18nDeps["gate"]) {
   const cursors = new Map<string, string>();
   const commits: { branch: string; files: { path: string; content: string }[] }[] = [];
   const issues: { title: string; body: string; labels: string[] }[] = [];
@@ -151,6 +151,7 @@ function fakes(files: Record<string, string>, translate: (input: TranslateInput)
     repos: () => ["me/app"],
     translate: async input => { calls.push(input); return translate(input); },
     notify: async () => undefined,
+    gate,
     now: () => new Date("2026-12-05T02:00:00"),
   });
   return { train, commits, issues, merged, closed, calls, cursors, setCi: (s: typeof ci) => { ci = s; } };
@@ -208,6 +209,29 @@ test("the train closes a PR whose CI fails, and files a setup issue for a repo w
   assert.match(g.issues[0].body, /<!-- isobot:i18n:setup -->/);
   await g.train.tick(true);
   assert.equal(g.issues.length, 1, "once");
+});
+
+test("a PR its repository's train checks cover merges only once they pass, and closes when they fail", async () => {
+  let gate: "running" | "pass" | "fail" = "running";
+  const asked: string[] = [];
+  const f = fakes({ "site/locales/en.json": '{"a":"Save"}' }, input => input.items.map(i => ({ key: i.key, value: "X" })), {}, {
+    check: async (_o, _r, pr, train) => { asked.push(`${train}#${pr.number}@${pr.sha}`); return gate === "fail" ? { state: "fail", seconds: 46, summary: "tests failed" } : { state: gate }; },
+  });
+  await f.train.tick();
+  f.setCi("success");
+  await f.train.tick();
+  assert.deepEqual(f.merged, [], "CI is green, the train checks still run");
+  assert.deepEqual(asked, ["i18n#42@head-sha", "i18n#42@head-sha"], "asked from the first look, beside CI");
+  gate = "pass";
+  await f.train.tick();
+  assert.deepEqual(f.merged, [42]);
+
+  f.cursors.delete("i18n:day:me/app");
+  await f.train.tick(true);
+  gate = "fail";
+  await f.train.tick();
+  assert.deepEqual(f.closed, [42]);
+  assert.equal(f.cursors.get("i18n:fails:me/app"), "1", "counts toward pausing the repo");
 });
 
 test("a catalog with its own tooling isn't written; a builder issue adds its languages", async () => {
