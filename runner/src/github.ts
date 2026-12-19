@@ -2,9 +2,16 @@ import { Octokit } from "@octokit/rest";
 import { closesIssue, itemSource, type BoardItem } from "./dashboard.js";
 import type { PullDetails } from "./chatTools.js";
 import type { Labels } from "./config.js";
+import { tokenAuth, type GitHubAuth } from "./githubApp.js";
 import { RUNNER_MARKER } from "./notes.js";
-import { requestOwner, type GitHubAppAuth } from "./githubApp.js";
 import type { SweepRepoData } from "./prSweep.js";
+
+/**
+ * GitHub merge refusals that clear up on their own: a required check that hasn't reported (or finished) for the
+ * commit yet, though every run isobot saw was green, or another PR merging into the base the same moment.
+ * GitHub words it per check ("… check "CI" is queued") or as a count ("3 of 6 required status checks are in progress").
+ */
+export const MERGE_RACE = /required status checks?\b.*\b((is|are) (in progress|queued|expected|pending|waiting)|have not succeeded)|base branch was modified/i;
 
 export interface Issue {
   owner: string;
@@ -18,7 +25,16 @@ export interface Issue {
   author: string;
   /** When it was opened (ISO), when GitHub said. */
   createdAt?: string;
+  /** When it was closed (ISO), for a closed issue. */
+  closedAt?: string;
+  /** Why it was closed: completed, not_planned, duplicate (GitHub's state_reason). */
+  stateReason?: string;
+  /** True when this "issue" is a pull request (GitHub's issues API returns both). */
+  pullRequest?: boolean;
 }
+
+/** GitHub's issue close reasons. "duplicate" is newer than the Octokit types; closeIssue falls back to not_planned where it's refused. */
+export type CloseReason = "completed" | "not_planned" | "duplicate";
 
 export interface PullRequest {
   number: number;
@@ -96,22 +112,24 @@ export const LABEL_DESCRIPTIONS: Record<keyof Labels, string> = {
 export interface SecretAlert { number: number; type: string; url: string; publiclyLeaked: boolean; createdAt: string; locations: string[] }
 
 export interface GitHubApi {
-  /**
-   * The owner's login: whose labels, notes and issues count as theirs. `ownerLogin` in the config, else the token's
-   * account (with a personal token isobot acts as the owner, so the two are the same).
-   */
+  /** Login of the token's owner: the identity isobot acts as, and a trusted author. */
   viewer(): Promise<string>;
   /**
-   * Every login that is the owner or isobot itself: the owner, and the account isobot writes as (a GitHub App's
-   * `<slug>[bot]`, or a machine user's token). Use isSelf()/selfLogins() below; absent means `[viewer()]`.
+   * Every account that is isobot's own: the token's login, and with a GitHub App also the owner it acts for. Today's
+   * single-token setup is one account playing both parts (the owner approves; the runner writes leases and proposals).
    */
-  selfLogins?(): Promise<string[]>;
+  identities(): Promise<string[]>;
   defaultBranch(owner: string, repo: string): Promise<string>;
   issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]>;
   /** Numbers of the issues and PRs in the repository with a comment created or edited at or after `since` (ISO time). */
   commentedSince(owner: string, repo: string, since: string): Promise<Set<number>>;
   /** Who most recently added `label` to the issue, or null if no such event exists. */
   labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null>;
+  /**
+   * The most recent event that added `label`: who added it and the event's id. Two runners that answer one approval
+   * read the same id, which is how their claims find each other (Pipeline.claim).
+   */
+  labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null>;
   isPublic(owner: string, repo: string): Promise<boolean>;
   /** Open secret-scanning alerts (never the secret itself); null when the repository has secret scanning off. */
   secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null>;
@@ -121,6 +139,8 @@ export interface GitHubApi {
   /** PRs merged at or after `since` (ISO time), newest first: the last 100 closed PRs, so a few days' worth at most. */
   mergedPulls?(owner: string, repo: string, since: string): Promise<MergedPull[]>;
   openIssues(owner: string, repo: string, since?: string): Promise<Issue[]>;
+  /** Open and closed issues (no PRs) updated since `since`, newest first, at most `limit`. */
+  recentIssues(owner: string, repo: string, since: string, limit?: number): Promise<Issue[]>;
   issue(owner: string, repo: string, number: number): Promise<Issue>;
   addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void>;
   removeLabel(owner: string, repo: string, number: number, label: string): Promise<void>;
@@ -129,7 +149,7 @@ export interface GitHubApi {
   /** Rewrites a runner comment (claim lease renewals). */
   updateComment(owner: string, repo: string, commentId: number, body: string): Promise<void>;
   createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue>;
-  closeIssue(owner: string, repo: string, number: number, reason?: "completed" | "not_planned"): Promise<void>;
+  closeIssue(owner: string, repo: string, number: number, reason?: CloseReason): Promise<void>;
   /** Rewrites an issue's title and body. */
   editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void>;
   findPull(owner: string, repo: string, branch: string): Promise<PullRequest | null>;
@@ -171,6 +191,21 @@ export type DeploySignal = { workflow: string; environment?: never } | { environ
 
 type HookOptions = { method?: string; headers?: Record<string, string> } & Record<string, unknown>;
 
+/** Whether `login` is one of isobot's own accounts (GitHubApi.identities): the owner, or the app acting for them. */
+export async function isOwnLogin(github: Pick<GitHubApi, "identities">, login: string): Promise<boolean> {
+  return (await github.identities()).some(own => own.toLowerCase() === login.toLowerCase());
+}
+
+/** The account a request is about, for picking a GitHub App installation's token: its owner/org parameter or URL. */
+export function requestOwner(options: HookOptions): string | undefined {
+  for (const key of ["owner", "org", "username"] as const) {
+    const value = options[key];
+    if (typeof value === "string" && value) return value;
+  }
+  const match = /\/(?:repos|orgs|users)\/([^/{?]+)/.exec(String(options.url ?? ""));
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
 /** Responses kept for conditional requests (polling touches a few hundred URLs). */
 const MAX_CACHED_RESPONSES = 1000;
 /** Larger responses (a big paginated page) are fetched in full each time rather than kept in memory. */
@@ -178,6 +213,12 @@ const MAX_CACHED_BYTES = 2_000_000;
 
 export class GitHub implements GitHubApi {
   private octokit: Octokit;
+  private auth: GitHubAuth;
+  /**
+   * Repository id → owner. GitHub links a list's later pages as /repositories/<id>/..., without the owner, so the
+   * owner of the first page's request is noted from its Link header and the next pages get the same account's token.
+   */
+  private repositoryOwners = new Map<string, string>();
   private branches = new Map<string, string>();
   private visibility = new Map<string, boolean>();
 
@@ -191,26 +232,14 @@ export class GitHub implements GitHubApi {
   /** Requests since the last hourly log line: sent, and answered 304 from the cache. */
   private counts = { sent: 0, notModified: 0, since: Date.now(), routes: new Map<string, number>() };
 
-  /** A GitHub App: each request gets its owner's installation token (githubApp.ts). Null with a personal token. */
-  private app: GitHubAppAuth | null;
-  private token: string;
-  /** `ownerLogin` from the config: required with an App, which has no user of its own. */
-  private ownerLogin: string | undefined;
-  private tokenLogin: Promise<string> | null = null;
-
   constructor(
-    auth: string | GitHubAppAuth,
+    auth: string | GitHubAuth,
     sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms)),
     /** For tests: the fetch Octokit uses. */
     fetchImpl?: typeof fetch,
-    options: { ownerLogin?: string } = {},
   ) {
-    this.app = typeof auth === "string" ? null : auth;
-    this.token = typeof auth === "string" ? auth : "";
-    this.ownerLogin = options.ownerLogin?.trim() || undefined;
-    if (this.app && !this.ownerLogin) throw new Error("GitHub App authentication needs ownerLogin in runner/config/isobot.json: the App can't tell who the owner is");
+    this.auth = typeof auth === "string" ? tokenAuth(auth) : auth;
     this.octokit = new Octokit({
-      ...(this.app ? {} : { auth: this.token }),
       userAgent: "isobot-runner/0.1", request: { timeout: 30_000, ...(fetchImpl ? { fetch: fetchImpl } : {}) },
       // Octokit logs every non-2xx answer as an error, 304s included: those are the cache working, not failures.
       log: { debug: () => {}, info: () => {}, warn: console.warn, error: (message: string, ...rest: unknown[]) => { if (!/ - 304 with id /.test(String(message))) console.error(message, ...rest); } },
@@ -220,10 +249,16 @@ export class GitHub implements GitHubApi {
     this.octokit.hook.wrap("request", async (send, raw) => {
       const request = send as unknown as Send;
       const options = raw as unknown as HookOptions;
+      // Each request carries the token for the account it's about (a GitHub App has one installation per account).
+      const owner = requestOwner(options) ?? this.repositoryOwners.get(/\/repositories\/(\d+)\//.exec(String(options.url ?? ""))?.[1] ?? "");
+      options.headers = { ...options.headers, authorization: `token ${await this.auth.token(owner)}` };
+      const learn = (response: unknown) => {
+        const link = (response as { headers?: Record<string, string> }).headers?.link;
+        if (!owner || !link) return;
+        for (const match of link.matchAll(/\/repositories\/(\d+)\//g)) this.repositoryOwners.set(match[1], owner);
+      };
       const method = String(options.method ?? "GET").toUpperCase();
       const route = `${method} ${String(options.url ?? "")}`;
-      // An App's token is per installation: the one for the account the request is about, the owner's by default.
-      if (this.app) options.headers = { ...options.headers, authorization: `token ${await this.app.token(requestOwner(options) ?? this.ownerLogin!)}` };
       this.count(route);
       if (method !== "GET") return retrying(request, options) as never;
       const endpoint = this.octokit.request.endpoint.parse(options as never) as { url: string; headers: Record<string, string> };
@@ -236,6 +271,7 @@ export class GitHub implements GitHubApi {
       }
       try {
         const response = await retrying(request, options);
+        learn(response);
         const etag = (response as { headers?: Record<string, string> }).headers?.etag;
         if (etag && JSON.stringify((response as { data?: unknown }).data ?? "").length <= MAX_CACHED_BYTES) {
           this.etags.set(key, { etag, response });
@@ -246,6 +282,7 @@ export class GitHub implements GitHubApi {
         if ((error as { status?: number }).status === 304 && cached) {
           this.counts.notModified++;
           this.uncount(route);
+          learn(cached.response);
           return cached.response as never;
         }
         throw error;
@@ -298,9 +335,13 @@ export class GitHub implements GitHubApi {
   }
 
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
+    return (await this.labeled(owner, repo, number, label))?.by ?? null;
+  }
+
+  async labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null> {
     const events = await this.octokit.paginate(this.octokit.issues.listEvents, { owner, repo, issue_number: number, per_page: 100 });
     const match = events.filter(e => e.event === "labeled" && (e as { label?: { name?: string } }).label?.name?.toLowerCase() === label.toLowerCase()).at(-1);
-    return match?.actor?.login ?? null;
+    return match ? { by: match.actor?.login ?? null, event: match.id } : null;
   }
 
   async secretScanningAlerts(owner: string, repo: string): Promise<SecretAlert[] | null> {
@@ -332,24 +373,15 @@ export class GitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> {
-    return this.ownerLogin ?? await this.writer();
+    // A GitHub App's installation token can't ask who it is (GET /user): the app knows its bot's login.
+    if (this.auth.login) return this.auth.login;
+    const { data } = await this.octokit.users.getAuthenticated();
+    return data.login;
   }
 
-  async selfLogins(): Promise<string[]> {
-    const logins = [await this.viewer(), await this.writer()];
-    return logins.filter((login, i) => logins.findIndex(l => l.toLowerCase() === login.toLowerCase()) === i);
-  }
-
-  /** The account isobot's own writes come from: the App's bot, or the token's user. */
-  private writer(): Promise<string> {
-    this.tokenLogin ??= (this.app ? this.app.botLogin() : this.octokit.users.getAuthenticated().then(({ data }) => data.login))
-      .catch(error => { this.tokenLogin = null; throw error; });
-    return this.tokenLogin;
-  }
-
-  /** The Authorization header value for a request about `owner`'s repository, outside Octokit. */
-  private async authorization(owner: string): Promise<string> {
-    return this.app ? `token ${await this.app.token(owner)}` : `Bearer ${this.token}`;
+  async identities(): Promise<string[]> {
+    const viewer = await this.viewer();
+    return this.auth.ownerLogin && this.auth.ownerLogin.toLowerCase() !== viewer.toLowerCase() ? [this.auth.ownerLogin, viewer] : [viewer];
   }
 
   async issueComments(owner: string, repo: string, number: number): Promise<IssueComment[]> {
@@ -394,6 +426,17 @@ export class GitHub implements GitHubApi {
     return data.filter(item => !item.pull_request).map(item => toIssue(owner, repo, item));
   }
 
+  async recentIssues(owner: string, repo: string, since: string, limit = 300): Promise<Issue[]> {
+    const out: Issue[] = [];
+    for await (const page of this.octokit.paginate.iterator(this.octokit.issues.listForRepo, {
+      owner, repo, state: "all", per_page: 100, sort: "updated", direction: "desc", since,
+    })) {
+      for (const item of page.data) if (!item.pull_request) out.push(toIssue(owner, repo, item));
+      if (out.length >= limit) break;
+    }
+    return out.slice(0, limit);
+  }
+
   async issue(owner: string, repo: string, number: number): Promise<Issue> {
     const { data } = await this.octokit.issues.get({ owner, repo, issue_number: number });
     return toIssue(owner, repo, data);
@@ -427,8 +470,13 @@ export class GitHub implements GitHubApi {
     return data.html_url;
   }
 
-  async closeIssue(owner: string, repo: string, number: number, reason: "completed" | "not_planned" = "completed"): Promise<void> {
-    await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason });
+  async closeIssue(owner: string, repo: string, number: number, reason: CloseReason = "completed"): Promise<void> {
+    try {
+      await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: reason as "completed" });
+    } catch (error) {
+      if (reason !== "duplicate" || (error as { status?: number }).status !== 422) throw error;
+      await this.octokit.issues.update({ owner, repo, issue_number: number, state: "closed", state_reason: "not_planned" });
+    }
   }
 
   async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
@@ -464,7 +512,7 @@ export class GitHub implements GitHubApi {
   async fileAt(owner: string, repo: string, ref: string, file: string): Promise<Buffer> {
     const route = `https://api.github.com/repos/${owner}/${repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
     const response = await fetch(route, {
-      headers: { Authorization: await this.authorization(owner), Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
+      headers: { Authorization: `Bearer ${await this.auth.token(owner)}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) {
@@ -745,7 +793,8 @@ export function combineCi(runs: { status: string; conclusion: string | null }[],
 
 function toIssue(owner: string, repo: string, item: {
   number: number; title: string; body?: string | null; html_url: string; state: string;
-  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string;
+  labels: (string | { name?: string })[]; user: { login: string } | null; created_at?: string; pull_request?: unknown;
+  closed_at?: string | null; state_reason?: string | null;
 }): Issue {
   return {
     owner, repo, number: item.number, title: item.title, body: item.body ?? "", url: item.html_url,
@@ -753,6 +802,9 @@ function toIssue(owner: string, repo: string, item: {
     labels: item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
     author: item.user?.login ?? "unknown",
     ...(item.created_at ? { createdAt: item.created_at } : {}),
+    ...(item.closed_at ? { closedAt: item.closed_at } : {}),
+    ...(item.state_reason ? { stateReason: item.state_reason } : {}),
+    ...(item.pull_request ? { pullRequest: true } : {}),
   };
 }
 
@@ -767,15 +819,4 @@ export function isDnsFailure(error: unknown): boolean {
     if (typeof e.message === "string" && /\b(ENOTFOUND|EAI_AGAIN)\b|getaddrinfo/.test(e.message)) return true;
   }
   return false;
-}
-
-/** The owner and isobot's own account (GitHubApi.selfLogins), for fakes that only have viewer(). */
-export async function selfLogins(github: Pick<GitHubApi, "viewer" | "selfLogins">): Promise<string[]> {
-  return github.selfLogins ? await github.selfLogins() : [await github.viewer()];
-}
-
-/** Whether `login` is the owner or isobot itself: an approval, a label or a comment that counts as theirs. */
-export async function isSelf(github: Pick<GitHubApi, "viewer" | "selfLogins">, login: string | null | undefined): Promise<boolean> {
-  if (!login) return false;
-  return (await selfLogins(github)).some(self => self.toLowerCase() === login.toLowerCase());
 }

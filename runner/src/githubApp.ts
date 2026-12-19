@@ -1,150 +1,138 @@
-import { createPrivateKey, createSign, type KeyObject } from "node:crypto";
+import { createSign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 
 /**
- * GitHub App authentication (docs/runner.md, "GitHub identity"). With an App, isobot acts as its own identity
- * (`<app-slug>[bot]`) with short-lived installation tokens, instead of the owner's account with a long-lived token.
+ * Where the runner's GitHub credentials come from: a fixed token (a PAT or OAuth token for the owner's account), or a
+ * GitHub App, whose installation tokens are per account and last an hour.
  *
- * One App is installed once per account that owns configured repositories (the owner's user and, say, an
- * organization); each installation has its own token. Tokens last an hour; one is renewed when it has under
- * `REFRESH_MARGIN_MS` left, so a git push or a long request never starts with a token about to expire.
+ * Why an App (2026-12-07): the owner's own token shares one 5,000/h rate limit with every Claude session and the gh
+ * CLI on the Mac; agents watching CI used it up and stalled the runner. Each App installation has its own limit
+ * (5,000-12,500/h), and what isobot does shows on GitHub as the app's bot, not as the owner.
  */
-
-export interface GitHubAppCredentials {
-  appId: string;
-  /** The App's private key (PEM). */
-  privateKey: string;
-  /** Installation ids by account login, to skip the lookup (optional; looked up and cached otherwise). */
-  installations?: Record<string, number>;
+export interface GitHubAuth {
+  /** A token for requests about `owner`'s repositories (the default account when there's no owner). */
+  token(owner?: string): Promise<string>;
+  /** The account requests are made as, when known without asking GitHub (an App's bot login). */
+  readonly login?: string;
+  /**
+   * The owner's login, when the token isn't the owner's own (a GitHub App acting for them). The owner and the app's
+   * bot are then both isobot's own accounts: the owner approves, the bot writes leases and proposals.
+   */
+  readonly ownerLogin?: string;
 }
 
-/** Renew an installation token when it has less than this left. Tokens last 60 minutes. */
-export const REFRESH_MARGIN_MS = 10 * 60_000;
-const API = "https://api.github.com";
+export function tokenAuth(token: string): GitHubAuth {
+  return { token: async () => token };
+}
 
-export class GitHubAppAuth {
-  private key: KeyObject;
+export interface GitHubAppOptions {
+  appId: string;
+  /** The app's slug: its bot posts as `<slug>[bot]`. */
+  slug: string;
+  privateKey: string;
+  /** The owner the app acts for, and the account used for requests that name none. */
+  ownerLogin: string;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+const API = "https://api.github.com";
+/** An installation token is renewed this long before it expires (they last an hour). */
+const RENEW_BEFORE_MS = 10 * 60_000;
+
+function b64url(data: Buffer | string): string {
+  return Buffer.from(data).toString("base64url");
+}
+
+/** The app's own short-lived JWT (RS256), used only to look up installations and mint their tokens. */
+export function appJwt(appId: string, privateKey: string, nowMs: number): string {
+  const now = Math.floor(nowMs / 1000);
+  const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  // Backdated a minute for clock drift; GitHub allows at most ten minutes.
+  const body = b64url(JSON.stringify({ iat: now - 60, exp: now + 540, iss: appId }));
+  const signature = createSign("RSA-SHA256").update(`${head}.${body}`).sign(privateKey);
+  return `${head}.${body}.${b64url(signature)}`;
+}
+
+export class GitHubAppAuth implements GitHubAuth {
+  readonly login: string;
+  readonly ownerLogin: string;
   private installations = new Map<string, number>();
   private tokens = new Map<number, { token: string; expiresAt: number }>();
-  /** One request per installation at a time: concurrent callers share it. */
   private pending = new Map<number, Promise<string>>();
-  private lookups = new Map<string, Promise<number>>();
-  private slug: string | null = null;
+  private fetchImpl: typeof fetch;
+  private now: () => number;
 
-  constructor(
-    readonly credentials: GitHubAppCredentials,
-    private fetchImpl: typeof fetch = fetch,
-    private now: () => number = Date.now,
-  ) {
-    this.key = createPrivateKey(credentials.privateKey);
-    for (const [owner, id] of Object.entries(credentials.installations ?? {})) this.installations.set(owner.toLowerCase(), id);
+  constructor(private options: GitHubAppOptions) {
+    this.login = `${options.slug}[bot]`;
+    this.ownerLogin = options.ownerLogin;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.now = options.now ?? Date.now;
   }
 
-  /** A JWT for the App itself (RS256, 9 minutes; GitHub allows 10), backdated a minute for clock drift. */
-  jwt(): string {
-    const now = Math.floor(this.now() / 1000);
-    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    const unsigned = `${part({ alg: "RS256", typ: "JWT" })}.${part({ iat: now - 60, exp: now + 9 * 60, iss: this.credentials.appId })}`;
-    const signature = createSign("RSA-SHA256").update(unsigned).sign(this.key).toString("base64url");
-    return `${unsigned}.${signature}`;
-  }
-
-  private async api<T>(method: string, route: string): Promise<T> {
-    const response = await this.fetchImpl(`${API}${route}`, {
-      method,
-      headers: { authorization: `Bearer ${this.jwt()}`, accept: "application/vnd.github+json", "user-agent": "isobot-runner/0.1", "x-github-api-version": "2022-11-28" },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) {
-      const body = (await response.text().catch(() => "")).slice(0, 300);
-      throw Object.assign(new Error(`GitHub App ${method} ${route} returned HTTP ${response.status}${body ? `: ${body}` : ""}`), { status: response.status });
+  async token(owner = this.ownerLogin): Promise<string> {
+    const id = await this.installation(owner);
+    const cached = this.tokens.get(id);
+    if (cached && cached.expiresAt - this.now() > RENEW_BEFORE_MS) return cached.token;
+    // Concurrent requests for the same installation share one renewal.
+    let pending = this.pending.get(id);
+    if (!pending) {
+      pending = this.mint(id).finally(() => this.pending.delete(id));
+      this.pending.set(id, pending);
     }
-    return await response.json() as T;
+    return pending;
   }
 
-  /** The installation on `owner` (a user or an organization), looked up once. */
-  async installationFor(owner: string): Promise<number> {
+  private async mint(id: number): Promise<string> {
+    const data = await this.call("POST", `/app/installations/${id}/access_tokens`) as { token: string; expires_at: string };
+    this.tokens.set(id, { token: data.token, expiresAt: Date.parse(data.expires_at) });
+    return data.token;
+  }
+
+  /** The app's installation on `owner`: an organization's, else a user's. */
+  private async installation(owner: string): Promise<number> {
     const key = owner.toLowerCase();
     const known = this.installations.get(key);
-    if (known) return known;
-    let lookup = this.lookups.get(key);
-    if (!lookup) {
-      lookup = this.lookup(owner).finally(() => this.lookups.delete(key));
-      this.lookups.set(key, lookup);
-    }
-    return lookup;
-  }
-
-  private async lookup(owner: string): Promise<number> {
-    const key = owner.toLowerCase();
-    let data: { id: number };
-    try {
-      data = await this.api<{ id: number }>("GET", `/users/${encodeURIComponent(owner)}/installation`);
-    } catch (error) {
-      if ((error as { status?: number }).status !== 404) throw error;
-      try {
-        data = await this.api<{ id: number }>("GET", `/orgs/${encodeURIComponent(owner)}/installation`);
-      } catch (orgError) {
-        if ((orgError as { status?: number }).status !== 404) throw orgError;
-        throw new Error(`the GitHub App isn't installed on ${owner}: install it there (docs/runner.md, "GitHub identity")`);
+    if (known !== undefined) return known;
+    for (const route of [`/orgs/${encodeURIComponent(owner)}/installation`, `/users/${encodeURIComponent(owner)}/installation`]) {
+      const data = await this.call("GET", route, true) as { id: number } | null;
+      if (data) {
+        this.installations.set(key, data.id);
+        return data.id;
       }
     }
-    this.installations.set(key, data.id);
-    return data.id;
+    throw new Error(`GitHub App ${this.options.slug} isn't installed on ${owner}: install it there to let isobot work on its repositories`);
   }
 
-  /** A token for `owner`'s installation, renewed when it has under REFRESH_MARGIN_MS left. */
-  async token(owner: string): Promise<string> {
-    const id = await this.installationFor(owner);
-    const cached = this.tokens.get(id);
-    if (cached && cached.expiresAt - this.now() > REFRESH_MARGIN_MS) return cached.token;
-    const inflight = this.pending.get(id);
-    if (inflight) return inflight;
-    const request = this.api<{ token: string; expires_at: string }>("POST", `/app/installations/${id}/access_tokens`)
-      .then(data => {
-        this.tokens.set(id, { token: data.token, expiresAt: Date.parse(data.expires_at) });
-        return data.token;
-      })
-      .finally(() => this.pending.delete(id));
-    this.pending.set(id, request);
-    return request;
-  }
-
-  /** The App's bot login, `<slug>[bot]`: the author of what isobot writes on GitHub. */
-  async botLogin(): Promise<string> {
-    this.slug ??= (await this.api<{ slug: string }>("GET", "/app")).slug;
-    return `${this.slug}[bot]`;
+  private async call(method: string, route: string, notFoundIsNull = false): Promise<unknown> {
+    const response = await this.fetchImpl(API + route, {
+      method,
+      headers: {
+        Authorization: `Bearer ${appJwt(this.options.appId, this.options.privateKey, this.now())}`,
+        Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "isobot-runner/0.1",
+      },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (notFoundIsNull && response.status === 404) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.ok) {
+      const text = (await response.text()).slice(0, 300);
+      throw new Error(`GitHub App ${this.options.slug}: ${method} ${route} returned HTTP ${response.status}: ${text}`);
+    }
+    return response.json();
   }
 }
 
 /**
- * The account a GitHub REST or GraphQL request is about, for picking the installation token: the `owner` parameter,
- * else the first path segment after /repos/, /users/ or /orgs/. Null when the request names none.
+ * Loads a GitHub App from a folder holding `app.json` ({ id, slug }) and `private-key.pem`, as the owner's
+ * setup writes them (/Users/Shared/company/secrets/github-apps/<name>/, owner-only).
  */
-export function requestOwner(options: Record<string, unknown>): string | null {
-  if (typeof options.owner === "string" && options.owner) return options.owner;
-  const variables = options.variables as { owner?: unknown } | undefined;
-  if (typeof variables?.owner === "string" && variables.owner) return variables.owner;
-  const match = /^(?:https:\/\/api\.github\.com)?\/(?:repos|users|orgs)\/([^/{}?]+)/.exec(String(options.url ?? ""));
-  return match ? decodeURIComponent(match[1]) : null;
-}
-
-/** App credentials from the environment, or null when no App is configured. Throws on a half-configured App. */
-export function appCredentials(env: NodeJS.ProcessEnv, readFile: (file: string) => string): GitHubAppCredentials | null {
-  const appId = env.ISOBOT_GITHUB_APP_ID?.trim();
-  const inline = env.ISOBOT_GITHUB_APP_PRIVATE_KEY?.trim();
-  const file = env.ISOBOT_GITHUB_APP_PRIVATE_KEY_FILE?.trim();
-  const installs = env.ISOBOT_GITHUB_APP_INSTALLATIONS?.trim();
-  if (!appId && !inline && !file && !installs) return null;
-  if (!appId || !/^\d+$/.test(appId)) throw new Error("ISOBOT_GITHUB_APP_ID must be the App's numeric id");
-  if (Boolean(inline) === Boolean(file)) throw new Error("set exactly one of ISOBOT_GITHUB_APP_PRIVATE_KEY and ISOBOT_GITHUB_APP_PRIVATE_KEY_FILE");
-  // Single-line env values carry the PEM's newlines as \n.
-  const privateKey = inline ? inline.replace(/\\n/g, "\n") : readFile(file!);
-  if (!/-----BEGIN (?:RSA )?PRIVATE KEY-----/.test(privateKey)) throw new Error("the GitHub App private key must be a PEM private key");
-  const installations: Record<string, number> = {};
-  for (const pair of (installs ?? "").split(",").map(s => s.trim()).filter(Boolean)) {
-    const [owner, id] = pair.split("=").map(s => s.trim());
-    if (!owner || !/^\d+$/.test(id ?? "")) throw new Error("ISOBOT_GITHUB_APP_INSTALLATIONS must look like owner=123,org=456");
-    installations[owner] = Number(id);
-  }
-  return { appId, privateKey, ...(Object.keys(installations).length ? { installations } : {}) };
+export function loadGitHubApp(dir: string, ownerLogin: string): GitHubAppAuth {
+  const info = JSON.parse(readFileSync(path.join(dir, "app.json"), "utf8")) as { id?: number | string; slug?: string };
+  if (!info.id || !info.slug) throw new Error(`${dir}/app.json needs the app's id and slug`);
+  const privateKey = readFileSync(path.join(dir, "private-key.pem"), "utf8");
+  return new GitHubAppAuth({ appId: String(info.id), slug: info.slug, privateKey, ownerLogin });
 }
