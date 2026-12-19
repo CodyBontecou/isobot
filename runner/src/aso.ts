@@ -4,6 +4,7 @@ import { localDay, type ContentRepoOps } from "./content.js";
 import type { GitHubApi } from "./github.js";
 import type { AnalyticsView } from "./analytics.js";
 import { PLAY_FIELDS, type PlayField, type PlayListing, type PlayPublisher } from "./google.js";
+import { lostPhrases, mustKeepList, mustKeepRule } from "./listingKeep.js";
 import { parsePlayProposal, playChanged, playFieldName, playProposalMessage, playRules, PLAY_PROPOSAL_SCHEMA, type PlayProposal } from "./play.js";
 import type { PlayAnalytics } from "./playAnalytics.js";
 import type { Store } from "./store.js";
@@ -67,6 +68,8 @@ export interface AsoDeps {
   agent(input: AgentJsonInput): Promise<{ output: unknown }>;
   /** Apple's App Store analytics (analytics.ts): the report's and research's conversion numbers. */
   analytics?: Pick<AnalyticsView, "weekLine"> & Partial<Pick<AnalyticsView, "changeLine">>;
+  /** Apple Ads (appleAds.ts): each App Store app's ads week, posted after its weekly report. */
+  appleAds?: { weekLine(appId: string): string | null };
   /** Google Play listings (Android Publisher), for Play apps. */
   play?: Pick<PlayPublisher, "listings" | "update">;
   /** Play Console's numbers (playAnalytics.ts), for Play apps. */
@@ -208,6 +211,8 @@ export interface Proposal extends Listing {
   reason: string;
   rationale: string;
   newPhrases: { text: string; concept: string }[];
+  /** Fields that fell back to the live text, and why (shown in the staff message). */
+  dropped?: string[];
 }
 
 const PROPOSAL_SCHEMA = {
@@ -236,7 +241,7 @@ const chars = (s: string) => [...s].length;
  * The model's proposal, made safe to measure: fields over Apple's limits or a name without the brand fall
  * back to the current value, so a bad field can't take the rest of the proposal with it.
  */
-export function parseProposal(value: unknown, current: Listing): Proposal {
+export function parseProposal(value: unknown, current: Listing, mustKeep: string[] = []): Proposal {
   const v = (value ?? {}) as Record<string, unknown>;
   const field = (key: keyof Listing) => {
     const text = String(v[key] ?? "").replace(/\s+/g, key === "keywords" ? "" : " ").trim();
@@ -267,10 +272,32 @@ export function parseProposal(value: unknown, current: Listing): Proposal {
     rationale: String(v.rationale ?? "").trim().slice(0, 3000),
     name, subtitle: noNewBrands("subtitle"), keywords: keywords || current.keywords, promotionalText: field("promotionalText"), newPhrases,
   };
+  const dropped = keepRequired(proposal, current, mustKeep);
+  if (dropped.length) proposal.dropped = dropped;
   if (proposal.action === "propose" && (["name", "subtitle", "keywords", "promotionalText"] as const).every(k => proposal[k] === current[k])) {
     return { ...proposal, action: "skip", reason: proposal.reason || "the proposal matched the current listing" };
   }
   return proposal;
+}
+
+const LISTING_FIELDS = ["name", "subtitle", "keywords", "promotionalText"] as const;
+
+/**
+ * Puts back the live text of every field that lost one of the app's must-keep phrases (`aso.mustKeep`,
+ * listingKeep.ts), judged on the whole draft so a phrase moved between fields still counts. Returns what it kept.
+ */
+export function keepRequired(draft: Listing, current: Listing, mustKeep: string[]): string[] {
+  const phrases = mustKeepList(mustKeep);
+  const out: string[] = [];
+  if (!phrases.length) return out;
+  for (const key of LISTING_FIELDS) {
+    const lost = lostPhrases(current[key], LISTING_FIELDS.map(k => draft[k]).join("\n"), phrases);
+    if (draft[key] !== current[key] && lost.length) {
+      out.push(`${FIELD_NAMES[key]} kept: it drops ${lost.map(p => `"${p}"`).join(", ")}, which the listing must keep`);
+      draft[key] = current[key];
+    }
+  }
+  return out;
 }
 
 /** The listing for one locale from a `listing_get` result. */
@@ -306,13 +333,14 @@ export function measuredOption(audit: unknown, draft: Pick<Listing, "name" | "su
   };
 }
 
-function proposalRules(app: string, notes: string | undefined): string {
+function proposalRules(app: string, notes: string | undefined, mustKeep: string[] = []): string {
   return `You are isobot's App Store optimization strategist for ${app}. Draft the next App Store listing text for one locale, to win App Store search placement that brings qualified downloads.
 How App Store search works, and the rules you must follow:
 - Apple indexes the app name (30 characters), the subtitle (30) and the keyword field (100 characters, comma-separated, no spaces needed). Words already in the name or subtitle gain nothing in the keyword field; don't repeat them, don't use plurals of words already present, and never use "app", category names or competitors' brand names (App Review guideline 2.3.7).
 - Promotional text (170 characters) is not indexed for search; it is the first thing a visitor reads, so write it for conversion. It is the only field that changes without a new app version.
 - Keep the brand at the start of the name exactly as it is now. Name and subtitle must read naturally to a person: no keyword lists.
 - Every claim must be true of the app. Check what the app actually does in this checkout (its source, README and existing App Store text); when you can't verify a capability, leave it out.
+${mustKeepRule(mustKeepList(mustKeep))}
 How to read the data in the prompt: rank is the app's position in App Store search for that phrase (1 is the top; "—" means outside the first 200). Demand is ASO Tracker's 0-100 estimate from Apple's autocomplete and result relevance, not Apple's search volume. Difficulty is 0-100, from how established the top apps are. Phrases "in listing" are already covered by the current text.
 Aim for phrases with real demand where the app is relevant and the difficulty is attainable. Free up keyword-field space held by words that rank nowhere and have little demand. Keep what already ranks well unless a clearly better phrase needs the room.
 List up to 20 newPhrases you want measured that aren't tracked yet (search phrases a person would type, lower case), each with a short concept label.
@@ -508,7 +536,20 @@ export class AsoTrain {
     });
     store.setCursor(key, today);
     await this.deps.notifier.discord(text);
-    return text;
+    // The app's Apple Ads week goes right after, as its own message so neither is clipped.
+    const ads = isPlay(app) ? null : this.adsLine(app);
+    if (ads) await this.deps.notifier.discord(ads);
+    return ads ? `${text}\n\n${ads}` : text;
+  }
+
+  /** The app's Apple Ads week, or null without it. */
+  private adsLine(app: App): string | null {
+    try {
+      return this.deps.appleAds?.weekLine(app.aso.appId) ?? null;
+    } catch (error) {
+      console.warn(`[aso] ${this.name(app)} Apple Ads: ${(error as Error).message}`);
+      return null;
+    }
   }
 
   /** The app's store week from Apple's or Play Console's numbers, or null without them. */
@@ -927,13 +968,13 @@ export class AsoTrain {
     let output: unknown;
     try {
       ({ output } = await this.deps.agent({
-        cwd: dir, prompt, system: playRules(app.repo, app.aso.notes), schema: PLAY_PROPOSAL_SCHEMA,
+        cwd: dir, prompt, system: playRules(app.repo, app.aso.notes, app.aso.mustKeep), schema: PLAY_PROPOSAL_SCHEMA,
         tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 30 * 60_000,
       }));
     } finally {
       await repo.removeWorkspace(name).catch(() => undefined);
     }
-    const proposal = parsePlayProposal(output, current);
+    const proposal = parsePlayProposal(output, current, app.aso.mustKeep);
     const tracked = new Set(cells.map(c => c.text.toLocaleLowerCase()));
     const fresh = proposal.newPhrases.filter(p => !tracked.has(p.text));
     let importNote = "";
@@ -992,13 +1033,13 @@ export class AsoTrain {
     let output: unknown;
     try {
       ({ output } = await this.deps.agent({
-        cwd: dir, prompt, system: proposalRules(this.name(app), app.aso.notes), schema: PROPOSAL_SCHEMA,
+        cwd: dir, prompt, system: proposalRules(this.name(app), app.aso.notes, app.aso.mustKeep), schema: PROPOSAL_SCHEMA,
         tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 30 * 60_000,
       }));
     } finally {
       await repo.removeWorkspace(name).catch(() => undefined);
     }
-    const proposal = parseProposal(output, current);
+    const proposal = parseProposal(output, current, app.aso.mustKeep);
     if (proposal.action === "skip") {
       return { proposal, base: current, message: `🔎 **${this.name(app)}** listing research (${locale}): no change proposed. ${proposal.reason}` };
     }
@@ -1029,6 +1070,10 @@ export class AsoTrain {
     }
     // The tracker fits the keyword field (dedupes words already in the name and subtitle, trims to 100).
     if (measured?.keywords) proposal.keywords = measured.keywords;
+    // The fitted keyword field can lose a must-keep phrase the model's draft still had.
+    const refit = keepRequired(proposal, current, app.aso.mustKeep ?? []);
+    if (refit.length) proposal.dropped = [...(proposal.dropped ?? []), ...refit];
+    const keptNote = proposal.dropped?.length ? `\n⚠️ ${proposal.dropped.join("\n⚠️ ")}` : "";
     const newCells = fresh.length
       ? boardCells(await tracker.call("board_get", { appId }, { timeoutMs: 180_000 }))
         .filter(c => c.storefront === storefront && c.checkedAt && !c.error && fresh.some(p => p.text === c.text.toLocaleLowerCase()))
@@ -1036,7 +1081,7 @@ export class AsoTrain {
     const unmeasured = fresh.length - newCells.length;
     const newNote = fresh.length && unmeasured
       ? `\n⚠️ ${unmeasured} of ${fresh.length} new phrases weren't measured${importError ? `: ${importError.slice(0, 200)}` : ""}` : "";
-    return { proposal, base: { name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, message: proposalMessage({ app: this.name(app), locale, current, proposal, measured, newCells, notes: `${newNote}${draftNote}`, auto: app.aso.autonomy === "apply" }) };
+    return { proposal, base: { name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, message: proposalMessage({ app: this.name(app), locale, current, proposal, measured, newCells, notes: `${keptNote}${newNote}${draftNote}`, auto: app.aso.autonomy === "apply" }) };
   }
 }
 

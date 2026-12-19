@@ -66,8 +66,10 @@ export interface Alarm {
   infra?: boolean;
 }
 
-/** The gate reason an alarm leaves; PR pursuit treats it as the owner's (prPursuit.ts OWNER_ONLY). */
+/** The gate reason an alarm leaves. PR pursuit's judge takes either kind (prPursuit.ts PURSUIT_RULES). */
 export const ALARM_GATE_PREFIX = "something looks badly wrong";
+/** How an environment alarm's reason starts. */
+export const ENVIRONMENT_ALARM = "every device test failed";
 
 type EventRecord = { kind: string; detail?: string | null; data: EventData | null };
 
@@ -93,7 +95,7 @@ export function alarmFor(events: EventRecord[]): Alarm | null {
     const runs = needed === 1 ? "the run on fresh devices" : `the last ${needed} runs`;
     return {
       cause: "environment",
-      reason: `every device test failed in ${runs} (${failed.length} test${failed.length === 1 ? "" : "s"}, ` +
+      reason: `${ENVIRONMENT_ALARM} in ${runs} (${failed.length} test${failed.length === 1 ? "" : "s"}, ` +
         `${failed.slice(0, 4).map(t => t.split("/").at(-1)).join(", ")}${failed.length > 4 ? ", …" : ""}): ` +
         "when nothing passes, the test setup or the devices are likely broken, not just the change",
       infra: deviceEvents.every(infraRun),

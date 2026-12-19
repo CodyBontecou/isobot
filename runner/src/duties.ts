@@ -40,11 +40,13 @@ export const DUTIES = {
   artifacts: { what: "claude.ai artifacts for the board" },
   "play-rollout": { what: "Play staged rollouts" },
   "search-console": { what: "Search Console" },
+  "apple-ads": { what: "Apple Ads campaigns within the weekly cap" },
   betas: { what: "beta posts" },
   pricing: { what: "the pricing train" },
   "pr-sweep": { what: "the PR sweep" },
   "auto-retry": { what: "auto-retry of failed jobs" },
   "pr-pursuit": { what: "PR pursuit: held PRs back to work or closed" },
+  "issue-sweep": { what: "the issue sweep: duplicates of fixed issues closed" },
   tree: { what: "Prompt Tree turns" },
 } satisfies Record<string, DutyInfo>;
 

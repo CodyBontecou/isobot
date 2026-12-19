@@ -371,6 +371,59 @@ test("a version PR that fails CI is closed and the build doesn't start", async (
   assert.equal(t.store.cursor(key("running")), "");
 });
 
+test("a version PR merge refused for a required check that hasn't finished waits and tries again", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts" } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE);
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  await t.run();
+  const pr = [...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!;
+  // Every check GitHub listed is green, but a required job behind a `needs:` hasn't been created yet.
+  t.github.ci = "success";
+  const merge = t.github.merge.bind(t.github);
+  let refusals = 2;
+  t.github.merge = async (...args: Parameters<typeof merge>) => {
+    if (refusals-- > 0) throw new Error("Repository rule violations found\n\n5 of 9 required status checks have not succeeded: 1 expected.");
+    return merge(...args);
+  };
+  t.advance(3);
+  await t.run();
+  assert.equal(pr.state, "open", "the version PR stays open");
+  assert.equal(t.github.dispatches.length, 0);
+  t.advance(10);
+  await t.run();
+  t.advance(10);
+  await t.run();
+  assert.ok(t.github.merged.includes(pr.number), "merged once GitHub accepts it");
+  assert.equal(t.github.dispatches.length, 1);
+});
+
+test("a version PR still refused for pending checks at its deadline is closed", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts" } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE);
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  await t.run();
+  t.github.ci = "success";
+  t.github.merge = async () => { throw new Error("2 of 9 required status checks are expected."); };
+  t.advance(3);
+  await t.run();
+  assert.equal([...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!.state, "open");
+  t.advance(121);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 0);
+  assert.equal([...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!.state, "closed");
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /version PR #\d+ couldn't merge: 2 of 9 required status checks are expected/);
+});
+
 test("a run that failed after the phone upload still counts, with a warning", async () => {
   const t = setup();
   await t.run();
