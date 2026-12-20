@@ -42,6 +42,10 @@ export type EventData =
   | { type: "second_opinion_failed"; v: 1; attempt: number; reason: string }
   /** The owner opened a Claude Code conversation about the job from the queue (claudeTab.ts); `sessionId` resumes it. */
   | { type: "claude_session"; v: 1; sessionId: string; mode: "fork" | "new" | "resume"; cwd: string }
+  // The fast path took a dependency bump (fastLand.ts): no builder, review or device tests; GitHub CI on `sha` decides.
+  | { type: "fast_land"; v: 1; sha: string; bumps: { name: string; from: string; to: string }[] }
+  // The fast path let go of the job (a conflict, CI not passing); the full path takes it from here.
+  | { type: "fast_land_fallback"; v: 1; reason: string }
   | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string };
 
 export type EventType = EventData["type"];
@@ -72,6 +76,8 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "merge_retry": return `GitHub refused merging PR #${data.pr} for now (${firstLine(data.reason)}); retry ${data.attempt}`;
     case "devices_revived": return `devices booted again: ${data.devices.join("; ")}`;
     case "claude_session": return `${data.mode === "resume" ? "you resumed your Claude Code conversation" : data.mode === "fork" ? "you opened the builder's session (forked) in Claude Code" : "you opened a new Claude Code conversation"} in ${data.cwd}`;
+    case "fast_land": return `⚡ fast path: ${data.bumps.length} patch/minor update${data.bumps.length === 1 ? "" : "s"}, waiting for GitHub CI on ${data.sha.slice(0, 12)}`;
+    case "fast_land_fallback": return `⚡ fast path let go: ${firstLine(data.reason)}; full path from here`;
     case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
   }
 }
