@@ -73,6 +73,14 @@ test("triage scope defaults to major unless the model says small", () => {
   assert.deepEqual(result.decisions.map(d => d.scope), ["small", "major", "major"]);
 });
 
+test("alsoFrom keeps only other ids of the batch, on proposals", () => {
+  const result = parseTriage({ decisions: [
+    { id: "a", action: "propose", repo: "o/r", kind: "bug", scope: "major", title: "t", spec: "s", confidence: 1, reason: "", alsoFrom: ["b", "a", "zz", "b"] },
+    { id: "b", action: "ignore", repo: "o/r", kind: "bug", scope: "major", title: "", spec: "", confidence: 1, reason: "", alsoFrom: ["a"] },
+  ], digest: "" }, new Set(["a", "b"]), new Set(["o/r"]));
+  assert.deepEqual(result.decisions.map(d => d.alsoFrom), [["b"], []]);
+});
+
 test("builder sessions are named up front, and resuming keeps the name", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "isobot-claude-"));
   const bin = path.join(dir, "claude");

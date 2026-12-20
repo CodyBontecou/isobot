@@ -1551,6 +1551,12 @@ New campaigns, custom product pages and keyword sets are only proposed. See [App
 With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
 builds and Google Play testing-track releases alike, in the launch post's format. See [Beta posts](beta-posts.md).
 
+## Reporter updates
+
+With `"reporters": {}`, the people whose feedback triage turned into an issue (Discord messages, emails, App Store
+reviews, GitHub issues) hear back once the version carrying it is live, after a 🛑 hold in the staff channel. Nothing
+is sent when feedback comes in or when it merges. See [Reporter updates](reporters.md).
+
 ## Pricing train
 
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
@@ -1613,7 +1619,9 @@ Add `isobot:land` to a PR (yours, an agent session's, Dependabot's) and isobot t
 PR's own number and continues its branch as a revision: the default branch is merged in, the builder resolves
 conflicts and fixes failing checks without changing the PR's scope, and then the reviewer, protected paths, CI and the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
-issue (Dependabot isn't trusted, so its PRs come back to you checked and reviewed). The PR's description stays its
+issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
+accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
+aren't read as your notes. The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 
