@@ -752,6 +752,12 @@ export interface RunnerConfig {
    * after every gate passes. Narrower than `trustedAuthors`: they can't approve work and their comments aren't your notes.
    */
   trustedPrAuthors?: string[];
+  /**
+   * The fast path (fastLand.ts): a `trustedPrAuthors` PR you land whose updates are all patch or minor versions skips
+   * the builder, reviewer and device tests, and merges on GitHub CI and the merge gates. Repos that don't require CI
+   * never take it. Off unless true.
+   */
+  fastLand?: boolean;
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
   /** The owner's Vox.md captures, posted by a Vox HTTP preset to one Pi conversation. */

@@ -1621,7 +1621,22 @@ conflicts and fixes failing checks without changing the PR's scope, and then the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
 issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
 accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
-aren't read as your notes. The PR's description stays its
+aren't read as your notes.
+
+**Fast path for dependency bumps** (`fastLand`, on in `runner/config/isobot.json`). When a `trustedPrAuthors` PR you
+land only makes patch or minor updates, isobot skips the builder, the reviewer and the device tests. It brings the
+branch up to date with the default branch on GitHub ("Update branch"), waits for GitHub CI on that commit and merges
+when the usual gates agree: the repo's autonomy, protected paths, test skips, the stop label and the merge breaker.
+What counts as patch/minor comes from the PR's title, or for a group from its body's list
+(`runner/src/fastLand.ts`). A major update, a 0.x minor, a pre-release, a commit SHA, or a group whose description
+Dependabot cut short all take the full path. So does any PR in a repo that doesn't require CI. If the PR conflicts
+with main, or CI fails or never reports, isobot falls back to the full path for that PR, and the builder fixes it as
+before. The fast path's own events are `fast_land`, `fast_land_skipped` and `fast_land_fallback`.
+The trade-off: a patch or minor bump whose regression CI doesn't catch now merges without a review or a device test.
+Before this, across 80 Dependabot jobs, 85 of 185 builder rounds changed nothing, and the jobs averaged 13.4 hours
+from claim to the end.
+
+The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 
