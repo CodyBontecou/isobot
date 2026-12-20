@@ -1,3 +1,4 @@
+import type { ReportersSettings } from "./reporters.js";
 import type { I18nLimits } from "./i18n.js";
 import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
@@ -789,6 +790,11 @@ export interface RunnerConfig {
   appleAds?: AppleAdsConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
+  /**
+   * Reporter updates (reporters.ts): people whose feedback became an issue hear back once its fix is live in a
+   * store, after a hold in the staff channel. Off without this block.
+   */
+  reporters?: ReportersSettings;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
@@ -849,6 +855,8 @@ export interface VoxConfig {
   maxProposalsPerNote?: number;
   /** How the owner's product names come out of speech-to-text, for the triage model. */
   hints?: string;
+  /** The Vox notebook the vox-inbox task keeps, shown on the board's Vox view. "~/" is expanded. Default ~/dev/vox-notebook. */
+  notebook?: string;
 }
 
 /** docs/review.md. Every field has a default (REVIEW_DEFAULTS). */
@@ -1182,6 +1190,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (min !== undefined && !(min > 0 && min <= 1)) fail("vox.minAutoApproveConfidence must be in (0, 1]");
     const most = config.vox.maxProposalsPerNote;
     if (most !== undefined && !(Number.isInteger(most) && most >= 1 && most <= 10)) fail("vox.maxProposalsPerNote must be 1-10");
+    if (config.vox.notebook !== undefined && (typeof config.vox.notebook !== "string" || !config.vox.notebook.trim())) fail("vox.notebook must be a path");
   }
   if (config.autoApprove) {
     const a = config.autoApprove;
@@ -1320,6 +1329,15 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.betas) {
     const m = config.betas.everyMinutes;
     if (m !== undefined && !(Number.isInteger(m) && m >= 5 && m <= 1440)) fail("betas.everyMinutes must be a whole number from 5 to 1440");
+  }
+  if (config.reporters) {
+    const r = config.reporters;
+    if (r.everyMinutes !== undefined && !(Number.isInteger(r.everyMinutes) && r.everyMinutes >= 5 && r.everyMinutes <= 1440)) fail("reporters.everyMinutes must be a whole number from 5 to 1440");
+    if (r.holdMinutes !== undefined && !(Number.isInteger(r.holdMinutes) && r.holdMinutes >= 0 && r.holdMinutes <= 1440)) fail("reporters.holdMinutes must be a whole number from 0 to 1440");
+    for (const [source, on] of Object.entries(r.sources ?? {})) {
+      if (!["discord", "email", "appstore", "github"].includes(source)) fail(`reporters.sources.${source}: the sources are discord, email, appstore and github`);
+      if (typeof on !== "boolean") fail(`reporters.sources.${source} must be true or false`);
+    }
   }
   if (config.handoff) {
     const h = config.handoff;
@@ -1806,4 +1824,10 @@ function boardEnv(env: NodeJS.ProcessEnv): Environment["board"] {
   if (!url || !token) throw new Error("ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN go together");
   if (!/^https:\/\//.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(url)) throw new Error("ISOBOT_BOARD_URL must use HTTPS");
   return { url, token };
+}
+
+/** Where the board's Vox view reads the notebook (vox.notebook, default ~/dev/vox-notebook). */
+export function voxNotebookDir(config: RunnerConfig): string {
+  const dir = config.vox?.notebook ?? "~/dev/vox-notebook";
+  return dir === "~" ? homedir() : dir.startsWith("~/") ? path.join(homedir(), dir.slice(2)) : path.resolve(dir);
 }
