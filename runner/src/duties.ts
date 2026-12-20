@@ -42,6 +42,7 @@ export const DUTIES = {
   "search-console": { what: "Search Console" },
   "apple-ads": { what: "Apple Ads campaigns within the weekly cap" },
   betas: { what: "beta posts" },
+  reporters: { what: "updates to the people who reported a change, once it's live" },
   pricing: { what: "the pricing train" },
   "pr-sweep": { what: "the PR sweep" },
   "auto-retry": { what: "auto-retry of failed jobs" },
