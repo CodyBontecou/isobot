@@ -118,6 +118,9 @@ test("the owner's ready label sends a weekly release before its hold ends: it st
   assert.deepEqual(left.map(e => e.build), ["202611240900"], "released builds leave the history; the fresh one waits for next week");
   assert.equal(JSON.parse(t.store.cursor(key("launch-appstore"))!).version, "3.0.5");
   assert.ok(t.posted.some(m => /submitted for App Review with a 7-day phased release/.test(m)));
+  // Each change's reporters hear once 3.0.5 is live (reporters.ts).
+  const release = JSON.parse(t.store.cursor(`reporters-release:appstore:${REPO.toLowerCase()}/86`)!);
+  assert.deepEqual([release.version, release.appId, release.gradual], ["3.0.5", "6758967337", true]);
 });
 
 test("every week, the first one included, goes on its own after the hold, and only once per week", async () => {
