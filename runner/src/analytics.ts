@@ -5,7 +5,8 @@ import type { Store } from "./store.js";
 /**
  * App Store Connect analytics: Apple's own numbers for each App Store app (appStore.apps), from the Analytics
  * Reports API through the asc CLI. Every app needs an ONGOING report request in App Store Connect, which keeps
- * producing daily reports on its own; the runner only reads.
+ * producing daily reports on its own. The runner creates one for an app that has none (a single write, once per
+ * app; Apple's first reports follow a day or two later) and otherwise only reads.
  *
  *   1. sync: every few hours, each app's daily report instances for the last `backfillDays` processing dates
  *      are downloaded once (instance ids are remembered) and summed into one record per app and day
@@ -178,6 +179,19 @@ const trials = (m: DayMetrics) => m.subStates ? Object.entries(m.subStates).filt
 const churned = (m: DayMetrics) => m.subEvents ? Object.entries(m.subEvents).filter(([e]) => /churn/i.test(e)).reduce((a, [, c]) => a + c, 0) : null;
 const event = (m: DayMetrics, group: string) => m.subEvents?.[group] ?? 0;
 
+/**
+ * "3 purchases, $24.51". Apple's purchases report counts a free trial's start as a $0 purchase, so a day of trial
+ * starts read as "1 purchases, $0.00": those are said as such, and a day with nothing paid says so.
+ */
+export function purchasesText(m: DayMetrics): string {
+  const n = m.purchases ?? 0;
+  const trialStarts = Math.min(event(m, "Offer start"), n);
+  const word = (k: number, one: string, many: string) => `${fmt(k)} ${k === 1 ? one : many}`;
+  if (!trialStarts) return `${word(n, "purchase", "purchases")}, ${usd(m.proceeds ?? 0)}`;
+  if (trialStarts === n && !m.proceeds) return `${word(n, "purchase", "purchases")}, all free-trial starts ($0)`;
+  return `${word(n, "purchase", "purchases")} incl. ${word(trialStarts, "free-trial start", "free-trial starts")}, ${usd(m.proceeds ?? 0)}`;
+}
+
 export interface AppDay { day: string; m: DayMetrics }
 
 /** Sums a run of days (subscription states are a level, so they come from the last day instead). */
@@ -261,7 +275,7 @@ export function dayLine(name: string, day: AppDay, before: AppDay[], week?: AppD
     const c = conversion(m);
     parts.push(`${fmt(m.impressions)} impressions → ${fmt(m.pageViews ?? 0)} page views${c !== null ? ` (${c}% downloaded)` : ""}`);
   }
-  if (m.purchases) parts.push(`${fmt(m.purchases)} purchases, ${usd(m.proceeds ?? 0)}`);
+  if (m.purchases) parts.push(purchasesText(m));
   const paid = paidSubscriptions(m);
   if (paid !== null || m.subEvents) {
     const subs: string[] = [];
@@ -404,17 +418,30 @@ export class AppAnalytics implements AnalyticsView {
     }
   }
 
-  /** The app's ONGOING report request, found once and remembered. */
+  /**
+   * The app's ONGOING report request, found once and remembered. An app without one (a new app, or one whose
+   * request Apple stopped for inactivity) gets one: Apple produces nothing until it exists, and doesn't backfill.
+   */
   async requestId(appId: string): Promise<string | null> {
-    const cached = this.deps.store.cursor(this.key(appId, "request"));
+    const { store } = this.deps;
+    const cached = store.cursor(this.key(appId, "request"));
     if (cached) return cached;
     const r = await this.deps.asc(["analytics", "requests", "--app", appId, "--output", "json"]);
     if (!r.ok) throw failure("asc analytics requests", r);
     const list = (JSON.parse(r.stdout) as { data?: { id: string; attributes?: { accessType?: string; stoppedDueToInactivity?: boolean } }[] }).data ?? [];
-    const ongoing = list.find(x => x.attributes?.accessType === "ONGOING" && !x.attributes.stoppedDueToInactivity);
-    if (!ongoing) return null;
-    this.deps.store.setCursor(this.key(appId, "request"), ongoing.id);
-    return ongoing.id;
+    let id = list.find(x => x.attributes?.accessType === "ONGOING" && !x.attributes.stoppedDueToInactivity)?.id;
+    if (!id) {
+      const made = await this.deps.asc(["analytics", "request", "--app", appId, "--access-type", "ONGOING", "--reuse-existing", "--output", "json"]);
+      if (!made.ok) throw failure("asc analytics request --access-type ONGOING", made);
+      // asc prints {"requestId": …, "created": true}; the API's own shape ({"data": {"id": …}}) is read too.
+      const out = JSON.parse(made.stdout || "{}") as { requestId?: string; data?: { id?: string } };
+      id = out.requestId ?? out.data?.id;
+      if (!id) return null;
+      store.setCursor(this.key(appId, "requested"), this.now().toISOString());
+      store.event(null, "analytics_request_created", `${this.apps().find(a => a.appId === appId)?.repo ?? appId}: ONGOING analytics report request ${id}`);
+    }
+    store.setCursor(this.key(appId, "request"), id);
+    return id;
   }
 
   /** One App Store Connect GET through `asc api`, every page. */
@@ -445,7 +472,7 @@ export class AppAnalytics implements AnalyticsView {
   async sync(appId: string): Promise<number> {
     const { store } = this.deps;
     const request = await this.requestId(appId);
-    if (!request) throw new Error("no ongoing analytics report request in App Store Connect (asc analytics request --app <id> --access-type ONGOING)");
+    if (!request) throw new Error("no ongoing analytics report request in App Store Connect, and creating one returned none (asc analytics request --app <id> --access-type ONGOING)");
     let reports: Partial<Record<ReportKey, string>>;
     try {
       reports = await this.reportIds(appId, request);
@@ -520,7 +547,16 @@ export class AppAnalytics implements AnalyticsView {
     const found: string[] = [];
     for (const { appId } of this.apps()) {
       const day = this.latest(appId);
-      if (!day) continue;
+      if (!day) {
+        // Said, not skipped: an app missing from the check-in reads as an app with nothing to report.
+        const request = this.deps.store.cursor(this.key(appId, "request"));
+        const requested = this.deps.store.cursor(this.key(appId, "requested"));
+        const why = !request ? "no analytics report request in App Store Connect yet; the next pass creates one"
+          : requested ? `report request created ${shortDay(localDay(new Date(requested)))}; Apple's first daily reports take a day or two`
+          : "waiting for Apple's first daily reports";
+        lines.push(`**${this.name(appId)}**: no App Store analytics yet (${why})`);
+        continue;
+      }
       const before = this.days(appId, addDays(day.day, -7), addDays(day.day, -1));
       lines.push(dayLine(this.name(appId), day, before, this.days(appId, addDays(day.day, -6), day.day)));
       found.push(...flags(this.name(appId), day, before, today));

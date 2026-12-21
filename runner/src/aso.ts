@@ -959,7 +959,7 @@ export class AsoTrain {
       `Measured phrases on Google Play (${cells.length} tracked in ${storefront}${seeded ? `; ${seeded} were just seeded from the App Store app's phrases with the most demand` : ""}). phrase | Play rank | results shown | App Store demand:\n${table.join("\n") || "(none measured yet)"}`,
       previous ? `Your previous Play proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 6000)}` : "No previous Play proposal.",
       this.outcomes(app),
-      ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
+      ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search; when Play files traffic under "Other" the search share is unknown, not zero, so don't read it as no search traffic):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
       "The app's repository (main branch) is the current directory, read-only.",
     ].filter(Boolean).join("\n\n");
     const repo = this.deps.repo(app.owner, app.repo);
