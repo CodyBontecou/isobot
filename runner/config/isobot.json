@@ -815,7 +815,40 @@
           "packageName": "com.thumble.android"
         }
       },
-      "notes": "Thumble: a phone game controller for games on Mac and PC that support a controller; World of Warcraft (ConsolePort) is one integration, not the product, so general copy stays game-neutral. npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
+      "train": {
+        "appId": "6826421489",
+        "scheme": "Thumble",
+        "expo": {
+          "dir": "apps/mobile",
+          "provenance": {
+            "env": { "commit": "THUMBLE_RELEASE_COMMIT", "tree": "THUMBLE_RELEASE_TREE", "lock": "THUMBLE_RELEASE_LOCK_SHA256" },
+            "plist": { "commit": "ThumbleSourceCommit", "tree": "ThumbleSourceTree", "lock": "ThumbleLockSHA256" }
+          }
+        },
+        "prepare": ["npm run mobile:check"],
+        "gate": {
+          "command": "node tools/mobile/ios-smoke.mjs --device \"$ISOBOT_IOS_SIMULATOR\" --output \"$ISOBOT_GATE_OUTPUT\" ${ISOBOT_ARCHIVE_APP:+--production-app \"$ISOBOT_ARCHIVE_APP\"}",
+          "paths": ["apps/mobile/", "packages/controller/", "packages/cloud-contracts/", "package.json", "package-lock.json", "tools/mobile/", "tools/check-monetization-config.mjs", ".argent/e2e/"],
+          "device": "ios",
+          "timeoutMinutes": 60
+        },
+        "testflight": { "group": "Beta Testers", "joinUrl": "https://testflight.apple.com/join/5pwDywvC" },
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "fastLane": { "skipPaths": ["apps/receiver/", "apps/receiver-desktop/", "apps/website/", "apps/cloud/", "apps/downloads/", "addons/"] },
+        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 }
+      },
+      "playTrain": {
+        "packageName": "com.thumble.android",
+        "name": "Thumble",
+        "everyHours": 24,
+        "holdMinutes": 60,
+        "paths": ["apps/mobile/", "packages/controller/", "packages/cloud-contracts/"],
+        "production": {},
+        "bump": { "json": [{ "path": "apps/mobile/app.json", "name": "expo.version", "code": "expo.android.versionCode" }] },
+        "fastLane": {}
+      },
+      "notes": "Thumble: a phone game controller for games on Mac and PC that support a controller; World of Warcraft (ConsolePort) is one integration, not the product, so general copy stays game-neutral. npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds ship through isobot's release trains (TestFlight, then the weekly App Store release; Google Play through .github/workflows/android-play-release.yml). Receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
     }
   }
 }
