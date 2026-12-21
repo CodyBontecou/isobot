@@ -3,7 +3,7 @@
   "triageMinutes": 2,
   "maxConcurrentJobs": 3,
   "cloudDuties": [
-    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
+    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "parity", "i18n",
     "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
     "experiments"
   ],
@@ -62,6 +62,7 @@
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
+  "parity": { "autoApprove": true },
   "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
@@ -262,6 +263,13 @@
         "xcodebuild build-for-testing -project apps/apple/HealthMd.xcodeproj -scheme HealthMd -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO",
         "HEALTHMD_CI_ANDROID_ABI=arm64-v8a bash scripts/ci/android.sh"
       ],
+      "trainChecks": {
+        "paths": ["apps/android/"],
+        "commands": [
+          "cd apps/android && export ANDROID_HOME=\"${ANDROID_HOME:-$HOME/Library/Android/sdk}\" HEALTHMD_CI_ROBOLECTRIC_HOME=\"$PWD/build/ci-robolectric-home\" HEALTHMD_CI_ROBOLECTRIC_REPO=\"${GRADLE_USER_HOME:-$HOME/.gradle}/caches/healthmd-robolectric-m2\" && mkdir -p \"$HEALTHMD_CI_ROBOLECTRIC_HOME\" \"$HEALTHMD_CI_ROBOLECTRIC_REPO\" build/ci-gradle-daemon && ./scripts/run-ci-gradle.sh --console=plain --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.daemon.registry.base=\"$PWD/build/ci-gradle-daemon\" -Phealthmd.ciAbi=arm64-v8a :app:testFdroidDebugUnitTest :app:testPlayDebugUnitTest"
+        ],
+        "timeoutMinutes": 45
+      },
       "devices": {
         "ios": {
           "deviceType": "iPhone 17",
@@ -307,6 +315,7 @@
       "ownerAutonomy": "merge",
       "aso": { "appId": "6757763969", "autonomy": "apply", "play": { "packageName": "com.healthmd.android", "repoListing": { "title": "apps/android/play-console/listing/{locale}/title.txt", "shortDescription": "apps/android/play-console/listing/{locale}/short-description.txt", "fullDescription": "apps/android/play-console/listing/{locale}/full-description.txt" } } },
       "pricing": { "autonomy": "apply" },
+      "parity": {"ios": ["apps/apple/HealthMd", "apps/apple/HealthMdWidgets", "apps/apple/Packages"], "android": ["apps/android"], "shared": ["packages/healthmd-core-rust", "packages/contracts"], "manifest": "docs/features/feature-parity.md", "notes": "packages/contracts/product-capabilities.json is the machine-readable capability ledger: its apple_only, android_only and platform-distinct entries are deliberate, and docs/architecture/cross-platform-unification-policy.md says what must match. Exports must be identical for the same data (the export contract under apps/android/docs/export-contract/). The Apple app also runs on the Mac; Mac-only features, the CLI and the watch app aren't compared."},
       "siteAudit": {
         "site": "healthmd.app",
         "paths": ["apps/website/"],
@@ -338,7 +347,7 @@
         "holdMinutes": 60,
         "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],
         "production": {},
-        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "playOnlyMarker": "<!-- play -->", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
         "fastLane": {}
       }
     },
@@ -393,6 +402,7 @@
       },
       "aso": { "appId": "6758960270", "autonomy": "apply", "play": { "packageName": "com.bontecou.syncmd", "repoListing": { "title": "android/app/src/main/play/listings/{locale}/title.txt", "shortDescription": "android/app/src/main/play/listings/{locale}/short-description.txt", "fullDescription": "android/app/src/main/play/listings/{locale}/full-description.txt" } } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "parity": {"ios": ["Sync.md", "SyncWidget", "SharedSources", "Packages"], "android": ["android"], "manifest": "android/FEATURE_PARITY.md", "notes": "iOS leads; the Android app is catching up to it. The Obsidian plugin, the workers and oauth-server aren't apps and aren't compared."},
       "siteAudit": {
         "site": "gitsync.md",
         "paths": ["site/"],
@@ -401,7 +411,7 @@
       },
       "train": {
         "appId": "6758960270",
-        "testflight": { "group": "External" },
+        "testflight": { "group": "External", "joinUrl": "https://testflight.apple.com/join/jUhN3eh5" },
         "project": "Sync.md.xcodeproj",
         "scheme": "Sync.md",
         "changelog": "Sync.md/CHANGELOG.md",
@@ -512,6 +522,7 @@
       },
       "aso": { "appId": "6761960794", "autonomy": "apply", "mustKeep": ["iso.me"], "notes": "iso.me is the app's former name (renamed to Whereday in 2.0, Nov 2026). People still search the App Store for it: Whereday ranked #1 for iso.me until Apple stopped matching the old name on Dec 12, 2026. Keep iso.me in the App Store keyword field.", "play": { "packageName": "com.bontecou.whereday", "repoListing": { "title": "metadata/whereday/play/{locale}/title.txt", "shortDescription": "metadata/whereday/play/{locale}/short_description.txt", "fullDescription": "metadata/whereday/play/{locale}/full_description.txt" } } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "parity": {"ios": ["IsoMe", "IsoMeWidget", "Shared"], "android": ["android"], "notes": "Earlier iOS-to-Android reconciliation is in android/PARITY_RECONCILIATION.md and android/ios-baseline.json, and output parity (exports, imports, file names, distances) is pinned by the *ParityTest.kt suites under android/. The watch app isn't compared."},
       "siteAudit": {
         "site": "whereday.com",
         "paths": ["marketing/"],
@@ -629,6 +640,7 @@
       },
       "aso": { "appId": "6758967337", "autonomy": "apply", "play": { "packageName": "md.vox.android", "notes": "The Play listing must describe the Wear OS app and its watch-face complication: Google rejected the Wear OS release (December 2026) when an earlier rewrite dropped that section. Keep the \"On your Wear OS watch\" section whole.", "repoListing": { "title": "apps/android/play-console/listing/{locale}/title.txt", "shortDescription": "apps/android/play-console/listing/{locale}/short-description.txt", "fullDescription": "apps/android/play-console/listing/{locale}/full-description.txt" } } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "parity": {"ios": ["Voxboard", "Voxboard App Shared", "Voxboard Keyboard", "Voxboard Share Extension", "Voxboard Widget", "Voxboard Watch", "Voxboard Watch Shared", "Voxboard Watch Widget", "Packages/VoxboardShared"], "android": ["apps/android"], "shared": ["Packages/contracts", "Packages/vox-core-rust"], "notes": "Earlier parity work and its capability ledger: docs/android-ios-parity-execution-plan.md and docs/android-*-parity-*.md. Family plans and discounted family upgrades are deliberately Apple-only (docs/architecture/adr-0024-android-individual-only-monetization.md). The Apple Watch app's counterpart is the Wear OS app under apps/android, so watch features are compared; the Mac app isn't. Markdown written to the vault and its paths must match across platforms (docs/architecture/adr-0002-exact-markdown-logical-path-parity.md)."},
       "siteAudit": {
         "site": "vox.isolated.tech",
         "paths": ["website/", "website-content/"],
@@ -664,6 +676,7 @@
       }
     },
     "codybontecou/screentime.md": {
+      "parity": {"mode": "shared", "ios": ["modules/screen-time/ios", "modules/export-folder/ios", "plugins/scrawl/ios"], "android": ["modules/screen-time/android"], "shared": ["src", "client", "core", "widgets", "plugins", "app.json", "app.config.js", "index.js"], "notes": "Usage data comes from different OS APIs, so the data itself differs: iOS Screen Time (FamilyControls and DeviceActivity, iOS 26.4+) gives app and website totals; Android usage stats give app usage, sessions and events such as pickups. Data one OS doesn't expose isn't a drift, but what the app does with the data both have (screens, schedules, Markdown exports, Cloud sync) must match. The Android export folder uses the Storage Access Framework in client/folder.js where iOS uses the export-folder module: that's parity. desktop/, extension/, cloud/ and website/ aren't compared. Usage records never leave the device except through screentime.md Cloud (AGENTS.md); a drift fix must keep that."},
       "executor": "cloudflare",
       "macRelay": true,
       "siteAudit": {
@@ -753,6 +766,7 @@
       }
     },
     "isolated-tech/Thumble": {
+      "parity": {"mode": "shared", "ios": ["apps/mobile/modules/tapping-link/ios"], "android": ["apps/mobile/modules/tapping-link/android"], "shared": ["apps/mobile/src", "apps/mobile/App.js", "apps/mobile/app.json", "apps/mobile/plugins", "apps/mobile/modules/tapping-link/index.js", "packages/controller"], "notes": "Family plans are iOS-only in code (familyAvailable in apps/mobile/src/purchases/core.js). That's a store and product decision, so report it only with needsOwner. The receivers, the desktop workspace, the cloud and downloads Workers, the addon and the website aren't compared. Mobile store builds ship by hand: a fix's PR says it needs one."},
       "executor": "cloudflare",
       "macRelay": true,
       "checks": [

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cleanNotes, fallbackNotes, LAUNCH_MAX_CHARS, launchMessage, mediaRefs, summaryText } from "./launch.js";
+import { cleanNotes, fallbackNotes, isPurchaseNote, LAUNCH_MAX_CHARS, launchCaptures, launchMessage, mediaRefs, summaryText } from "./launch.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -14,6 +14,19 @@ test("model notes are cleaned before they go public", () => {
   assert.deepEqual(notes.items, [{ kind: "new", text: "Export to PDF" }, { kind: "improved", text: "Faster sync" }]);
   assert.equal(notes.whatsNew, "• Export to PDF\n• Faster sync", "a missing What's New is built from the items");
   assert.equal(cleanNotes(null).whatsNew, "Bug fixes and improvements.");
+});
+
+test("purchase notes are flagged by the model or by their words", () => {
+  const notes = cleanNotes({ headline: "", whatsNew: "", items: [
+    { kind: "new", text: "You can now buy Lifetime outright instead of starting the trial.", purchase: false },
+    { kind: "improved", text: "Clearer plan options.", purchase: true },
+    { kind: "fixed", text: "Exports no longer stall.", purchase: false },
+    { kind: "fixed", text: "Restore Purchase works during setup." },
+  ] });
+  assert.deepEqual(notes.items.map(i => i.purchase ?? false), [true, true, false, true]);
+  for (const text of ["Subscriptions with a free trial.", "Accessible paywall.", "Existing grandfathered access is preserved.", "Clearer renewal terms.",
+    "Your first export is free.", "Improved revoked-access handling.", "New prices in more countries."]) assert.ok(isPurchaseNote(text), text);
+  for (const text of ["Faster sync.", "Display settings moved.", "Folder pickers show their path.", "Trail runs export their route."]) assert.ok(!isPurchaseNote(text), text);
 });
 
 test("the fallback keeps today's What's New", () => {
@@ -63,4 +76,15 @@ test("captures come only from the repo's own media commits, images first", () =>
 
 test("summaries drop media markup", () => {
   assert.equal(summaryText(`Did it.\n\n<img src="x">\n\n\n🎬 [Demo](https://github.com/o/r/blob/${SHA}/a.mp4?raw=true)`), "Did it.\n\n🎬 [Demo]()");
+});
+
+test("UI changes launch with a Before / After pair, others with one capture", () => {
+  const ref = (name: string, kind: "image" | "video" = "image") => ({ ref: SHA, path: `7/${name}`, name, kind });
+  const names = (refs: ReturnType<typeof ref>[]) => launchCaptures(refs).map(c => `${c.label ?? "-"}:${c.ref.name}`);
+  assert.deepEqual(names([ref("01-before-sheet.png"), ref("02-after-sheet.png"), ref("03-flow.mp4", "video")]), ["Before:01-before-sheet.png", "After:02-after-sheet.png"]);
+  assert.deepEqual(names([ref("01-before-a.png"), ref("02-before-b.png"), ref("03-after-b.png"), ref("04-after-a.png")]), ["Before:01-before-a.png", "After:04-after-a.png"]);
+  assert.deepEqual(names([ref("01-before-sheet.png"), ref("02-sheet.png")]), ["-:02-sheet.png"], "a lone before shot is not the result");
+  assert.deepEqual(names([ref("02-after-sheet.png")]), ["-:02-after-sheet.png"]);
+  assert.deepEqual(names([ref("01-before-sheet.png")]), []);
+  assert.deepEqual(names([ref("01-flow.png"), ref("02-other.png")]), ["-:01-flow.png"]);
 });

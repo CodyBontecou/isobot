@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlayTrainConfig, RunnerConfig } from "./config.js";
 import { Notifier } from "./notify.js";
-import { highestName, PlayTrain, playKey, prFromMessage, touches, type PlayBuild } from "./playTrain.js";
+import { highestName, PlayTrain, playKey, prFromMessage, touches, type PlayBuild, type PlayTrainDeps } from "./playTrain.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
+import { changelogEntry } from "./playTrain.js";
 
 const REPO = "codybontecou/whereday";
 const [OWNER, NAME] = REPO.split("/");
@@ -45,7 +46,7 @@ function fakePlay() {
   return { google, tracks, puts, commits, state };
 }
 
-function setup(policy: Partial<PlayTrainConfig> = {}, now0 = new Date("2026-11-16T12:00:00Z")) {
+function setup(policy: Partial<PlayTrainConfig> = {}, now0 = new Date("2026-11-16T12:00:00Z"), gate?: PlayTrainDeps["gate"]) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], playTrain: {
@@ -61,7 +62,7 @@ function setup(policy: Partial<PlayTrainConfig> = {}, now0 = new Date("2026-11-1
     posted.push(JSON.parse(String(init.body)).content);
     return new Response(null, { status: 204 });
   }) as typeof fetch });
-  const train = new PlayTrain({ config, store, github, notifier, google: play.google, now: () => now });
+  const train = new PlayTrain({ config, store, github, notifier, google: play.google, gate, now: () => now });
   const run = async () => { await train.tick(); };
   /** An isobot PR merged on main: its issue, a squash commit touching `files`, and the merged PR GitHub lists. */
   const merge = (issue: number, title: string, files: string[], labels: string[] = []) => {
@@ -303,6 +304,22 @@ test("each repo's Play train ships that repo's own Play app", async () => {
 const GRADLE = "android {\n    defaultConfig {\n        versionCode = 41\n        versionName = \"2.0.6\"\n    }\n}\n";
 const CHANGELOG = "# Changelog\n\n## [2.0.6] - 2026-11-20\n\n### Fixed\n- Old fix.\n";
 
+test("with a Play-only marker, purchase notes are marked and the store-free build keeps a note of its own", () => {
+  const notes = (items: { kind: "new" | "fixed" | "improved"; text: string; purchase?: boolean }[]) => ({ headline: "", whatsNew: "", items });
+  const mixed = changelogEntry(CHANGELOG, "2.0.7", "2026-12-10", notes([
+    { kind: "new", text: "You can now buy Lifetime outright instead of starting the trial." },
+    { kind: "new", text: "Plan options are clearer.", purchase: true },
+    { kind: "fixed", text: "Exports no longer stall." },
+  ]), "<!-- play -->");
+  assert.match(mixed, /### Added\n- You can now buy Lifetime outright instead of starting the trial\. <!-- play -->\n- Plan options are clearer\. <!-- play -->\n\n### Fixed\n- Exports no longer stall\.\n\n## \[2\.0\.6\]/);
+
+  const onlyPurchases = changelogEntry(CHANGELOG, "2.0.7", "2026-12-10", notes([{ kind: "fixed", text: "Restore Purchase works again." }]), "<!-- play -->");
+  assert.match(onlyPurchases, /### Changed\n- Bug fixes and improvements\.\n\n### Fixed\n- Restore Purchase works again\. <!-- play -->/, "an entry with nothing for F-Droid still has a note");
+
+  // No store-free build: nothing to mark.
+  assert.doesNotMatch(changelogEntry(CHANGELOG, "2.0.7", "2026-12-10", notes([{ kind: "new", text: "Buy Lifetime outright.", purchase: true }])), /<!--/);
+});
+
 test("with bump, a version PR merges once CI is green, then the build starts from it", async () => {
   const t = setup({ bump: { gradle: "android/app/build.gradle.kts", changelog: "android/CHANGELOG.android.md", json: [{ path: "android/scope.json", name: "release.name", code: "release.code" }] } });
   t.github.files.set("android/app/build.gradle.kts", GRADLE).set("android/CHANGELOG.android.md", CHANGELOG)
@@ -449,4 +466,32 @@ test("the train's own version PR isn't listed as a change", async () => {
   t.advance(30);
   await t.run();
   assert.equal(t.ship().length, 0);
+});
+
+test("with train checks, the version PR merges only once they pass; a failure closes it and the work waits", async () => {
+  let gate: "running" | "pass" | "fail" = "running";
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts", changelog: "android/CHANGELOG.android.md" } }, undefined, {
+    check: async (_o, _r, _pr, train) => { assert.equal(train, "play"); return gate === "fail" ? { state: "fail", seconds: 46, summary: "`gradle`\n\nChangelogParserTest FAILED" } : { state: gate }; },
+  });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE).set("android/CHANGELOG.android.md", CHANGELOG);
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "success";
+  await t.run();
+  const pr = [...t.github.pulls.values()].find(p => p.branch === "isobot/play-version-42")!;
+  t.advance(3);
+  await t.run();
+  assert.ok(!t.github.merged.includes(pr.number), "CI is green, the train checks still run");
+  assert.equal(t.github.dispatches.length, 0);
+  gate = "fail";
+  t.advance(3);
+  await t.run();
+  assert.ok(!t.github.merged.includes(pr.number));
+  assert.equal(t.github.dispatches.length, 0, "no release from a version PR that fails the app's tests");
+  assert.match(t.github.commentsFor(OWNER, NAME, pr.number).at(-1)!, /train checks failed[\s\S]*ChangelogParserTest FAILED/);
+  assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /failed the train checks/);
 });
