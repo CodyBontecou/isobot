@@ -414,6 +414,8 @@ function runtime(): Runtime {
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
     appStatus: ascStatus,
     betaState: ascBetaState,
+    // `aso` is built further down; this only runs at submit time.
+    listing: (owner, repo) => aso.applyToStagedVersion(owner, repo),
     asc: async args => {
       const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 30 * 60_000 });
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };

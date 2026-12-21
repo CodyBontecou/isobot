@@ -751,6 +751,19 @@ export class AsoTrain {
     if (p.state === "approved") await this.apply(app);
   }
 
+  /**
+   * For the weekly App Store release (production.ts): applies the repo's approved listing draft to the version it just
+   * staged, so keywords, name and subtitle ride that release instead of waiting for a version left open. Null when
+   * there's nothing approved that still needs a version.
+   */
+  async applyToStagedVersion(owner: string, repo: string): Promise<string | null> {
+    const app = asoApps(this.deps.config).find(a => a.store !== "play" && a.owner.toLowerCase() === owner.toLowerCase() && a.repo.toLowerCase() === repo.toLowerCase());
+    if (!app) return null;
+    const p = this.pending(app);
+    if (!p || p.state !== "approved" || p.listingDoneOn || !changedFields(p).some(k => k !== "promotionalText")) return null;
+    return this.apply(app);
+  }
+
   /** An owner's approval (a Discord user id, or "cli"); applies what can be applied now. */
   async approve(app: App, by: string): Promise<string> {
     let p = this.pending(app);
