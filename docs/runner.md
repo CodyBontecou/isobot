@@ -1039,6 +1039,16 @@ titled as a beta, with `joinUrl` (the group's public link) in place of the App S
 `joinUrl` it tells existing testers to update. A rejected or expired build gets no post, and the
 staff channel hears about it.
 
+#### App overview channel
+
+`train.overview` (`channelId`, optional `description` and `links`: `[{ "label", "url" }]`, needs `launch`) keeps one
+bot-owned message in the app's overview channel current. Each time a version goes live on the App Store
+(`READY_FOR_DISTRIBUTION`, with the launch post; betas don't touch it) the runner edits that message in place: the
+app's name and version, the description, the App Store link and `links`, a list of the other trains' apps
+(their `launch.name` and store link), and the release's launch captures as attachments. The first time it posts the
+message and keeps its id in the store; if the message was deleted it posts a new one. A failed edit only logs a
+warning. The description and links come from config, not generated.
+
 GitSync.md, Health.md, Whereday and Vox.md trains ship to TestFlight, and their weekly production release
 (below) puts the tested builds on the App Store. All four have the [fast lane](#fast-lane-for-urgent-fixes) for urgent fixes.
 
