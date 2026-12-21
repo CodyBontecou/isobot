@@ -54,7 +54,7 @@ export interface ProductionDeps {
   now?: () => Date;
   stopping?: () => boolean;
   /**
-   * Puts the app's approved ASO listing draft (keywords, name, subtitle; aso.ts) onto the version just staged, before
+   * Puts the app's approved ASO listing draft (keywords, name, subtitle, extra locales; aso.ts) onto the version just staged, before
    * it's submitted: once submitted the version can't change, and staging copies the old listing. Returns a line for
    * the release log, or null with nothing to apply. A failure doesn't stop the release.
    */
@@ -365,10 +365,7 @@ export class ProductionRelease {
       const versions = json(await call("find the version", ["versions", "list", "--app", train.appId, "--platform", platform, "--version", pending.version, "--output", "json"]));
       const versionId = versions?.data?.[0]?.id as string | undefined;
       if (!versionId) throw new StepError("find the version", `App Store Connect has no ${platform} version ${pending.version}`);
-      const locales = json(await call("read localizations", ["localizations", "list", "--version", versionId, "--output", "json"]));
-      for (const loc of (locales?.data ?? []) as { id: string }[]) {
-        await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
-      }
+      // Before What's New, so a locale the listing adds (es-MX, say) gets What's New too.
       if (this.deps.listing) {
         try {
           const line = await this.deps.listing(owner, repo);
@@ -377,6 +374,10 @@ export class ProductionRelease {
           log.push(`listing not applied: ${(error as Error).message.slice(0, 300)}`);
           store.event(null, "production", `${name} ${pending.version}: ASO listing not applied: ${(error as Error).message.slice(0, 200)}`);
         }
+      }
+      const locales = json(await call("read localizations", ["localizations", "list", "--version", versionId, "--output", "json"]));
+      for (const loc of (locales?.data ?? []) as { id: string }[]) {
+        await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
       }
       await call("release after approval", ["versions", "update", "--version-id", versionId, "--release-type", "AFTER_APPROVAL", "--output", "json"]);
       const phasedId = async () => json(await call("check phased release", ["versions", "phased-release", "view", "--version-id", versionId, "--output", "json"]).catch(() => "{}"))?.data?.id as string | undefined;
