@@ -22,7 +22,7 @@ export interface BoardItem {
   attention?: { status: string; reason: string; action: string | null; at: string };
 }
 
-export type SourceKind = 'github' | 'discord' | 'email' | 'vox' | 'appstore' | 'chat' | 'content' | 'release' | 'crash' | 'security';
+export type SourceKind = 'github' | 'discord' | 'email' | 'vox' | 'appstore' | 'chat' | 'content' | 'release' | 'crash' | 'security' | 'parity';
 
 export interface ItemSource {
   kind: SourceKind;
@@ -107,7 +107,21 @@ export interface BoardEvent { id: number; jobId: string | null; at: string; kind
 
 export interface Session { authenticated: boolean; oauthConfigured?: boolean; user?: { id: string; login: string; name: string | null }; csrfToken?: string }
 
-export type View = 'overview' | 'artifacts' | 'summary' | 'growth' | 'review' | 'tasks' | 'activity' | 'schedule' | 'prs' | 'issues' | 'jobs' | 'agents';
+export type View = 'overview' | 'artifacts' | 'summary' | 'growth' | 'vox' | 'review' | 'tasks' | 'activity' | 'schedule' | 'prs' | 'issues' | 'jobs' | 'agents';
+
+// Mirrors runner/src/voxNotebook.ts: the Vox notebook, served by /api/vox.
+
+export interface VoxNote { path: string; kind: string; title: string; captured: string | null; updated: string; status: string; projects: string[]; links: string[]; source: string | null; body: string }
+export interface VoxAction { project: string; text: string; done: boolean; notes: string[] }
+export interface Vox {
+  at: string;
+  notes: VoxNote[];
+  actions: VoxAction[];
+  themes: { title: string; body: string }[];
+  review: string[];
+  lastRun: { at: string; text: string } | null;
+  privateCount: number;
+}
 
 // Mirrors board/src/agent.ts: agent conversations, served by /api/agent.
 

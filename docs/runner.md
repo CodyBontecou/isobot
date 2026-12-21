@@ -14,7 +14,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    the runner's claim lease (see [Two runners](#two-runners)). If the issue says it waits on
    others (see [Dependencies](#dependencies)), it stays claimed and builds once they're closed.
 3. A Claude Code builder implements it on `isobot/<number>-<slug>` in a throwaway
-   clone and commits.
+   clone and commits. Its rules (`BUILDER_RULES`, builder.ts) include measuring first: a task about speed is timed
+   before and after the change, and both numbers go in its summary and so in the PR.
 4. The runner runs the repo's `checks`. Failures go back to the builder
    (up to `maxFixRounds`).
 5. A separate read-only Claude Code reviewer judges the diff, following the repo's
@@ -850,6 +851,16 @@ Every configured repository currently runs at `"autonomy": "merge"` (set in
 `defaults`): isobot merges any trusted issue once every gate passes. Issues
 written by someone outside `trustedAuthors` still never merge without you.
 
+### A repo that moves to another owner
+
+Transferring a repo on GitHub (say `codybontecou/time.md` to `isolated-tech/time.md`) needs no change here: keep
+its key in `isobot.json` as it is. GitHub redirects the old path for REST, GraphQL and git, so the jobs, PRs,
+cursors and shared history isobot keeps under the old name stay valid. The two places a redirect doesn't cover
+are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
+matches nothing with the old one), and a PR whose branch is in the same repo (same repo id) is reported under the
+configured name instead of the new full name, so it isn't refused as a fork. Never create a new repo at the old
+name: that ends GitHub's redirect.
+
 ## End to end for your own work
 
 A repository can give your own work more autonomy than community reports with
@@ -1121,8 +1132,11 @@ Add `launch` to a train to tell users when a version is out:
 
 Once the App Store shows the submitted version as `READY_FOR_DISTRIBUTION` (the runner checks every
 15 minutes), the bot posts the notes to that channel, with an App Store link and one capture from
-each change: the builder's screenshot, or a recording when there's no screenshot. Captures over
-Discord's 10 MB limit are skipped, and a post too long for one Discord message leaves out its last
+each change: the builder's screenshot, or a recording when there's no screenshot. A change that alters UI
+shows a **Before / After** pair instead, when the builder saved both (files named `before-…` and `after-…`, the
+before taken from the unchanged code); a lone "before" shot is never posted. If a pair doesn't fit, only the After
+shot goes out. Captures over
+Discord's 10 MB limit (and past ~24 MB per message) are skipped, and a post too long for one Discord message leaves out its last
 items (never the App Store link). The staff channel gets a note that the post went out. A version
 that never goes live, or that a later version replaces, gets no post. `name` defaults to the
 scheme and `storeUrl` to `https://apps.apple.com/app/id<appId>`. Launch posts need the Discord bot;
@@ -1224,6 +1238,12 @@ as a staged rollout (`runner/src/playTrain.ts`).
    [Fast lane for urgent fixes](#fast-lane-for-urgent-fixes)), and crash-audit issues from Google Play count. A fix
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
    `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
+
+**Play-only notes.** For an app with a store-free build that hides Google Play-only notes (Health.md's F-Droid
+build), set `bump.playOnlyMarker` to the marker its changelog parser reads (`"<!-- play -->"`). Changelog notes about
+buying or paying (purchases, subscriptions, trials, Lifetime, the paywall, prices) end with it: the notes model flags
+them (`purchase`) and a word list catches what it misses. An entry left with only such notes also gets "Bug fixes and
+improvements.", so the store-free build still has its version's entry.
 
 Builds and production releases go after their holds, each app's first ones included; `isobot:ready` skips a hold. The runner's Play key
 needs release rights for production (the same as Play rollouts).
@@ -1387,15 +1407,21 @@ At night (`i18n.hours`, default 0–6), every 15 minutes the lead runner (duty `
 1. It reads the default branch's tree and finds the string resources: String Catalogs (`*.xcstrings`), Android
    `res/values/*.xml` with their `values-*` folders, and website message files (`locales|messages|i18n|lang|translations/en.json`).
 2. It lists what's missing per language: catalog entries not `translated` (so `needs_review` is redone), Android
-   and JSON keys a language lacks, and keys whose English changed since the last run (a ledger of source hashes).
+   `<string>`s and `<plurals>` and JSON keys a language lacks, and keys whose English changed since the last run (a
+   ledger of source hashes). An Android string with no words in it (`11`, `", "`) is copied as it is rather than
+   translated, so a locale the train finishes has every resource (Health.md's LocalizationContractTest wants that).
+   A language the app doesn't have yet gets its copies with its first translations, never alone.
 3. It translates in chunks (`chunkSize` 150) with a plain model call (`builder.translate`, `model` default sonnet,
    no tools; the strings are data), nearly-done languages first. A night's budget is `chunkSize × chunksPerRun` strings.
 4. Every translation passes deterministic checks before it's written: the same placeholders (`%@`, `%1$s`, `{name}`,
-   ICU arguments, `${…}`, tags), balanced braces, no control characters, a sane length, and for plurals exactly the
-   language's CLDR categories. A failing one is left out and comes back next run.
+   ICU arguments, `${…}`, tags), balanced braces, the same escaped line breaks (`\n`), no control characters, a sane
+   length, and for plurals the language's CLDR categories. Android `<plurals>` get exactly CLDR's set (`es`: one, many,
+   other; `ru`: one, few, many, other; `ja`: other), extra ones the model adds are dropped, and every form keeps the
+   placeholders of English's `other`, `one` included (Android apps' tests count them). A failing one is left out and
+   comes back next run.
 5. It writes the files in their own style: a catalog keeps every byte except the entries it translated (Xcode's
-   `" : "` or a tool's `": "`, escaped slashes or not), Android strings go into the file that already holds the key
-   or the one named like its source, JSON keeps English's key order. One commit, one PR (`isobot/i18n-<day>-<hash>`).
+   `" : "` or a tool's `": "`, escaped slashes or not), Android strings and plurals go into the file that already holds
+   the key or are appended to the one named like its source, JSON keeps English's key order. One commit, one PR (`isobot/i18n-<day>-<hash>`).
 6. It follows the PR: merges it when CI is green, retries a merge race, closes it when CI fails or hasn't finished in
    6 hours. After 2 failed PRs in a row a repository is paused, with a Discord note, until `runner i18n resume owner/repo`.
 
@@ -1473,6 +1499,12 @@ Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's
 | `sources` | Where the app's facts start |
 | `storeUrls` | Live App Store, Google Play and F-Droid pages |
 | `notes` | What the agent should know about the site |
+
+## Parity audit
+
+With `"parity": {}` and a repo's `parity` block, the runner compares each app's iOS and Android codebases once a
+week (`weekday`, default Wednesday, `hours` default 2–8) and files each feature drift as a `parity` issue that isobot
+builds, merges and ships. See [Parity audit](parity.md).
 
 ## Job board review
 
@@ -1561,6 +1593,12 @@ New campaigns, custom product pages and keyword sets are only proposed. See [App
 With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
 builds and Google Play testing-track releases alike, in the launch post's format. See [Beta posts](beta-posts.md).
 
+## Reporter updates
+
+With `"reporters": {}`, the people whose feedback triage turned into an issue (Discord messages, emails, App Store
+reviews, GitHub issues) hear back once the version carrying it is live, after a 🛑 hold in the staff channel. Nothing
+is sent when feedback comes in or when it merges. See [Reporter updates](reporters.md).
+
 ## Pricing train
 
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
@@ -1625,7 +1663,22 @@ conflicts and fixes failing checks without changing the PR's scope, and then the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
 issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
 accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
-aren't read as your notes. The PR's description stays its
+aren't read as your notes.
+
+**Fast path for dependency bumps** (`fastLand`, on in `runner/config/isobot.json`). When a `trustedPrAuthors` PR you
+land only makes patch or minor updates, isobot skips the builder, the reviewer and the device tests. It brings the
+branch up to date with the default branch on GitHub ("Update branch"), waits for GitHub CI on that commit and merges
+when the usual gates agree: the repo's autonomy, protected paths, test skips, the stop label and the merge breaker.
+What counts as patch/minor comes from the PR's title, or for a group from its body's list
+(`runner/src/fastLand.ts`). A major update, a 0.x minor, a pre-release, a commit SHA, or a group whose description
+Dependabot cut short all take the full path. So does any PR in a repo that doesn't require CI. If the PR conflicts
+with main, or CI fails or never reports, isobot falls back to the full path for that PR, and the builder fixes it as
+before. The fast path's own events are `fast_land`, `fast_land_skipped` and `fast_land_fallback`.
+The trade-off: a patch or minor bump whose regression CI doesn't catch now merges without a review or a device test.
+Before this, across 80 Dependabot jobs, 85 of 185 builder rounds changed nothing, and the jobs averaged 13.4 hours
+from claim to the end.
+
+The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 
