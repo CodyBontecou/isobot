@@ -152,6 +152,12 @@ It goes through the same steps, with Play's differences:
   is told to send it from Publishing overview. A failed commit (e.g. while a release is in review) is posted once and
   retried every few minutes. Applied changes go into `aso:<package>:history`, and the next research sees their
   rank movement and Play Console numbers.
+- **Repo copy**: with `repoListing` set, the next poll after an apply opens a PR in the app's repository that
+  writes the live text to the listing files (only files that differ; `{locale}` in a path is the Play language),
+  and merges it once CI passes. A failing CI is posted once and the PR stays open; closing it keeps the repo's text.
+  A newer apply closes an unmerged sync PR and opens another. Release workflows upload the repo's listing
+  (Health.md's production promotion does), so without this the next release puts the old text back. The PR carries
+  only the live listing text, which is public on Play, never the research or rationale.
 - **Credentials**: a Google service account (`aso.googleKey`, default `~/.config/isobot/play-isobot-aso.json`)
   invited in Play Console with store presence, app information and bulk
   reports, financial data, release and review-reply permissions. The key file never goes into a repo or a sandbox.
@@ -162,7 +168,8 @@ It goes through the same steps, with Play's differences:
 ```
 
 `play` takes `packageName`, `language`, `notes` (default: the App Store notes), `mustKeep` (added to the App
-Store's) and `autonomy` (default: the App Store's).
+Store's), `autonomy` (default: the App Store's) and `repoListing` (the repo's listing files, one per field:
+`{ "title": "apps/android/play-console/listing/{locale}/title.txt", "shortDescription": …, "fullDescription": … }`).
 
 ## Store numbers in research
 
