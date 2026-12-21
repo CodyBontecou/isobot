@@ -161,6 +161,19 @@ export function bumpJson(text: string, values: { key: string; value: string | nu
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
+/** Whether a JSON document already has every dotted key at the given value. */
+export function jsonHolds(text: string, values: { key: string; value: string | number }[]): boolean {
+  const doc = JSON.parse(text) as unknown;
+  return values.every(({ key, value }) => {
+    let node = doc;
+    for (const part of key.split(".")) {
+      if (typeof node !== "object" || node === null) return false;
+      node = (node as Record<string, unknown>)[part];
+    }
+    return node === value;
+  });
+}
+
 /**
  * Adds a `## [X.Y.Z] - date` entry above the newest one, unless the version has one already. With `playOnlyMarker`
  * (an app whose store-free build hides Play-only notes), notes about buying or paying end with the marker, and an
@@ -422,8 +435,21 @@ export class PlayTrain {
     const isobotId = `isobot-${repo}-${versionCode}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
     const running: Running = { ...pending, versionCode, versionName, isobotId, startedAt: this.now().toISOString() };
     if (!train.bump) return this.dispatch(owner, repo, train, running);
+    const began = this.now().getTime();
     try {
-      running.bump = await this.openBump(owner, repo, train.bump, running);
+      const bump = await this.openBump(owner, repo, train.bump, running);
+      if (!bump) {
+        // The default branch already holds this version (an earlier run's version PR merged, or someone set it by
+        // hand): an empty version PR would only wait on CI for nothing, so the build starts from the branch's head.
+        const reason = `the default branch already has ${versionName} (${versionCode})`;
+        store.event(null, "train_step", `${name} Android ${versionName} version PR skipped: ${reason}`,
+          { type: "train_step", v: 1, repo: name, version: versionName, build: String(versionCode), step: "version PR", ok: true, ms: this.now().getTime() - began, skipped: reason });
+        await github.comment(owner, repo, pending.issue, `📝 No version PR: the default branch already sets ${versionName} (${versionCode}), so the build starts from its head.`).catch(() => undefined);
+        return this.dispatch(owner, repo, train, running);
+      }
+      running.bump = bump;
+      store.event(null, "train_step", `${name} Android ${versionName} version PR #${bump.pr} opened in ${Math.round((this.now().getTime() - began) / 1000)}s`,
+        { type: "train_step", v: 1, repo: name, version: versionName, build: String(versionCode), step: "version PR", ok: true, ms: this.now().getTime() - began });
     } catch (error) {
       this.set(owner, repo, "pending", null);
       this.set(owner, repo, "last", this.now().toISOString());
@@ -439,24 +465,35 @@ export class PlayTrain {
     await github.comment(owner, repo, pending.issue, `📝 Version PR #${running.bump.pr} sets ${versionName} (${versionCode}) in the repo; the build starts once its CI is green and it's merged.`);
   }
 
-  /** A PR from the default branch's tip that commits the release's version (Gradle, JSON, changelog). */
-  private async openBump(owner: string, repo: string, bump: PlayBumpConfig, running: Running): Promise<NonNullable<Running["bump"]>> {
+  /**
+   * A PR from the default branch's tip that commits the release's version (Gradle, JSON, changelog). Null when
+   * every file already says so: there is nothing to commit.
+   */
+  private async openBump(owner: string, repo: string, bump: PlayBumpConfig, running: Running): Promise<NonNullable<Running["bump"]> | null> {
     const { github } = this.deps;
     if (!github.fileAt || !github.commitFiles) throw new Error("this GitHub client can't write files");
     const branch = await github.defaultBranch(owner, repo);
     const base = (await github.compare!(owner, repo, branch, branch)).head;
     const read = async (file: string) => (await github.fileAt!(owner, repo, base, file)).toString("utf8");
     const files: { path: string; content: string }[] = [];
-    if (bump.gradle) files.push({ path: bump.gradle, content: bumpGradle(await read(bump.gradle), running.versionCode, running.versionName) });
+    if (bump.gradle) {
+      const text = await read(bump.gradle);
+      const next = bumpGradle(text, running.versionCode, running.versionName);
+      if (next !== text) files.push({ path: bump.gradle, content: next });
+    }
     for (const j of bump.json ?? []) {
       const values = [...(j.name ? [{ key: j.name, value: running.versionName }] : []), ...(j.code ? [{ key: j.code, value: running.versionCode }] : [])];
-      files.push({ path: j.path, content: bumpJson(await read(j.path), values) });
+      const text = await read(j.path);
+      const next = bumpJson(text, values);
+      // Compared as values, not text: a file formatted another way that already holds the version needs no PR.
+      if (!jsonHolds(text, values)) files.push({ path: j.path, content: next });
     }
     if (bump.changelog) {
       const text = await read(bump.changelog);
       const next = changelogEntry(text, running.versionName, this.now().toISOString().slice(0, 10), running.notes, bump.playOnlyMarker);
       if (next !== text) files.push({ path: bump.changelog, content: next });
     }
+    if (!files.length) return null;
     const title = `Android ${running.versionName} (${running.versionCode}): version for the Google Play release`;
     const head = `isobot/play-version-${running.versionCode}`;
     const sha = await github.commitFiles(owner, repo, head, base, `${title}\n\nFor the Play train's release in #${running.issue}.`, files);

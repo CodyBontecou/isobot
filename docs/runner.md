@@ -40,7 +40,7 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
 Add `isobot:stop` at any time to stop. A failed issue gets `isobot:failed` and
 a comment. To retry, reply `retry` (or "try again") in the job's Discord thread or on
 the issue, run `npm run runner -- retry time.md#12`, or add `isobot:ready` again. On a pull request isobot is landing (a job keyed by the PR itself), retry and auto-retry add `isobot:land`
-instead: discovery reads `isobot:ready` on issues only.
+instead: discovery reads `isobot:ready` on issues only. It never claims a train's ship or release issue (App Store or Google Play; recognised by the heading the train writes at the top of its body): there `isobot:ready` is the train's go-ahead to ship at once, not a build.
 
 ## Setup on a Mac
 
@@ -1370,7 +1370,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    files prebuild makes, leaves `gradle` out and bumps app.json: `"json": [{ "path": "apps/mobile/app.json", "name":
    "expo.version", "code": "expo.android.versionCode" }]`), merges it once CI is green,
    and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
-   it). The version PR also waits for the repository's [train checks](#train-checks) when it touches their paths. A version PR that fails CI or the train checks is closed and the work waits for the next train. A merge GitHub refuses because a
+   it). The version PR also waits for the repository's [train checks](#train-checks) when it touches their paths. When the default branch already holds that version (every file the bump writes already says so, e.g. an earlier version PR merged), no PR is opened: a `train_step` event (step `version PR`, `skipped`) and a ship issue comment say so, and the build starts from the branch's head. A version PR that fails CI or the train checks is closed and the work waits for the next train. A merge GitHub refuses because a
    required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
    again until the version PR's 2-hour deadline. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlayTrainConfig, RunnerConfig } from "./config.js";
+import { isReleaseIssue } from "./dashboard.js";
 import { Notifier } from "./notify.js";
-import { highestName, PlayTrain, playKey, prFromMessage, touches, type PlayBuild, type PlayTrainDeps } from "./playTrain.js";
+import { highestName, jsonHolds, PlayTrain, playKey, prFromMessage, touches, type PlayBuild, type PlayTrainDeps } from "./playTrain.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
 import { changelogEntry } from "./playTrain.js";
@@ -114,6 +115,7 @@ test("the first Play train starts from today's main, holds, goes at once on the 
   assert.match(ship.body, /#5 iOS only tweak \(PR #105\)[\s\S]*#6 Fix Android sync \(PR #106\)/);
   assert.match(ship.body, /Builds 60 minutes after this issue was opened[\s\S]*`isobot:ready` to build it right away/);
   assert.doesNotMatch(ship.body, /waits for you/, "the first train doesn't wait for the owner");
+  assert.ok(isReleaseIssue(ship.body), "job discovery never claims the ship issue: its ready label is the train's go-ahead");
 
   t.advance(30);
   await t.run();
@@ -222,6 +224,7 @@ test("the weekly production release promotes a soaked internal build as a staged
   assert.match(issue.body, /staged rollout at 20%/);
   assert.doesNotMatch(issue.body, /Change 42/, "a build younger than minInternalHours waits");
   assert.match(issue.body, /Promotes 4 h after this issue was opened[\s\S]*`isobot:ready` to promote it right away/);
+  assert.ok(isReleaseIssue(issue.body), "job discovery leaves the release issue to the train");
   await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
   t.advance(3);
   await t.run();
@@ -252,6 +255,7 @@ test("a fast-lane build goes to production at once; the hotfix label sends it to
   const issue = t.releaseIssue()!;
   assert.equal(issue.title, "Release Android 2.0.7 to Google Play");
   assert.match(issue.body, /fast-lane Google Play release/);
+  assert.ok(isReleaseIssue(issue.body), "job discovery leaves the fast-lane release issue to the train");
   assert.match(issue.body, /Change 41[\s\S]*Change 42 \(PR #142\) 🚑/);
   await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:hotfix"]);
   t.advance(3);
@@ -369,6 +373,59 @@ test("an Expo app's version PR sets app.json, with no Gradle file (android/ is m
   const commit = t.github.fileCommits[0];
   assert.deepEqual(commit.files.map(f => f.path), ["apps/mobile/app.json"]);
   assert.deepEqual(JSON.parse(commit.files[0].content).expo, { name: "Thumble", version: "2.0.7", android: { package: PKG, versionCode: 42 } });
+});
+
+test("when the default branch already holds the version, no empty version PR: the build starts from its head, with a timed skipped step", async () => {
+  // Thumble, 2026-12-21: app.json on main already had 1.1.2 (12) and the train opened a version PR with no changes
+  // (isolated-tech/Thumble#46), then failed on that PR's unrelated CI.
+  const t = setup({ paths: ["apps/mobile/"], bump: { json: [{ path: "apps/mobile/app.json", name: "expo.version", code: "expo.android.versionCode" }] } });
+  // Formatted differently from what bumpJson writes: the values decide, not the text.
+  t.github.files.set("apps/mobile/app.json", JSON.stringify({ expo: { name: "Thumble", version: "2.0.7", android: { package: PKG, versionCode: 42 } } }, null, 4));
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix pairing", ["apps/mobile/src/pair.ts"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "pending";
+  await t.run();
+  assert.equal(t.github.fileCommits.length, 0, "nothing to commit");
+  assert.equal([...t.github.pulls.values()].filter(p => p.branch.startsWith("isobot/play-version-")).length, 0, "no version PR");
+  assert.equal(t.github.dispatches.length, 1, "dispatched at once, not after a PR's CI");
+  assert.deepEqual([t.github.dispatches[0].inputs.version_code, t.github.dispatches[0].inputs.version_name], ["42", "2.0.7"]);
+  assert.equal(t.github.dispatches[0].ref, "main");
+  const comments = t.github.commentsFor(OWNER, NAME, t.ship()[0].number);
+  assert.ok(comments.some(c => /No version PR: the default branch already sets 2\.0\.7 \(42\)/.test(c)));
+  const step = t.store.eventsOfKind(["train_step"], "1970-01-01T00:00:00Z")[0];
+  assert.ok(step, "a train_step event records the skipped step");
+  const data = step.data as { step: string; skipped?: string; ms: number };
+  assert.equal(data.step, "version PR");
+  assert.match(data.skipped ?? "", /already has 2\.0\.7 \(42\)/);
+  assert.equal(typeof data.ms, "number");
+});
+
+test("a version PR carries only the files that change", async () => {
+  const t = setup({ bump: { gradle: "android/app/build.gradle.kts", json: [{ path: "android/scope.json", name: "release.name", code: "release.code" }] } });
+  t.github.files.set("android/app/build.gradle.kts", GRADLE)
+    .set("android/scope.json", "{\n  \"release\": {\n    \"name\": \"2.0.7\",\n    \"code\": 42\n  }\n}\n");
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "pending";
+  await t.run();
+  assert.deepEqual(t.github.fileCommits[0].files.map(f => f.path), ["android/app/build.gradle.kts"]);
+  assert.equal(t.github.dispatches.length, 0, "the build still waits for the version PR");
+});
+
+test("jsonHolds compares dotted keys by value", () => {
+  const text = JSON.stringify({ expo: { version: "1.1.2", android: { versionCode: 12 } } });
+  assert.equal(jsonHolds(text, [{ key: "expo.version", value: "1.1.2" }, { key: "expo.android.versionCode", value: 12 }]), true);
+  assert.equal(jsonHolds(text, [{ key: "expo.version", value: "1.1.2" }, { key: "expo.android.versionCode", value: 13 }]), false);
+  assert.equal(jsonHolds(text, [{ key: "expo.android.versionCode", value: "12" }]), false, "a string isn't the number");
+  assert.equal(jsonHolds(text, [{ key: "expo.ios.buildNumber", value: "12" }]), false);
 });
 
 test("playTrain.bump needs somewhere to write the version", async () => {

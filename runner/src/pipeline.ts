@@ -33,6 +33,8 @@ import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecur
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
 import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
 import { fastLandVerdict } from "./fastLand.js";
+import { playKey } from "./playTrain.js";
+import { trainKey } from "./train.js";
 
 /** The git operations the pipeline needs; `Repo` implements it, tests fake it. */
 export interface RepoOps {
@@ -407,6 +409,27 @@ export class Pipeline {
     this.releases.set(job.id, tracked);
   }
 
+  /**
+   * A train's ship or release issue: by the heading the train writes (isReleaseIssue), or, should its body have been
+   * edited, because a train's cursor still waits on that issue number. Never a build.
+   */
+  private isTrainIssue(owner: string, repo: string, issue: Pick<Issue, "number" | "body">): boolean {
+    if (isReleaseIssue(issue.body)) return true;
+    const cursors = [
+      trainKey(owner, repo, "pending"), trainKey(owner, repo, "production-pending"),
+      playKey(owner, repo, "pending"), playKey(owner, repo, "running"), playKey(owner, repo, "production-pending"),
+    ];
+    return cursors.some(key => {
+      const raw = this.deps.store.cursor(key);
+      if (!raw) return false;
+      try {
+        return (JSON.parse(raw) as { issue?: number } | null)?.issue === issue.number;
+      } catch {
+        return false;
+      }
+    });
+  }
+
   /** Moves approved issues (ready label) into the local queue and claims them on GitHub. */
   async discover(): Promise<Job[]> {
     const { github, store } = this.deps;
@@ -422,8 +445,8 @@ export class Pipeline {
       for (const issue of issues) {
         try {
           if (hasLabel(issue, this.labels.stop) || hasLabel(issue, this.labels.cleanup)) continue;
-          // The release train reads this label itself, as the go-ahead for a release.
-          if (isReleaseIssue(issue.body)) continue;
+          // The release trains (App Store and Play) read this label themselves, as the go-ahead for a release.
+          if (this.isTrainIssue(owner, repo, issue)) continue;
           // Needs a device this Mac never boots (deviceBudget 0): left, approval and all, for a runner that does.
           if (this.missingDevices(owner, repo, this.kindOf(owner, repo, issue)).length) continue;
           // Approval is the trust boundary: only you (or trustedAuthors) may start a build.
@@ -700,7 +723,7 @@ export class Pipeline {
         try {
           // A new approval goes through discover(); stop and cleanup mean nobody should build it.
           if ([this.labels.ready, this.labels.land, this.labels.stop, this.labels.cleanup].some(label => hasLabel(issue, label))) continue;
-          if (isReleaseIssue(issue.body)) continue;
+          if (this.isTrainIssue(owner, repo, issue)) continue;
           if (this.missingDevices(owner, repo, pull ? "issue" : this.kindOf(owner, repo, issue)).length) continue;
           const local = store.get(storeId(owner, repo, issue.number));
           if (local && [...HELD_STATES, "pr_open", "awaiting_ship"].includes(local.state)) continue;
