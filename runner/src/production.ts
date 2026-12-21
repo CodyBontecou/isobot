@@ -2,6 +2,7 @@ import { configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, t
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
+import { recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
 import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
 
@@ -52,6 +53,12 @@ export interface ProductionDeps {
   pullBody?(owner: string, repo: string, number: number): Promise<string>;
   now?: () => Date;
   stopping?: () => boolean;
+  /**
+   * Puts the app's approved ASO listing draft (keywords, name, subtitle, extra locales; aso.ts) onto the version just staged, before
+   * it's submitted: once submitted the version can't change, and staging copies the old listing. Returns a line for
+   * the release log, or null with nothing to apply. A failure doesn't stop the release.
+   */
+  listing?(owner: string, repo: string): Promise<string | null>;
 }
 
 interface PendingRelease {
@@ -358,6 +365,16 @@ export class ProductionRelease {
       const versions = json(await call("find the version", ["versions", "list", "--app", train.appId, "--platform", platform, "--version", pending.version, "--output", "json"]));
       const versionId = versions?.data?.[0]?.id as string | undefined;
       if (!versionId) throw new StepError("find the version", `App Store Connect has no ${platform} version ${pending.version}`);
+      // Before What's New, so a locale the listing adds (es-MX, say) gets What's New too.
+      if (this.deps.listing) {
+        try {
+          const line = await this.deps.listing(owner, repo);
+          if (line) log.push(`listing: ${line.slice(0, 300)}`);
+        } catch (error) {
+          log.push(`listing not applied: ${(error as Error).message.slice(0, 300)}`);
+          store.event(null, "production", `${name} ${pending.version}: ASO listing not applied: ${(error as Error).message.slice(0, 200)}`);
+        }
+      }
       const locales = json(await call("read localizations", ["localizations", "list", "--version", versionId, "--output", "json"]));
       for (const loc of (locales?.data ?? []) as { id: string }[]) {
         await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
@@ -398,6 +415,12 @@ export class ProductionRelease {
     }
     for (const job of pending.jobs) {
       await github.comment(owner, repo, job.number, `🚀 In App Review for the App Store in ${pending.version} (#${pending.issue})${rollout}.`).catch(() => undefined);
+    }
+    if (this.deps.config.reporters) {
+      recordRelease(store, owner, repo, pending.jobs.map(job => job.number), {
+        store: "appstore", version: pending.version, app: train.launch?.name ?? train.scheme,
+        url: train.launch?.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`, appId: train.appId, platform, gradual: phased,
+      }, this.now());
     }
     const preview = train.launch && productionSettings(train).announce ? `\n\nThe launch post goes out when it's live:\n\n${quote(launchMessage(train.launch.name ?? train.scheme, pending.version, pending.notes, train.launch.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`))}` : "";
     const expedite = pending.fast ? `\n\nTo ask Apple for an expedited review: ${EXPEDITE_URL}` : "";
