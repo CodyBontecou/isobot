@@ -7,6 +7,15 @@ app that measures App Store search. Code: `runner/src/aso.ts`.
 1. **Measure (daily, ASO Tracker).** Each app in the tracker has `autoCheck: daily`, so the tracker checks every
    tracked phrase once a day, spacing out its requests to Apple. Each hour the runner reads each app's board and
    copies newly checked ranks into its own daily snapshot (`aso:<appId>:day:<date>` in `runner.sqlite`, kept 120 days).
+   **Tracker health.** Each hourly pass first reads the tracker's `health` tool (aso-tracker#4) and checks it
+   (`runner/src/asoHealth.ts`). These count as problems: a store with followed apps where no search has gone through
+   in 26 h, or most of the last 24 h's searches were refused; a followed app with no finished check for a day past its
+   schedule; a database over 3 GB; or a tracker that hasn't answered two passes in a row. The staff channel hears
+   about problems once when they start or change, again daily while they last, and once when they clear (event
+   `aso_tracker`). The state is the shared cursor `aso:tracker:health`. The board's ASO train row shows it in one
+   line, and research is told when ranks may be days old. In December 2026 Apple refused the tracker's App Store
+   searches for a week (Dec 15–21) without anyone noticing; when blocked, the tracker now pauses its scheduled checks
+   (1 h, doubling to 12 h, aso-tracker#2).
 2. **Report (weekly).** On `reportWeekday` the staff channel gets each app's report: how many phrases rank, how many
    are in the top 10 and top 50, the biggest gains and losses (weighted by demand) against the snapshot from a week
    earlier, and listing phrases that rank nowhere. The first report is a baseline. With [App Store

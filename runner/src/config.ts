@@ -117,6 +117,12 @@ export interface RepoPolicy {
    * through the relay, in a checkout of the sandbox's commit, with the job's devices). Needs `macRelay`.
    */
   checksOn?: "sandbox" | "mac";
+  /**
+   * Checks the i18n and Play trains' own PRs must pass before they merge, when they touch `paths`: for code the
+   * repository's required CI doesn't build (trainGate.ts). They run like the repository's build checks (on a Mac
+   * through the relay with `checksOn: "mac"`, else in the check sandbox), one at a time.
+   */
+  trainChecks?: TrainChecksConfig;
   /** The coding engine that builds this repository's jobs, in place of `builder.engine` (docs/engines.md). */
   engine?: EngineName;
   /** The engine that reviews them (review, verify, security pass), in place of `builder.reviewer`. */
@@ -323,11 +329,16 @@ export interface SiteAuditConfig {
 
 /** An app with an iOS and an Android codebase, for the weekly feature parity audit (parity.ts). */
 export interface ParityConfig {
-  /** Where the iOS app lives (directories), with its extensions and widgets; not its watchOS or macOS targets. */
+  /**
+   * "native" (default): two apps, Swift and Kotlin, compared whole. "shared": one cross-platform app (Expo/React
+   * Native) whose platforms differ only in native modules, config plugins, widgets and platform branches.
+   */
+  mode?: "native" | "shared";
+  /** Where the iOS app lives, with its extensions and widgets (not watchOS or macOS); in "shared" mode its iOS-only native code. */
   ios: string[];
-  /** Where the Android app lives (directories). */
+  /** Where the Android app lives; in "shared" mode its Android-only native code. */
   android: string[];
-  /** Code both apps use (a Rust core, shared formats), when there is any. */
+  /** Code both apps use (a Rust core, shared formats); in "shared" mode the cross-platform app itself (required). */
   shared?: string[];
   /** A parity manifest kept in the repository (e.g. android/FEATURE_PARITY.md): the agent reads it, builds update it. */
   manifest?: string;
@@ -606,6 +617,8 @@ export interface TrainConfig {
   changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
   launch?: LaunchConfig;
+  /** Keep a standing overview message in the app's Discord overview channel current after each App Store release (overview.ts). */
+  overview?: OverviewConfig;
   /**
    * Ship to TestFlight instead of the App Store: each train uploads a build, adds it to this external
    * group and submits it for Beta App Review. Nothing goes to App Review, and the launch post
@@ -651,11 +664,26 @@ export interface PlayTrainConfig {
   bump?: PlayBumpConfig;
 }
 
+export interface TrainChecksConfig {
+  /** Repo-relative prefixes (a folder ends in "/"); a train PR touching one of them gets the commands. */
+  paths: string[];
+  /** Run in order on the PR's head, from the repository root; the first failure holds the merge. */
+  commands: string[];
+  /** Per command. Default 45. */
+  timeoutMinutes?: number;
+}
+
 export interface PlayBumpConfig {
   /** Gradle file with `versionCode = N` and `versionName = "X.Y.Z"`. */
   gradle: string;
   /** Keep-a-changelog file that needs an entry for the version (`## [X.Y.Z] - date`). */
   changelog?: string;
+  /**
+   * For an app with a store-free build (F-Droid) that hides Google Play-only notes: the marker its changelog parser
+   * reads at the end of such a note (Health.md: `<!-- play -->`). Notes about buying or paying get it. Unset where every
+   * build shows every note (the marker would mean nothing there).
+   */
+  playOnlyMarker?: string;
   /** JSON files holding the version: dotted key paths for the name and the code. */
   json?: { path: string; name?: string; code?: string }[];
 }
@@ -724,6 +752,15 @@ export interface BetaAppConfig {
   testflight?: boolean;
   /** Post Google Play testing-track releases. Default true. */
   play?: boolean;
+}
+
+export interface OverviewConfig {
+  /** The app's overview channel. Needs the bot. The message id is kept by the runner. */
+  channelId: string;
+  /** A short description of the app. */
+  description?: string;
+  /** Website, docs and other routes to list under the App Store link. */
+  links?: { label: string; url: string }[];
 }
 
 export interface LaunchConfig {
@@ -944,6 +981,12 @@ export interface ReviewConfig {
   securityMinSeverity?: "critical" | "high" | "medium";
   /** File pre-existing problems the reviewer noticed as one proposed issue per PR. */
   fileFollowUps?: boolean;
+  /**
+   * Isobot judges each follow-up itself (Builder.judgeFollowUps): ones worth fixing are filed approved (isobot:ready),
+   * product/pricing/legal calls wait for the owner (isobot:proposed), the rest are dropped and listed on the job. Off:
+   * everything waits for the owner. Default true.
+   */
+  autoApproveFollowUps?: boolean;
   /** How long a merge is watched for a revert, the bad-merge label or a security finding in its files. */
   watchDays?: number;
   /** After a bad isobot merge, automatic merges in that repository pause this long. 0 turns the breaker off. */
@@ -972,7 +1015,7 @@ export function outsideLimits(config: Pick<RunnerConfig, "outside">): Required<O
 }
 
 export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
-  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true,
+  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true, autoApproveFollowUps: true,
   watchDays: 14, holdDays: 7, badMergeLabel: "isobot:bad-merge", evalEveryDays: 7, evalMaxCases: 16, evalCleanCases: 8,
 };
 
@@ -1397,7 +1440,8 @@ export function validateConfig(config: RunnerConfig): void {
     const paths = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === "string" && x && !x.startsWith("/") && !x.split("/").includes(".."));
     if (!paths(p.ios)) fail(`${name}: parity.ios must list the iOS app's directories (repository-relative)`);
     if (!paths(p.android)) fail(`${name}: parity.android must list the Android app's directories (repository-relative)`);
-    if (p.shared !== undefined && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative directories`);
+    if (p.mode !== undefined && p.mode !== "native" && p.mode !== "shared") fail(`${name}: parity.mode must be native or shared`);
+    if ((p.shared !== undefined || p.mode === "shared") && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative paths${p.mode === "shared" ? " (the cross-platform app, required in shared mode)" : ""}`);
     if (p.manifest !== undefined && !paths([p.manifest])) fail(`${name}: parity.manifest must be a repository-relative path`);
   }
   if (config.outside) {
@@ -1414,6 +1458,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (r.security !== undefined && !["auto", "always", "off"].includes(r.security)) fail("review.security must be auto, always or off");
     if (r.securityMinSeverity !== undefined && !["critical", "high", "medium"].includes(r.securityMinSeverity)) fail("review.securityMinSeverity must be critical, high or medium");
     if (r.fileFollowUps !== undefined && typeof r.fileFollowUps !== "boolean") fail("review.fileFollowUps must be true or false");
+    if (r.autoApproveFollowUps !== undefined && typeof r.autoApproveFollowUps !== "boolean") fail("review.autoApproveFollowUps must be true or false");
     if (!whole(r.watchDays, 1, 90)) fail("review.watchDays must be 1-90");
     if (!whole(r.holdDays, 0, 90)) fail("review.holdDays must be 0-90");
     if (r.badMergeLabel !== undefined && !(typeof r.badMergeLabel === "string" && r.badMergeLabel.trim())) fail("review.badMergeLabel must be a label name");
@@ -1528,6 +1573,13 @@ export function validateConfig(config: RunnerConfig): void {
         if (!/^\d{17,20}$/.test(t.launch.channelId ?? "")) fail(`${name}: train.launch.channelId must be a Discord channel id`);
         if (t.launch.storeUrl !== undefined && !/^https:\/\/\S+$/.test(t.launch.storeUrl)) fail(`${name}: train.launch.storeUrl must be an https URL`);
       }
+      if (t.overview) {
+        if (!/^\d{17,20}$/.test(t.overview.channelId ?? "")) fail(`${name}: train.overview.channelId must be a Discord channel id`);
+        if (!t.launch) fail(`${name}: train.overview needs train.launch (it's updated with the launch)`);
+        for (const link of t.overview.links ?? []) {
+          if (!link?.label || !/^https:\/\/\S+$/.test(link.url ?? "")) fail(`${name}: train.overview.links need a label and an https url`);
+        }
+      }
       if (t.production) {
         const p = t.production;
         if (!t.testflight) fail(`${name}: train.production promotes TestFlight builds, so it needs train.testflight`);
@@ -1570,6 +1622,7 @@ export function validateConfig(config: RunnerConfig): void {
         const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && !x.startsWith("/") && !x.split("/").includes("..");
         if (!rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
         if (p.bump.changelog !== undefined && !rel(p.bump.changelog)) fail(`${name}: playTrain.bump.changelog must be a repo-relative file`);
+        if (p.bump.playOnlyMarker !== undefined && (typeof p.bump.playOnlyMarker !== "string" || !p.bump.playOnlyMarker.trim() || !p.bump.changelog)) fail(`${name}: playTrain.bump.playOnlyMarker must be a non-empty string, with bump.changelog`);
         for (const j of p.bump.json ?? []) if (!rel(j.path) || (!j.name && !j.code)) fail(`${name}: playTrain.bump.json entries need a repo-relative path and a name or code key`);
       }
       if (p.fastLane) {
@@ -1595,6 +1648,12 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (policy.checksOn !== undefined && policy.checksOn !== "sandbox" && policy.checksOn !== "mac") fail(`${name}: checksOn must be "sandbox" or "mac"`);
     if (policy.checksOn === "mac" && !policy.macRelay) fail(`${name}: checksOn "mac" needs macRelay: true`);
+    if (policy.trainChecks !== undefined) {
+      const t = policy.trainChecks;
+      if (!Array.isArray(t.paths) || !t.paths.length || !t.paths.every(p => typeof p === "string" && p && !p.startsWith("/"))) fail(`${name}: trainChecks.paths must be repo-relative paths`);
+      if (!Array.isArray(t.commands) || !t.commands.length || !t.commands.every(c => typeof c === "string" && c.trim())) fail(`${name}: trainChecks.commands must be a list of commands`);
+      if (t.timeoutMinutes !== undefined && !(Number.isInteger(t.timeoutMinutes) && t.timeoutMinutes > 0 && t.timeoutMinutes <= 120)) fail(`${name}: trainChecks.timeoutMinutes must be 1-120`);
+    }
     for (const [where, value] of [[`${name}: engine`, policy.engine], [`${name}: reviewer`, policy.reviewer]] as const) {
       engine(where, value);
       if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
