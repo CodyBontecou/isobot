@@ -205,6 +205,13 @@ export class FakeGitHub implements GitHubApi {
     this.merged.push(number);
     return `merge-${number}`;
   }
+  /** PRs brought up to date with their base (updateBranch). */
+  updatedBranches: number[] = [];
+  async updateBranch(_owner: string, _repo: string, number: number): Promise<void> {
+    const pull = this.pulls.get(number)!;
+    this.updatedBranches.push(number);
+    Object.assign(pull, { headSha: `${pull.headSha}+main`, mergeableState: "blocked" });
+  }
   async ensureLabels(_owner: string, _repo: string, _labels: Labels): Promise<void> {}
   /** Newest successful deploy per repo, and which commit each deployed commit contains (by default only itself). */
   deploys = new Map<string, string>();

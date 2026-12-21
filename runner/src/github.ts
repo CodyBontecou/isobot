@@ -162,6 +162,11 @@ export interface GitHubApi {
   /** Each check run and commit status on a commit with its result, for the final review. Optional for fakes. */
   ciJobs?(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]>;
   merge(owner: string, repo: string, number: number, sha: string, title: string): Promise<string>;
+  /**
+   * Merges the base branch into the PR's branch on GitHub ("Update branch"), only if its head is still `headSha`.
+   * Optional for fakes; without it the fast path leaves a PR that is behind to the full path.
+   */
+  updateBranch?(owner: string, repo: string, number: number, headSha: string): Promise<void>;
   ensureLabels(owner: string, repo: string, labels: Labels): Promise<void>;
   /** The commit the site's newest successful production deploy shipped, or null when there is none. */
   latestDeploy(owner: string, repo: string, deploy: DeploySignal): Promise<string | null>;
@@ -710,6 +715,10 @@ export class GitHub implements GitHubApi {
     // `sha` guards against merging commits that were pushed after review.
     const { data } = await this.octokit.pulls.merge({ owner, repo, pull_number: number, sha, merge_method: "squash", commit_title: title });
     return data.sha;
+  }
+
+  async updateBranch(owner: string, repo: string, number: number, headSha: string): Promise<void> {
+    await this.octokit.pulls.updateBranch({ owner, repo, pull_number: number, expected_head_sha: headSha });
   }
 
   /** Commits on the default branch since `since` (ISO time), newest first, at most 300: their SHAs and messages. */
