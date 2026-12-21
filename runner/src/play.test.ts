@@ -198,15 +198,16 @@ function playSetup(autonomy: "apply" | "propose" = "apply") {
     title: "Vox.md - Voice to Markdown", shortDescription: LIVE.shortDescription, fullDescription: LIVE.fullDescription,
     newPhrases: [{ text: "voice to text notes", concept: "transcription" }],
   };
+  const github = new FakeGitHub();
   const train = new AsoTrain({
-    config, store, github: new FakeGitHub() as never, tracker, repo: () => new FakeRepo(),
+    config, store, github: github as never, tracker, repo: () => new FakeRepo(),
     notifier: { discord: async (text: string) => { posts.push(text); return { channelId: "staff", messageId: `m${posts.length}` }; } },
     play: new PlayPublisher(new GoogleAuth(KEY, google.fetch)),
     agent: async input => { prompts.push(input.prompt); return { output }; },
     now: () => new Date("2026-11-24T09:00:00"),
   });
   const app = asoApps(config).find(a => a.store === "play")!;
-  return { train, app, google, tracker, posts, prompts, store, setOutput: (o: unknown) => { output = o; } };
+  return { train, app, google, tracker, posts, prompts, store, github, config, setOutput: (o: unknown) => { output = o; } };
 }
 
 test("Play research seeds phrases from the App Store app, drafts the listing, and applies it on its own", async () => {
@@ -516,4 +517,76 @@ test("asoApps gives the Play app the App Store's mustKeep plus its own", () => {
   const apps = asoApps(config);
   assert.deepEqual(apps.find(a => a.store === "appstore")?.aso.mustKeep, ["Apple Watch"]);
   assert.deepEqual(apps.find(a => a.store === "play")?.aso.mustKeep, ["Apple Watch", "Wear OS"]);
+});
+
+test("after a Play listing change, isobot opens a PR with the live text in the repo and merges it once CI passes", async () => {
+  const { train, google, github, config, posts, store } = playSetup();
+  config.repos["codybontecou/vox.md"].aso!.play!.repoListing = {
+    title: "apps/android/listing/{locale}/title.txt",
+    shortDescription: "apps/android/listing/{locale}/short-description.txt",
+    fullDescription: "apps/android/listing/{locale}/full-description.txt",
+  };
+  const app = asoApps(config).find(a => a.store === "play")!;
+  github.files.set("apps/android/listing/en-US/title.txt", `${LIVE.title}\n`);
+  github.files.set("apps/android/listing/en-US/short-description.txt", `${LIVE.shortDescription}\n`);
+  github.files.set("apps/android/listing/en-US/full-description.txt", `${LIVE.fullDescription}\n`);
+  await train.maybeResearch(app, true);
+  assert.equal(google.live["en-US"].title, "Vox.md - Voice to Markdown", "applied on its own");
+  assert.equal(github.fileCommits.length, 0, "the PR opens on the next poll, apart from the apply");
+
+  github.ci = "pending";
+  await train.poll();
+  assert.equal(github.fileCommits.length, 1);
+  assert.deepEqual(github.fileCommits[0].files, [{ path: "apps/android/listing/en-US/title.txt", content: "Vox.md - Voice to Markdown\n" }], "only the changed field's file");
+  const pull = [...github.pulls.values()].at(-1)!;
+  assert.match(pull.branch, /^isobot\/play-listing-en-US-\d{12}$/);
+  assert.match(pull.body, /isobot merges this once CI passes/);
+  await train.poll();
+  assert.deepEqual(github.merged, [], "waits for CI");
+
+  github.ci = "failure";
+  await train.poll();
+  await train.poll();
+  assert.equal(posts.filter(p => /CI failed on the PR that copies the live Play listing/.test(p)).length, 1, "reported once");
+
+  github.ci = "success";
+  await train.poll();
+  assert.deepEqual(github.merged, [pull.number]);
+  assert.equal(JSON.parse(store.cursor(`aso:${PLAY_PACKAGE}:repoSync`)!).state, "done");
+  await train.poll();
+  assert.equal(github.fileCommits.length, 1, "nothing more to do");
+});
+
+test("a newer Play listing change replaces an unmerged sync PR, and a repo that already has the text gets no PR", async () => {
+  const { train, google, github, config, setOutput, store } = playSetup();
+  config.repos["codybontecou/vox.md"].aso!.play!.repoListing = { title: "l/{locale}/t.txt", shortDescription: "l/{locale}/s.txt", fullDescription: "l/{locale}/f.txt" };
+  const app = asoApps(config).find(a => a.store === "play")!;
+  await train.maybeResearch(app, true);
+  github.ci = "pending";
+  await train.poll();
+  const first = [...github.pulls.values()].at(-1)!;
+  assert.equal(github.fileCommits[0].files.length, 3, "files the repo doesn't have yet are written");
+
+  setOutput({ action: "propose", reason: "", rationale: "", title: "Vox.md - Voice Notes", shortDescription: LIVE.shortDescription, fullDescription: LIVE.fullDescription, newPhrases: [] });
+  await train.maybeResearch(app, true);
+  assert.equal(google.live["en-US"].title, "Vox.md - Voice Notes");
+  await train.poll();
+  assert.equal(github.pulls.get(first.number)!.state, "closed", "the stale PR is closed");
+  assert.equal(github.fileCommits.at(-1)!.files.find(f => f.path === "l/en-US/t.txt")!.content, "Vox.md - Voice Notes\n");
+
+  for (const [field, file] of [["title", "t"], ["shortDescription", "s"], ["fullDescription", "f"]] as const) github.files.set(`l/en-US/${file}.txt`, `${google.live["en-US"][field]}\r\n`);
+  store.setCursor(`aso:${PLAY_PACKAGE}:repoSync`, JSON.stringify({ state: "todo", locale: "en-US", listing: google.live["en-US"], at: "2026-11-24T09:00:00.000Z" }));
+  const commits = github.fileCommits.length;
+  await train.poll();
+  assert.equal(github.fileCommits.length, commits, "no PR when the repo already matches");
+  assert.equal(JSON.parse(store.cursor(`aso:${PLAY_PACKAGE}:repoSync`)!).state, "done");
+});
+
+test("config: aso.play.repoListing must name paths inside the repository", () => {
+  const config = testConfig();
+  const key = Object.keys(config.repos).find(k => config.repos[k].aso)!;
+  config.repos[key].aso!.play = { packageName: "com.example.notes", repoListing: { title: "../t.txt", shortDescription: "s.txt", fullDescription: "f.txt" } };
+  assert.throws(() => validateConfig(config), /aso.play.repoListing.title must be a path in the repository/);
+  config.repos[key].aso!.play!.repoListing = { title: "t.txt", shortDescription: "s.txt" } as never;
+  assert.throws(() => validateConfig(config), /repoListing.fullDescription/);
 });

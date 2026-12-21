@@ -217,6 +217,12 @@ export interface AsoPlayConfig {
   mustKeep?: string[];
   /** As for the App Store; default the App Store's autonomy. */
   autonomy?: "off" | "report" | "propose" | "apply";
+  /**
+   * Where the repository keeps this listing's text, one file per field ("{locale}" stands for the Play language).
+   * After every listing change isobot opens a PR that writes the live text there and merges it once CI passes,
+   * so a release workflow that uploads the repo's listing can't undo it.
+   */
+  repoListing?: { title: string; shortDescription: string; fullDescription: string };
 }
 
 export interface PricingAppConfig {
@@ -1730,6 +1736,12 @@ export function validateConfig(config: RunnerConfig): void {
         if (!/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(a.play.packageName ?? "")) fail(`${name}: aso.play.packageName must be a Play package name like com.example.app`);
         if (a.play.language !== undefined && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,4})?$/.test(a.play.language)) fail(`${name}: aso.play.language must be a Play language like en-US`);
         if (a.play.autonomy !== undefined && !["off", "report", "propose", "apply"].includes(a.play.autonomy)) fail(`${name}: unknown aso.play.autonomy "${a.play.autonomy}"`);
+        if (a.play.repoListing !== undefined) {
+          for (const field of ["title", "shortDescription", "fullDescription"] as const) {
+            const file = (a.play.repoListing as Record<string, unknown>)[field];
+            if (typeof file !== "string" || !file || file.startsWith("/") || file.split("/").includes("..")) fail(`${name}: aso.play.repoListing.${field} must be a path in the repository`);
+          }
+        }
       }
     }
     if (policy.pricing) {
@@ -1888,18 +1900,20 @@ function sandboxEnv(env: NodeJS.ProcessEnv): Environment["sandbox"] {
  * Apps the ASO train follows: each repo's App Store app, then its Play app. A Play app's `aso` is its own:
  * the package name as `appId` and the listing language as `locale`.
  */
-export function asoApps(config: RunnerConfig): { owner: string; repo: string; aso: AsoAppConfig; store: "appstore" | "play" }[] {
+export type AsoApp = { owner: string; repo: string; aso: AsoAppConfig; store: "appstore" | "play"; repoListing?: AsoPlayConfig["repoListing"] };
+
+export function asoApps(config: RunnerConfig): AsoApp[] {
   if (!config.aso) return [];
   return Object.keys(config.repos).flatMap(key => {
     const aso = policyFor(config, key).aso;
     if (!aso) return [];
     const [owner, repo] = key.split("/");
-    const out: { owner: string; repo: string; aso: AsoAppConfig; store: "appstore" | "play" }[] = [];
+    const out: AsoApp[] = [];
     if ((aso.autonomy ?? "propose") !== "off") out.push({ owner, repo, aso, store: "appstore" });
     const play = aso.play;
     const autonomy = play?.autonomy ?? aso.autonomy ?? "propose";
     if (play && autonomy !== "off") {
-      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] } });
+      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] }, repoListing: play.repoListing });
     }
     return out;
   });
