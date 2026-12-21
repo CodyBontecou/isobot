@@ -931,7 +931,7 @@ export class ClaudeCodeBuilder implements Builder {
       ...(input.guide ? [`## The repository's review guidance (REVIEW.md)\n${input.guide}`] : []),
       `## Pre-existing problems to decide on\n${input.items.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
     ].join("\n\n");
-    const result = await this.call(input.cwd, prompt, [
+    const result = await this.call("follow-ups", input.cwd, prompt, [
       "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk", "--no-session-persistence", "--setting-sources", "user",
       "--append-system-prompt", FOLLOW_UP_RULES, "--json-schema", JSON.stringify(FOLLOW_UP_SCHEMA),
     ], 20 * 60_000);
