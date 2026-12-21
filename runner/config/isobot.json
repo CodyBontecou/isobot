@@ -404,7 +404,7 @@
       },
       "train": {
         "appId": "6758960270",
-        "testflight": { "group": "External" },
+        "testflight": { "group": "External", "joinUrl": "https://testflight.apple.com/join/jUhN3eh5" },
         "project": "Sync.md.xcodeproj",
         "scheme": "Sync.md",
         "changelog": "Sync.md/CHANGELOG.md",
