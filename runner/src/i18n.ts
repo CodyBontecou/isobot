@@ -27,6 +27,23 @@ export function pluralCategories(lang: string): string[] {
   return PLURALS[lang] ?? ["one", "other"];
 }
 
+/**
+ * CLDR cardinal plural categories (CLDR 44), in CLDR's order. Android's `<plurals>` list exactly these: a missing one
+ * falls back to "other" at run time, and app tests (Health.md's LocalizationContractTest) hold a locale to the set.
+ */
+const CLDR_PLURALS: Record<string, string[]> = {
+  ar: ["zero", "one", "two", "few", "many", "other"], he: ["one", "two", "other"],
+  cs: ["one", "few", "many", "other"], sk: ["one", "few", "many", "other"], pl: ["one", "few", "many", "other"],
+  ru: ["one", "few", "many", "other"], uk: ["one", "few", "many", "other"], ro: ["one", "few", "other"],
+  es: ["one", "many", "other"], fr: ["one", "many", "other"], it: ["one", "many", "other"], "pt-BR": ["one", "many", "other"],
+  id: ["other"], ja: ["other"], ko: ["other"], th: ["other"], vi: ["other"], "zh-Hans": ["other"], "zh-Hant": ["other"],
+};
+const PLURAL_ORDER = ["zero", "one", "two", "few", "many", "other"];
+
+export function cldrPlurals(lang: string): string[] {
+  return CLDR_PLURALS[lang] ?? ["one", "other"];
+}
+
 /** Every category CLDR allows for the language (some add "many" for large numbers, e.g. es/fr/it/pt). */
 function allowedPlurals(lang: string): Set<string> {
   const base = new Set(pluralCategories(lang));
@@ -89,6 +106,8 @@ export function checkTranslation(source: string, translated: string, lang: strin
   const norm = (t: string[]) => t.map(x => x.replace(/^%\d+\$/, "%")).join("\u0000");
   if (norm(a) !== norm(b)) return `placeholders differ: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`;
   if (count(source, "{") !== count(translated, "{") || count(source, "}") !== count(translated, "}")) return "braces differ";
+  // Escaped line breaks (Android's \n): a dropped one joins lines the layout keeps apart.
+  if (count(source, "\\n") !== count(translated, "\\n")) return "line breaks differ";
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(translated)) return "control characters";
   if (translated.length > Math.max(40, source.length * 4)) return "far longer than the source";
   void lang;
@@ -99,15 +118,20 @@ function count(text: string, ch: string): number {
   return text.split(ch).length - 1;
 }
 
-export function checkPlural(source: Record<string, string>, translated: Record<string, string>, lang: string): string | null {
-  const allowed = allowedPlurals(lang);
-  for (const cat of pluralCategories(lang)) if (!translated[cat]) return `plural "${cat}" missing`;
+/**
+ * Why a plural translation can't be used, or null. With `exact` (Android) the translation has exactly those categories
+ * and every one keeps the placeholders of the source's "other"; otherwise the language's categories, where "one" may
+ * drop the number ("an item").
+ */
+export function checkPlural(source: Record<string, string>, translated: Record<string, string>, lang: string, exact?: string[]): string | null {
+  const allowed = exact ? new Set(exact) : allowedPlurals(lang);
+  for (const cat of exact ?? pluralCategories(lang)) if (!translated[cat]) return `plural "${cat}" missing`;
   for (const cat of Object.keys(translated)) if (!allowed.has(cat)) return `plural "${cat}" isn't a ${lang} category`;
   const other = source.other ?? Object.values(source)[0] ?? "";
   for (const [cat, text] of Object.entries(translated)) {
-    // "one" may drop the number ("an item"), so it only has to keep the other placeholders.
-    const why = checkTranslation(cat === "one" || cat === "zero" ? (source[cat] ?? other) : other, text, lang);
-    if (why && !(cat === "one" || cat === "zero" || cat === "two")) return `${cat}: ${why}`;
+    const loose = !exact && (cat === "one" || cat === "zero" || cat === "two");
+    const why = checkTranslation(loose && (cat === "one" || cat === "zero") ? (source[cat] ?? other) : other, text, lang);
+    if (why && !loose) return `${cat}: ${why}`;
     if (!text.trim()) return `${cat}: empty`;
   }
   return null;
@@ -130,6 +154,8 @@ export interface Translation {
   key: string;
   value?: string;
   plural?: Record<string, string>;
+  /** Android: `value` is already in the file's form (a string with no words, copied from the source as it is). */
+  verbatim?: boolean;
 }
 
 /** A translatable resource as the train sees it: per language, what's missing, and how to write translations in. */
@@ -326,6 +352,8 @@ function quote(text: string, style: JsonStyle): string {
 // Android strings.xml
 
 const ANDROID_STRING = /<string\s+name="([^"]+)"([^>]*)>([\s\S]*?)<\/string>/g;
+const ANDROID_PLURALS = /<plurals\s+name="([^"]+)"([^>]*)>([\s\S]*?)<\/plurals>/g;
+const ANDROID_ITEM = /<item\s+quantity="([a-z]+)"\s*>([\s\S]*?)<\/item>/g;
 
 export function androidStrings(xml: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -336,30 +364,68 @@ export function androidStrings(xml: string): Map<string, string> {
   return out;
 }
 
-/** A folder of Android string resources: every `values/*.xml` is a source file; translations live beside them. */
+/** `<plurals>` resources: name → quantity → text (as written in the file). */
+export function androidPlurals(xml: string): Map<string, Record<string, string>> {
+  const out = new Map<string, Record<string, string>>();
+  for (const m of xml.matchAll(ANDROID_PLURALS)) {
+    if (/translatable\s*=\s*"false"/.test(m[2])) continue;
+    const items: Record<string, string> = {};
+    for (const item of m[3].matchAll(ANDROID_ITEM)) items[item[1]] = item[2];
+    if (Object.keys(items).length) out.set(m[1], items);
+  }
+  return out;
+}
+
+/**
+ * A folder of Android string resources: every `values/*.xml` is a source file; translations live beside them.
+ * `<string>`s and `<plurals>` are translated; a string with no words in it ("11", ", ") is copied as it is, so a
+ * locale the train finishes has every resource (Health.md's LocalizationContractTest counts them).
+ */
 export class AndroidResource implements Resource {
   readonly format = "android" as const;
   private readonly source = new Map<string, string>();
+  private readonly plurals = new Map<string, Record<string, string>>();
   /** Which source file each key comes from, so a translation goes to the same file name. */
   private readonly fileOf = new Map<string, string>();
   /** Per language: file name → XML. */
   private readonly targets: Map<string, Map<string, string>>;
   constructor(readonly path: string, sources: Map<string, string>, targets: Map<string, Map<string, string>>, readonly folders: string[]) {
-    for (const [file, xml] of sources) for (const [k, v] of androidStrings(xml)) { this.source.set(k, v); this.fileOf.set(k, file); }
+    for (const [file, xml] of sources) {
+      for (const [k, v] of androidStrings(xml)) { this.source.set(k, v); this.fileOf.set(k, file); }
+      for (const [k, v] of androidPlurals(xml)) { this.plurals.set(k, v); this.fileOf.set(k, file); }
+    }
     this.targets = targets;
   }
   get languages(): string[] { return [...this.targets.keys()].sort(); }
-  get sources(): Record<string, string> { return Object.fromEntries(this.source); }
+  /** Plurals go in as their forms' JSON, so a changed form makes the resource stale too. */
+  get sources(): Record<string, string> {
+    return { ...Object.fromEntries([...this.plurals].map(([k, v]) => [k, JSON.stringify(v)])), ...Object.fromEntries(this.source) };
+  }
   /** Every string a language has, whichever of its files holds it. */
   private have(lang: string): Map<string, string> {
     const out = new Map<string, string>();
     for (const xml of this.targets.get(lang)?.values() ?? []) for (const [k, v] of androidStrings(xml)) out.set(k, v);
     return out;
   }
+  private havePlurals(lang: string): Set<string> {
+    const out = new Set<string>();
+    for (const xml of this.targets.get(lang)?.values() ?? []) for (const k of androidPlurals(xml).keys()) out.add(k);
+    return out;
+  }
   gaps(lang: string, stale: Set<string>): Gap[] {
     const have = this.have(lang);
-    return [...this.source].filter(([key, text]) => /[A-Za-z]/.test(text) && (!have.has(key) || stale.has(key)) && !/^@string\//.test(text))
-      .map(([key, text]) => ({ key, source: text }));
+    const strings = [...this.source].filter(([key, text]) => /[A-Za-z]/.test(text) && (!have.has(key) || stale.has(key)) && !/^@string\//.test(text))
+      .map(([key, text]): Gap => ({ key, source: text }));
+    const havePlurals = this.havePlurals(lang);
+    const plurals = [...this.plurals].filter(([key]) => !havePlurals.has(key) || stale.has(key))
+      .map(([key, forms]): Gap => ({ key, source: forms.other ?? Object.values(forms)[0], plural: forms }));
+    return [...strings, ...plurals];
+  }
+  /** Strings with no words ("11", ", ") the language lacks: the same in every language, so copied, not translated. */
+  copies(lang: string, stale: Set<string>): Translation[] {
+    const have = this.have(lang);
+    return [...this.source].filter(([key, text]) => text.trim() && !/[A-Za-z]/.test(text) && (!have.has(key) || stale.has(key)) && have.get(key) !== text)
+      .map(([key, text]) => ({ key, value: text, verbatim: true }));
   }
   glossary(lang: string, max: number): { source: string; target: string }[] {
     return [...this.have(lang)].filter(([k]) => this.source.has(k)).slice(0, max).map(([k, v]) => ({ source: this.source.get(k)!, target: v }));
@@ -374,16 +440,21 @@ export class AndroidResource implements Resource {
     const changed = new Map<string, string>();
     const adds = new Map<string, string[]>();
     for (const t of translations) {
-      const value = androidEscape(t.value ?? "");
-      const existing = new RegExp(`(<string\\s+name="${escapeRe(t.key)}"[^>]*>)[\\s\\S]*?(</string>)`);
+      const plural = Boolean(t.plural);
+      const value = t.verbatim ? t.value ?? "" : androidEscape(t.value ?? "");
+      const element = plural ? pluralsElement(t.key, t.plural!) : `<string name="${t.key}">${value}</string>`;
+      // A string keeps its own attributes (formatted="false"...); a plurals element is rewritten whole.
+      const existing = plural
+        ? new RegExp(`<plurals\\s+name="${escapeRe(t.key)}"[^>]*>[\\s\\S]*?</plurals>`)
+        : new RegExp(`(<string\\s+name="${escapeRe(t.key)}"[^>]*>)[\\s\\S]*?(</string>)`);
       const holder = [...files].find(([, xml]) => existing.test(xml));
       if (holder) {
-        const xml = holder[1].replace(existing, (_m, open, close) => `${open}${value}${close}`);
+        const xml = holder[1].replace(existing, plural ? () => element : (_m: string, open: string, close: string) => `${open}${value}${close}`);
         files.set(holder[0], xml);
         changed.set(holder[0], xml);
       } else {
         const file = this.fileOf.get(t.key) ?? "strings.xml";
-        adds.set(file, [...(adds.get(file) ?? []), `    <string name="${t.key}">${value}</string>`]);
+        adds.set(file, [...(adds.get(file) ?? []), `    ${element}`]);
       }
     }
     for (const [file, lines] of adds) {
@@ -394,6 +465,13 @@ export class AndroidResource implements Resource {
     }
     return changed;
   }
+}
+
+/** A `<plurals>` element in Android Studio's layout, its items in CLDR's order. */
+function pluralsElement(key: string, forms: Record<string, string>): string {
+  const items = Object.keys(forms).sort((a, b) => PLURAL_ORDER.indexOf(a) - PLURAL_ORDER.indexOf(b))
+    .map(q => `        <item quantity="${q}">${androidEscape(forms[q])}</item>`);
+  return `<plurals name="${key}">\n${items.join("\n")}\n    </plurals>`;
 }
 
 /** Generated resources ("Generated from …" in the head) are rebuilt by a tool; the train leaves their folder alone. */
@@ -641,11 +719,15 @@ export class I18nTrain {
     }
 
     // Build the work list: per resource and language, the strings to translate, until the night's chunk budget.
-    type Job = { resource: Resource; lang: string; items: Gap[]; write: (t: Translation[]) => void };
+    // `plurals`: the exact plural categories a translation must have (Android); otherwise the language's usual ones.
+    type Job = { resource: Resource; lang: string; items: Gap[]; plurals?: string[]; write: (t: Translation[]) => void };
     const jobs: Job[] = [];
     const files = new Map<string, () => string>();
     const ledgers = new Map<string, Record<string, string>>();
     let missing = 0;
+    /** Android strings with no words, copied from English rather than translated. */
+    let copied = 0;
+    const copiedLanguages = new Set<string>();
     const newSiteLanguages: { dir: string; langs: string[]; tooling?: boolean }[] = [];
     const skipped: string[] = [];
 
@@ -684,9 +766,22 @@ export class I18nTrain {
       ledgers.set(res.path, res.sources);
       for (const lang of languages) {
         const items = res.gaps(lang, stale);
-        missing += items.length;
+        let copies = res.copies(lang, stale);
+        missing += items.length + copies.length;
         const folder = `${a.dir}/values-${androidQualifier(lang, a.folders)}`;
-        if (items.length) jobs.push({ resource: res, lang, items, write: t => { for (const [file, xml] of res.apply(lang, t)) files.set(`${folder}/${file}`, () => xml); } });
+        const write = (t: Translation[]) => { for (const [file, xml] of res.apply(lang, t)) files.set(`${folder}/${file}`, () => xml); };
+        const copy = () => {
+          if (!copies.length) return [];
+          copied += copies.length;
+          copiedLanguages.add(lang);
+          const out = copies;
+          copies = [];
+          return out;
+        };
+        // Copies need no model call. A language the app doesn't have yet gets them with its first translations, never
+        // alone (a folder of numbers would add the language to the app's locale list).
+        if (res.languages.includes(lang)) write(copy());
+        if (items.length) jobs.push({ resource: res, lang, items, plurals: cldrPlurals(lang), write: t => write([...copy(), ...t]) });
       }
     }
     for (const j of found.json) {
@@ -748,7 +843,7 @@ export class I18nTrain {
       try {
         out = await this.deps.translate({
           app: name, file: job.resource.path, lang: job.lang, languageName: languageName(job.lang),
-          pluralCategories: pluralCategories(job.lang), items, glossary: job.resource.glossary(job.lang, 60), model: this.limits.model,
+          pluralCategories: job.plurals ?? pluralCategories(job.lang), items, glossary: job.resource.glossary(job.lang, 60), model: this.limits.model,
         });
       } catch (error) {
         failures.push(`${job.resource.path} ${job.lang}: ${(error as Error).message.slice(0, 120)}`);
@@ -759,11 +854,13 @@ export class I18nTrain {
       for (const t of out) {
         const gap = wanted.get(t.key);
         if (!gap) continue;
-        const why = gap.plural ? (t.plural ? checkPlural(gap.plural, t.plural, job.lang) : "plural forms missing")
+        // Exact categories: extra ones the model added are left out rather than failing the translation.
+        const plural = t.plural && job.plurals ? Object.fromEntries(Object.entries(t.plural).filter(([cat]) => job.plurals!.includes(cat))) : t.plural;
+        const why = gap.plural ? (plural ? checkPlural(gap.plural, plural, job.lang, job.plurals) : "plural forms missing")
           : t.value !== undefined ? checkTranslation(gap.source, t.value, job.lang) : "no value";
         wanted.delete(t.key);
         if (why) { dropped++; continue; }
-        good.push(gap.plural ? { key: t.key, plural: t.plural } : { key: t.key, value: t.value });
+        good.push(gap.plural ? { key: t.key, plural } : { key: t.key, value: t.value });
       }
       dropped += wanted.size; // not returned at all
       if (good.length) {
@@ -781,7 +878,7 @@ export class I18nTrain {
     }
 
     this.saveReport(repo, { missing, translated, dropped, pr: null });
-    if (!translated) {
+    if (!translated && !copied) {
       if (failures.length) throw new Error(`no translations: ${failures.slice(0, 3).join("; ")}`);
       return null;
     }
@@ -793,12 +890,14 @@ export class I18nTrain {
     }
     const day = this.now().toISOString().slice(0, 10);
     const head = `isobot/i18n-${day}-${createHash("sha1").update(base).digest("hex").slice(0, 6)}`;
-    const left = Math.max(0, missing - translated);
-    const title = `i18n: ${translated} translations (${new Set(tonight.map(c => c.job.lang)).size} languages)`;
+    const left = Math.max(0, missing - translated - copied);
+    const langs = new Set([...tonight.map(c => c.job.lang), ...copiedLanguages]);
+    const title = `i18n: ${translated} translations${copied ? `, ${copied} copied` : ""} (${langs.size} languages)`;
     const sha = await github.commitFiles(owner, name, head, base, `${title}\n\nBy the i18n train: model translations that passed placeholder, plural and markup checks.`, changes);
     const body = [
       `${I18N_MARKER} -->`,
-      `The i18n train translated **${translated}** strings tonight into ${[...new Set(tonight.map(c => languageName(c.job.lang)))].join(", ")}.`,
+      `The i18n train translated **${translated}** strings tonight into ${[...new Set(tonight.map(c => languageName(c.job.lang)))].join(", ") || "no language"}.`,
+      ...(copied ? [`It copied ${copied} Android strings with no words in them (numbers, separators) into ${[...copiedLanguages].map(languageName).join(", ")} as they are.`] : []),
       `Every translation passed deterministic checks (placeholders such as \`%@\`/\`%lld\`/\`{count}\`, plural categories for the language, markup); ${dropped} that didn't were left out and come back next run.`,
       `${left} strings are still missing across ${languages.length} target languages${left ? "; later runs continue" : ""}.`,
       "",

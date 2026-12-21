@@ -340,7 +340,7 @@
         "holdMinutes": 60,
         "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],
         "production": {},
-        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
+        "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md", "playOnlyMarker": "<!-- play -->", "json": [{"path": "apps/android/release-scope.json", "name": "releaseVersionName", "code": "googlePlay.phone.versionCode"}]},
         "fastLane": {}
       }
     },
@@ -404,7 +404,7 @@
       },
       "train": {
         "appId": "6758960270",
-        "testflight": { "group": "External" },
+        "testflight": { "group": "External", "joinUrl": "https://testflight.apple.com/join/jUhN3eh5" },
         "project": "Sync.md.xcodeproj",
         "scheme": "Sync.md",
         "changelog": "Sync.md/CHANGELOG.md",
@@ -669,6 +669,7 @@
       }
     },
     "codybontecou/screentime.md": {
+      "parity": {"mode": "shared", "ios": ["modules/screen-time/ios", "modules/export-folder/ios", "plugins/scrawl/ios"], "android": ["modules/screen-time/android"], "shared": ["src", "client", "core", "widgets", "plugins", "app.json", "app.config.js", "index.js"], "notes": "Usage data comes from different OS APIs, so the data itself differs: iOS Screen Time (FamilyControls and DeviceActivity, iOS 26.4+) gives app and website totals; Android usage stats give app usage, sessions and events such as pickups. Data one OS doesn't expose isn't a drift, but what the app does with the data both have (screens, schedules, Markdown exports, Cloud sync) must match. The Android export folder uses the Storage Access Framework in client/folder.js where iOS uses the export-folder module: that's parity. desktop/, extension/, cloud/ and website/ aren't compared. Usage records never leave the device except through screentime.md Cloud (AGENTS.md); a drift fix must keep that."},
       "executor": "cloudflare",
       "macRelay": true,
       "siteAudit": {
@@ -758,6 +759,7 @@
       }
     },
     "isolated-tech/Thumble": {
+      "parity": {"mode": "shared", "ios": ["apps/mobile/modules/tapping-link/ios"], "android": ["apps/mobile/modules/tapping-link/android"], "shared": ["apps/mobile/src", "apps/mobile/App.js", "apps/mobile/app.json", "apps/mobile/plugins", "apps/mobile/modules/tapping-link/index.js", "packages/controller"], "notes": "Family plans are iOS-only in code (familyAvailable in apps/mobile/src/purchases/core.js). That's a store and product decision, so report it only with needsOwner. The receivers, the desktop workspace, the cloud and downloads Workers, the addon and the website aren't compared. Mobile store builds ship by hand: a fix's PR says it needs one."},
       "executor": "cloudflare",
       "macRelay": true,
       "checks": [

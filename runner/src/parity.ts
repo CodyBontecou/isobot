@@ -92,6 +92,7 @@ export const PARITY_SCHEMA = {
 } as const;
 
 export function parityRules(repo: string, cfg: ParityConfig): string {
+  if (cfg.mode === "shared") return sharedParityRules(repo, cfg);
   return [
     `You audit feature parity between the iOS and Android apps of ${repo}, one of a solo developer's shipping apps. The owner wants both apps to offer the same features, each in its platform's own way.`,
     "The repository is the current directory, read-only. Read both codebases yourself.",
@@ -103,6 +104,28 @@ export function parityRules(repo: string, cfg: ParityConfig): string {
     "One drift per feature and side; group the pieces of one feature (a screen, its setting and its export) into one drift. Order them most user-visible first: features on the main screens and things users pay for before settings and edge cases.",
     "Set needsOwner when building it needs something the code can't provide (a new store product or price, an account or API key, a paid service, a product or design decision), or when the gap looks deliberate (a comment, a doc, a changelog says so). Otherwise leave it empty: isobot will build it.",
     "At most 12 drifts. An empty list is a fine answer when the apps match.",
+    ...(cfg.manifest ? [`The repository keeps a parity manifest at \`${cfg.manifest}\`: read it first, and treat its claims as leads to check, not as proof.`] : []),
+    ...(cfg.notes ? [`Notes from the owner about this app: ${cfg.notes}`] : []),
+  ].join("\n");
+}
+
+/** The rules for one cross-platform app (Expo/React Native): only the platform-specific code can drift. */
+function sharedParityRules(repo: string, cfg: ParityConfig): string {
+  return [
+    `You audit feature parity between the iPhone and Android versions of ${repo}, one of a solo developer's shipping apps. It is one cross-platform app (Expo/React Native): the same JavaScript runs on both platforms, so drifts can only come from the code that differs by platform. The owner wants both platforms to offer the same features, each in its platform's own way.`,
+    "The repository is the current directory, read-only. Read the code yourself.",
+    `The cross-platform app: ${cfg.shared!.map(p => `\`${p}\``).join(", ")}. iOS-only native code: ${cfg.ios.map(p => `\`${p}\``).join(", ")}. Android-only native code: ${cfg.android.map(p => `\`${p}\``).join(", ")}. The ios/ and android/ project directories are generated (Continuous Native Generation) and are not the source.`,
+    "Method: find everything that differs by platform, then judge what a user of each platform can and can't do because of it:",
+    "- native modules: the functions each platform's implementation exposes (a function one side lacks, or returns different shapes, units, limits or errors for the same call), and the JavaScript that calls them",
+    "- `Platform.OS` / `Platform.select` branches, `.ios.js` / `.android.js` files, `Platform.isPad` and version checks: a screen, setting, option, export field or flow shown or working on one platform only",
+    "- config plugins and app.json/app.config per-platform settings: permissions, widgets, intents and shortcuts, share targets, background modes, deep links, notifications",
+    "- purchases and entitlements per store (StoreKit and Play Billing): the same plans and unlocks on both, prices aside",
+    "Count platform equivalents as parity: iOS Screen Time and Android usage stats, WidgetKit and Android app widgets, App Intents and app shortcuts, security-scoped bookmarks and the Storage Access Framework, StoreKit and Play Billing. A gap is a difference in what the user can do, not in which API does it.",
+    "Not drifts: data or capabilities the other OS doesn't expose (say so in the summary instead), prices (the pricing train owns them), wording and styling, debug and sample-data code, tests, and anything outside the paths above (desktop apps, browser extensions, servers, websites). Differences in output users keep (exported files, synced records) are drifts even when small: the same records must give the same file on both platforms.",
+    "Report only gaps you can show from code you read; a capability you couldn't find on one side is not missing until you've searched for it under other names. Don't report anything in the open issues or decided gaps you're given.",
+    "In `reference` give the files that implement it on the platform that has it (native code or the JavaScript branch); in `target` the native folder, config plugin or JavaScript branch where the other platform's version belongs. Never point `target` at the generated ios/ or android/ directories.",
+    "One drift per feature and side, most user-visible first. Set needsOwner when building it needs something the code can't provide (a new store product, an account, a paid service, a product or design decision), or when the gap looks deliberate (a comment, a doc, a changelog says so). Otherwise leave it empty: isobot will build it.",
+    "At most 12 drifts. An empty list is a fine answer when the platforms match.",
     ...(cfg.manifest ? [`The repository keeps a parity manifest at \`${cfg.manifest}\`: read it first, and treat its claims as leads to check, not as proof.`] : []),
     ...(cfg.notes ? [`Notes from the owner about this app: ${cfg.notes}`] : []),
   ].join("\n");
@@ -147,6 +170,7 @@ export const PARITY_BUILD_RULES = [
   "- Add user-facing strings in the base language through the target's localization files; the i18n train translates the rest.",
   "- Add tests on the target platform (unit tests, and a UI or e2e test where the repository has them for similar screens).",
   "- When the repository keeps a parity manifest (the audit names it in the issue), update its row for this feature.",
+  "- In an Expo/React Native app, never create or edit the generated ios/ and android/ directories: native code goes in the native module's ios/ or android/ folder, and project settings in a config plugin or app.json. Keep the JavaScript shared; branch on the platform only where the native APIs differ.",
   "- A large feature may land in steps: build the main user path completely first, and list what's left in the PR summary; the next audit files the rest.",
 ].join("\n");
 
