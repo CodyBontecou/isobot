@@ -62,7 +62,7 @@
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
-  "parity": { "autoApprove": true },
+  "parity": { "autoApprove": true, "issuesPerPass": 12 },
   "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
