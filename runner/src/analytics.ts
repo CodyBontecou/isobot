@@ -34,6 +34,11 @@ export interface AnalyticsDeps {
 export interface DayMetrics {
   /** App Store impressions (search, browse, referrers). */
   impressions?: number;
+  /** Impressions in App Store search results, and in browse (Today, charts, categories, "You might also like"). */
+  searchImpressions?: number;
+  browseImpressions?: number;
+  /** Search impressions in the US storefront, where the ASO train measures ranks. */
+  usSearchImpressions?: number;
   /** Product page views. */
   pageViews?: number;
   firstDownloads?: number;
@@ -65,7 +70,7 @@ const REPORT_BY_NAME = new Map<string, ReportKey>(Object.entries(REPORTS).map(([
 
 /** What each report sets on a day; replacing a report's numbers clears exactly these. */
 const FIELDS: Record<ReportKey, (keyof DayMetrics)[]> = {
-  discovery: ["impressions", "pageViews"],
+  discovery: ["impressions", "pageViews", "searchImpressions", "browseImpressions", "usSearchImpressions"],
   downloads: ["firstDownloads", "redownloads"],
   installs: ["installs", "deletions"],
   sessions: ["sessions"],
@@ -120,7 +125,13 @@ export function aggregate(report: ReportKey, rows: Record<string, string>[]): Ma
     days.set(day, m);
     switch (report) {
       case "discovery":
-        if (row["Event"] === "Impression") m.impressions! += n(row["Counts"]);
+        if (row["Event"] === "Impression") {
+          m.impressions! += n(row["Counts"]);
+          if (row["Source Type"] === "App Store search") {
+            m.searchImpressions! += n(row["Counts"]);
+            if (row["Territory"] === "US") m.usSearchImpressions! += n(row["Counts"]);
+          } else if (row["Source Type"] === "App Store browse") m.browseImpressions! += n(row["Counts"]);
+        }
         else if (row["Event"] === "Page view" && row["Page Type"] === "Product page") m.pageViews! += n(row["Counts"]);
         break;
       case "downloads":
@@ -197,7 +208,7 @@ export interface AppDay { day: string; m: DayMetrics }
 /** Sums a run of days (subscription states are a level, so they come from the last day instead). */
 export function sumDays(days: AppDay[]): DayMetrics & { days: number } {
   const total: DayMetrics & { days: number } = { days: days.length };
-  const numeric = ["impressions", "pageViews", "firstDownloads", "redownloads", "installs", "deletions", "sessions", "purchases", "proceeds"] as const;
+  const numeric = ["impressions", "searchImpressions", "browseImpressions", "usSearchImpressions", "pageViews", "firstDownloads", "redownloads", "installs", "deletions", "sessions", "purchases", "proceeds"] as const;
   for (const { m } of days) {
     for (const f of numeric) if (m[f] !== undefined) total[f] = (total[f] ?? 0) + m[f]!;
     if (m.subEvents) { total.subEvents ??= {}; for (const [k, v] of Object.entries(m.subEvents)) add(total.subEvents, k, v); }
@@ -328,8 +339,15 @@ export function weekText(thisWeek: AppDay[], lastWeek: AppDay[]): string | null 
     now === undefined ? null : `${label} ${show(now)}${b && then !== undefined ? ` (${pct(now, then)})` : ""}`;
   const ca = conversion(a);
   const cb = b ? conversion(b) : null;
+  // Days stored before the source split have no search/browse numbers: split only whole weeks.
+  const split = (week: AppDay[]) => week.every(d => d.m.searchImpressions !== undefined);
+  const sources = split(thisWeek) ? [
+    item("search", a.searchImpressions, b && split(lastWeek) ? b.searchImpressions : undefined),
+    item("browse", a.browseImpressions, b && split(lastWeek) ? b.browseImpressions : undefined),
+    item("US search", a.usSearchImpressions, b && split(lastWeek) ? b.usSearchImpressions : undefined),
+  ].filter(Boolean).join(", ") : "";
   const parts = [
-    item("impressions", a.impressions, b?.impressions),
+    item("impressions", a.impressions, b?.impressions)?.concat(sources ? ` [${sources}]` : ""),
     item("page views", a.pageViews, b?.pageViews),
     ca !== null ? `page → download ${ca}%${cb !== null ? ` (was ${cb}%)` : ""}` : null,
     item("new downloads", a.firstDownloads, b?.firstDownloads),
@@ -483,11 +501,15 @@ export class AppAnalytics implements AnalyticsView {
     }
     const oldest = addDays(localDay(this.now()), -this.limits.backfillDays);
     const seen = new Set(JSON.parse(store.cursor(this.key(appId, "seen")) ?? "[]") as string[]);
+    // Discovery instances read before impressions were split by source are read once more (Apple keeps about 35
+    // days of daily instances), so the search/browse numbers reach back that far.
+    const sourced = new Set(JSON.parse(store.cursor(this.key(appId, "seen-sources")) ?? "[]") as string[]);
     const todo: { report: ReportKey; id: string; date: string }[] = [];
     for (const [report, id] of Object.entries(reports) as [ReportKey, string][]) {
       for (const instance of await this.get(`/v1/analyticsReports/${id}/instances`, ["filter[granularity]=DAILY", "limit=200"])) {
         const date = String(instance.attributes?.processingDate ?? "");
-        if (/^\d{4}-\d{2}-\d{2}$/.test(date) && date >= oldest && !seen.has(instance.id)) todo.push({ report, id: instance.id, date });
+        const read = report === "discovery" ? sourced.has(instance.id) : seen.has(instance.id);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(date) && date >= oldest && !read) todo.push({ report, id: instance.id, date });
       }
     }
     todo.sort((a, b) => b.date.localeCompare(a.date));
@@ -497,10 +519,12 @@ export class AppAnalytics implements AnalyticsView {
         const urls = (await this.get(`/v1/analyticsReportInstances/${t.id}/segments`)).map(s => String(s.attributes?.url ?? ""));
         await this.ingest(appId, t.report, t.date, urls);
         seen.add(t.id);
+        if (t.report === "discovery") sourced.add(t.id);
         read++;
       }
     } finally {
       store.setCursor(this.key(appId, "seen"), JSON.stringify([...seen].slice(-2000)));
+      store.setCursor(this.key(appId, "seen-sources"), JSON.stringify([...sourced].slice(-500)));
       this.prune(appId);
     }
     return read;
@@ -583,7 +607,7 @@ export class AppAnalytics implements AnalyticsView {
   describe(app: string | null, days: number): unknown {
     const apps = this.apps();
     if (!apps.length) return { error: "App Store analytics isn't configured on this runner (analytics in the runner config)" };
-    const note = "Apple's App Store Connect analytics, summed over territories and devices. pageViews are product page views; conversionPct is first-time downloads per product page view; paywall is the first-run paywall funnel: every app shows its paywall on first launch, so shown is first-time downloads (Apple can't see the paywall itself; a download never opened counts too, so rates are a floor), trials are offer starts, paid is subscriptions from an offer or direct (or purchases, for apps without subscriptions); read it over a week, since trials convert days later; proceeds are USD after Apple's commission; subStates are subscriptions by state on that day (a level, not a sum); subEvents count Apple's subscription event groups. Apple drops rows under its privacy thresholds, so small numbers are approximate, and the newest day is usually 2 days ago.";
+    const note = "Apple's App Store Connect analytics, summed over territories and devices. pageViews are product page views; searchImpressions and browseImpressions split impressions by where they were seen (App Store search results; browse is Today, charts, categories and other apps' pages), usSearchImpressions is search in the US storefront (absent on days stored before the split); conversionPct is first-time downloads per product page view; paywall is the first-run paywall funnel: every app shows its paywall on first launch, so shown is first-time downloads (Apple can't see the paywall itself; a download never opened counts too, so rates are a floor), trials are offer starts, paid is subscriptions from an offer or direct (or purchases, for apps without subscriptions); read it over a week, since trials convert days later; proceeds are USD after Apple's commission; subStates are subscriptions by state on that day (a level, not a sum); subEvents count Apple's subscription event groups. Apple drops rows under its privacy thresholds, so small numbers are approximate, and the newest day is usually 2 days ago.";
     if (!app) {
       return {
         note,
