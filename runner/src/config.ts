@@ -73,6 +73,8 @@ export interface RepoPolicy {
   pricing?: PricingAppConfig;
   /** The weekly site consistency audit (siteAudit.ts): the marketing site against the app. Needs the runner-wide `siteAudit`. */
   siteAudit?: SiteAuditConfig;
+  /** The weekly feature parity audit (parity.ts): the iOS app against the Android app. Needs the runner-wide `parity`. */
+  parity?: ParityConfig;
   /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
   jobReview?: JobReviewConfig;
   /** The app's A/B experiments, run by isobot (experiments.ts). Needs the runner-wide `experiments`. */
@@ -290,6 +292,37 @@ export interface SiteAuditConfig {
   storeUrls?: string[];
   /** What the agent should know about this site (legal pages, channels, wording rules). */
   notes?: string;
+}
+
+/** An app with an iOS and an Android codebase, for the weekly feature parity audit (parity.ts). */
+export interface ParityConfig {
+  /** Where the iOS app lives (directories), with its extensions and widgets; not its watchOS or macOS targets. */
+  ios: string[];
+  /** Where the Android app lives (directories). */
+  android: string[];
+  /** Code both apps use (a Rust core, shared formats), when there is any. */
+  shared?: string[];
+  /** A parity manifest kept in the repository (e.g. android/FEATURE_PARITY.md): the agent reads it, builds update it. */
+  manifest?: string;
+  /** What the agent should know: deliberate differences, platform-only features, which side leads. */
+  notes?: string;
+}
+
+export interface ParityLimits {
+  /** True: drifts that don't need the owner are approved as they're opened (isobot:ready + isobot:auto). Default false. */
+  autoApprove?: boolean;
+  /** New issues per repository and week, most user-visible first. Default 3. */
+  issuesPerPass?: number;
+  /** False: report on Discord only, never open issues. Default true. */
+  fileIssues?: boolean;
+  /** Drifts below this confidence aren't filed. Default 0.75. */
+  minConfidence?: number;
+  /** The day of the week the audit runs, 0 = Sunday. Default 3 (Wednesday); a missed day catches up the next day. */
+  weekday?: number;
+  /** Local hours [from, to) the audit runs in. Default [2, 8]. */
+  hours?: [number, number];
+  /** Repositories to audit, owner/repo. Default every repository with a `parity` block. */
+  repos?: string[];
 }
 
 export interface SiteAuditLimits {
@@ -780,6 +813,8 @@ export interface RunnerConfig {
   security?: SecurityLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
   siteAudit?: SiteAuditLimits;
+  /** The weekly feature parity audit (parity.ts); per-app settings live in each repo's `parity`. Off without this block. */
+  parity?: ParityLimits;
   /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
   jobReview?: JobReviewLimits;
   /** The experiments duty (experiments.ts); per-app settings live in each repo's `experiments`. Off without this block. */
@@ -1252,6 +1287,16 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("siteAudit.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]?.siteAudit) fail(`siteAudit.repos: ${r} has no siteAudit block in repos`);
   }
+  if (config.parity) {
+    const c = config.parity;
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("parity.autoApprove must be true or false");
+    if (c.fileIssues !== undefined && typeof c.fileIssues !== "boolean") fail("parity.fileIssues must be true or false");
+    if (c.issuesPerPass !== undefined && !(Number.isInteger(c.issuesPerPass) && c.issuesPerPass >= 0 && c.issuesPerPass <= 12)) fail("parity.issuesPerPass must be 0-12");
+    if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("parity.minConfidence must be 0-1");
+    if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("parity.weekday must be 0-6 (0 = Sunday)");
+    if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("parity.hours must be [from, to], hours 0-24");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.parity) fail(`parity.repos: ${r} has no parity block in repos`);
+  }
   if (config.jobReview) {
     const c = config.jobReview;
     const between = (v: unknown, min: number, max: number, whole = false) => v === undefined || (typeof v === "number" && v >= min && v <= max && (!whole || Number.isInteger(v)));
@@ -1295,6 +1340,15 @@ export function validateConfig(config: RunnerConfig): void {
     if (!s) continue;
     if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
     if (!Array.isArray(s.paths) || !s.paths.length) fail(`${name}: siteAudit.paths must list where the site's source lives`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const p = policy.parity;
+    if (!p) continue;
+    const paths = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === "string" && x && !x.startsWith("/") && !x.split("/").includes(".."));
+    if (!paths(p.ios)) fail(`${name}: parity.ios must list the iOS app's directories (repository-relative)`);
+    if (!paths(p.android)) fail(`${name}: parity.android must list the Android app's directories (repository-relative)`);
+    if (p.shared !== undefined && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative directories`);
+    if (p.manifest !== undefined && !paths([p.manifest])) fail(`${name}: parity.manifest must be a repository-relative path`);
   }
   if (config.outside) {
     const o = config.outside;

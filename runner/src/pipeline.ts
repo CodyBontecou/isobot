@@ -13,6 +13,7 @@ import { failureFeedback, formatChecks } from "./checks.js";
 import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
+import { parityTask } from "./parity.js";
 import { siteAuditTask } from "./siteAudit.js";
 import { experimentTask } from "./experiments.js";
 import type { DiffStat } from "./git.js";
@@ -1022,6 +1023,9 @@ export class Pipeline {
     // A site audit finding: how to bring every page, locale and test in line.
     const siteAudit = siteAuditTask(issue.body);
     if (siteAudit) task = [task, siteAudit].join("\n\n");
+    // A parity audit drift: build the feature the other platform has, the target platform's way.
+    const parity = parityTask(issue.body);
+    if (parity) task = [task, parity].join("\n\n");
     // An experiment decision or design: build exactly that, inside the app's experiment bounds.
     const experiment = experimentTask(issue.body);
     if (experiment) task = [task, experiment].join("\n\n");

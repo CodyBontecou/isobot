@@ -21,7 +21,7 @@ export interface OriginIssue {
 
 const SOURCE_WORD: Record<string, string> = {
   discord: "discord", email: "email", vox: "vox", appstore: "app store", chat: "chat", content: "content",
-  release: "release", crash: "crash", security: "security",
+  release: "release", crash: "crash", security: "security", parity: "parity",
 };
 
 /**

@@ -170,6 +170,7 @@ Every issue and PR shows where its work came from, read from what isobot already
 | isobot chat | `<!-- isobot:chat -->` on issues the staff chat opens |
 | Crash report | `<!-- isobot:crash:… -->` on issues the [crash audit](crashes.md) opens |
 | Security audit | `<!-- isobot:security:… -->` on issues the [security audit](security.md) opens |
+| Parity audit | `<!-- isobot:parity:… -->` on issues the [parity audit](parity.md) opens |
 | Content train, release train | Their issue wording |
 | GitHub | Everything else |
 

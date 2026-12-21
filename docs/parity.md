@@ -1,0 +1,84 @@
+# Parity audit
+
+The apps that ship on both iOS and Android (Health.md, Vox.md, Whereday, GitSync.md) are two codebases each, and
+they drift: a feature lands on one platform, an export option changes on the other. With `"parity": {}` in the runner
+config and a `parity` block on a repository, the runner compares the two apps once a week and turns each drift into
+work isobot builds, merges and ships (`runner/src/parity.ts`).
+
+## How it works
+
+1. **When.** From `weekday` (default 3, Wednesday) inside `hours` (default 2–8 local), one repository per look
+   every 20 minutes, each once a week. A missed day catches up the next day in hours. The duty is `parity`; it runs
+   in the cloud lane with the other audits (`cloudDuties`).
+2. **Audit.** A read-only agent (Read, Grep, Glob; 60-minute limit) gets a fresh checkout of the default branch. It
+   inventories the user-facing features of each app (navigation, screens, settings, onboarding, paywall, background
+   work, notifications, widgets, shortcuts and intents, share targets, exports, sync, accessibility) and compares
+   them feature by feature, reading the code on both sides before it reports a gap.
+   - Platform equivalents count as parity (HealthKit and Health Connect, WidgetKit and Glance, StoreKit and Play
+     Billing, a share extension and a share target…). A gap is about what the user can do.
+   - Not drifts: what the other OS can't do, watch/Mac/Wear targets unless the notes say so, prices (the pricing
+     train owns them), internal tooling, and wording or styling.
+   - Output users keep (exported files, notes written to a vault, sync payloads) must be identical on both platforms,
+     so a difference there is a drift even when it's small.
+3. **Issues.** Each drift at or above `minConfidence` (default 0.75) becomes one issue titled
+   `<Platform> parity: …`, labelled `parity`, with the reference files on the platform that has the feature, where it
+   goes on the other, and what to build. At most `issuesPerPass` (default 3) per repository a week, most
+   user-visible first; the rest come back the next week.
+4. **Approval.** With `autoApprove` (on in isobot's config) a drift is opened `isobot:ready` + `isobot:auto`, so the
+   builder picks it up and it merges and ships under the repository's autonomy like any approved work. A drift that
+   needs you (a new store product, an account or paid service, a product call, or a gap that looks deliberate) is
+   opened `isobot:proposed` with the reason. `isobot:stop` cancels one.
+5. **Build.** The builder gets the parity rules (`PARITY_BUILD_RULES`): confirm the gap first and change nothing if the
+   apps already match; build it on the target platform only, in its own idiom, with the reference's options, defaults
+   and edge cases; identical output for anything users keep, pinned by a test; the same entitlement gate as the
+   reference; base-language strings only (the i18n train translates); tests; update the repository's parity manifest.
+   A large feature may land in steps; the next audit files what's left.
+6. **Ship.** Merged changes ride the release trains (TestFlight and the weekly App Store release, the Play train and
+   staged rollout), as every merge does.
+
+## Repeats and decisions
+
+- An open drift isn't filed again.
+- **Close a drift as "not planned"** when the difference is deliberate. The audit records it as decided, tells the
+  agent every week, and never files it again.
+- A drift closed as done that the next audit still finds is filed again after 14 days (the fix fell short or hasn't
+  shipped yet).
+
+## Reports and timing
+
+- Discord: one 🔁 line per audit with the drift count per platform and the issues opened.
+- Board: issues show as **Parity audit**; the Summary view lists `parity_issue` events.
+- Events: `parity_audit` (features inventoried, drifts, issues filed, seconds taken), `parity_issue`,
+  `parity_audit_error`. The snapshot (`parity sync`, `parity`) carries `seconds` as well, so the audit's cost is
+  easy to follow.
+
+## Settings
+
+```json
+"parity": { "autoApprove": true, "issuesPerPass": 3, "minConfidence": 0.75, "weekday": 3, "hours": [2, 8], "fileIssues": true }
+```
+
+Per repository:
+
+| `parity` | |
+| --- | --- |
+| `ios` | The iOS app's directories, with its extensions and widgets |
+| `android` | The Android app's directories |
+| `shared` | Code both apps use (a Rust core, shared contracts) |
+| `manifest` | A parity table kept in the repository; the agent reads it, builds update it |
+| `notes` | Deliberate differences, ledgers to trust, which side leads |
+
+`repos` limits the audit to some of the repositories with a block. `fileIssues: false` reports on Discord only.
+
+## By hand
+
+```sh
+node dist/main.js parity                       # each app's last audit
+node dist/main.js parity sync                  # audit the next app not audited this week, now
+node dist/main.js parity sync owner/repo       # audit that app now
+```
+
+## Cost
+
+One agent run per app a week: four runs reading two codebases each, on the builder's Claude login, and up to 12
+approved builds a week. Lower `issuesPerPass` or turn `autoApprove` off to slow it down.
