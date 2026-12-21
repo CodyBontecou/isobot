@@ -13,8 +13,12 @@ export type ChangeKind = "new" | "fixed" | "improved";
 export interface ReleaseNotes {
   /** One line for the top of the launch post. */
   headline: string;
-  /** What users will notice, in plain language. Internal-only changes are left out. */
-  items: { kind: ChangeKind; text: string }[];
+  /**
+   * What users will notice, in plain language. Internal-only changes are left out. `purchase` marks an item about
+   * buying or paying (purchases, subscriptions, trials, Lifetime, the paywall, prices): a store-free build (F-Droid)
+   * has none of that and leaves it out of its What's new (playTrain.ts changelogEntry).
+   */
+  items: { kind: ChangeKind; text: string; purchase?: boolean }[];
   /** The App Store's What's New text (plain text, at most 4000 characters). */
   whatsNew: string;
 }
@@ -52,10 +56,12 @@ export function fallbackNotes(jobs: { title: string }[]): ReleaseNotes {
 export function cleanNotes(value: unknown): ReleaseNotes {
   const v = (value ?? {}) as Partial<ReleaseNotes>;
   const items = (Array.isArray(v.items) ? v.items : [])
-    .map(item => ({
-      kind: (["new", "fixed", "improved"] as const).find(k => k === item?.kind) ?? "improved",
-      text: scrub(oneLine(String(item?.text ?? ""))).slice(0, 300),
-    }))
+    .map(item => {
+      const text = scrub(oneLine(String(item?.text ?? ""))).slice(0, 300);
+      // The model's flag, or the words themselves: a missed flag mustn't leak purchase copy into a store-free build.
+      const purchase = item?.purchase === true || isPurchaseNote(text);
+      return { kind: (["new", "fixed", "improved"] as const).find(k => k === item?.kind) ?? "improved", text, ...(purchase ? { purchase } : {}) };
+    })
     .filter(item => item.text)
     .slice(0, 20);
   const whatsNew = scrub(String(v.whatsNew ?? "")).replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim().slice(0, 3900);
@@ -64,6 +70,17 @@ export function cleanNotes(value: unknown): ReleaseNotes {
     items,
     whatsNew: whatsNew || (items.length ? items.map(item => `• ${item.text}`).join("\n").slice(0, 3900) : GENERIC),
   };
+}
+
+/**
+ * Words that make a note about buying or paying. Kept in step with the store-free builds' own guards (Health.md's
+ * ChangelogParserTest "shipped changelog has no purchase or subscription notes for F-Droid"), plus their obvious kin.
+ */
+const PURCHASE_WORDS = /\b(purchas\w*|paywall\w*|subscri\w*|trials?|free trial|lifetime|grandfathered|renew\w*|refund\w*|billing|buy\w*|bought|price[sd]?|pricing|paid|pay|payments?|premium|unlock(s|ed|ing)?\s+(pro|premium|everything|all|full)|in-app purchases?|plans?\s+(choices?|options?)|plan choices|free exports?|first export is free|active access|revoked[- ]access)\b/i;
+
+/** Whether a release note is about buying or paying, by its words. */
+export function isPurchaseNote(text: string): boolean {
+  return PURCHASE_WORDS.test(text);
 }
 
 /** Discord truncates longer messages (notify.ts message()), which would cut off the App Store link. */
@@ -132,6 +149,31 @@ export function mediaRefs(body: string, owner: string, repo: string): MediaRef[]
     if (kind) refs.push({ ref, path: file, name: path.basename(file), kind });
   }
   return refs.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "image" ? -1 : 1));
+}
+
+function role(ref: MediaRef): "before" | "after" | null {
+  const label = path.parse(ref.name).name.replace(/^\d+[-_ .]*/, "").toLowerCase();
+  return /^before([-_ .]|$)/.test(label) ? "before" : /^after([-_ .]|$)/.test(label) ? "after" : null;
+}
+
+/**
+ * What one change contributes to the launch post: a Before / After pair of images when its captures include both
+ * (the builder names them `01-before-x.png`, `02-after-x.png`), else the single best capture, "after" shots first
+ * (a lone "before" shot is never shown as if it were the result). Videos are never paired.
+ */
+export function launchCaptures(refs: MediaRef[]): { ref: MediaRef; label?: "Before" | "After" }[] {
+  const images = refs.filter(r => r.kind === "image");
+  const before = images.filter(r => role(r) === "before");
+  const after = images.filter(r => role(r) === "after");
+  if (before.length && after.length) {
+    const stem = (r: MediaRef) => path.parse(r.name).name.replace(/^\d+[-_ .]*(before|after)[-_ .]*/i, "").toLowerCase();
+    const b = before[0];
+    // Prefer the "after" of the same screen when the builder captured several.
+    const a = after.find(r => stem(r) === stem(b)) ?? after[0];
+    return [{ ref: b, label: "Before" }, { ref: a, label: "After" }];
+  }
+  const pick = after[0] ?? refs.find(r => role(r) !== "before");
+  return pick ? [{ ref: pick }] : [];
 }
 
 /** For the model: a PR description without the markup and media links that only matter on GitHub. */

@@ -1,7 +1,8 @@
 # Parity audit
 
-The apps that ship on both iOS and Android (Health.md, Vox.md, Whereday, GitSync.md) are two codebases each, and
-they drift: a feature lands on one platform, an export option changes on the other. With `"parity": {}` in the runner
+The apps that ship on both iOS and Android drift apart. Health.md, Vox.md, Whereday and GitSync.md are two
+codebases each (Swift and Kotlin). screentime.md and Thumble are one Expo/React Native app each, where only the
+platform-specific code can drift: a feature lands on one platform, an export option changes on the other. With `"parity": {}` in the runner
 config and a `parity` block on a repository, the runner compares the two apps once a week and turns each drift into
 work isobot builds, merges and ships (`runner/src/parity.ts`).
 
@@ -36,6 +37,19 @@ work isobot builds, merges and ships (`runner/src/parity.ts`).
 6. **Ship.** Merged changes ride the release trains (TestFlight and the weekly App Store release, the Play train and
    staged rollout), as every merge does.
 
+## Cross-platform apps (`"mode": "shared"`)
+
+For an Expo/React Native app, `shared` is the app itself and `ios`/`android` are its platform-only native code
+(the native modules' `ios/` and `android/` folders, iOS-only plugins). The agent doesn't inventory two apps. It
+looks at what differs by platform: functions one native module exposes and the other lacks (or answers
+differently), `Platform.OS`/`Platform.select` branches and `.ios.js`/`.android.js` files, config plugins and
+per-platform app.json settings (widgets, intents, share targets, permissions), and purchases per store. Data an OS
+doesn't expose isn't a drift. The builder adds the missing side in the native module, a config plugin or
+app.json, never in the generated `ios/` and `android/` directories.
+
+screentime.md and Thumble have no release train, so their drifts are built and merged but not shipped to
+the stores automatically: store builds still go out by hand.
+
 ## Repeats and decisions
 
 - An open drift isn't filed again.
@@ -62,9 +76,10 @@ Per repository:
 
 | `parity` | |
 | --- | --- |
-| `ios` | The iOS app's directories, with its extensions and widgets |
-| `android` | The Android app's directories |
-| `shared` | Code both apps use (a Rust core, shared contracts) |
+| `mode` | `native` (default, two codebases) or `shared` (one cross-platform app) |
+| `ios` | The iOS app's directories, with its extensions and widgets; in `shared` mode its iOS-only native code |
+| `android` | The Android app's directories; in `shared` mode its Android-only native code |
+| `shared` | Code both apps use (a Rust core, shared contracts); in `shared` mode the cross-platform app (required) |
 | `manifest` | A parity table kept in the repository; the agent reads it, builds update it |
 | `notes` | Deliberate differences, ledgers to trust, which side leads |
 
@@ -80,5 +95,5 @@ node dist/main.js parity sync owner/repo       # audit that app now
 
 ## Cost
 
-One agent run per app a week: four runs reading two codebases each, on the builder's Claude login, and up to 12
+One agent run per app a week: six runs reading their code, on the builder's Claude login, and up to 18
 approved builds a week. Lower `issuesPerPass` or turn `autoApprove` off to slow it down.

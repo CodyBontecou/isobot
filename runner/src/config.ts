@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
-import { cloudDutyErrors } from "./duties.js";
+import { cloudDutyErrors, isDuty, type Duty } from "./duties.js";
+import { BUDGET_CLASSES, type BudgetClass, type BudgetSettings } from "./budget.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
 import type { DeploySignal } from "./github.js";
 import type { SelfUpdateConfig } from "./selfUpdate.js";
@@ -65,6 +66,11 @@ export interface RepoPolicy {
    * see them as $ISOBOT_IOS_SIMULATOR and $ANDROID_SERIAL; the builder can also drive them with argent.
    */
   devices?: DeviceSpec;
+  /**
+   * The nightly e2e regression run (nightlyE2e.ts): the whole `.argent/e2e` suite on main, once a night, on the
+   * runner's background-class devices. Off unless `enabled` is true.
+   */
+  e2eNightly?: NightlyE2eConfig;
   /** The app's marketing site: daily SEO research turns into content issues that build and merge (content.ts). */
   content?: ContentConfig;
   /** App Store search tracking and listing proposals for the app, from the local ASO Tracker (aso.ts). */
@@ -112,6 +118,12 @@ export interface RepoPolicy {
    * through the relay, in a checkout of the sandbox's commit, with the job's devices). Needs `macRelay`.
    */
   checksOn?: "sandbox" | "mac";
+  /**
+   * Checks the i18n and Play trains' own PRs must pass before they merge, when they touch `paths`: for code the
+   * repository's required CI doesn't build (trainGate.ts). They run like the repository's build checks (on a Mac
+   * through the relay with `checksOn: "mac"`, else in the check sandbox), one at a time.
+   */
+  trainChecks?: TrainChecksConfig;
   /** The coding engine that builds this repository's jobs, in place of `builder.engine` (docs/engines.md). */
   engine?: EngineName;
   /** The engine that reviews them (review, verify, security pass), in place of `builder.reviewer`. */
@@ -205,6 +217,12 @@ export interface AsoPlayConfig {
   mustKeep?: string[];
   /** As for the App Store; default the App Store's autonomy. */
   autonomy?: "off" | "report" | "propose" | "apply";
+  /**
+   * Where the repository keeps this listing's text, one file per field ("{locale}" stands for the Play language).
+   * After every listing change isobot opens a PR that writes the live text there and merges it once CI passes,
+   * so a release workflow that uploads the repo's listing can't undo it.
+   */
+  repoListing?: { title: string; shortDescription: string; fullDescription: string };
 }
 
 export interface PricingAppConfig {
@@ -227,6 +245,28 @@ export interface PricingAppConfig {
   siteIssues?: boolean;
   /** What to protect or aim for (read by the decision run). */
   notes?: string;
+}
+
+/** One repository's nightly e2e regression run (nightlyE2e.ts, docs/review.md "Nightly e2e"). */
+export interface NightlyE2eConfig {
+  /** Off unless true. */
+  enabled?: boolean;
+  /** Platforms to run, each needing the repository's `devices` entry. Default: every platform `devices` has. */
+  platforms?: ("ios" | "android")[];
+  /** Local hour the night's run starts (it may start up to 4 hours later, after another repository's). Default 3. */
+  hour?: number;
+  /** Per test. Default 10. */
+  testTimeoutMinutes?: number;
+  /** The whole run, setup included; tests not reached by then are listed as not run. Default 180. */
+  maxMinutes?: number;
+  /** How long to wait for a device slot before the platform sits the night out. Default 30. */
+  deviceWaitMinutes?: number;
+  /**
+   * Commands that build the app from main and install it on the device, per platform, run in the checkout under the
+   * check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL` set. A fresh device has no app, so without them
+   * every test fails at its launch step.
+   */
+  setup?: Partial<Record<"ios" | "android", string[]>>;
 }
 
 /** Runner-wide settings for the pricing train (pricing.ts). */
@@ -296,11 +336,16 @@ export interface SiteAuditConfig {
 
 /** An app with an iOS and an Android codebase, for the weekly feature parity audit (parity.ts). */
 export interface ParityConfig {
-  /** Where the iOS app lives (directories), with its extensions and widgets; not its watchOS or macOS targets. */
+  /**
+   * "native" (default): two apps, Swift and Kotlin, compared whole. "shared": one cross-platform app (Expo/React
+   * Native) whose platforms differ only in native modules, config plugins, widgets and platform branches.
+   */
+  mode?: "native" | "shared";
+  /** Where the iOS app lives, with its extensions and widgets (not watchOS or macOS); in "shared" mode its iOS-only native code. */
   ios: string[];
-  /** Where the Android app lives (directories). */
+  /** Where the Android app lives; in "shared" mode its Android-only native code. */
   android: string[];
-  /** Code both apps use (a Rust core, shared formats), when there is any. */
+  /** Code both apps use (a Rust core, shared formats); in "shared" mode the cross-platform app itself (required). */
   shared?: string[];
   /** A parity manifest kept in the repository (e.g. android/FEATURE_PARITY.md): the agent reads it, builds update it. */
   manifest?: string;
@@ -592,6 +637,8 @@ export interface TrainConfig {
   changelog?: string;
   /** Announce each version to users in Discord once it's live on the App Store (launch.ts). */
   launch?: LaunchConfig;
+  /** Keep a standing overview message in the app's Discord overview channel current after each App Store release (overview.ts). */
+  overview?: OverviewConfig;
   /**
    * Ship to TestFlight instead of the App Store: each train uploads a build, adds it to this external
    * group and submits it for Beta App Review. Nothing goes to App Review, and the launch post
@@ -677,6 +724,15 @@ export interface PlayTrainConfig {
   bump?: PlayBumpConfig;
 }
 
+export interface TrainChecksConfig {
+  /** Repo-relative prefixes (a folder ends in "/"); a train PR touching one of them gets the commands. */
+  paths: string[];
+  /** Run in order on the PR's head, from the repository root; the first failure holds the merge. */
+  commands: string[];
+  /** Per command. Default 45. */
+  timeoutMinutes?: number;
+}
+
 export interface PlayBumpConfig {
   /**
    * Gradle file with `versionCode = N` and `versionName = "X.Y.Z"`. Optional when `json` holds the version, as in an
@@ -685,6 +741,12 @@ export interface PlayBumpConfig {
   gradle?: string;
   /** Keep-a-changelog file that needs an entry for the version (`## [X.Y.Z] - date`). */
   changelog?: string;
+  /**
+   * For an app with a store-free build (F-Droid) that hides Google Play-only notes: the marker its changelog parser
+   * reads at the end of such a note (Health.md: `<!-- play -->`). Notes about buying or paying get it. Unset where every
+   * build shows every note (the marker would mean nothing there).
+   */
+  playOnlyMarker?: string;
   /** JSON files holding the version: dotted key paths for the name and the code. */
   json?: { path: string; name?: string; code?: string }[];
 }
@@ -755,6 +817,15 @@ export interface BetaAppConfig {
   play?: boolean;
 }
 
+export interface OverviewConfig {
+  /** The app's overview channel. Needs the bot. The message id is kept by the runner. */
+  channelId: string;
+  /** A short description of the app. */
+  description?: string;
+  /** Website, docs and other routes to list under the App Store link. */
+  links?: { label: string; url: string }[];
+}
+
 export interface LaunchConfig {
   /** The app's public Discord channel for release posts. Needs the bot (not just a webhook). */
   channelId: string;
@@ -783,6 +854,16 @@ export interface DeviceBudgetConfig {
   slim?: boolean;
 }
 
+/** The Claude token budget's settings (budget.ts BudgetSettings), all optional. */
+export interface BudgetConfig extends Partial<BudgetSettings> {
+  /** false: record usage but hold nothing back. */
+  enabled?: boolean;
+  /** The model the limits probe asks for one token. */
+  probeModel?: string;
+  /** A duty's budget class over budget.ts DUTY_CLASS, e.g. { "aso": "low" }. */
+  duties?: Partial<Record<Duty, BudgetClass>>;
+}
+
 export interface RunnerConfig {
   pollSeconds: number;
   /**
@@ -807,6 +888,12 @@ export interface RunnerConfig {
    * while it's in use, none while strained, running builds paused while overloaded. `false` turns it off.
    */
   governor?: Partial<GovernorConfig> | false;
+  /**
+   * The Claude token budget (budget.ts, docs/runner.md#token-budget): holds low-severity work back for more urgent
+   * work as the week's limit fills, and releases what's unneeded before the weekly reset. On by default when
+   * CLAUDE_CODE_OAUTH_TOKEN is set.
+   */
+  budget?: BudgetConfig;
   /** The i18n train (i18n.ts): nightly translations of every app and site into `languages`; off without it. */
   i18n?: I18nLimits;
   /** Runner-wide device slots; see DeviceBudgetConfig. */
@@ -973,6 +1060,12 @@ export interface ReviewConfig {
   securityMinSeverity?: "critical" | "high" | "medium";
   /** File pre-existing problems the reviewer noticed as one proposed issue per PR. */
   fileFollowUps?: boolean;
+  /**
+   * Isobot judges each follow-up itself (Builder.judgeFollowUps): ones worth fixing are filed approved (isobot:ready),
+   * product/pricing/legal calls wait for the owner (isobot:proposed), the rest are dropped and listed on the job. Off:
+   * everything waits for the owner. Default true.
+   */
+  autoApproveFollowUps?: boolean;
   /** How long a merge is watched for a revert, the bad-merge label or a security finding in its files. */
   watchDays?: number;
   /** After a bad isobot merge, automatic merges in that repository pause this long. 0 turns the breaker off. */
@@ -1001,7 +1094,7 @@ export function outsideLimits(config: Pick<RunnerConfig, "outside">): Required<O
 }
 
 export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
-  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true,
+  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true, autoApproveFollowUps: true,
   watchDays: 14, holdDays: 7, badMergeLabel: "isobot:bad-merge", evalEveryDays: 7, evalMaxCases: 16, evalCleanCases: 8,
 };
 
@@ -1252,6 +1345,21 @@ export function validateConfig(config: RunnerConfig): void {
   for (const key of ["proposed", "ready", "building", "review", "failed", "ship", "stop", "auto"] as const) {
     if (!config.labels?.[key]) fail(`labels.${key} is required`);
   }
+  if (config.budget) {
+    const b = config.budget;
+    const fraction = (key: "ownerShare" | "criticalFloor" | "surplusMargin") => {
+      if (b[key] !== undefined && !(typeof b[key] === "number" && b[key]! >= 0 && b[key]! <= 1)) fail(`budget.${key} must be 0-1 (a fraction of the week)`);
+    };
+    fraction("ownerShare"); fraction("criticalFloor"); fraction("surplusMargin");
+    if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail("budget.enabled must be true or false");
+    if (b.surplusHours !== undefined && !(typeof b.surplusHours === "number" && b.surplusHours >= 0 && b.surplusHours <= 168)) fail("budget.surplusHours must be 0-168");
+    if (b.lookbackDays !== undefined && !(Number.isInteger(b.lookbackDays) && b.lookbackDays >= 1 && b.lookbackDays <= 60)) fail("budget.lookbackDays must be 1-60");
+    if (b.probeMinutes !== undefined && !(typeof b.probeMinutes === "number" && b.probeMinutes >= 5 && b.probeMinutes <= 120)) fail("budget.probeMinutes must be 5-120");
+    for (const [duty, cls] of Object.entries(b.duties ?? {})) {
+      if (!isDuty(duty)) fail(`budget.duties: unknown duty "${duty}"`);
+      if (!(BUDGET_CLASSES as string[]).includes(cls as string)) fail(`budget.duties.${duty} must be one of ${BUDGET_CLASSES.join(", ")}`);
+    }
+  }
   if (config.scrawl) {
     const sc = config.scrawl;
     if (!sc.apps || typeof sc.apps !== "object" || Array.isArray(sc.apps)) fail("scrawl.apps must map bundle IDs to owner/repo");
@@ -1392,6 +1500,29 @@ export function validateConfig(config: RunnerConfig): void {
     if (e.forbiddenPaths !== undefined && !(Array.isArray(e.forbiddenPaths) && e.forbiddenPaths.every(p => typeof p === "string" && p))) fail(`${name}: experiments.forbiddenPaths must be a list of paths`);
   }
   for (const [name, policy] of Object.entries(config.repos)) {
+    const n = policy.e2eNightly;
+    if (!n) continue;
+    const whole = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
+    const platforms = ["ios", "android"] as const;
+    if (n.enabled !== undefined && typeof n.enabled !== "boolean") fail(`${name}: e2eNightly.enabled must be true or false`);
+    if (n.platforms !== undefined && !(Array.isArray(n.platforms) && n.platforms.length && n.platforms.every(p => platforms.includes(p)))) fail(`${name}: e2eNightly.platforms must list ios and/or android`);
+    for (const p of n.platforms ?? platforms.filter(p => policy.devices?.[p])) {
+      if (!policy.devices?.[p]) fail(`${name}: e2eNightly runs ${p} but the repository's devices have no ${p}`);
+    }
+    if (n.enabled && !platforms.some(p => policy.devices?.[p])) fail(`${name}: e2eNightly needs the repository's devices`);
+    if (!whole(n.hour, 0, 23)) fail(`${name}: e2eNightly.hour must be 0-23`);
+    if (!whole(n.testTimeoutMinutes, 1, 60)) fail(`${name}: e2eNightly.testTimeoutMinutes must be 1-60`);
+    if (!whole(n.maxMinutes, 10, 600)) fail(`${name}: e2eNightly.maxMinutes must be 10-600`);
+    if (!whole(n.deviceWaitMinutes, 0, 240)) fail(`${name}: e2eNightly.deviceWaitMinutes must be 0-240`);
+    if (n.setup !== undefined) {
+      if (typeof n.setup !== "object" || n.setup === null || Array.isArray(n.setup)) fail(`${name}: e2eNightly.setup must map ios/android to lists of commands`);
+      for (const [p, commands] of Object.entries(n.setup)) {
+        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.setup: unknown platform ${p}`);
+        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.setup.${p} must be a list of commands`);
+      }
+    }
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;
     if (!s) continue;
     if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
@@ -1403,7 +1534,8 @@ export function validateConfig(config: RunnerConfig): void {
     const paths = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === "string" && x && !x.startsWith("/") && !x.split("/").includes(".."));
     if (!paths(p.ios)) fail(`${name}: parity.ios must list the iOS app's directories (repository-relative)`);
     if (!paths(p.android)) fail(`${name}: parity.android must list the Android app's directories (repository-relative)`);
-    if (p.shared !== undefined && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative directories`);
+    if (p.mode !== undefined && p.mode !== "native" && p.mode !== "shared") fail(`${name}: parity.mode must be native or shared`);
+    if ((p.shared !== undefined || p.mode === "shared") && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative paths${p.mode === "shared" ? " (the cross-platform app, required in shared mode)" : ""}`);
     if (p.manifest !== undefined && !paths([p.manifest])) fail(`${name}: parity.manifest must be a repository-relative path`);
   }
   if (config.outside) {
@@ -1420,6 +1552,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (r.security !== undefined && !["auto", "always", "off"].includes(r.security)) fail("review.security must be auto, always or off");
     if (r.securityMinSeverity !== undefined && !["critical", "high", "medium"].includes(r.securityMinSeverity)) fail("review.securityMinSeverity must be critical, high or medium");
     if (r.fileFollowUps !== undefined && typeof r.fileFollowUps !== "boolean") fail("review.fileFollowUps must be true or false");
+    if (r.autoApproveFollowUps !== undefined && typeof r.autoApproveFollowUps !== "boolean") fail("review.autoApproveFollowUps must be true or false");
     if (!whole(r.watchDays, 1, 90)) fail("review.watchDays must be 1-90");
     if (!whole(r.holdDays, 0, 90)) fail("review.holdDays must be 0-90");
     if (r.badMergeLabel !== undefined && !(typeof r.badMergeLabel === "string" && r.badMergeLabel.trim())) fail("review.badMergeLabel must be a label name");
@@ -1566,6 +1699,13 @@ export function validateConfig(config: RunnerConfig): void {
         if (!/^\d{17,20}$/.test(t.launch.channelId ?? "")) fail(`${name}: train.launch.channelId must be a Discord channel id`);
         if (t.launch.storeUrl !== undefined && !/^https:\/\/\S+$/.test(t.launch.storeUrl)) fail(`${name}: train.launch.storeUrl must be an https URL`);
       }
+      if (t.overview) {
+        if (!/^\d{17,20}$/.test(t.overview.channelId ?? "")) fail(`${name}: train.overview.channelId must be a Discord channel id`);
+        if (!t.launch) fail(`${name}: train.overview needs train.launch (it's updated with the launch)`);
+        for (const link of t.overview.links ?? []) {
+          if (!link?.label || !/^https:\/\/\S+$/.test(link.url ?? "")) fail(`${name}: train.overview.links need a label and an https url`);
+        }
+      }
       if (t.production) {
         const p = t.production;
         if (!t.testflight) fail(`${name}: train.production promotes TestFlight builds, so it needs train.testflight`);
@@ -1609,6 +1749,7 @@ export function validateConfig(config: RunnerConfig): void {
         if (p.bump.gradle !== undefined && !rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
         if (p.bump.gradle === undefined && !p.bump.json?.length) fail(`${name}: playTrain.bump needs a gradle file or json files that hold the version`);
         if (p.bump.changelog !== undefined && !rel(p.bump.changelog)) fail(`${name}: playTrain.bump.changelog must be a repo-relative file`);
+        if (p.bump.playOnlyMarker !== undefined && (typeof p.bump.playOnlyMarker !== "string" || !p.bump.playOnlyMarker.trim() || !p.bump.changelog)) fail(`${name}: playTrain.bump.playOnlyMarker must be a non-empty string, with bump.changelog`);
         for (const j of p.bump.json ?? []) if (!rel(j.path) || (!j.name && !j.code)) fail(`${name}: playTrain.bump.json entries need a repo-relative path and a name or code key`);
       }
       if (p.fastLane) {
@@ -1634,6 +1775,12 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (policy.checksOn !== undefined && policy.checksOn !== "sandbox" && policy.checksOn !== "mac") fail(`${name}: checksOn must be "sandbox" or "mac"`);
     if (policy.checksOn === "mac" && !policy.macRelay) fail(`${name}: checksOn "mac" needs macRelay: true`);
+    if (policy.trainChecks !== undefined) {
+      const t = policy.trainChecks;
+      if (!Array.isArray(t.paths) || !t.paths.length || !t.paths.every(p => typeof p === "string" && p && !p.startsWith("/"))) fail(`${name}: trainChecks.paths must be repo-relative paths`);
+      if (!Array.isArray(t.commands) || !t.commands.length || !t.commands.every(c => typeof c === "string" && c.trim())) fail(`${name}: trainChecks.commands must be a list of commands`);
+      if (t.timeoutMinutes !== undefined && !(Number.isInteger(t.timeoutMinutes) && t.timeoutMinutes > 0 && t.timeoutMinutes <= 120)) fail(`${name}: trainChecks.timeoutMinutes must be 1-120`);
+    }
     for (const [where, value] of [[`${name}: engine`, policy.engine], [`${name}: reviewer`, policy.reviewer]] as const) {
       engine(where, value);
       if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
@@ -1678,6 +1825,12 @@ export function validateConfig(config: RunnerConfig): void {
         if (!/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(a.play.packageName ?? "")) fail(`${name}: aso.play.packageName must be a Play package name like com.example.app`);
         if (a.play.language !== undefined && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,4})?$/.test(a.play.language)) fail(`${name}: aso.play.language must be a Play language like en-US`);
         if (a.play.autonomy !== undefined && !["off", "report", "propose", "apply"].includes(a.play.autonomy)) fail(`${name}: unknown aso.play.autonomy "${a.play.autonomy}"`);
+        if (a.play.repoListing !== undefined) {
+          for (const field of ["title", "shortDescription", "fullDescription"] as const) {
+            const file = (a.play.repoListing as Record<string, unknown>)[field];
+            if (typeof file !== "string" || !file || file.startsWith("/") || file.split("/").includes("..")) fail(`${name}: aso.play.repoListing.${field} must be a path in the repository`);
+          }
+        }
       }
     }
     if (policy.pricing) {
@@ -1836,18 +1989,20 @@ function sandboxEnv(env: NodeJS.ProcessEnv): Environment["sandbox"] {
  * Apps the ASO train follows: each repo's App Store app, then its Play app. A Play app's `aso` is its own:
  * the package name as `appId` and the listing language as `locale`.
  */
-export function asoApps(config: RunnerConfig): { owner: string; repo: string; aso: AsoAppConfig; store: "appstore" | "play" }[] {
+export type AsoApp = { owner: string; repo: string; aso: AsoAppConfig; store: "appstore" | "play"; repoListing?: AsoPlayConfig["repoListing"] };
+
+export function asoApps(config: RunnerConfig): AsoApp[] {
   if (!config.aso) return [];
   return Object.keys(config.repos).flatMap(key => {
     const aso = policyFor(config, key).aso;
     if (!aso) return [];
     const [owner, repo] = key.split("/");
-    const out: { owner: string; repo: string; aso: AsoAppConfig; store: "appstore" | "play" }[] = [];
+    const out: AsoApp[] = [];
     if ((aso.autonomy ?? "propose") !== "off") out.push({ owner, repo, aso, store: "appstore" });
     const play = aso.play;
     const autonomy = play?.autonomy ?? aso.autonomy ?? "propose";
     if (play && autonomy !== "off") {
-      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] } });
+      out.push({ owner, repo, store: "play", aso: { appId: play.packageName, locale: play.language ?? "en-US", storefront: "us", notes: play.notes ?? aso.notes, autonomy, mustKeep: [...(aso.mustKeep ?? []), ...(play.mustKeep ?? [])] }, repoListing: play.repoListing });
     }
     return out;
   });

@@ -1,10 +1,11 @@
-import { asoApps, type AsoAppConfig, type AsoLimits, type RunnerConfig } from "./config.js";
+import { asoApps, type AsoAppConfig, type AsoLimits, type AsoPlayConfig, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import { localDay, type ContentRepoOps } from "./content.js";
 import type { GitHubApi } from "./github.js";
 import type { AnalyticsView } from "./analytics.js";
 import { PLAY_FIELDS, type PlayField, type PlayListing, type PlayPublisher } from "./google.js";
 import { lostPhrases, mustKeepList, mustKeepRule } from "./listingKeep.js";
+import { nextTrackerState, trackerLine, type TrackerHealth, type TrackerState } from "./asoHealth.js";
 import { parsePlayProposal, playChanged, playFieldName, playProposalMessage, playRules, PLAY_PROPOSAL_SCHEMA, type PlayProposal } from "./play.js";
 import type { PlayAnalytics } from "./playAnalytics.js";
 import type { Store } from "./store.js";
@@ -77,7 +78,7 @@ export interface AsoDeps {
   now?(): Date;
 }
 
-type App = { owner: string; repo: string; aso: AsoAppConfig; store?: "appstore" | "play" };
+type App = { owner: string; repo: string; aso: AsoAppConfig; store?: "appstore" | "play"; repoListing?: AsoPlayConfig["repoListing"] };
 const isPlay = (app: App) => app.store === "play";
 
 export interface Cell {
@@ -374,6 +375,20 @@ export const REJECT = "🛑";
 /** An unanswered proposal expires after this many days. */
 const OPEN_DAYS = 14;
 
+/** The repo copy of a Play listing change (queueRepoSync): todo, then a PR (open), then done. */
+interface RepoSync {
+  state: "todo" | "open" | "done";
+  locale: string;
+  listing: PlayListing;
+  at: string;
+  /** An unmerged sync PR this one supersedes; closed before the new one opens. */
+  replaces?: number;
+  pr?: number;
+  sha?: string;
+  openedAt?: string;
+  lastError?: string;
+}
+
 /** A proposal on its way to App Store Connect: `aso:<appId>:apply`. */
 export interface PendingListing {
   at: string;
@@ -524,6 +539,8 @@ const DEFAULTS: Required<Omit<AsoLimits, "cli" | "appBinary" | "appPath" | "repo
 };
 /** Snapshots older than this are dropped. */
 const KEEP_DAYS = 120;
+/** The ASO Tracker's last health check (asoHealth.ts). */
+const TRACKER_KEY = "aso:tracker:health";
 
 export class AsoTrain {
   constructor(private deps: AsoDeps) {}
@@ -537,8 +554,13 @@ export class AsoTrain {
     return hour >= this.limits.hours[0] && hour < this.limits.hours[1];
   }
 
-  /** One pass: every app's snapshot and weekly report, then at most one research run. */
+  /** One pass: the tracker's health, every app's snapshot and weekly report, then at most one research run. */
   async tick(): Promise<void> {
+    try {
+      await this.checkTracker();
+    } catch (error) {
+      console.warn(`[aso] tracker health: ${(error as Error).message}`);
+    }
     let researched = false;
     for (const app of asoApps(this.deps.config)) {
       let cells: Cell[] | undefined;
@@ -553,6 +575,49 @@ export class AsoTrain {
         }
       }
     }
+  }
+
+  /** The last tracker health check (a shared cursor, so every runner's board can show it). */
+  trackerState(): TrackerState | null {
+    const raw = this.deps.store.cursor(TRACKER_KEY);
+    return raw ? JSON.parse(raw) as TrackerState : null;
+  }
+
+  /** One line on the tracker for the board's schedule. */
+  trackerLine(): string {
+    return trackerLine(this.trackerState());
+  }
+
+  /**
+   * Reads the tracker's `health` and tells the owner when ranks stop arriving (asoHealth.ts): once when a problem
+   * starts or changes, daily while it lasts, and once when it clears.
+   */
+  async checkTracker(): Promise<TrackerState> {
+    const watched = asoApps(this.deps.config).map(a => ({ id: a.aso.appId, store: a.store }));
+    let read: { health: TrackerHealth } | { error: string };
+    try {
+      const health = await this.deps.tracker.call("health", {}, { timeoutMs: 60_000 }) as TrackerHealth;
+      read = health && typeof health === "object" && health.stores && Array.isArray(health.apps)
+        ? { health }
+        : { error: "the tracker's health answer has no stores (is the tracker older than its health tool?)" };
+    } catch (error) {
+      read = { error: (error as Error).message };
+    }
+    const { state, post } = nextTrackerState(this.trackerState(), read, this.now(), watched);
+    this.deps.store.setCursor(TRACKER_KEY, JSON.stringify(state));
+    if (post) {
+      this.deps.store.event(null, "aso_tracker", post.replace(/\*\*/g, "").slice(0, 1000));
+      await this.deps.notifier.discord(post);
+    }
+    return state;
+  }
+
+  /** For research: what's wrong with the tracker's numbers right now, or "". */
+  private trackerCaveat(): string {
+    const problems = this.trackerState()?.problems ?? [];
+    return problems.length
+      ? `ASO Tracker problems right now (ranks below may be days old; say so, and don't read a missing rank as a lost one):\n${problems.map(p => `- ${p.text}`).join("\n")}`
+      : "";
   }
 
   /** Copies the tracker's latest measured ranks into the runner's daily snapshots; returns the board's cells. */
@@ -806,6 +871,10 @@ export class AsoTrain {
   }
 
   private async pollApp(app: App): Promise<void> {
+    await this.followRepoSync(app).catch(error => {
+      console.warn(`[aso] ${this.name(app)} repo sync: ${(error as Error).message}`);
+      this.deps.store.event(null, "aso_error", `${this.name(app)} repo sync: ${(error as Error).message.slice(0, 400)}`);
+    });
     await this.trackLive(app);
     const p = this.pending(app);
     if (!p) return;
@@ -1057,6 +1126,7 @@ export class AsoTrain {
       }
       const result = await play.update(pkg, p.locale, Object.fromEntries(fields.map(f => [f, p.draft[f]])) as Partial<PlayListing>);
       this.savePending(app, { ...p, state: "done", lastError: undefined, failing: undefined });
+      this.queueRepoSync(app, p.locale, { ...live, ...Object.fromEntries(fields.map(f => [f, p.draft[f]])) } as PlayListing);
       this.deps.store.event(null, "aso_applied", `${this.name(app)}: ${fields.join(", ")}`);
       this.record(app, { at: p.at, fields, draft: p.draft, liveAt: this.now().toISOString(), ...(result.notSentForReview ? { notSentForReview: true } : {}) });
       const who = p.approvedBy === "auto" ? " (on its own)" : by && by !== "cli" ? ` (approved by <@${by}>)` : "";
@@ -1074,6 +1144,77 @@ export class AsoTrain {
       if (!quiet) await this.deps.notifier.discord(`❌ **${this.name(app)}** listing update failed: ${message}\nIt's retried every few minutes.`);
       throw error;
     }
+  }
+
+  /**
+   * After a Play listing change, the repository's copy of the listing is behind Play. Release workflows upload the
+   * repo's text, so a stale copy would undo the change; isobot opens a PR with the live text (repoListing).
+   */
+  private queueRepoSync(app: App, locale: string, listing: PlayListing): void {
+    if (!app.repoListing) return;
+    const key = this.key(app, "repoSync");
+    const prior = this.deps.store.cursor(key);
+    const old = prior ? JSON.parse(prior) as RepoSync : null;
+    // A newer change replaces a sync PR that hasn't merged yet; followRepoSync closes it.
+    const sync: RepoSync = { state: "todo", locale, listing, at: this.now().toISOString(), ...(old?.state === "open" ? { replaces: old.pr } : {}) };
+    this.deps.store.setCursor(key, JSON.stringify(sync));
+  }
+
+  /** Opens the sync PR, then merges it once CI passes (poll). Failures are reported once and retried. */
+  private async followRepoSync(app: App): Promise<void> {
+    if (!app.repoListing) return;
+    const key = this.key(app, "repoSync");
+    const raw = this.deps.store.cursor(key);
+    if (!raw) return;
+    const sync = JSON.parse(raw) as RepoSync;
+    const save = (next: RepoSync) => this.deps.store.setCursor(key, JSON.stringify(next));
+    const { github } = this.deps;
+    const { owner, repo } = app;
+    if (sync.state === "todo") {
+      if (!github.fileAt || !github.commitFiles || !github.compare) throw new Error("this GitHub client can't write files");
+      if (sync.replaces) await github.closePull(owner, repo, sync.replaces).catch(() => undefined);
+      const branch = await github.defaultBranch(owner, repo);
+      const base = (await github.compare(owner, repo, branch, branch)).head;
+      const files: { path: string; content: string }[] = [];
+      for (const field of PLAY_FIELDS) {
+        const path = app.repoListing[field].replaceAll("{locale}", sync.locale);
+        const current = await github.fileAt(owner, repo, base, path).then(b => b.toString("utf8"), () => null);
+        const content = `${sync.listing[field].replace(/\s+$/, "")}\n`;
+        if (current?.replace(/\r\n/g, "\n").replace(/\s+$/, "") !== content.trimEnd()) files.push({ path, content });
+      }
+      if (!files.length) {
+        save({ ...sync, state: "done", replaces: undefined });
+        return;
+      }
+      const name = this.name(app);
+      const title = `${name}: copy the live ${sync.locale} Play listing into the repo`;
+      const head = `isobot/play-listing-${sync.locale}-${sync.at.slice(0, 16).replace(/[^0-9]/g, "")}`;
+      const sha = await github.commitFiles(owner, repo, head, base, `${title}\n\nisobot changed the listing on Google Play on ${sync.at.slice(0, 10)}.`, files);
+      const pull = await github.createPull(owner, repo, { head, base: branch, title,
+        body: `isobot's ASO train changed the ${sync.locale} listing on Google Play on ${sync.at.slice(0, 10)}. ` +
+          `This copies the live text into ${files.map(f => `\`${f.path}\``).join(", ")}, so a release that uploads the repo's listing keeps it.\n\n` +
+          `isobot merges this once CI passes. Close it to keep the repo's text; the next release would then put that text back on Play.` });
+      save({ ...sync, state: "open", replaces: undefined, pr: pull.number, sha, openedAt: this.now().toISOString(), lastError: undefined });
+      return;
+    }
+    if (sync.state !== "open" || !sync.pr || !sync.sha) return;
+    const pull = await github.pull(owner, repo, sync.pr);
+    if (pull.merged || pull.state === "closed") {
+      save({ ...sync, state: "done" });
+      return;
+    }
+    const ci = await github.ciState(owner, repo, sync.sha);
+    if (ci === "pending") return;
+    if (ci === "failure") {
+      if (sync.lastError !== "ci") {
+        save({ ...sync, lastError: "ci" });
+        await this.deps.notifier.discord(`❌ **${this.name(app)}**: CI failed on the PR that copies the live Play listing into the repo (${pull.url}). It stays open until it passes, merges or is closed.`);
+      }
+      return;
+    }
+    await github.merge(owner, repo, sync.pr, sync.sha, `${this.name(app)}: copy the live ${sync.locale} Play listing into the repo (#${sync.pr})`);
+    save({ ...sync, state: "done", lastError: undefined });
+    this.deps.store.event(null, "aso_repo_synced", `${this.name(app)}: #${sync.pr}`);
   }
 
   /**
@@ -1139,6 +1280,7 @@ export class AsoTrain {
       `Current Google Play listing (JSON):\n${JSON.stringify(current, null, 1)}`,
       `Other languages on Play: ${Object.keys(listings).filter(l => l !== language).join(", ") || "none"} (not part of this draft)`,
       `Measured phrases on Google Play (${cells.length} tracked in ${storefront}${seeded ? `; ${seeded} were just seeded from the App Store app's phrases with the most demand` : ""}). phrase | Play rank | results shown | App Store demand:\n${table.join("\n") || "(none measured yet)"}`,
+      this.trackerCaveat(),
       previous ? `Your previous Play proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 6000)}` : "No previous Play proposal.",
       this.outcomes(app),
       ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search; when Play files traffic under "Other" the search share is unknown, not zero, so don't read it as no search traffic):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
@@ -1207,6 +1349,7 @@ export class AsoTrain {
       `App: ${this.name(app)} (App Store id ${appId})`, `Locale: ${locale} · storefront: ${storefront}`, `Today: ${localDay(this.now())}`,
       `Current listing${refresh}:\n${JSON.stringify({ name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, null, 1)}`,
       `Measured phrases (${board.length} tracked in ${storefront}, ${cells.length} with a measurement${freshness}; up to 150 with the highest demand). phrase | rank | demand | difficulty | coverage:\n${table.join("\n") || "(none measured yet)"}`,
+      this.trackerCaveat(),
       previous ? `Your previous proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 4000)}` : "No previous proposal.",
       this.outcomes(app),
       this.aiHints(app),
