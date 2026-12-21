@@ -52,6 +52,16 @@ export interface TrackRelease {
 
 interface Seen { code: string; fraction: number; since: string }
 
+/**
+ * The production track after changing one release. Play allows only one completed release on a track, so when the
+ * change completes this one (100%), the completed release it replaces is dropped rather than kept beside it.
+ */
+export function withChange(releases: TrackRelease[], code: string, change: (r: TrackRelease) => TrackRelease): TrackRelease[] {
+  const changed = releases.map(r => r.versionCodes?.includes(code) ? change(r) : r);
+  const completes = changed.some(r => r.versionCodes?.includes(code) && r.status === "completed");
+  return completes ? changed.filter(r => r.versionCodes?.includes(code) || r.status !== "completed") : changed;
+}
+
 export type RolloutPlan =
   | { action: "none"; why: string }
   | { action: "wait"; why: string; code: string; name: string; fraction: number; nextAt?: string }
@@ -248,7 +258,7 @@ export class PlayRollout {
       if (!releases.some(r => r.versionCodes?.includes(code))) throw new Error(`version ${code} is no longer on the production track`);
       await g.json(PUBLISHER_SCOPE, `${url}/tracks/production`, {
         method: "PUT",
-        body: { track: "production", releases: releases.map(r => r.versionCodes?.includes(code) ? change(r) : r) },
+        body: { track: "production", releases: withChange(releases, code, change) },
       });
       try {
         await g.json(PUBLISHER_SCOPE, `${url}:commit`, { method: "POST" });
