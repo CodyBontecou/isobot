@@ -296,11 +296,16 @@ export interface SiteAuditConfig {
 
 /** An app with an iOS and an Android codebase, for the weekly feature parity audit (parity.ts). */
 export interface ParityConfig {
-  /** Where the iOS app lives (directories), with its extensions and widgets; not its watchOS or macOS targets. */
+  /**
+   * "native" (default): two apps, Swift and Kotlin, compared whole. "shared": one cross-platform app (Expo/React
+   * Native) whose platforms differ only in native modules, config plugins, widgets and platform branches.
+   */
+  mode?: "native" | "shared";
+  /** Where the iOS app lives, with its extensions and widgets (not watchOS or macOS); in "shared" mode its iOS-only native code. */
   ios: string[];
-  /** Where the Android app lives (directories). */
+  /** Where the Android app lives; in "shared" mode its Android-only native code. */
   android: string[];
-  /** Code both apps use (a Rust core, shared formats), when there is any. */
+  /** Code both apps use (a Rust core, shared formats); in "shared" mode the cross-platform app itself (required). */
   shared?: string[];
   /** A parity manifest kept in the repository (e.g. android/FEATURE_PARITY.md): the agent reads it, builds update it. */
   manifest?: string;
@@ -1347,7 +1352,8 @@ export function validateConfig(config: RunnerConfig): void {
     const paths = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === "string" && x && !x.startsWith("/") && !x.split("/").includes(".."));
     if (!paths(p.ios)) fail(`${name}: parity.ios must list the iOS app's directories (repository-relative)`);
     if (!paths(p.android)) fail(`${name}: parity.android must list the Android app's directories (repository-relative)`);
-    if (p.shared !== undefined && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative directories`);
+    if (p.mode !== undefined && p.mode !== "native" && p.mode !== "shared") fail(`${name}: parity.mode must be native or shared`);
+    if ((p.shared !== undefined || p.mode === "shared") && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative paths${p.mode === "shared" ? " (the cross-platform app, required in shared mode)" : ""}`);
     if (p.manifest !== undefined && !paths([p.manifest])) fail(`${name}: parity.manifest must be a repository-relative path`);
   }
   if (config.outside) {
