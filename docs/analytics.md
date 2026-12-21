@@ -16,7 +16,11 @@ Apple's own numbers for each App Store app, from the App Store Connect Analytics
   floor. Cohorts don't line up day by day (a trial converts a week later), so it's never shown for a single day.
 - **Weekly ASO report** ([ASO train](aso.md)): the last 7 days against the 7 before, and the same line in the
   listing research prompt. A week counts only when all 7 days have arrived, so a first backfill doesn't read as a
-  jump.
+  jump. Impressions are split by where they were seen: `[search …, browse …, US search …]`. Search is what the
+  listing and keyword field move; browse is Today, charts, categories and other apps' pages, which follow
+  downloads, featuring and (for a paid app) the paid charts. Judge a listing change on search, and US search
+  above all (the storefront the ASO train ranks in), not on total impressions: a paid app that went free lost
+  ~90% of its browse impressions in a week while search held.
 - **Staff chat**: the `app_analytics` tool returns an app's daily numbers (or every app's last week).
 
 ## How it reads

@@ -1494,6 +1494,12 @@ Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's
 | `storeUrls` | Live App Store, Google Play and F-Droid pages |
 | `notes` | What the agent should know about the site |
 
+## Parity audit
+
+With `"parity": {}` and a repo's `parity` block, the runner compares each app's iOS and Android codebases once a
+week (`weekday`, default Wednesday, `hours` default 2–8) and files each feature drift as a `parity` issue that isobot
+builds, merges and ships. See [Parity audit](parity.md).
+
 ## Job board review
 
 With `"jobReview": {}` and a repo's `jobReview` block (ugc.community), the runner reviews the board's listing queue
@@ -1581,6 +1587,12 @@ New campaigns, custom product pages and keyword sets are only proposed. See [App
 With `"betas": {}`, every app's new beta builds go to its public Discord channel, whoever uploaded them: TestFlight
 builds and Google Play testing-track releases alike, in the launch post's format. See [Beta posts](beta-posts.md).
 
+## Reporter updates
+
+With `"reporters": {}`, the people whose feedback triage turned into an issue (Discord messages, emails, App Store
+reviews, GitHub issues) hear back once the version carrying it is live, after a 🛑 hold in the staff channel. Nothing
+is sent when feedback comes in or when it merges. See [Reporter updates](reporters.md).
+
 ## Pricing train
 
 With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and Google Play prices on its own within
@@ -1645,7 +1657,22 @@ conflicts and fixes failing checks without changing the PR's scope, and then the
 merge gates run exactly as for isobot's own PRs. Whether it may merge without you follows the PR's author, as for an
 issue: you, `trustedAuthors`, or `trustedPrAuthors`. `trustedPrAuthors` (`["dependabot[bot]"]`) only lets those
 accounts' own PRs merge once you add `isobot:land` and every gate passes: they can't approve work, and their comments
-aren't read as your notes. The PR's description stays its
+aren't read as your notes.
+
+**Fast path for dependency bumps** (`fastLand`, on in `runner/config/isobot.json`). When a `trustedPrAuthors` PR you
+land only makes patch or minor updates, isobot skips the builder, the reviewer and the device tests. It brings the
+branch up to date with the default branch on GitHub ("Update branch"), waits for GitHub CI on that commit and merges
+when the usual gates agree: the repo's autonomy, protected paths, test skips, the stop label and the merge breaker.
+What counts as patch/minor comes from the PR's title, or for a group from its body's list
+(`runner/src/fastLand.ts`). A major update, a 0.x minor, a pre-release, a commit SHA, or a group whose description
+Dependabot cut short all take the full path. So does any PR in a repo that doesn't require CI. If the PR conflicts
+with main, or CI fails or never reports, isobot falls back to the full path for that PR, and the builder fixes it as
+before. The fast path's own events are `fast_land`, `fast_land_skipped` and `fast_land_fallback`.
+The trade-off: a patch or minor bump whose regression CI doesn't catch now merges without a review or a device test.
+Before this, across 80 Dependabot jobs, 85 of 185 builder rounds changed nothing, and the jobs averaged 13.4 hours
+from claim to the end.
+
+The PR's description stays its
 author's; isobot's checks and review go in a "landing report" comment. Only labels you (or `trustedAuthors`) add count,
 and a PR from a fork is refused. `isobot:stop` stops it like any job.
 
