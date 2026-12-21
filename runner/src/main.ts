@@ -398,6 +398,11 @@ function runtime(): Runtime {
     const detail = JSON.parse(result.stdout) as { data?: { attributes?: { externalBuildState?: string } } };
     return detail.data?.attributes?.externalBuildState ?? null;
   };
+  // Changes App Store Connect: the release train's App Store submissions and the weekly production release.
+  const ascWrite = async (args: string[]) => {
+    const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 30 * 60_000 });
+    return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
+  };
   const train = new ReleaseTrain({
     config, store, github, notifier, repo: repoFor, runnerId: env.runnerId,
     stopping: () => shuttingDown,
@@ -412,6 +417,7 @@ function runtime(): Runtime {
     },
     appStatus: ascStatus,
     betaState: ascBetaState,
+    asc: ascWrite,
   });
   const production = new ProductionRelease({
     config, store, github, notifier,
@@ -422,10 +428,7 @@ function runtime(): Runtime {
     betaState: ascBetaState,
     // `aso` is built further down; this only runs at submit time.
     listing: (owner, repo) => aso.applyToStagedVersion(owner, repo),
-    asc: async args => {
-      const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 30 * 60_000 });
-      return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
-    },
+    asc: ascWrite,
   });
   const content = new ContentTrain({
     config, store, github, notifier, repo: repoFor,
@@ -1066,7 +1069,7 @@ async function loop(rt: Runtime): Promise<void> {
     if (apps.length) {
       const limits = rt.config.aso;
       const weekday = limits?.reportWeekday === undefined ? 1 : limits.reportWeekday;
-      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals`));
+      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals; ${rt.aso.trackerLine()}`));
       items.push(every("aso-poll", "ASO approvals", ASO_POLL_MS, lastAsoPoll, asoPolling, "✅ on proposals, listings waiting for a version"));
       if (weekday !== null) items.push({ id: "aso-report", name: "ASO rank report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, (limits?.hours ?? [8, 22])[0]).toISOString(), running: false });

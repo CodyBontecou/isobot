@@ -14,7 +14,8 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    the runner's claim lease (see [Two runners](#two-runners)). If the issue says it waits on
    others (see [Dependencies](#dependencies)), it stays claimed and builds once they're closed.
 3. A Claude Code builder implements it on `isobot/<number>-<slug>` in a throwaway
-   clone and commits.
+   clone and commits. Its rules (`BUILDER_RULES`, builder.ts) include measuring first: a task about speed is timed
+   before and after the change, and both numbers go in its summary and so in the PR.
 4. The runner runs the repo's `checks`. Failures go back to the builder
    (up to `maxFixRounds`).
 5. A separate read-only Claude Code reviewer judges the diff, following the repo's
@@ -850,6 +851,16 @@ Every configured repository currently runs at `"autonomy": "merge"` (set in
 `defaults`): isobot merges any trusted issue once every gate passes. Issues
 written by someone outside `trustedAuthors` still never merge without you.
 
+### A repo that moves to another owner
+
+Transferring a repo on GitHub (say `codybontecou/time.md` to `isolated-tech/time.md`) needs no change here: keep
+its key in `isobot.json` as it is. GitHub redirects the old path for REST, GraphQL and git, so the jobs, PRs,
+cursors and shared history isobot keeps under the old name stay valid. The two places a redirect doesn't cover
+are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
+matches nothing with the old one), and a PR whose branch is in the same repo (same repo id) is reported under the
+configured name instead of the new full name, so it isn't refused as a fork. Never create a new repo at the old
+name: that ends GitHub's redirect.
+
 ## End to end for your own work
 
 A repository can give your own work more autonomy than community reports with
@@ -993,8 +1004,10 @@ A repo with `train` in its policy ships merged isobot work to the App Store (or 
    in App Review (`asc status`), the runner opens a **Ship x.y.z** issue listing the changes and
    their What's New text, and posts it to Discord.
 2. `holdMinutes` later, unless that issue has `isobot:stop` or was closed, it runs `prepare`, then
-   `asc publish appstore`: archive, upload, attach What's New, submit for review. The version is
-   the App Store's current one with the patch bumped; the build number is a UTC timestamp.
+   `asc publish appstore`: archive, upload, create the version, attach the build and What's New. Then it turns on a
+   7-day phased release, reads it back, and only then submits the version for App Review
+   ([phased release](#phased-release)). The version is the App Store's current one with the patch bumped; the build
+   number is a UTC timestamp.
 3. On success the commit is tagged `v<version>`, the jobs become `shipped`, their issues hear about
    it, and the ship issue closes. On failure the output goes on the ship issue and the work waits
    for the next train.
@@ -1006,6 +1019,24 @@ A ship issue that waits (a long hold, a version still in review) doesn't go stal
 hour the runner brings it up to date. When the default branch moved or more work merged, the train takes the new
 commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
 hold timer and your `isobot:ready` stay.
+
+### Phased release
+
+Every new App Store version isobot submits gets a 7-day phased release, turned on before it is submitted and never
+after approval (a released version can't get one). The release train's App Store path and the weekly production
+release share the step (`runner/src/phasedRelease.ts`): `asc versions phased-release create --version-id <id>`, then
+`asc versions phased-release view --version-id <id>` must return a record with an id. `asc status`'s
+`phasedRelease.configured` flag is never read (on 2026-11-17 it said true while none existed). If the phased release
+can't be confirmed, nothing is submitted: the issue says which step failed and the work waits.
+
+The one exception is an urgent fix, where you decide: on a release that carries `isobot:hotfix` fixes (the fast
+lane), your own account adding `isobot:hotfix` to its release (or App Store ship) issue before it submits sends it to
+everyone once approved. A label anyone else adds doesn't count, and on a release without urgent fixes the label does
+nothing. TestFlight builds go to Beta App Review, not the App Store, so they have no phased release.
+
+isobot submits only the platform a train names (`platform`, default iOS). GitSync.md, Health.md, Vox.md and
+Whereday ship iOS through TestFlight and the weekly production release; their macOS App Store versions are submitted
+outside isobot, so turning on their phased release stays yours there (`asc versions phased-release create`).
 
 ### TestFlight instead of the App Store
 
@@ -1027,6 +1058,16 @@ With `launch` set, the post goes out once the build reaches external testers (`I
 titled as a beta, with `joinUrl` (the group's public link) in place of the App Store link. Without
 `joinUrl` it tells existing testers to update. A rejected or expired build gets no post, and the
 staff channel hears about it.
+
+#### App overview channel
+
+`train.overview` (`channelId`, optional `description` and `links`: `[{ "label", "url" }]`, needs `launch`) keeps one
+bot-owned message in the app's overview channel current. Each time a version goes live on the App Store
+(`READY_FOR_DISTRIBUTION`, with the launch post; betas don't touch it) the runner edits that message in place: the
+app's name and version, the description, the App Store link and `links`, a list of the other trains' apps
+(their `launch.name` and store link), and the release's launch captures as attachments. The first time it posts the
+message and keeps its id in the store; if the message was deleted it posts a new one. A failed edit only logs a
+warning. The description and links come from config, not generated.
 
 GitSync.md, Health.md, Whereday and Vox.md trains ship to TestFlight, and their weekly production release
 (below) puts the tested builds on the App Store. All four have the [fast lane](#fast-lane-for-urgent-fixes) for urgent fixes.
@@ -1086,7 +1127,8 @@ they don't hurry an App Store train. TestFlight crash reports come from betas an
    `minBetaHours` soak and doesn't wait for the weekly slot. A version already in App Review holds it, as it holds
    the weekly release.
 3. **Phased release.** It stays on by default. To release to everyone once approved, add `isobot:hotfix` to the
-   release issue before it submits. The issue and the Discord post ask about this. On a weekly release issue the label
+   release issue yourself before it submits (a label someone else adds doesn't count). The issue and the Discord
+   post ask about this. On a weekly release issue the label
    does nothing. The issue also links Apple's
    [expedited review request](https://developer.apple.com/contact/app-store/?topic=expedite), which is still a web form.
 
@@ -1111,8 +1153,11 @@ Add `launch` to a train to tell users when a version is out:
 
 Once the App Store shows the submitted version as `READY_FOR_DISTRIBUTION` (the runner checks every
 15 minutes), the bot posts the notes to that channel, with an App Store link and one capture from
-each change: the builder's screenshot, or a recording when there's no screenshot. Captures over
-Discord's 10 MB limit are skipped, and a post too long for one Discord message leaves out its last
+each change: the builder's screenshot, or a recording when there's no screenshot. A change that alters UI
+shows a **Before / After** pair instead, when the builder saved both (files named `before-…` and `after-…`, the
+before taken from the unchanged code); a lone "before" shot is never posted. If a pair doesn't fit, only the After
+shot goes out. Captures over
+Discord's 10 MB limit (and past ~24 MB per message) are skipped, and a post too long for one Discord message leaves out its last
 items (never the App Store link). The staff channel gets a note that the post went out. A version
 that never goes live, or that a later version replaces, gets no post. `name` defaults to the
 scheme and `storeUrl` to `https://apps.apple.com/app/id<appId>`. Launch posts need the Discord bot;
@@ -1214,6 +1259,12 @@ as a staged rollout (`runner/src/playTrain.ts`).
    [Fast lane for urgent fixes](#fast-lane-for-urgent-fixes)), and crash-audit issues from Google Play count. A fix
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
    `releaseHoldMinutes`, with no soak. Adding `isobot:hotfix` to the release issue sends it to everyone at once.
+
+**Play-only notes.** For an app with a store-free build that hides Google Play-only notes (Health.md's F-Droid
+build), set `bump.playOnlyMarker` to the marker its changelog parser reads (`"<!-- play -->"`). Changelog notes about
+buying or paying (purchases, subscriptions, trials, Lifetime, the paywall, prices) end with it: the notes model flags
+them (`purchase`) and a word list catches what it misses. An entry left with only such notes also gets "Bug fixes and
+improvements.", so the store-free build still has its version's entry.
 
 Builds and production releases go after their holds, each app's first ones included; `isobot:ready` skips a hold. The runner's Play key
 needs release rights for production (the same as Play rollouts).
@@ -1377,15 +1428,21 @@ At night (`i18n.hours`, default 0–6), every 15 minutes the lead runner (duty `
 1. It reads the default branch's tree and finds the string resources: String Catalogs (`*.xcstrings`), Android
    `res/values/*.xml` with their `values-*` folders, and website message files (`locales|messages|i18n|lang|translations/en.json`).
 2. It lists what's missing per language: catalog entries not `translated` (so `needs_review` is redone), Android
-   and JSON keys a language lacks, and keys whose English changed since the last run (a ledger of source hashes).
+   `<string>`s and `<plurals>` and JSON keys a language lacks, and keys whose English changed since the last run (a
+   ledger of source hashes). An Android string with no words in it (`11`, `", "`) is copied as it is rather than
+   translated, so a locale the train finishes has every resource (Health.md's LocalizationContractTest wants that).
+   A language the app doesn't have yet gets its copies with its first translations, never alone.
 3. It translates in chunks (`chunkSize` 150) with a plain model call (`builder.translate`, `model` default sonnet,
    no tools; the strings are data), nearly-done languages first. A night's budget is `chunkSize × chunksPerRun` strings.
 4. Every translation passes deterministic checks before it's written: the same placeholders (`%@`, `%1$s`, `{name}`,
-   ICU arguments, `${…}`, tags), balanced braces, no control characters, a sane length, and for plurals exactly the
-   language's CLDR categories. A failing one is left out and comes back next run.
+   ICU arguments, `${…}`, tags), balanced braces, the same escaped line breaks (`\n`), no control characters, a sane
+   length, and for plurals the language's CLDR categories. Android `<plurals>` get exactly CLDR's set (`es`: one, many,
+   other; `ru`: one, few, many, other; `ja`: other), extra ones the model adds are dropped, and every form keeps the
+   placeholders of English's `other`, `one` included (Android apps' tests count them). A failing one is left out and
+   comes back next run.
 5. It writes the files in their own style: a catalog keeps every byte except the entries it translated (Xcode's
-   `" : "` or a tool's `": "`, escaped slashes or not), Android strings go into the file that already holds the key
-   or the one named like its source, JSON keeps English's key order. One commit, one PR (`isobot/i18n-<day>-<hash>`).
+   `" : "` or a tool's `": "`, escaped slashes or not), Android strings and plurals go into the file that already holds
+   the key or are appended to the one named like its source, JSON keeps English's key order. One commit, one PR (`isobot/i18n-<day>-<hash>`).
 6. It follows the PR: merges it when CI is green, retries a merge race, closes it when CI fails or hasn't finished in
    6 hours. After 2 failed PRs in a row a repository is paused, with a Discord note, until `runner i18n resume owner/repo`.
 
