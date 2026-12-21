@@ -4,7 +4,7 @@ import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
 import { ReleaseTrain } from "./train.js";
 import { ContentTrain } from "./content.js";
-import { AsoTrain, TRANSIENT_ASC, type AsoClient } from "./aso.js";
+import { AsoTrain, TRANSIENT_ASC, type AsoClient, type OwnerDraft } from "./aso.js";
 import { AppAnalytics, failure } from "./analytics.js";
 import { AppleSales } from "./sales.js";
 import { GoogleAuth, PlayPublisher } from "./google.js";
@@ -13,6 +13,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { ParityAudit } from "./parity.js";
 import { Experiments, fetchReportJson } from "./experiments.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
 import { JobReview } from "./jobReview.js";
@@ -24,6 +25,8 @@ import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
+import { ReporterUpdates } from "./reporters.js";
+import { appStoreReplier, discordReplier, emailReplier, stopChecker } from "./reporterSend.js";
 import type { CheckReport } from "./policy.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -42,7 +45,7 @@ import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -53,6 +56,7 @@ import { HANDOFF, Notifier } from "./notify.js";
 import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
+import { readNotebook } from "./voxNotebook.js";
 import { formatSweep, PrSweep } from "./prSweep.js";
 import { formatSweep as formatIssueSweep, IssueSweep } from "./issueHygiene.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
@@ -143,6 +147,8 @@ interface Runtime {
   i18n: I18nTrain;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** The weekly iOS/Android feature parity audit (parity.ts); off without config.parity. */
+  parity: ParityAudit;
   /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
   experiments: Experiments;
   /** The job board review (jobReview.ts); off without config.jobReview. */
@@ -163,6 +169,8 @@ interface Runtime {
   betas: BetaPosts;
   /** isobot's own price changes on the App Store and Google Play (pricing.ts); off without config.pricing. */
   pricing: PricingTrain;
+  /** Updates to the people who reported a change, once it's live (reporters.ts); off without config.reporters. */
+  reporters: ReporterUpdates;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
   /** Open isobot-filed issues that duplicate one just fixed, closed (issueHygiene.ts); on unless issueSweep is false. */
@@ -409,6 +417,8 @@ function runtime(): Runtime {
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
     appStatus: ascStatus,
     betaState: ascBetaState,
+    // `aso` is built further down; this only runs at submit time.
+    listing: (owner, repo) => aso.applyToStagedVersion(owner, repo),
     asc: async args => {
       const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 30 * 60_000 });
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
@@ -507,6 +517,11 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const parity = new ParityAudit({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+  });
   const experiments = new Experiments({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
@@ -570,6 +585,20 @@ function runtime(): Runtime {
     post: (channelId, content) => notifier.post(channelId, content),
     canPost: () => notifier.canPost,
     notify: text => notifier.discord(text),
+  });
+  const reporterDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+  const reporters = new ReporterUpdates({
+    config, store, github,
+    notify: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
+    // Without a bot nothing can be held for a 🛑, so nothing is sent (the duty skips them).
+    stopped: reporterDiscord ? stopChecker(reporterDiscord) : async () => true,
+    appStatus: ascStatus,
+    ...(reporterDiscord ? { discordReply: discordReplier(reporterDiscord) } : {}),
+    ...(env.imap.length ? { emailReply: emailReplier(env.imap) } : {}),
+    appStoreReply: appStoreReplier(async args => {
+      const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+      return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
+    }),
   });
   const asoDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
   let asoOwners: Promise<Set<string>> | null = null;
@@ -652,7 +681,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -793,6 +822,8 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the parity audit looks; inside its hours on or after its weekday it audits one repository per look. */
+const PARITY_EVERY_MS = 20 * 60_000;
 /** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
 const EXPERIMENTS_LOOK_MS = 15 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
@@ -873,6 +904,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastI18n = 0;
   let i18nRunning = false;
   let lastSiteAudit = 0;
+  let lastParity = 0;
+  let parityRunning = false;
   let siteAuditRunning = false;
   let lastExperiments = 0;
   let experimentsRunning = false;
@@ -884,6 +917,8 @@ async function loop(rt: Runtime): Promise<void> {
   let rolloutRunning = false;
   let lastBetas = 0;
   let betasRunning = false;
+  let lastReporters = 0;
+  let reportersRunning = false;
   let lastPricing = 0;
   let pricingRunning = false;
   let lastPrPoll = 0;
@@ -991,7 +1026,7 @@ async function loop(rt: Runtime): Promise<void> {
     if (apps.length) {
       const limits = rt.config.aso;
       const weekday = limits?.reportWeekday === undefined ? 1 : limits.reportWeekday;
-      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals`));
+      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals; ${rt.aso.trackerLine()}`));
       items.push(every("aso-poll", "ASO approvals", ASO_POLL_MS, lastAsoPoll, asoPolling, "✅ on proposals, listings waiting for a version"));
       if (weekday !== null) items.push({ id: "aso-report", name: "ASO rank report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, (limits?.hours ?? [8, 22])[0]).toISOString(), running: false });
@@ -1012,6 +1047,10 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    if (rt.parity.enabled()) items.push({ id: "parity", name: "Parity audit", cadence: `weekly, ${WEEKDAYS[rt.parity.limits.weekday]}`,
+      lastAt: lastParity ? new Date(lastParity).toISOString() : null, running: parityRunning,
+      nextAt: parityRunning ? null : nextWeeklyAt(now, rt.parity.limits.weekday, rt.parity.limits.hours[0]).toISOString(),
+      detail: `${rt.parity.repos().map(r => r.split("/")[1]).join(", ")}: iOS against Android, drifts filed${rt.parity.limits.autoApprove ? " and built" : ""}` });
     if (rt.experiments.enabled()) items.push(every("experiments", "Experiments", EXPERIMENTS_LOOK_MS, lastExperiments, experimentsRunning,
       `${rt.experiments.repos().map(r => r.split("/")[1]).join(", ")}: A/B results every ${rt.experiments.limits.everyHours} h, decisions by the app's rule, new tests when one ends`));
     if (rt.jobReview.enabled()) {
@@ -1032,6 +1071,8 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.appleAds.apps().length} apps; ${rt.config.appleAds!.weeklyCap}/week cap checked hourly, changes once a day`));
     if (rt.betas.enabled()) items.push(every("betas", "Beta posts", rt.betas.everyMs(), lastBetas, betasRunning,
       `${rt.betas.apps().length} apps; new TestFlight and Google Play testing builds go to each app's Discord channel`));
+    if (rt.reporters.enabled()) items.push(every("reporters", "Reporter updates", rt.reporters.everyMs(), lastReporters, reportersRunning,
+      `${rt.reporters.pending().length} releases followed; reporters hear once their change is live, after a 🛑 hold`));
     if (rt.pricing.enabled()) items.push(every("pricing", "Pricing train", PRICING_EVERY_MS, lastPricing, pricingRunning,
       `${rt.pricing.apps().length} apps; prices read every 6 h, judged after ${rt.config.pricing?.minDays ?? 28} days${rt.pricing.paused() ? " (paused)" : ""}`));
     if (rt.prSweep.enabled()) {
@@ -1086,6 +1127,7 @@ async function loop(rt: Runtime): Promise<void> {
     live: () => ({ startedAt, activeJobs: rt.pipeline.activeJobs, manuallyPaused: existsSync(pausedFile(rt.env)), lastTriageAt, lastCycleError }),
     queued: () => rt.store.inState("queued").length,
     metrics: now => buildMetrics(rt.config, rt.store, now),
+    vox: now => readNotebook(voxNotebookDir(rt.config), now),
     act: action => runBoardAction(action, {
       labels: rt.config.labels, repos: () => configuredRepos(rt.config).map(r => `${r.owner}/${r.repo}`), github: rt.github,
       event: (jobId, text) => rt.store.event(jobId, "board_action", text),
@@ -1117,7 +1159,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1316,6 +1358,14 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
         }
+        if (leads("parity") && !parityRunning && Date.now() - lastParity > PARITY_EVERY_MS && rt.parity.enabled()) {
+          lastParity = Date.now();
+          parityRunning = true;
+          // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
+          void rt.parity.tick().then(({ repo, filed }) => { if (repo) console.log(`[parity] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+            .catch(error => console.warn(`[parity] failed: ${(error as Error).message}`))
+            .finally(() => { parityRunning = false; });
+        }
         if (leads("experiments") && !experimentsRunning && Date.now() - lastExperiments > EXPERIMENTS_LOOK_MS && rt.experiments.enabled()) {
           lastExperiments = Date.now();
           experimentsRunning = true;
@@ -1382,6 +1432,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.betas.tick().then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
             .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
             .finally(() => { betasRunning = false; });
+        }
+        if (leads("reporters") && !reportersRunning && Date.now() - lastReporters > rt.reporters.everyMs() && rt.reporters.enabled()) {
+          lastReporters = Date.now();
+          reportersRunning = true;
+          // Each release's error is its own line; a failed send is retried a few times, then reported in the staff channel.
+          void rt.reporters.tick().then(lines => { for (const line of lines) console.log(`[reporters] ${line}`); })
+            .catch(error => console.warn(`[reporters] failed: ${(error as Error).message}`))
+            .finally(() => { reportersRunning = false; });
         }
         if (leads("pricing") && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
           lastPricing = Date.now();
@@ -1957,6 +2015,9 @@ const HELP = `isobot runner
   betas [run]
                       Print each app's newest TestFlight and Google Play testing build and whether it would be
                       posted (default), or read the stores and post new betas in each app's Discord channel now (run)
+  reporters [run]
+                      Print the releases whose reporters are waiting to hear, and who (default), or take each one
+                      as far as it goes now (run): check it's live, post the held updates, send those past the hold
   crashes [sync | checkin]
                       Read Google Play, App Store and TestFlight crashes now and open issues for new ones (sync),
                       or print the check-in's crash section (checkin, the default)
@@ -1975,6 +2036,9 @@ const HELP = `isobot runner
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
+  parity [sync [owner/repo] | checkin]
+                      Compare the iOS and Android apps of the next repository not audited this week, or the one
+                      named, now, and file the drifts (sync), or print each app's last audit (checkin, the default)
   experiments [sync [owner/repo] | checkin]
                       Read the next app's experiment report now and act on it (sync), or print each app's last
                       look (checkin, the default)
@@ -2546,6 +2610,22 @@ async function main(): Promise<void> {
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
       return;
     }
+    case "parity": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.parity.enabled()) {
+        console.error("The parity audit is off: add \"parity\": {} to the runner config and a parity block to each app repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, filed } = await rt.parity.tick(true, arg);
+        console.log(!repo ? "Nothing to audit." : filed.length ? `Audited ${repo}. Opened:\n${filed.join("\n")}` : `Audited ${repo}; no new issues.`);
+        if (repo) console.log(JSON.stringify(rt.parity.snapshot(repo), null, 1));
+      }
+      const { lines, flags } = rt.parity.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no parity audits recorded: run `parity sync`)");
+      return;
+    }
     case "experiments": {
       const [what = "checkin", arg] = process.argv.slice(3);
       if (!rt.experiments.enabled()) {
@@ -2641,6 +2721,25 @@ async function main(): Promise<void> {
           const found = await read().catch(error => `error: ${(error as Error).message}`);
           console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version} (${found.build})${found.where.track ? `, ${found.where.track}` : ""}` : "no beta live"}`);
         }
+      }
+      return;
+    }
+    case "reporters": {
+      if (!rt.reporters.enabled()) {
+        console.error("Reporter updates are off: add \"reporters\": {} to the runner config.");
+        process.exitCode = 2;
+        return;
+      }
+      if (process.argv[3] === "run") {
+        for (const line of await rt.reporters.tick()) console.log(line);
+        return;
+      }
+      const pending = rt.reporters.pending();
+      if (!pending.length) console.log("No releases waiting.");
+      for (const { key, release, outbox, list } of pending) {
+        const people = (list?.reporters ?? []).map(r => `${r.source} ${r.name}${outbox.sent[r.item] ? ` (${outbox.sent[r.item].status})` : ""}`);
+        console.log(`${key}: ${release.app} ${release.version}, ${outbox.live ? `live as ${outbox.live}` : "not live yet"}${outbox.draft ? `, held since ${outbox.draft.at}` : ""}` +
+          `\n  ${people.length ? people.join("\n  ") : outbox.dm ? "Discord DM (the owner answers by hand)" : "no reporters"}`);
       }
       return;
     }
@@ -2747,8 +2846,8 @@ async function main(): Promise<void> {
     case "aso": {
       const [target, what, flag] = process.argv.slice(3);
       const app = asoApps(rt.config).find(a => target && [a.repo, `${a.owner}/${a.repo}`, a.aso.appId].some(n => n.toLowerCase() === target.toLowerCase()));
-      if (!app || !["snapshot", "report", "research", "pending", "approve", "reject", "apply"].includes(what)) {
-        console.error(`Usage: aso <${asoApps(rt.config).map(a => a.repo).join(" | ") || "repo"}> snapshot | report | research [--dry-run] | pending | approve | reject | apply`);
+      if (!app || !["snapshot", "report", "research", "pending", "approve", "reject", "apply", "set"].includes(what)) {
+        console.error(`Usage: aso <${asoApps(rt.config).map(a => a.repo).join(" | ") || "repo"}> snapshot | report | research [--dry-run] | pending | approve | reject | apply | set <draft.json>`);
         process.exitCode = 2;
         return;
       }
@@ -2758,6 +2857,10 @@ async function main(): Promise<void> {
       else if (what === "approve") console.log(await rt.aso.approve(app, "cli"));
       else if (what === "reject") await rt.aso.reject(app, "cli");
       else if (what === "apply") console.log(await rt.aso.apply(app, "cli"));
+      else if (what === "set") {
+        if (!flag) throw new Error("aso <repo> set needs a JSON file: { name?, subtitle?, keywords?, promotionalText?, extraLocales?: { \"es-MX\": { subtitle?, keywords? } }, note? }");
+        console.log(await rt.aso.setDraft(app, JSON.parse(readFileSync(flag, "utf8")) as OwnerDraft, "cli"));
+      }
       else {
         const result = await rt.aso.maybeResearch(app, true, flag === "--dry-run");
         console.log(result ? `${JSON.stringify(result.proposal, null, 2)}\n\n${result.message}` : "(nothing)");
