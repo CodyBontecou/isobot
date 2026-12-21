@@ -9,7 +9,7 @@ import { asoApps, validateConfig } from "./config.js";
 import { AsoTrain, reportText, type AsoClient } from "./aso.js";
 import { GoogleAuth, PlayPublisher, type Fetch, type PlayListing } from "./google.js";
 import { parsePlayProposal, promoProblems, stuffedWords } from "./play.js";
-import { decodeReport, parseCsv, parseInstalls, parseRatings, parseSales, parseStorePerformance, parseSubscriptions, PlayAnalytics, playRatings, playSales, playWeekText, ratingsText, unzip, type PlayDay } from "./playAnalytics.js";
+import { decodeReport, parseCsv, parseInstalls, parseRatings, parseSales, parseStorePerformance, parseSubscriptions, PlayAnalytics, playRatings, playSales, playWeekText, ratingsText, searchText, sumPlay, unzip, type PlayDay } from "./playAnalytics.js";
 import { formatCheckIn, type NeedsMe } from "./chatTools.js";
 import { buildMetrics } from "./metrics.js";
 import { beforeAfterText } from "./analytics.js";
@@ -388,6 +388,23 @@ test("Play analytics: a 403 is kept and shown, not thrown; readable reports make
   await pa.sync();
   assert.equal(google.calls.filter(c => c.url.includes("alt=media")).length, read, "unchanged files aren't downloaded again");
   assert.match(pa.changeLine("md.vox.android", "2026-11-08")!, /per day 2 → 3 installs.*inconclusive/);
+});
+
+test("traffic Play files under \"Other\" (its privacy threshold) leaves the search share unknown, not zero", () => {
+  // What Play writes for these apps: every column "Other", the totals real.
+  const other = "Date,Package name,Traffic source,Search term,UTM source,UTM campaign,Store listing acquisitions,Store listing visitors,Store listing conversion rate\n"
+    + "2026-12-12,com.healthmd.android,Other,Other,Other,Other,13,31,0.419\n2026-12-13,com.healthmd.android,Other,Other,Other,Other,6,24,0.25";
+  const days = parseStorePerformance(parseCsv(other));
+  assert.deepEqual(days.get("2026-12-12"), { visitors: 31, acquisitions: 13, otherVisitors: 31, otherAcquisitions: 13 });
+  const week = Array.from({ length: 7 }, (_, i) => ({ day: `2026-12-${String(8 + i).padStart(2, "0")}`, m: days.get("2026-12-12")! }));
+  const line = playWeekText(week, [])!;
+  assert.doesNotMatch(line, /from search 0%/);
+  assert.match(line, /traffic source split unavailable \(Play files all 217 visitors under "Other", below its privacy threshold; search share unknown, not zero\)/);
+  assert.match(line, /installs from the listing 91 · visitor → install 41\.9%/, "the totals still count");
+  // Partly attributed: the share is over the visitors Play attributed.
+  const mixed = sumPlay([{ day: "2026-12-01", m: { visitors: 50, acquisitions: 10, searchVisitors: 20, searchAcquisitions: 4, otherVisitors: 10, otherAcquisitions: 2 } }]);
+  assert.equal(searchText(mixed), 'from search 50% of the 40 visitors Play attributed (10 more under "Other"), 4 installs');
+  assert.equal(searchText(sumPlay([{ day: "2026-12-01", m: { visitors: 40, searchVisitors: 10, searchAcquisitions: 1 } }])), "from search 25% of visitors, 1 installs");
 });
 
 test("the weekly Play line needs a whole week, and before/after calls thin samples inconclusive", () => {
