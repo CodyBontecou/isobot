@@ -81,6 +81,7 @@ import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleIte
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
+import { GateRunner } from "./gate.js";
 import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
 import { SelfUpdate } from "./selfUpdate.js";
 import { sandboxed, sandboxProfile, runnerSecretPaths } from "./sandbox.js";
@@ -395,23 +396,29 @@ function runtime(): Runtime {
     const detail = JSON.parse(result.stdout) as { data?: { attributes?: { externalBuildState?: string } } };
     return detail.data?.attributes?.externalBuildState ?? null;
   };
+  const trainRun = async (cwd: string, command: string, timeoutMs: number, extra?: Record<string, string>) => {
+    const result = await sh(command, { cwd, env: workerEnv(extra), timeoutMs });
+    return { ok: result.code === 0 && !result.timedOut, output: `${result.stdout}\n${result.stderr}` };
+  };
+  // The release gate (train.gate): leases simulators like jobs do, within deviceBudget; evidence under logs/gate.
+  const gate = new GateRunner({
+    config, store, devices, run: trainRun,
+    outputDir: (owner, repo, label) => path.join(env.home, "logs", "gate", `${owner}-${repo}`, label),
+  });
   const train = new ReleaseTrain({
-    config, store, github, notifier, repo: repoFor, runnerId: env.runnerId,
+    config, store, github, notifier, repo: repoFor, runnerId: env.runnerId, gate,
     stopping: () => shuttingDown,
     notes: input => builder.releaseNotes(input),
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
     pullAuthor: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).author,
     pullFiles: (owner, repo, number) => github.pullFiles(owner, repo, number),
     fileAt: (owner, repo, ref, file) => github.fileAt(owner, repo, ref, file),
-    run: async (cwd, command, timeoutMs, extra) => {
-      const result = await sh(command, { cwd, env: workerEnv(extra), timeoutMs });
-      return { ok: result.code === 0 && !result.timedOut, output: `${result.stdout}\n${result.stderr}` };
-    },
+    run: trainRun,
     appStatus: ascStatus,
     betaState: ascBetaState,
   });
   const production = new ProductionRelease({
-    config, store, github, notifier,
+    config, store, github, notifier, gate, repo: repoFor,
     stopping: () => shuttingDown,
     notes: input => builder.releaseNotes(input),
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,

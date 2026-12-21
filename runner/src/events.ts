@@ -47,7 +47,8 @@ export type EventData =
   // The fast path let go of the job (a conflict, CI not passing); the full path takes it from here.
   | { type: "fast_land_fallback"; v: 1; reason: string }
   // One timed step of a release train's ship (train.ts shipSteps, then the archive and upload), for measuring where a ship's time goes.
-  | { type: "train_step"; v: 1; repo: string; version: string; build: string; step: string; ok: boolean; ms: number }
+  // `skipped`: the release gate didn't need to run, and why (gate.ts gateDecision).
+  | { type: "train_step"; v: 1; repo: string; version: string; build: string; step: string; ok: boolean; ms: number; skipped?: string }
   | { type: "claim"; v: 1; runner: string; outcome: "won" | "lost" | "held_elsewhere" | "adopted" | "superseded" | "handed_back"; holder?: string };
 
 export type EventType = EventData["type"];
@@ -80,7 +81,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "claude_session": return `${data.mode === "resume" ? "you resumed your Claude Code conversation" : data.mode === "fork" ? "you opened the builder's session (forked) in Claude Code" : "you opened a new Claude Code conversation"} in ${data.cwd}`;
     case "fast_land": return `⚡ fast path: ${data.bumps.length} patch/minor update${data.bumps.length === 1 ? "" : "s"}, waiting for GitHub CI on ${data.sha.slice(0, 12)}`;
     case "fast_land_fallback": return `⚡ fast path let go: ${firstLine(data.reason)}; full path from here`;
-    case "train_step": return `${data.repo} ${data.version} (${data.build}) ${data.step} ${data.ok ? "ok" : "failed"} in ${(data.ms / 1000).toFixed(0)}s`;
+    case "train_step": return `${data.repo} ${data.version} (${data.build}) ${data.step} ${data.skipped ? `skipped: ${data.skipped}` : `${data.ok ? "ok" : "failed"} in ${(data.ms / 1000).toFixed(0)}s`}`;
     case "claim": return `claim ${data.outcome.replaceAll("_", " ")} by ${data.runner}${data.holder ? ` (held by ${data.holder})` : ""}`;
   }
 }

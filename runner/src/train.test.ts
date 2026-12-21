@@ -8,12 +8,13 @@ import type { ReleaseNotes } from "./launch.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
-import { archiveTarget, compareVersions, isBusy, nextVersion, publishCommand, ReleaseTrain, shipSteps, stepDuration, testflightCommand, timestampBuildNumber, trainVersion, whatsNew, type AppStatus } from "./train.js";
+import { GateRunner, gateRecords } from "./gate.js";
+import { archiveTarget, compareVersions, isBusy, nextVersion, publishCommand, ReleaseTrain, shipSteps, stepDuration, testflightCommand, timestampBuildNumber, trainVersion, whatsNew, type AppStatus, type BetaBuild, type TrainDeps } from "./train.js";
 
 const REPO = "codybontecou/vox.md";
 const [OWNER, NAME] = REPO.split("/");
 
-function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUTION" }, runnerId?: string) {
+function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUTION" }, runnerId?: string, extra: Partial<TrainDeps> = {}) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: { appId: "6758967337", project: "Voxboard.xcodeproj", scheme: "Voxboard", everyHours: 24, holdMinutes: 60 } },
@@ -27,6 +28,8 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   const posted: string[] = [];
   let outcome = { ok: true, output: "uploaded" };
   let failOn: RegExp | null = null;
+  let changed: string[] = [];
+  const diffs: string[] = [];
   const app = { status };
   let head = "abc123def4567890";
   const notifier = new Notifier({ webhookUrl: "https://discord.test/hook", fetcher: (async (_url: string, init: RequestInit) => {
@@ -41,7 +44,9 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
       checkoutAt: async () => "/tmp/isobot-train-test",
       removeWorkspace: async () => {},
       pushTag: async (sha, tag) => { tags.push(`${tag}@${sha}`); },
+      changedFiles: async (from, to) => { diffs.push(`${from}..${to}`); return changed; },
     }),
+    ...extra,
     run: async (cwd, command, _timeoutMs, env) => {
       commands.push(command);
       calls.push({ cwd, command, env });
@@ -56,7 +61,8 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   };
   const run = async () => { for (const ship of await train.tick()) await ship; };
   return {
-    config, store, github, train, commands, calls, tags, posted, app, merged, run,
+    config, store, github, train, commands, calls, tags, posted, app, merged, run, diffs,
+    change: (files: string[]) => { changed = files; },
     advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); },
     fail: (output: string) => { outcome = { ok: false, output }; },
     failOn: (pattern: RegExp) => { failOn = pattern; },
@@ -296,8 +302,10 @@ function launchSetup() {
     config, store, github, notifier,
     now: () => now,
     repo: () => ({ sync: async () => "abc123def4567890", checkoutAt: async () => "/tmp/isobot-train-test", removeWorkspace: async () => {}, pushTag: async () => {} }),
-    run: async (cwd, command) => {
-      if (command.startsWith("asc publish")) metadata.push(readFileSync(path.join(cwd, ".isobot-release/version/3.0.1/en-US.json"), "utf8"));
+    run: async (_cwd, command) => {
+      // The metadata sits outside the checkout (a gate may want a clean one), where --metadata-dir points.
+      const dir = /--metadata-dir '([^']+)'/.exec(command)?.[1];
+      if (command.startsWith("asc publish")) metadata.push(readFileSync(path.join(dir!, "version/3.0.1/en-US.json"), "utf8"));
       return { ok: true, output: "uploaded" };
     },
     appStatus: async () => app.status,
@@ -1034,12 +1042,17 @@ test("an Expo ship runs each step in its folder with the version in the environm
   const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
   await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
   await t.run();
-  assert.deepEqual(t.calls.map(c => path.relative("/tmp/isobot-train-test", c.cwd) || "."), [".", "apps/mobile", ".", "apps/mobile/ios", "."]);
-  assert.match(t.commands.at(-1)!, /^asc publish appstore .*--workspace 'apps\/mobile\/ios\/Voxboard\.xcworkspace'/);
-  for (const call of t.calls) assert.deepEqual(call.env, { ISOBOT_VERSION: "3.0.1", ISOBOT_BUILD_NUMBER: "202611161200" });
-  assert.deepEqual(steps, ["install:true", "prebuild:true", "version:true", "pods:true", "archive and upload:true"]);
+  assert.deepEqual(t.calls.map(c => path.relative("/tmp/isobot-train-test", c.cwd) || "."), [".", "apps/mobile", ".", "apps/mobile/ios", ".", ".", ".", "."]);
+  assert.match(t.commands[4], /^asc xcode archive --workspace 'apps\/mobile\/ios\/Voxboard\.xcworkspace' --scheme 'Voxboard' --configuration Release --archive-path '\/tmp\/isobot-train-test\.out\/Voxboard\.xcarchive'/);
+  assert.match(t.commands[4], /--xcodebuild-flag 'MARKETING_VERSION=3\.0\.1' --xcodebuild-flag 'CURRENT_PROJECT_VERSION=202611161200'/);
+  assert.match(t.commands[5], /CFBundleShortVersionString/);
+  assert.equal(t.commands[6], "asc xcode export --archive-path '/tmp/isobot-train-test.out/Voxboard.xcarchive' --ipa-path '/tmp/isobot-train-test.out/Voxboard.ipa' --overwrite --output json");
+  assert.match(t.commands[7], /^asc publish appstore --app '6758967337' --ipa '\/tmp\/isobot-train-test\.out\/Voxboard\.ipa' --platform IOS --version '3\.0\.1' --metadata-dir '\/tmp\/isobot-train-test\.out\/metadata' --wait/);
+  assert.doesNotMatch(t.commands[7], /--scheme|--archive-xcodebuild-flag/, "the IPA carries the version");
+  for (const call of t.calls) assert.deepEqual(call.env, { ISOBOT_VERSION: "3.0.1", ISOBOT_BUILD_NUMBER: "202611161200", ISOBOT_COMMIT: "abc123def4567890" });
+  assert.deepEqual(steps, ["install:true", "prebuild:true", "version:true", "pods:true", "archive:true", "verify archive:true", "export:true", "upload:true"]);
   assert.match(t.github.commentsFor(OWNER, NAME, ship.number).find(c => c.startsWith("🚀"))!,
-    /Steps: install \d+s · prebuild \d+s · version \d+s · pods \d+s · archive and upload \d+s/);
+    /Steps: install \d+s · prebuild \d+s · version \d+s · pods \d+s · archive \d+s · verify archive \d+s · export \d+s · upload \d+s/);
 });
 
 test("a ship that fails at a step stops there and names the step", async () => {
@@ -1055,4 +1068,99 @@ test("a ship that fails at a step stops there and names the step", async () => {
   assert.equal(t.tags.length, 0);
   assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /❌ Shipping 3\.0\.1 failed at \*\*pods\*\*[\s\S]*Steps: install \d+s · prebuild \d+s · version \d+s · pods \d+s/);
   assert.notEqual(t.store.get(`${REPO}#85`)!.state, "shipped", "the change waits for the next train");
+});
+
+function gateSetup() {
+  const gateRuns: { cwd: string; command: string; env?: Record<string, string> }[] = [];
+  let gateOk = true;
+  const holder: { store?: Store } = {};
+  // The GateRunner needs the train's store and config; both come from setup, so it's built lazily around them.
+  const lazy = {
+    run: (...args: Parameters<GateRunner["run"]>) => new GateRunner({ config: t.config, store: holder.store!, outputDir: (_o, _r, label) => `/logs/${label}`,
+      run: async (cwd, command, _t, env) => { gateRuns.push({ cwd, command, env }); return { ok: gateOk, output: gateOk ? "smoke passed" : "launch pass 1 failed" }; } }).run(...args),
+  } as unknown as GateRunner;
+  const t = setup(undefined, undefined, { gate: lazy });
+  holder.store = t.store;
+  t.config.repos[REPO].train = { appId: "6758967337", scheme: "Voxboard", everyHours: 24, holdMinutes: 0, testflight: { group: "Beta" }, expo: { dir: "apps/mobile" },
+    gate: { command: "node tools/mobile/ios-smoke.mjs --device \"$ISOBOT_IOS_SIMULATOR\"", paths: ["apps/mobile/", "package-lock.json"] } };
+  const ship = async (number: number, title: string) => {
+    t.merged(number, title);
+    await t.run();
+    const issue = [...t.github.issues.values()].filter(i => i.title.startsWith("Ship ")).at(-1)!;
+    await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
+    await t.run();
+    return issue;
+  };
+  const betas = () => JSON.parse(t.store.cursor(`train:${REPO}:betas`.toLowerCase()) || "[]") as BetaBuild[];
+  return { t, gateRuns, ship, betas, failGate: () => { gateOk = false; } };
+}
+
+test("the release gate runs after the archive check and before the export, on the archived app, and its pass covers the build", async () => {
+  const g = gateSetup();
+  const issue = await g.ship(85, "Pairing fix");
+  assert.equal(g.gateRuns.length, 1, "no pass on record: the gate runs");
+  assert.equal(g.gateRuns[0].cwd, "/tmp/isobot-train-test", "in the checkout");
+  assert.equal(g.gateRuns[0].env?.ISOBOT_COMMIT, "abc123def4567890");
+  assert.equal(g.gateRuns[0].env?.ISOBOT_GATE_OUTPUT, "/logs/3.0.1-202611161200");
+  const order = g.t.commands.slice(4).map(c => c.startsWith("app=") ? "verify archive" : c.split(" ").slice(0, 3).join(" "));
+  assert.deepEqual(order, ["asc xcode archive", "verify archive", "asc xcode export", "asc publish testflight"], "the gate runs between the check and the export");
+  assert.deepEqual(gateRecords(g.t.store, OWNER, NAME).map(r => [r.sha, r.ok, r.trigger, r.build]), [["abc123def4567890", true, "train", "202611161200"]]);
+  assert.deepEqual(g.betas().map(b => [b.sha, b.gate]), [["abc123def4567890", "abc123def4567890"]]);
+  assert.match(g.t.github.commentsFor(OWNER, NAME, issue.number).find(c => c.startsWith("🚀"))!, /verify archive \d+s · gate \d+s \(no gate pass on record\) · export/);
+});
+
+test("a build with no gated changes since the last pass skips the gate and is covered by that pass; a gated change runs it again", async () => {
+  const g = gateSetup();
+  await g.ship(85, "Pairing fix");
+  g.t.moveHead("bbb222");
+  g.t.change(["apps/website/index.html"]);
+  g.t.advance(25 * 60);
+  const second = await g.ship(86, "Website copy");
+  assert.equal(g.gateRuns.length, 1, "skipped");
+  assert.deepEqual(g.t.diffs, ["abc123def4567890..bbb222"]);
+  assert.match(g.t.github.commentsFor(OWNER, NAME, second.number).find(c => c.startsWith("🚀"))!, /gate skipped \(no gated files changed since the last pass at abc123def456\)/);
+  assert.deepEqual(g.betas().map(b => [b.sha, b.gate]), [["abc123def4567890", "abc123def4567890"], ["bbb222", "abc123def4567890"]]);
+
+  g.t.moveHead("ccc333");
+  g.t.change(["apps/mobile/src/App.tsx"]);
+  g.t.advance(25 * 60);
+  await g.ship(87, "Controller fix");
+  assert.equal(g.gateRuns.length, 2);
+  assert.deepEqual(g.betas().at(-1)!.gate, "ccc333");
+});
+
+test("a failing gate stops the ship before the export: nothing is uploaded or tagged, and the failure is on record", async () => {
+  const g = gateSetup();
+  g.failGate();
+  const issue = await g.ship(85, "Pairing fix");
+  assert.ok(!g.t.commands.some(c => c.startsWith("asc xcode export") || c.startsWith("asc publish")));
+  assert.equal(g.t.tags.length, 0);
+  assert.match(g.t.github.commentsFor(OWNER, NAME, issue.number).at(-1)!, /failed at \*\*gate\*\*[\s\S]*launch pass 1 failed/);
+  assert.deepEqual(gateRecords(g.t.store, OWNER, NAME).map(r => r.ok), [false]);
+  assert.deepEqual(g.betas(), []);
+});
+
+test("train.gate and expo.provenance are validated", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const train = { appId: "6826421489", scheme: "Thumble", everyHours: 24, holdMinutes: 60, expo: {} };
+  const check = (t: object, devices?: object, error?: RegExp) => {
+    config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], ...(devices ? { devices } : {}), train: { ...train, ...t } } as typeof config.repos[string];
+    if (error) assert.throws(() => validateConfig(config), error, JSON.stringify(t));
+    else validateConfig(config);
+  };
+  const ios = { ios: { deviceType: "iPhone 17" } };
+  check({ gate: { command: "smoke", paths: ["apps/mobile/"], device: "ios", timeoutMinutes: 90 } }, ios);
+  check({ gate: {} }, ios, /train.gate needs a command/);
+  check({ gate: { command: "smoke", paths: [] } }, ios, /train.gate.paths must be repo-relative path prefixes/);
+  check({ gate: { command: "smoke", paths: ["/abs"] } }, ios, /train.gate.paths/);
+  check({ gate: { command: "smoke", device: "android" } }, ios, /train.gate.device must be "ios"/);
+  check({ gate: { command: "smoke", device: "ios" } }, undefined, /leases the repo's devices.ios, which isn't set/);
+  check({ gate: { command: "smoke", timeoutMinutes: 0 } }, ios, /timeoutMinutes must be 1–240/);
+  const provenance = { env: { commit: "THUMBLE_RELEASE_COMMIT", lock: "THUMBLE_RELEASE_LOCK_SHA256" }, plist: { commit: "ThumbleSourceCommit", lock: "ThumbleLockSHA256" } };
+  check({ expo: { provenance } });
+  check({ expo: { provenance: { ...provenance, plist: { commit: "ThumbleSourceCommit" } } } }, undefined, /same keys/);
+  check({ expo: { provenance: { env: { commit: "lower case" }, plist: { commit: "K" } } } }, undefined, /environment variable names/);
+  check({ expo: { provenance: { env: { sha: "X" }, plist: { sha: "K" } } } }, undefined, /environment variable names/);
+  check({ expo: { provenance: { ...provenance, lockfile: "../lock" } } }, undefined, /lockfile must be a repo-relative file/);
 });

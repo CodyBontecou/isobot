@@ -1010,10 +1010,13 @@ hold timer and your `isobot:ready` stay.
 ### Timed steps
 
 Each ship runs as named steps: `prepare` (one step per command, `prepare 1`, `prepare 2`, … when there are several),
-the Expo steps below, then `archive and upload` (`asc publish`). Each step is timed: a `train_step` event
-(`{ repo, version, build, step, ok, ms }`) and a `[train]` log line per step, and the ship issue's last comment lists
-them (`Steps: install 41s · prebuild 12s · pods 1m 35s · archive and upload 14m 02s`). A failed ship names the step
-it stopped at. Every step has `ISOBOT_VERSION` and `ISOBOT_BUILD_NUMBER` in its environment.
+the Expo steps below, the [release gate](#release-gate) when the train has one, then `archive and upload` (`asc
+publish`; an Expo train splits it into `archive`, `verify archive`, `export` and `upload`). Each step is timed: a
+`train_step` event (`{ repo, version, build, step, ok, ms }`, plus `skipped` with the reason for a gate that didn't need
+to run) and a `[train]` log line per step, and the ship issue's last comment lists them (`Steps: install 41s · prebuild
+12s · pods 1m 35s · archive 6m 10s · …`). A failed ship names the step it stopped at. Every step has `ISOBOT_VERSION`,
+`ISOBOT_BUILD_NUMBER` and `ISOBOT_COMMIT` (the shipped commit) in its environment. The train's own files (the App
+Store metadata, the archive and the IPA) live next to the checkout (`<checkout>.out`), not in it.
 
 ### Expo (React Native) apps
 
@@ -1036,11 +1039,64 @@ Before the archive the ship then runs, as [timed steps](#timed-steps):
    default `<dir>/ios/<scheme>/Info.plist`, where prebuild puts it);
 5. `pods`: `pod install` in `<dir>/ios`.
 
+Then the archive goes in steps of its own, so nothing is uploaded before it's checked:
+
+6. `archive`: `asc xcode archive` of the workspace into `<checkout>.out/<scheme>.xcarchive`, with the release's
+   `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION`;
+7. `verify archive`: the archived app's `CFBundleShortVersionString` and `CFBundleVersion` are the release's, and with
+   `expo.provenance` (below) its Info.plist carries the shipped commit, tree and lockfile hash and the checkout is that
+   commit. Any mismatch fails the ship here;
+8. the [release gate](#release-gate), when the train has one and it's needed, with `ISOBOT_ARCHIVE_APP` set to the
+   archived `.app`;
+9. `export`: `asc xcode export` to an IPA; 10. `upload`: `asc publish` with `--ipa` (TestFlight group, Beta App Review,
+   fast lane and App Store submission as for the other apps).
+
+**Provenance.** An app whose config plugin embeds its source in Info.plist (Thumble's `with-release-provenance`) names
+the environment variables prebuild reads and the Info.plist keys they become:
+
+```json
+"expo": { "dir": "apps/mobile", "provenance": {
+  "env":   { "commit": "THUMBLE_RELEASE_COMMIT", "tree": "THUMBLE_RELEASE_TREE", "lock": "THUMBLE_RELEASE_LOCK_SHA256" },
+  "plist": { "commit": "ThumbleSourceCommit", "tree": "ThumbleSourceTree", "lock": "ThumbleLockSHA256" } } }
+```
+
+`commit` is the shipped commit, `tree` its tree (`git rev-parse HEAD^{tree}`), `lock` the SHA-256 of `lockfile`
+(repo-relative, default package-lock.json). The prebuild step gets them; `verify archive` checks them.
+
 Without `project` or `workspace`, it archives `<dir>/ios/<scheme>.xcworkspace`. Signing works as for the other apps
 (automatic signing with the team prebuild writes from `ios.appleTeamId`, in the runner Mac's keychain). The steps use a
 UTF-8 locale, which Expo's CLI and CocoaPods need and a LaunchAgent doesn't have. app.json's version isn't
 committed back: the App Store's version (bumped) is the train's, as for the other apps. For Google Play, see
 [play-release-contract.md](play-release-contract.md#expo-apps).
+
+### Release gate
+
+`gate` runs the app's own release check before the upload, for example a smoke test of a Release build on a simulator.
+It runs only when it's needed: when files under `paths` (prefixes) changed since the last commit that passed it.
+
+```json
+"gate": { "command": "node tools/mobile/ios-smoke.mjs --device \"$ISOBOT_IOS_SIMULATOR\" --output \"$ISOBOT_GATE_OUTPUT\" ${ISOBOT_ARCHIVE_APP:+--production-app \"$ISOBOT_ARCHIVE_APP\"}",
+  "paths": ["apps/mobile/", "packages/controller/", "package-lock.json"], "device": "ios", "timeoutMinutes": 60 }
+```
+
+- **When.** The `gate` step runs when no pass is on record, when files under `paths` changed between the last passing
+  commit and the shipped one, or on every ship without `paths`. Otherwise the step is skipped, and the ship issue
+  says which pass covers the build (`gate skipped (no gated files changed since the last pass at abc123def456)`).
+  It sits after `prepare` and, for Expo trains, after `verify archive`, so it can test the archived app; elsewhere it
+  comes before `archive and upload`. A failing gate fails the ship before anything is uploaded.
+- **Where.** It runs in the ship's checkout of the commit. The train keeps its own files outside that checkout, so a
+  check that requires a clean source sees one; a train `changelog` entry is written into the checkout, though. Its
+  environment has the step variables, `ISOBOT_GATE_OUTPUT` (an evidence folder under the runner's `logs/gate/`) and,
+  after an Expo archive, `ISOBOT_ARCHIVE_APP`.
+- **Device.** With `"device": "ios"`, the runner leases a simulator from the repo's `devices.ios` the way it does for
+  jobs: an `isobot-gate-…` simulator inside `deviceBudget` and devicepool's background share, waiting up to an hour
+  for a slot. The UDID is in `ISOBOT_IOS_SIMULATOR`, and the simulator is shut down and deleted afterwards.
+- **Records.** Every run (commit, pass or fail, duration, `train` or `production`) goes to the `train:<repo>:gate` cursor
+  (`gate.ts`), and each TestFlight build records the commit whose pass covers it.
+- **Weekly release.** Before staging, the [weekly App Store release](#weekly-app-store-release) checks that every
+  TestFlight build it covers was gated or covered. If one wasn't (it predates the gate), the gate runs on the release
+  build's commit in a fresh checkout, without `ISOBOT_ARCHIVE_APP`, and a failure stops the release before App Store
+  Connect is touched.
 
 ### TestFlight instead of the App Store
 

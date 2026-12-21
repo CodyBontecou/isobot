@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { FastLaneConfig, RunnerConfig, ProductionConfig } from "./config.js";
+import type { FastLaneConfig, GateConfig, RunnerConfig, ProductionConfig } from "./config.js";
+import { GateRunner, gateRecords } from "./gate.js";
 import { Notifier } from "./notify.js";
-import { lastSlot, nextSlot, ProductionRelease } from "./production.js";
+import { lastSlot, nextSlot, ProductionRelease, type ProductionDeps } from "./production.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
 import type { AppStatus, BetaBuild } from "./train.js";
@@ -14,7 +15,8 @@ const key = (what: string) => `train:${REPO}:${what}`.toLowerCase();
 /** Local times, so the weekday and hour match however the machine's clock is set. Nov 24 2026 is a Tuesday. */
 const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
 
-function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date; fastLane?: FastLaneConfig; listing?: (owner: string, repo: string) => Promise<string | null> } = {}) {
+function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date; fastLane?: FastLaneConfig; listing?: (owner: string, repo: string) => Promise<string | null>;
+  gate?: GateConfig; extra?: Partial<ProductionDeps> } = {}) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: {
@@ -22,6 +24,7 @@ function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: 
       testflight: { group: "Public beta" }, launch: { channelId: "123456789012345678", name: "Vox.md" },
       production: opts.production ?? {},
       ...(opts.fastLane ? { fastLane: opts.fastLane } : {}),
+      ...(opts.gate ? { gate: opts.gate } : {}),
     } },
   };
   const store = new Store(":memory:");
@@ -42,6 +45,7 @@ function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: 
     now: () => now,
     appStatus: async () => app.status,
     betaState: async (_app, _platform, build) => beta.get(build) ?? null,
+    ...opts.extra,
     ...(opts.listing ? { listing: async (owner: string, repo: string) => { calls.push(["listing", owner, repo]); return opts.listing!(owner, repo); } } : {}),
     asc: async args => {
       calls.push(args);
@@ -362,4 +366,68 @@ test("an approved ASO listing goes onto the staged version before What's New and
     assert.ok(at < verbs.indexOf("review submit --app"), "before submission");
     assert.equal(verbs.at(-1), "review submit --app", fails ? "submitted anyway" : "submitted");
   }
+});
+
+function gated(gateOk = true) {
+  const runs: { cwd: string; env?: Record<string, string> }[] = [];
+  const checkouts: string[] = [];
+  const removed: string[] = [];
+  const holder: { gate?: GateRunner } = {};
+  // The runner records in setup's store, which exists only once setup returns.
+  const gate = { run: (...args: Parameters<GateRunner["run"]>) => holder.gate!.run(...args) } as unknown as GateRunner;
+  const t = setup({ gate: { command: "smoke", paths: ["apps/mobile/"] }, extra: { gate, repo: () => ({
+    sync: async () => "head", pushTag: async () => {},
+    checkoutAt: async (sha, name) => { checkouts.push(`${sha}@${name}`); return `/work/${name}`; },
+    removeWorkspace: async name => { removed.push(name); },
+  }) } });
+  holder.gate = new GateRunner({ config: testConfig(), store: t.store, outputDir: () => "/logs/gate",
+    run: async (cwd, _command, _t, env) => { runs.push({ cwd, env }); return { ok: gateOk, output: gateOk ? "ok" : "journey pass 2 failed" }; } });
+  return { t, runs, checkouts, removed };
+}
+
+async function toSubmit(t: ReturnType<typeof setup>) {
+  t.beta.set("202611201000", "IN_BETA_TESTING").set("202611211000", "IN_BETA_TESTING");
+  await t.run();
+  const issue = t.releaseIssue()!;
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
+  t.advance(6);
+  await t.run();
+  return issue;
+}
+
+test("a release covering a build the gate never covered runs the gate on its commit before staging", async () => {
+  const g = gated();
+  g.t.betas([
+    { ...entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")]), sha: "aaa", gate: "aaa" },
+    { ...entry("3.0.5", "202611211000", local(21, 10), [job(86, "Lock screen fix")]), sha: "bbb" },
+  ]);
+  await toSubmit(g.t);
+  assert.deepEqual(g.checkouts, ["bbb@gate__3.0.5-202611211000"]);
+  assert.deepEqual(g.removed, ["gate__3.0.5-202611211000"]);
+  assert.equal(g.runs[0].cwd, "/work/gate__3.0.5-202611211000");
+  assert.deepEqual([g.runs[0].env?.ISOBOT_COMMIT, g.runs[0].env?.ISOBOT_BUILD_NUMBER], ["bbb", "202611211000"]);
+  assert.deepEqual(gateRecords(g.t.store, OWNER, NAME).map(r => [r.sha, r.ok, r.trigger]), [["bbb", true, "production"]]);
+  assert.equal(g.t.calls.at(-1)![0], "review", "then staged and submitted as usual");
+});
+
+test("a failed production gate stops the release before anything is staged", async () => {
+  const g = gated(false);
+  g.t.betas([{ ...entry("3.0.5", "202611211000", local(21, 10), [job(86, "Lock screen fix")]), sha: "bbb" }]);
+  const issue = await toSubmit(g.t);
+  assert.equal(g.t.calls.length, 0, "App Store Connect is untouched");
+  assert.match(g.t.github.commentsFor(OWNER, NAME, issue.number).at(-1)!, /Couldn't pass the release gate[\s\S]*journey pass 2 failed/);
+});
+
+test("a release whose builds the gate covered doesn't run it again; one with no recorded commit can't be gated and stops", async () => {
+  const g = gated();
+  g.t.betas([{ ...entry("3.0.5", "202611211000", local(21, 10), [job(86, "Lock screen fix")]), sha: "bbb", gate: "aaa" }]);
+  await toSubmit(g.t);
+  assert.equal(g.runs.length, 0);
+  assert.equal(g.t.calls.at(-1)![0], "review");
+
+  const old = gated();
+  old.t.betas([entry("3.0.5", "202611211000", local(21, 10), [job(86, "Lock screen fix")])]);
+  const issue = await toSubmit(old.t);
+  assert.equal(old.t.calls.length, 0);
+  assert.match(old.t.github.commentsFor(OWNER, NAME, issue.number).at(-1)!, /build 202611211000 has no recorded commit, so the gate can't run on it/);
 });

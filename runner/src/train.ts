@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { changelogDate, planChangelog } from "./changelog.js";
-import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from "./config.js";
+import { policyFor, configuredRepos, type ProvenanceValue, type RunnerConfig, type TrainConfig } from "./config.js";
+import { gateDecision, gateRecords, type GateRunner } from "./gate.js";
 import { CRASH_MARKER } from "./crashes.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
@@ -63,6 +64,8 @@ export interface TrainRepo {
   checkoutAt(sha: string, name: string): Promise<string>;
   removeWorkspace(name: string): Promise<void>;
   pushTag(sha: string, tag: string): Promise<void>;
+  /** The files that differ between two commits (git.ts Repo.changedFiles), for the release gate's paths. */
+  changedFiles?(from: string, to: string): Promise<string[]>;
   /** Commits one file's new text on `baseSha` and pushes it to `branch` (git.ts Repo.commitFile). */
   commitFile?(baseSha: string, branch: string, file: string, text: string, message: string): Promise<string>;
 }
@@ -100,6 +103,8 @@ export interface TrainDeps {
   repo(owner: string, repo: string): TrainRepo;
   /** Runs a shell command unsandboxed (it signs and uploads), returning its outcome. */
   run(cwd: string, command: string, timeoutMs: number, env?: Record<string, string>): Promise<{ ok: boolean; output: string }>;
+  /** Runs `train.gate` (gate.ts); without it a train with a gate fails at the gate. */
+  gate?: GateRunner;
   appStatus(appId: string, platform: string): Promise<AppStatus>;
   /** A TestFlight build's external state (WAITING_FOR_BETA_REVIEW, IN_BETA_TESTING, …), or null if it can't be found. */
   betaState?(appId: string, platform: string, buildNumber: string): Promise<string | null>;
@@ -189,6 +194,10 @@ export interface BetaBuild {
   jobs: { id: string; number: number; title: string; prNumber: number | null }[];
   /** Issue numbers of urgent fixes in this build: production.ts sends it to App Review without the beta soak. */
   hotfix?: number[];
+  /** The commit it was built from (builds recorded before this was added have none). */
+  sha?: string;
+  /** With `train.gate`: the commit whose gate pass covers this build. Unset: the gate never covered it (production.ts runs it). */
+  gate?: string;
 }
 
 /** Store key for a repo's train cursors; production.ts shares them. */
@@ -261,21 +270,32 @@ export interface ShipStep {
   dir: string;
   command: string;
   timeoutMs: number;
+  /** The release gate (`train.gate`): run through gate.ts, only when needed. */
+  gate?: boolean;
 }
 
 const STEP_TIMEOUT_MS = 60 * 60_000;
+const UPLOAD_TIMEOUT_MS = 3 * 60 * 60_000;
+
+/** Shell that computes a provenance value in the checkout (any folder of it): the shipped commit, its tree, the lockfile's SHA-256. */
+function provenanceValue(value: ProvenanceValue, lockfile: string): string {
+  if (value === "commit") return `"$ISOBOT_COMMIT"`;
+  if (value === "tree") return `"$(git rev-parse 'HEAD^{tree}')"`;
+  return `"$(shasum -a 256 "$(git rev-parse --show-toplevel)"/${shq(lockfile)} | cut -d' ' -f1)"`;
+}
 
 /**
- * The steps a ship runs in the checkout before the archive. Each is timed on its own (shipStep events and the ship
+ * The steps a ship runs in the checkout before the archive. Each is timed on its own (train_step events and the ship
  * issue), so a slow train says where its time went.
  *
  * Without `expo` that's `prepare`, one step per command. With `expo` (a React Native app whose native projects
  * `expo prebuild` makes): install the JavaScript dependencies at the repo root, `prepare`, `expo prebuild --platform
- * ios` in the app's folder (skipped with `prebuild: false`, where ios/ is committed), the release's version and build
- * number into the generated Info.plist (prebuild writes app.json's literally, so the archive's MARKETING_VERSION and
+ * ios` in the app's folder (skipped with `prebuild: false`, where ios/ is committed; with `provenance`, given the
+ * shipped commit, tree and lockfile hash for the app's config plugin), the release's version and build number into the
+ * generated Info.plist (prebuild writes app.json's literally, so the archive's MARKETING_VERSION and
  * CURRENT_PROJECT_VERSION flags don't reach it), then `pod install`.
  *
- * Every step gets ISOBOT_VERSION and ISOBOT_BUILD_NUMBER in its environment.
+ * Every step gets ISOBOT_VERSION, ISOBOT_BUILD_NUMBER and ISOBOT_COMMIT in its environment.
  */
 export function shipSteps(train: TrainConfig): ShipStep[] {
   const prepare = (train.prepare ?? []).map((command, i, all) =>
@@ -286,13 +306,64 @@ export function shipSteps(train: TrainConfig): ShipStep[] {
   const plist = expo.infoPlist ?? path.posix.join(dir, "ios", train.scheme, "Info.plist");
   // Expo's CLI and CocoaPods both fail without a UTF-8 locale, which a LaunchAgent doesn't have.
   const utf8 = "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8";
+  const p = expo.provenance;
+  const provenance = p ? (Object.entries(p.env) as [ProvenanceValue, string][])
+    .map(([value, name]) => `${name}=${provenanceValue(value, p.lockfile ?? "package-lock.json")} `).join("") : "";
   return [
     { name: "install", dir: ".", command: expo.install ?? "npm ci", timeoutMs: STEP_TIMEOUT_MS },
     ...prepare,
-    ...(expo.prebuild === false ? [] : [{ name: "prebuild", dir, command: `${utf8} npx expo prebuild --platform ios --no-install`, timeoutMs: STEP_TIMEOUT_MS }]),
+    ...(expo.prebuild === false ? [] : [{ name: "prebuild", dir, command: `${utf8} ${provenance}npx expo prebuild --platform ios --no-install`, timeoutMs: STEP_TIMEOUT_MS }]),
     { name: "version", dir: ".", timeoutMs: 60_000,
       command: `plutil -replace CFBundleShortVersionString -string "$ISOBOT_VERSION" ${shq(plist)} && plutil -replace CFBundleVersion -string "$ISOBOT_BUILD_NUMBER" ${shq(plist)}` },
     { name: "pods", dir: path.posix.join(dir, "ios"), command: `${utf8} pod install`, timeoutMs: STEP_TIMEOUT_MS },
+  ];
+}
+
+/**
+ * Checks the archived app before it goes anywhere: its version and build number are the release's and, with
+ * `expo.provenance`, its Info.plist carries the shipped commit, tree and lockfile hash, and the checkout is that commit.
+ */
+export function verifyArchiveCommand(train: TrainConfig, archive: string): string {
+  const p = train.expo?.provenance;
+  const lines = [
+    `app="$(ls -d ${shq(archive)}/Products/Applications/*.app 2>/dev/null | head -n 1)"`,
+    `[ -n "$app" ] || { echo "verify archive: no .app in ${archive.replaceAll('"', "")}"; exit 1; }`,
+    `v() { plutil -extract "$1" raw -o - "$app/Info.plist" 2>/dev/null; }`,
+    `same() { [ "$1" = "$2" ] || { echo "verify archive: $3 is '$1', expected '$2'"; exit 1; }; }`,
+    `same "$(v CFBundleShortVersionString)" "$ISOBOT_VERSION" CFBundleShortVersionString`,
+    `same "$(v CFBundleVersion)" "$ISOBOT_BUILD_NUMBER" CFBundleVersion`,
+  ];
+  if (p) {
+    lines.push(`same "$(git rev-parse HEAD)" "$ISOBOT_COMMIT" "the checkout's commit"`);
+    for (const [value, key] of Object.entries(p.plist) as [ProvenanceValue, string][]) {
+      lines.push(`same "$(v ${shq(key)})" ${provenanceValue(value, p.lockfile ?? "package-lock.json")} ${shq(key)}`);
+    }
+  }
+  lines.push(`echo "verify archive: ok ($app)"`);
+  return lines.join("\n");
+}
+
+/**
+ * The steps from the archive to the upload, with the gate (when the train has one) where it goes.
+ *
+ * Without `expo`: the gate, then `asc publish` archives and uploads in one step. With `expo`, the archive is its own
+ * step (`asc xcode archive` into `scratch`, outside the checkout), so the archived app is checked (verifyArchiveCommand)
+ * and the gate can test it (ISOBOT_ARCHIVE_APP) before `asc xcode export` makes the IPA and `asc publish` uploads it.
+ */
+export function archiveSteps(train: TrainConfig, scratch: string, version: string, buildNumber: string, upload: (ipa?: string) => string): ShipStep[] {
+  const gate: ShipStep[] = train.gate ? [{ name: "gate", dir: ".", command: train.gate.command, timeoutMs: (train.gate.timeoutMinutes ?? 60) * 60_000, gate: true }] : [];
+  if (!train.expo) return [...gate, { name: "archive and upload", dir: ".", command: upload(), timeoutMs: UPLOAD_TIMEOUT_MS }];
+  const archive = path.join(scratch, `${train.scheme}.xcarchive`);
+  const ipa = path.join(scratch, `${train.scheme}.ipa`);
+  return [
+    { name: "archive", dir: ".", timeoutMs: UPLOAD_TIMEOUT_MS, command: [
+      "asc xcode archive", archiveTarget(train), `--scheme ${shq(train.scheme)}`, "--configuration Release", `--archive-path ${shq(archive)}`, "--overwrite",
+      `--xcodebuild-flag ${shq(`MARKETING_VERSION=${version}`)}`, `--xcodebuild-flag ${shq(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`, "--output json",
+    ].join(" ") },
+    { name: "verify archive", dir: ".", timeoutMs: 60_000, command: verifyArchiveCommand(train, archive) },
+    ...gate,
+    { name: "export", dir: ".", timeoutMs: STEP_TIMEOUT_MS, command: `asc xcode export --archive-path ${shq(archive)} --ipa-path ${shq(ipa)} --overwrite --output json` },
+    { name: "upload", dir: ".", timeoutMs: UPLOAD_TIMEOUT_MS, command: upload(ipa) },
   ];
 }
 
@@ -302,35 +373,39 @@ export function stepDuration(ms: number): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
 }
 
-export function publishCommand(train: TrainConfig, version: string, buildNumber: string, metadataDir: string): string {
-  const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const target = archiveTarget(train);
-  return [
-    "asc publish appstore", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
-    `--version ${q(version)}`, `--metadata-dir ${q(metadataDir)}`,
-    `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
-    "--wait --timeout 90m --submit --confirm --output json",
-  ].join(" ");
+/** What `asc publish` uploads: an IPA the ship already built, or the project it archives itself with the release's version. */
+function publishSource(train: TrainConfig, version: string, buildNumber: string, ipa?: string): { target: string; flags: string } {
+  if (ipa) return { target: `--ipa ${shq(ipa)}`, flags: "" };
+  return {
+    target: `${archiveTarget(train)} --scheme ${shq(train.scheme)}`,
+    flags: `--archive-xcodebuild-flag ${shq(`MARKETING_VERSION=${version}`)} --archive-xcodebuild-flag ${shq(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+  };
 }
 
-export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string, uploadOnly = false): string {
-  const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const target = archiveTarget(train);
+export function publishCommand(train: TrainConfig, version: string, buildNumber: string, metadataDir: string, ipa?: string): string {
+  const { target, flags } = publishSource(train, version, buildNumber, ipa);
+  return [
+    "asc publish appstore", `--app ${shq(train.appId)}`, target, `--platform ${train.platform ?? "IOS"}`,
+    `--version ${shq(version)}`, `--metadata-dir ${shq(metadataDir)}`, flags,
+    "--wait --timeout 90m --submit --confirm --output json",
+  ].filter(Boolean).join(" ");
+}
+
+export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string, uploadOnly = false, ipa?: string): string {
+  const { target, flags } = publishSource(train, version, buildNumber, ipa);
   if (uploadOnly) {
     // The fast lane: processed and ready for App Review, never sent to Beta App Review (which would hold it).
     return [
-      "asc publish testflight", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
-      `--version ${q(version)}`,
-      `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+      "asc publish testflight", `--app ${shq(train.appId)}`, target, `--platform ${train.platform ?? "IOS"}`,
+      `--version ${shq(version)}`, flags,
       "--upload-only --wait --timeout 90m --output json",
-    ].join(" ");
+    ].filter(Boolean).join(" ");
   }
   return [
-    "asc publish testflight", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
-    `--version ${q(version)}`, `--group ${q(train.testflight!.group)}`, `--test-notes ${q(testNotes.slice(0, 3900))}`, "--locale en-US",
-    `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+    "asc publish testflight", `--app ${shq(train.appId)}`, target, `--platform ${train.platform ?? "IOS"}`,
+    `--version ${shq(version)}`, `--group ${shq(train.testflight!.group)}`, `--test-notes ${shq(testNotes.slice(0, 3900))}`, "--locale en-US", flags,
     "--wait --timeout 90m --submit --confirm --output json",
-  ].join(" ");
+  ].filter(Boolean).join(" ");
 }
 
 /** A fast-lane TestFlight build with a production release: uploaded for App Review only, without external testers. */
@@ -980,8 +1055,14 @@ export class ReleaseTrain {
     /** Each step's name and time ("pods 1m 32s"), for the ship issue; the failing step's name, if one failed. */
     const timings: string[] = [];
     let failedStep = "";
+    /** The commit whose gate pass covers this build (it ran here, or nothing gated changed since), when the train has a gate. */
+    let gateCover: string | undefined;
+    // The train's own files (metadata, archive, IPA) stay outside the checkout, so a gate that wants a clean source has one.
+    const scratch = `${dir}.out`;
     try {
-      const metadata = path.join(dir, ".isobot-release");
+      rmSync(scratch, { recursive: true, force: true });
+      mkdirSync(scratch, { recursive: true });
+      const metadata = path.join(scratch, "metadata");
       rmSync(metadata, { recursive: true, force: true });
       mkdirSync(path.join(metadata, "version", pending.version), { recursive: true });
       writeFileSync(path.join(metadata, "version", pending.version, "en-US.json"), JSON.stringify({ whatsNew: pending.notes?.whatsNew ?? whatsNew(jobs) }, null, 2));
@@ -995,15 +1076,34 @@ export class ReleaseTrain {
         }
       }
       const notes = pending.notes?.whatsNew ?? whatsNew(jobs);
-      const command = fast ? testflightCommand(train, pending.version, buildNumber, notes, true)
-        : beta ? testflightCommand(train, pending.version, buildNumber, notes) : publishCommand(train, pending.version, buildNumber, metadata);
-      const env = { ISOBOT_VERSION: pending.version, ISOBOT_BUILD_NUMBER: buildNumber };
+      const upload = (ipa?: string) => fast ? testflightCommand(train, pending.version, buildNumber, notes, true, ipa)
+        : beta ? testflightCommand(train, pending.version, buildNumber, notes, false, ipa) : publishCommand(train, pending.version, buildNumber, metadata, ipa);
+      const env = { ISOBOT_VERSION: pending.version, ISOBOT_BUILD_NUMBER: buildNumber, ISOBOT_COMMIT: pending.sha };
       result = { ok: true, output: "" };
-      for (const step of [...shipSteps(train), { name: "archive and upload", dir: ".", command, timeoutMs: 3 * 60 * 60_000 }]) {
+      for (const step of [...shipSteps(train), ...archiveSteps(train, scratch, pending.version, buildNumber, upload)]) {
         const started = Date.now();
-        result = await this.deps.run(path.join(dir, step.dir), step.command, step.timeoutMs, env);
+        let note = "";
+        if (step.gate) {
+          const decision = await gateDecision(train.gate!, gateRecords(store, owner, repo), pending.sha,
+            git.changedFiles ? (from, to) => git.changedFiles!(from, to) : undefined);
+          if (!decision.run) {
+            gateCover = decision.coveredBy;
+            timings.push(`gate skipped (${decision.reason})`);
+            store.event(null, "train_step", `${name} ${pending.version} gate skipped: ${decision.reason}`,
+              { type: "train_step", v: 1, repo: name, version: pending.version, build: buildNumber, step: "gate", ok: true, ms: 0, skipped: decision.reason });
+            continue;
+          }
+          note = ` (${decision.reason})`;
+          result = this.deps.gate
+            ? await this.deps.gate.run(owner, repo, train.gate!, { sha: pending.sha, dir, trigger: "train", version: pending.version, build: buildNumber, env,
+              ...(train.expo ? { archive: path.join(scratch, `${train.scheme}.xcarchive`) } : {}) })
+            : { ok: false, output: "this runner has no gate runner, so the release gate can't run" };
+          if (result.ok) gateCover = pending.sha;
+        } else {
+          result = await this.deps.run(path.join(dir, step.dir), step.command, step.timeoutMs, env);
+        }
         const took = Date.now() - started;
-        timings.push(`${step.name} ${stepDuration(took)}`);
+        timings.push(`${step.name} ${stepDuration(took)}${note}`);
         store.event(null, "train_step", `${name} ${pending.version} ${step.name} ${result.ok ? "ok" : "failed"} in ${stepDuration(took)}`,
           { type: "train_step", v: 1, repo: name, version: pending.version, build: buildNumber, step: step.name, ok: result.ok, ms: took });
         console.log(`[train] ${name} ${pending.version}: ${step.name} ${result.ok ? "ok" : "failed"} in ${stepDuration(took)}`);
@@ -1015,6 +1115,7 @@ export class ReleaseTrain {
       if (result.ok) await git.pushTag(pending.sha, tag);
     } finally {
       await git.removeWorkspace(workspace).catch(() => undefined);
+      rmSync(scratch, { recursive: true, force: true });
     }
     if (this.deps.stopping?.()) return;
     store.setCursor(this.key(owner, repo, "pending"), "");
@@ -1033,7 +1134,8 @@ export class ReleaseTrain {
     if (beta) store.setCursor(this.key(owner, repo, "beta"), buildNumber);
     if (train.testflight) {
       const history = JSON.parse(store.cursor(this.key(owner, repo, "betas")) || "[]") as BetaBuild[];
-      history.push({ version: pending.version, build: buildNumber, at: this.now().toISOString(),
+      history.push({ version: pending.version, build: buildNumber, at: this.now().toISOString(), sha: pending.sha,
+        ...(train.gate && gateCover ? { gate: gateCover } : {}),
         jobs: jobs.map(job => ({ id: job.id, number: job.number, title: job.title, prNumber: job.prNumber })),
         ...(pending.hotfix?.length && train.fastLane ? { hotfix: pending.hotfix } : {}) });
       store.setCursor(this.key(owner, repo, "betas"), JSON.stringify(history.slice(-MAX_BETA_HISTORY)));
