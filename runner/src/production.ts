@@ -53,6 +53,12 @@ export interface ProductionDeps {
   pullBody?(owner: string, repo: string, number: number): Promise<string>;
   now?: () => Date;
   stopping?: () => boolean;
+  /**
+   * Puts the app's approved ASO listing draft (keywords, name, subtitle; aso.ts) onto the version just staged, before
+   * it's submitted: once submitted the version can't change, and staging copies the old listing. Returns a line for
+   * the release log, or null with nothing to apply. A failure doesn't stop the release.
+   */
+  listing?(owner: string, repo: string): Promise<string | null>;
 }
 
 interface PendingRelease {
@@ -362,6 +368,15 @@ export class ProductionRelease {
       const locales = json(await call("read localizations", ["localizations", "list", "--version", versionId, "--output", "json"]));
       for (const loc of (locales?.data ?? []) as { id: string }[]) {
         await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
+      }
+      if (this.deps.listing) {
+        try {
+          const line = await this.deps.listing(owner, repo);
+          if (line) log.push(`listing: ${line.slice(0, 300)}`);
+        } catch (error) {
+          log.push(`listing not applied: ${(error as Error).message.slice(0, 300)}`);
+          store.event(null, "production", `${name} ${pending.version}: ASO listing not applied: ${(error as Error).message.slice(0, 200)}`);
+        }
       }
       await call("release after approval", ["versions", "update", "--version-id", versionId, "--release-type", "AFTER_APPROVAL", "--output", "json"]);
       const phasedId = async () => json(await call("check phased release", ["versions", "phased-release", "view", "--version-id", versionId, "--output", "json"]).catch(() => "{}"))?.data?.id as string | undefined;

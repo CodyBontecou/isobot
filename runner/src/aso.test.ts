@@ -424,6 +424,24 @@ test("on its own (apply), a proposal is applied without reactions, replaces one 
   assert.match(t.agents.at(-1)!.prompt, /Listing changes isobot made.*\n- 2026-11-30: name, keywords, promotionalText .*live since 2026-12-01; 2026-11-29 → 2026-12-14: ranked 1→1, top 10 0→1.*Up: git notes #80→#9/s);
 });
 
+test("the weekly App Store release takes the approved keywords and name onto the version it just staged", async () => {
+  const t = setup({ autonomy: "apply" });
+  t.store.setCursor("aso:6758960270:report", "2026-11-23");
+  t.setOutput(DRAFT);
+  await t.train.maybeResearch(t.app);
+  assert.equal(t.train.pending(t.app)!.state, "approved", "promotional text live, the rest waits for a version");
+  const [owner, repo] = REPO.split("/");
+  assert.equal(await t.train.applyToStagedVersion("someone", "else"), null, "a repo without ASO has nothing");
+
+  // The release staged its version: the draft goes onto it before submission.
+  t.asc.editable = true;
+  const line = await t.train.applyToStagedVersion(owner.toUpperCase(), repo);
+  assert.match(line!, /set on 3\.1\.0/);
+  assert.ok(t.asc.writes().some(w => w.includes("--keywords")));
+  assert.equal(t.train.pending(t.app)!.state, "done");
+  assert.equal(await t.train.applyToStagedVersion(owner, repo), null, "once applied, the next release has nothing to add");
+});
+
 test("a proposal never adds other companies' names, but keeps ones the live listing already has", () => {
   const current: Listing = { name: "Health.md", subtitle: "Daily Health Journal", keywords: "obsidian,hrv,sleep", promotionalText: "" };
   const p = parseProposal({
