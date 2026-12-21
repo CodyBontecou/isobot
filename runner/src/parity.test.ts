@@ -103,6 +103,11 @@ test("a drift closed as not planned is decided for good; one closed as done is r
   assert.match(inputs[2].prompt, /owner decided to keep[\s\S]*Android export-csv: Android parity: Android can't export workouts as CSV/);
 });
 
+test("one feature listed twice is one issue", async () => {
+  const { audit } = setup({ summary: "", features: 10, drifts: [CSV, { ...CSV, title: "CSV export missing on Android" }] });
+  assert.equal((await audit.tick()).filed.length, 1);
+});
+
 test("issuesPerPass caps the week's new issues, most user-visible (first) first", async () => {
   const many = Array.from({ length: 6 }, (_, i) => ({ ...CSV, title: `Gap ${i}`, feature: `gap-${i}` }));
   const { audit, config } = setup({ summary: "", features: 10, drifts: many });

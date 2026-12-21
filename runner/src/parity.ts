@@ -323,11 +323,14 @@ export class ParityAudit {
     const today = localDay(this.now());
     const l = this.deps.config.labels;
     const due: Drift[] = [];
+    const seen = new Set<string>();
     for (const d of drifts) {
       if (due.length >= this.limits.issuesPerPass) break;
       if (d.confidence < this.limits.minConfidence) continue;
       const id = driftId(repo, d);
-      if (openText.includes(`${PARITY_MARKER}${id}`)) continue;
+      // The agent can list one feature twice; it's one issue.
+      if (seen.has(id) || openText.includes(`${PARITY_MARKER}${id}`)) continue;
+      seen.add(id);
       const record = JSON.parse(store.cursor(`parity:filed:${id}`) ?? "null") as FiledRecord | null;
       if (record && !await this.mayRefile(owner, name, key, d, record, today)) continue;
       due.push(d);
