@@ -23,8 +23,9 @@ work isobot builds, merges and ships (`runner/src/parity.ts`).
      so a difference there is a drift even when it's small.
 3. **Issues.** Each drift at or above `minConfidence` (default 0.75) becomes one issue titled
    `<Platform> parity: …`, labelled `parity`, with the reference files on the platform that has the feature, where it
-   goes on the other, and what to build. At most `issuesPerPass` (default 3) per repository a week, most
-   user-visible first; the rest come back the next week.
+   goes on the other, and what to build. At most `issuesPerPass` (default 3; isobot's config sets 12, the
+   most one audit reports, so every drift is filed) per repository a week, most user-visible first; any rest come
+   back the next week.
 4. **Approval.** With `autoApprove` (on in isobot's config) a drift is opened `isobot:ready` + `isobot:auto`, so the
    builder picks it up and it merges and ships under the repository's autonomy like any approved work. A drift that
    needs you (a new store product, an account or paid service, a product call, or a gap that looks deliberate) is
@@ -95,5 +96,5 @@ node dist/main.js parity sync owner/repo       # audit that app now
 
 ## Cost
 
-One agent run per app a week: six runs reading their code, on the builder's Claude login, and up to 18
-approved builds a week. Lower `issuesPerPass` or turn `autoApprove` off to slow it down.
+One agent run per app a week: six runs reading their code, on the builder's Claude login, and one
+approved build per drift found (the dry runs found 4–7 per app, so the first week is about 30 builds, then only new drifts). Lower `issuesPerPass` or turn `autoApprove` off to slow it down.

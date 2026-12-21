@@ -10,6 +10,8 @@ const APPS = {
   screentimescrawl: "screentime.md (iOS and Android)",
   syncmd: "GitSync.md (iOS)",
   syncmdscrawl: "GitSync.md (Android)",
+  thumble: "Thumble (iOS)",
+  thumblescrawl: "Thumble (Android)",
   voxboard: "Vox.md (iOS)",
   voxscrawl: "Vox.md (Android)",
   wheredayscrawl: "Whereday (Android)",

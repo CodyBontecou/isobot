@@ -82,6 +82,8 @@ node scripts/scrawl-link.mjs isome      # one app
 | Vox.md iOS | `voxboard` | `bontecou.Voxboard` |
 | Vox.md Android | `voxscrawl` | `md.vox.android` |
 | screentime.md iOS and Android | `screentimescrawl` | `tech.isolated.screentime` |
+| Thumble iOS | `thumble` | `com.thumble.ios` |
+| Thumble Android | `thumblescrawl` | `com.thumble.android` |
 
 Only debug builds include ScrawlKit. screentime.md is an Expo app: its debug builds get ScrawlKit only when
 prebuilt with `SCREENTIME_SCRAWL=1` (screentime.md `docs/scrawl.md`), and one link pairs either platform. Opening a new link replaces the Mac pairing: that app's captures then go

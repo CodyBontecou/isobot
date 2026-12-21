@@ -61,7 +61,7 @@ test("promotional words, emoji, shouting and keyword stuffing are caught", () =>
 });
 
 test("config: a Play app is a second app of the train, named by its package", () => {
-  assert.equal(asoApps(testConfig()).filter(a => a.store === "play").length, 4, "the runner config follows the four Play apps");
+  assert.equal(asoApps(testConfig()).filter(a => a.store === "play").length, 5, "the runner config follows the five Play apps");
   const config = testConfig();
   const key = Object.keys(config.repos).find(k => config.repos[k].aso)!;
   const playOf = () => asoApps(config).find(a => a.store === "play" && `${a.owner}/${a.repo}` === key);
