@@ -4,7 +4,7 @@ import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
 import { ReleaseTrain } from "./train.js";
 import { ContentTrain } from "./content.js";
-import { AsoTrain, TRANSIENT_ASC, type AsoClient } from "./aso.js";
+import { AsoTrain, TRANSIENT_ASC, type AsoClient, type OwnerDraft } from "./aso.js";
 import { AppAnalytics, failure } from "./analytics.js";
 import { AppleSales } from "./sales.js";
 import { GoogleAuth, PlayPublisher } from "./google.js";
@@ -2803,8 +2803,8 @@ async function main(): Promise<void> {
     case "aso": {
       const [target, what, flag] = process.argv.slice(3);
       const app = asoApps(rt.config).find(a => target && [a.repo, `${a.owner}/${a.repo}`, a.aso.appId].some(n => n.toLowerCase() === target.toLowerCase()));
-      if (!app || !["snapshot", "report", "research", "pending", "approve", "reject", "apply"].includes(what)) {
-        console.error(`Usage: aso <${asoApps(rt.config).map(a => a.repo).join(" | ") || "repo"}> snapshot | report | research [--dry-run] | pending | approve | reject | apply`);
+      if (!app || !["snapshot", "report", "research", "pending", "approve", "reject", "apply", "set"].includes(what)) {
+        console.error(`Usage: aso <${asoApps(rt.config).map(a => a.repo).join(" | ") || "repo"}> snapshot | report | research [--dry-run] | pending | approve | reject | apply | set <draft.json>`);
         process.exitCode = 2;
         return;
       }
@@ -2814,6 +2814,10 @@ async function main(): Promise<void> {
       else if (what === "approve") console.log(await rt.aso.approve(app, "cli"));
       else if (what === "reject") await rt.aso.reject(app, "cli");
       else if (what === "apply") console.log(await rt.aso.apply(app, "cli"));
+      else if (what === "set") {
+        if (!flag) throw new Error("aso <repo> set needs a JSON file: { name?, subtitle?, keywords?, promotionalText?, extraLocales?: { \"es-MX\": { subtitle?, keywords? } }, note? }");
+        console.log(await rt.aso.setDraft(app, JSON.parse(readFileSync(flag, "utf8")) as OwnerDraft, "cli"));
+      }
       else {
         const result = await rt.aso.maybeResearch(app, true, flag === "--dry-run");
         console.log(result ? `${JSON.stringify(result.proposal, null, 2)}\n\n${result.message}` : "(nothing)");
