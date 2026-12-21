@@ -37,7 +37,7 @@ test("parseTsv reads Apple's tab-separated reports by column name", () => {
 
 test("aggregate sums each report per day, counting only what the metric means", () => {
   const d = aggregate("discovery", parseTsv(discovery("2026-11-17", 100, 8))).get("2026-11-17");
-  assert.deepEqual(d, { impressions: 100, pageViews: 8 });
+  assert.deepEqual(d, { impressions: 100, pageViews: 8, searchImpressions: 90, browseImpressions: 10, usSearchImpressions: 90 });
   const dl = aggregate("downloads", parseTsv(downloads([["2026-11-17", 5], ["2026-11-18", 7]])));
   assert.deepEqual(dl.get("2026-11-17"), { firstDownloads: 5, redownloads: 2 });
   assert.deepEqual(dl.get("2026-11-18"), { firstDownloads: 7, redownloads: 2 });
@@ -226,7 +226,7 @@ test("sync reads each instance once, newest first, sums its segments, and lets n
   assert.equal(await analytics.sync("6757763969"), 3);
   assert.deepEqual(analytics.days("6757763969").map(d => [d.day, d.m.firstDownloads]), [["2026-11-16", 4], ["2026-11-17", 34], ["2026-11-18", 9]]);
   assert.equal(analytics.name("6757763969"), "Health.md");
-  assert.deepEqual(analytics.latest("6757763969"), { day: "2026-11-18", m: { firstDownloads: 9, redownloads: 2, impressions: 400, pageViews: 30 } });
+  assert.deepEqual(analytics.latest("6757763969"), { day: "2026-11-18", m: { firstDownloads: 9, redownloads: 2, impressions: 400, pageViews: 30, searchImpressions: 390, browseImpressions: 10, usSearchImpressions: 390 } });
   const segments = asc.calls.filter(c => c[2]?.endsWith("/segments")).map(c => c[2].split("/")[3]);
   assert.equal(segments.at(-1), "d18", "the newest processing dates go first");
   // The next pass lists instances again but downloads nothing it has read.
@@ -308,4 +308,24 @@ test("an app without a report request gets one, and the check-in says it has no 
   // Created once: the next pass uses the remembered request.
   await analytics.sync("6757763969");
   assert.equal(asc.calls.filter(c => c[1] === "request").length, 1);
+});
+
+test("the weekly line splits impressions into search and browse once both weeks have the split", () => {
+  const a = days("2026-11-11", Array(7).fill({ impressions: 100, searchImpressions: 80, browseImpressions: 15, usSearchImpressions: 30, pageViews: 10, firstDownloads: 3 }));
+  const b = days("2026-11-04", Array(7).fill({ impressions: 200, searchImpressions: 80, browseImpressions: 110, usSearchImpressions: 30, pageViews: 10, firstDownloads: 3 }));
+  assert.match(weekText(a, b)!, /impressions 700 \(-50%\) \[search 560 \(\+0%\), browse 105 \(-86%\), US search 210 \(\+0%\)\] · page views/);
+  const old = days("2026-11-04", Array(7).fill({ impressions: 200, pageViews: 10, firstDownloads: 3 }));
+  assert.match(weekText(a, old)!, /impressions 700 \(-50%\) \[search 560, browse 105, US search 210\] ·/, "no comparison against days stored before the split");
+  assert.match(weekText(old, a)!, /impressions 1,400 \(\+100%\) · page views/, "no split for a week without it");
+});
+
+test("discovery instances read before the source split are read once more", async () => {
+  const { store, asc, analytics } = setup();
+  asc.add("2026-11-19", "App Store Discovery and Engagement Standard", "e19", discovery("2026-11-18", 400, 30));
+  asc.add("2026-11-19", "App Downloads Standard", "d19", downloads([["2026-11-18", 9]]));
+  // Both were read by a runner that didn't split impressions yet.
+  store.setCursor("analytics:6757763969:seen", JSON.stringify(["e19", "d19"]));
+  assert.equal(await analytics.sync("6757763969"), 1, "only the discovery instance");
+  assert.equal(analytics.days("6757763969").at(-1)!.m.searchImpressions, 390);
+  assert.equal(await analytics.sync("6757763969"), 0, "once");
 });
