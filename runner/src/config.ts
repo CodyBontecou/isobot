@@ -922,6 +922,12 @@ export interface ReviewConfig {
   securityMinSeverity?: "critical" | "high" | "medium";
   /** File pre-existing problems the reviewer noticed as one proposed issue per PR. */
   fileFollowUps?: boolean;
+  /**
+   * Isobot judges each follow-up itself (Builder.judgeFollowUps): ones worth fixing are filed approved (isobot:ready),
+   * product/pricing/legal calls wait for the owner (isobot:proposed), the rest are dropped and listed on the job. Off:
+   * everything waits for the owner. Default true.
+   */
+  autoApproveFollowUps?: boolean;
   /** How long a merge is watched for a revert, the bad-merge label or a security finding in its files. */
   watchDays?: number;
   /** After a bad isobot merge, automatic merges in that repository pause this long. 0 turns the breaker off. */
@@ -950,7 +956,7 @@ export function outsideLimits(config: Pick<RunnerConfig, "outside">): Required<O
 }
 
 export const REVIEW_DEFAULTS: Required<ReviewConfig> = {
-  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true,
+  verifiers: 1, fullReviewRounds: 2, deviceRounds: 2, security: "auto", securityMinSeverity: "high", fileFollowUps: true, autoApproveFollowUps: true,
   watchDays: 14, holdDays: 7, badMergeLabel: "isobot:bad-merge", evalEveryDays: 7, evalMaxCases: 16, evalCleanCases: 8,
 };
 
@@ -1370,6 +1376,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (r.security !== undefined && !["auto", "always", "off"].includes(r.security)) fail("review.security must be auto, always or off");
     if (r.securityMinSeverity !== undefined && !["critical", "high", "medium"].includes(r.securityMinSeverity)) fail("review.securityMinSeverity must be critical, high or medium");
     if (r.fileFollowUps !== undefined && typeof r.fileFollowUps !== "boolean") fail("review.fileFollowUps must be true or false");
+    if (r.autoApproveFollowUps !== undefined && typeof r.autoApproveFollowUps !== "boolean") fail("review.autoApproveFollowUps must be true or false");
     if (!whole(r.watchDays, 1, 90)) fail("review.watchDays must be 1-90");
     if (!whole(r.holdDays, 0, 90)) fail("review.holdDays must be 0-90");
     if (r.badMergeLabel !== undefined && !(typeof r.badMergeLabel === "string" && r.badMergeLabel.trim())) fail("review.badMergeLabel must be a label name");
