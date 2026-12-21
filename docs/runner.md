@@ -1122,8 +1122,11 @@ Add `launch` to a train to tell users when a version is out:
 
 Once the App Store shows the submitted version as `READY_FOR_DISTRIBUTION` (the runner checks every
 15 minutes), the bot posts the notes to that channel, with an App Store link and one capture from
-each change: the builder's screenshot, or a recording when there's no screenshot. Captures over
-Discord's 10 MB limit are skipped, and a post too long for one Discord message leaves out its last
+each change: the builder's screenshot, or a recording when there's no screenshot. A change that alters UI
+shows a **Before / After** pair instead, when the builder saved both (files named `before-…` and `after-…`, the
+before taken from the unchanged code); a lone "before" shot is never posted. If a pair doesn't fit, only the After
+shot goes out. Captures over
+Discord's 10 MB limit (and past ~24 MB per message) are skipped, and a post too long for one Discord message leaves out its last
 items (never the App Store link). The staff channel gets a note that the post went out. A version
 that never goes live, or that a later version replaces, gets no post. `name` defaults to the
 scheme and `storeUrl` to `https://apps.apple.com/app/id<appId>`. Launch posts need the Discord bot;
