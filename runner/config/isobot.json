@@ -81,6 +81,12 @@
         "repo": "codybontecou/isolated-tech-website",
         "site": "sc-domain:isolated.tech",
         "sitemaps": ["https://isolated.tech/sitemap.xml"]
+      },
+      {
+        "repo": "isolated-tech/Thumble",
+        "site": "https://thumble.io/",
+        "verify": "FILE",
+        "sitemaps": ["https://thumble.io/sitemap.xml"]
       }
     ],
     "removeSitemaps": [
