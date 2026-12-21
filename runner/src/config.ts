@@ -604,7 +604,10 @@ export interface ContentLimits {
 export interface TrainConfig {
   /** App Store Connect app id. */
   appId: string;
-  /** Xcode project or workspace (relative to the repo root) and the scheme to archive. */
+  /**
+   * Xcode project or workspace (relative to the repo root) and the scheme to archive. An `expo` train may leave both
+   * out: it archives `<expo.dir>/ios/<scheme>.xcworkspace`, the workspace prebuild and `pod install` make.
+   */
   project?: string;
   workspace?: string;
   scheme: string;
@@ -613,8 +616,18 @@ export interface TrainConfig {
   everyHours: number;
   /** Warning time between announcing a train and shipping it. */
   holdMinutes: number;
-  /** Commands run in the checkout before archiving (e.g. building a Rust core). */
+  /**
+   * Commands run in the checkout before archiving (e.g. building a Rust core), each a timed step with
+   * ISOBOT_VERSION and ISOBOT_BUILD_NUMBER in its environment (train.ts shipSteps).
+   */
   prepare?: string[];
+  /** An Expo (React Native) app: install, prebuild, version and `pod install` before the archive (train.ts shipSteps). */
+  expo?: ExpoConfig;
+  /**
+   * The app's own release check, run before the upload when files under `paths` changed since the commit that last
+   * passed it, and by the weekly production release for builds it never covered (gate.ts).
+   */
+  gate?: GateConfig;
   /**
    * The Keep a Changelog file the app bundles as its What's New sheet, relative to the repo root. Before `prepare`,
    * a ship writes the entry for the version it builds from the train's notes (the owner's own entry is kept; the
@@ -643,6 +656,46 @@ export interface TrainConfig {
    * build goes to App Review as soon as App Store Connect has processed it, with no beta soak and no weekly slot.
    */
   fastLane?: FastLaneConfig;
+}
+
+export interface ExpoConfig {
+  /** The app's folder, with app.json (or app.config.*) and, after prebuild, ios/. Repo-relative; default the root. */
+  dir?: string;
+  /** Installs the JavaScript dependencies, run at the repo root (where the lockfile of npm workspaces is). Default `npm ci`. */
+  install?: string;
+  /** Run `expo prebuild --platform ios`. Default true; false where ios/ is committed (a bare React Native app). */
+  prebuild?: boolean;
+  /** The app target's Info.plist, repo-relative. Default `<dir>/ios/<scheme>/Info.plist`, where prebuild puts it. */
+  infoPlist?: string;
+  /**
+   * Source provenance the app's config plugin embeds: prebuild gets the shipped commit, its tree and the lockfile's
+   * SHA-256 in these environment variables, and the archived app's Info.plist must carry them under these keys
+   * (checked before the upload). `lockfile` is repo-relative, default package-lock.json.
+   */
+  provenance?: ProvenanceConfig;
+}
+
+export type ProvenanceValue = "commit" | "tree" | "lock";
+
+export interface ProvenanceConfig {
+  env: Partial<Record<ProvenanceValue, string>>;
+  plist: Partial<Record<ProvenanceValue, string>>;
+  lockfile?: string;
+}
+
+export interface GateConfig {
+  /**
+   * Run in the ship's checkout (clean: the train keeps its own files outside it) with ISOBOT_VERSION, ISOBOT_BUILD_NUMBER,
+   * ISOBOT_COMMIT, ISOBOT_GATE_OUTPUT (an evidence folder), ISOBOT_IOS_SIMULATOR with `device`, and ISOBOT_ARCHIVE_APP
+   * (the archived .app) when the ship archived before it. Exit 0 passes.
+   */
+  command: string;
+  /** Path prefixes whose changes make the gate run. Unset: it runs on every ship. */
+  paths?: string[];
+  /** A simulator the gate needs: leased like a job's, from the repo's `devices` and the runner's deviceBudget. */
+  device?: "ios";
+  /** Default 60. */
+  timeoutMinutes?: number;
 }
 
 /** The Play train (playTrain.ts): merged work → the repo's Play release workflow → internal → staged production. */
@@ -681,8 +734,11 @@ export interface TrainChecksConfig {
 }
 
 export interface PlayBumpConfig {
-  /** Gradle file with `versionCode = N` and `versionName = "X.Y.Z"`. */
-  gradle: string;
+  /**
+   * Gradle file with `versionCode = N` and `versionName = "X.Y.Z"`. Optional when `json` holds the version, as in an
+   * Expo app whose android/ prebuild makes: `{ "path": "app.json", "name": "expo.version", "code": "expo.android.versionCode" }`.
+   */
+  gradle?: string;
   /** Keep-a-changelog file that needs an entry for the version (`## [X.Y.Z] - date`). */
   changelog?: string;
   /**
@@ -1597,7 +1653,39 @@ export function validateConfig(config: RunnerConfig): void {
     if (policy.train) {
       const t = policy.train;
       if (!/^\d{6,12}$/.test(t.appId ?? "")) fail(`${name}: train.appId must be a numeric App Store id`);
-      if (!t.scheme || Boolean(t.project) === Boolean(t.workspace)) fail(`${name}: train needs a scheme and exactly one of project or workspace`);
+      if (!t.scheme) fail(`${name}: train needs a scheme`);
+      if (t.project && t.workspace) fail(`${name}: train needs exactly one of project or workspace`);
+      if (!t.project && !t.workspace && !t.expo) fail(`${name}: train needs exactly one of project or workspace (or expo, which archives the workspace prebuild makes)`);
+      if (t.prepare !== undefined && !(Array.isArray(t.prepare) && t.prepare.every(c => typeof c === "string" && c.trim()))) fail(`${name}: train.prepare must be a list of commands`);
+      if (t.expo !== undefined) {
+        const e = t.expo;
+        const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && x === x.trim() && !x.startsWith("/") && !x.split(/[\\/]/).includes("..");
+        if (typeof e !== "object" || e === null || Array.isArray(e)) fail(`${name}: train.expo must be an object`);
+        if ((t.platform ?? "IOS") !== "IOS") fail(`${name}: train.expo builds the iOS app, so train.platform must be IOS`);
+        if (e.dir !== undefined && !rel(e.dir)) fail(`${name}: train.expo.dir must be a repo-relative folder`);
+        if (e.install !== undefined && !(typeof e.install === "string" && e.install.trim())) fail(`${name}: train.expo.install must be a command`);
+        if (e.prebuild !== undefined && typeof e.prebuild !== "boolean") fail(`${name}: train.expo.prebuild must be true or false`);
+        if (e.infoPlist !== undefined && !(rel(e.infoPlist) && /\.plist$/.test(e.infoPlist))) fail(`${name}: train.expo.infoPlist must be a repo-relative .plist file`);
+        if (e.provenance !== undefined) {
+          const p = e.provenance;
+          const keys = (o: unknown) => o && typeof o === "object" && !Array.isArray(o) ? Object.keys(o).sort().join(",") : null;
+          const ok = (o: Record<string, unknown>, pattern: RegExp) => Object.entries(o).every(([k, v]) => ["commit", "tree", "lock"].includes(k) && typeof v === "string" && pattern.test(v));
+          if (!p || typeof p !== "object" || !keys(p.env) || keys(p.env) !== keys(p.plist)) fail(`${name}: train.expo.provenance needs env and plist with the same keys (commit, tree, lock)`);
+          if (!ok(p.env, /^[A-Z_][A-Z0-9_]*$/)) fail(`${name}: train.expo.provenance.env maps commit, tree and lock to environment variable names`);
+          if (!ok(p.plist, /^[A-Za-z_][\w.-]*$/)) fail(`${name}: train.expo.provenance.plist maps commit, tree and lock to Info.plist keys`);
+          if (p.lockfile !== undefined && !rel(p.lockfile)) fail(`${name}: train.expo.provenance.lockfile must be a repo-relative file`);
+        }
+      }
+      if (t.gate !== undefined) {
+        const g = t.gate;
+        if (!g || typeof g !== "object" || Array.isArray(g) || !(typeof g.command === "string" && g.command.trim())) fail(`${name}: train.gate needs a command`);
+        if (g.paths !== undefined && !(Array.isArray(g.paths) && g.paths.length && g.paths.every(x => typeof x === "string" && x.trim() && !x.startsWith("/") && !x.split("/").includes("..")))) {
+          fail(`${name}: train.gate.paths must be repo-relative path prefixes`);
+        }
+        if (g.device !== undefined && g.device !== "ios") fail(`${name}: train.gate.device must be "ios"`);
+        if (g.device && !policy.devices?.ios) fail(`${name}: train.gate.device "ios" leases the repo's devices.ios, which isn't set`);
+        if (g.timeoutMinutes !== undefined && !(g.timeoutMinutes >= 1 && g.timeoutMinutes <= 240)) fail(`${name}: train.gate.timeoutMinutes must be 1–240`);
+      }
       if (!(t.everyHours >= 1)) fail(`${name}: train.everyHours must be at least 1`);
       if (!(t.holdMinutes >= 0)) fail(`${name}: train.holdMinutes must be 0 or more`);
       if ((policy.ownerAutonomy ?? policy.autonomy) !== "merge" && policy.autonomy !== "merge") fail(`${name}: a train only makes sense where isobot merges`);
@@ -1658,7 +1746,8 @@ export function validateConfig(config: RunnerConfig): void {
       }
       if (p.bump) {
         const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && !x.startsWith("/") && !x.split("/").includes("..");
-        if (!rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
+        if (p.bump.gradle !== undefined && !rel(p.bump.gradle)) fail(`${name}: playTrain.bump.gradle must be a repo-relative file`);
+        if (p.bump.gradle === undefined && !p.bump.json?.length) fail(`${name}: playTrain.bump needs a gradle file or json files that hold the version`);
         if (p.bump.changelog !== undefined && !rel(p.bump.changelog)) fail(`${name}: playTrain.bump.changelog must be a repo-relative file`);
         if (p.bump.playOnlyMarker !== undefined && (typeof p.bump.playOnlyMarker !== "string" || !p.bump.playOnlyMarker.trim() || !p.bump.changelog)) fail(`${name}: playTrain.bump.playOnlyMarker must be a non-empty string, with bump.changelog`);
         for (const j of p.bump.json ?? []) if (!rel(j.path) || (!j.name && !j.code)) fail(`${name}: playTrain.bump.json entries need a repo-relative path and a name or code key`);

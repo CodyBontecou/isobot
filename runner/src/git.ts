@@ -334,6 +334,12 @@ export class Repo {
     return result.code === 0 ? result.stdout : null;
   }
 
+  /** The paths that differ between two commits, from the runner's clone (renames split, so both paths count). */
+  async changedFiles(from: string, to: string): Promise<string[]> {
+    const result = await this.git(["diff", "--name-only", "--no-renames", "-z", from, to], this.barePath);
+    return result.stdout.split("\0").filter(Boolean);
+  }
+
   /** Commits between base and sha (0 means the builder changed nothing). */
   async ahead(baseSha: string, sha: string): Promise<number> {
     return Number((await this.git(["rev-list", "--count", `${baseSha}..${sha}`], this.barePath)).stdout.trim());

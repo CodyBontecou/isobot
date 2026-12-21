@@ -447,7 +447,7 @@ export class PlayTrain {
     const base = (await github.compare!(owner, repo, branch, branch)).head;
     const read = async (file: string) => (await github.fileAt!(owner, repo, base, file)).toString("utf8");
     const files: { path: string; content: string }[] = [];
-    files.push({ path: bump.gradle, content: bumpGradle(await read(bump.gradle), running.versionCode, running.versionName) });
+    if (bump.gradle) files.push({ path: bump.gradle, content: bumpGradle(await read(bump.gradle), running.versionCode, running.versionName) });
     for (const j of bump.json ?? []) {
       const values = [...(j.name ? [{ key: j.name, value: running.versionName }] : []), ...(j.code ? [{ key: j.code, value: running.versionCode }] : [])];
       files.push({ path: j.path, content: bumpJson(await read(j.path), values) });

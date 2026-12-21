@@ -4,8 +4,9 @@ import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNote
 import type { Notifier } from "./notify.js";
 import { recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
+import type { GateRunner } from "./gate.js";
 import { ensurePhasedRelease, ownerSkipsPhased, StepError, type AscResult } from "./phasedRelease.js";
-import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
+import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild, type TrainRepo } from "./train.js";
 
 /**
  * The weekly production release: the TestFlight train's builds go to the App Store once a week.
@@ -56,6 +57,12 @@ export interface ProductionDeps {
    * the release log, or null with nothing to apply. A failure doesn't stop the release.
    */
   listing?(owner: string, repo: string): Promise<string | null>;
+  /**
+   * With `train.gate`: runs it on the release's build commit when a TestFlight build the release covers was never
+   * gated (built before the gate was configured), in a checkout from `repo`. Without them such a release fails.
+   */
+  gate?: GateRunner;
+  repo?(owner: string, repo: string): TrainRepo;
 }
 
 interface PendingRelease {
@@ -354,6 +361,7 @@ export class ProductionRelease {
     await github.comment(owner, repo, pending.issue, `🏗 Staging ${pending.version} from TestFlight build ${pending.build}${phased ? ", with a 7-day phased release," : " (no phased release)"} and submitting it for App Review.`);
     store.event(null, "production", `${name} ${pending.version} submitting`);
     try {
+      if (train.gate) await this.ensureGate(owner, repo, train, pending, log);
       const builds = json(await call("find the build", ["builds", "list", "--app", train.appId, "--build-number", pending.build, "--platform", platform, "--output", "json"]));
       const buildId = builds?.data?.[0]?.id as string | undefined;
       if (!buildId) throw new StepError("find the build", `App Store Connect has no build ${pending.build}`);
@@ -423,6 +431,45 @@ export class ProductionRelease {
     store.event(null, "production", `${name} ${pending.version} submitted for App Review (build ${pending.build})`);
     await this.deps.notifier.discord(`${pending.fast ? "🚑" : "🚀"} **${name} ${pending.version}** (build ${pending.build}) submitted for App Review${rollout}; ` +
       `${pending.jobs.length} change${pending.jobs.length === 1 ? "" : "s"}. Check crashes on days 1–2.`);
+  }
+
+  /**
+   * The gate before App Review: every TestFlight build the release covers must have passed it or been covered by a pass
+   * (train.ts records which). Otherwise it runs now on the release's build commit; a failure stops the release.
+   */
+  private async ensureGate(owner: string, repo: string, train: TrainConfig, pending: PendingRelease, log: string[]): Promise<void> {
+    const { store } = this.deps;
+    const key = trainKey(owner, repo, "betas");
+    const history = JSON.parse(store.cursor(key) || "[]") as BetaBuild[];
+    const through = history.find(entry => entry.build === pending.through);
+    const cutoff = through ? Date.parse(through.at) : Infinity;
+    const covered = history.filter(entry => Date.parse(entry.at) <= cutoff);
+    const ungated = covered.filter(entry => !entry.gate);
+    if (!ungated.length) {
+      log.push(`gate: every build is covered (${[...new Set(covered.map(entry => entry.gate!.slice(0, 12)))].join(", ") || "none"})`);
+      return;
+    }
+    const build = history.find(entry => entry.build === pending.build);
+    if (!build?.sha) throw new StepError("pass the release gate", `build ${pending.build} has no recorded commit, so the gate can't run on it; ship a new TestFlight build`);
+    if (!this.deps.gate || !this.deps.repo) throw new StepError("pass the release gate", "this runner can't run the release gate");
+    const git = this.deps.repo(owner, repo);
+    const workspace = `gate__${pending.version}-${pending.build}`;
+    const started = Date.now();
+    let result: { ok: boolean; output: string };
+    try {
+      const dir = await git.checkoutAt(build.sha, workspace);
+      result = await this.deps.gate.run(owner, repo, train.gate!, { sha: build.sha, dir, trigger: "production", version: pending.version, build: pending.build,
+        env: { ISOBOT_VERSION: pending.version, ISOBOT_BUILD_NUMBER: pending.build, ISOBOT_COMMIT: build.sha } });
+    } finally {
+      await git.removeWorkspace(workspace).catch(() => undefined);
+    }
+    const took = Date.now() - started;
+    const name = `${owner}/${repo}`;
+    store.event(null, "train_step", `${name} ${pending.version} production gate ${result.ok ? "ok" : "failed"} in ${Math.round(took / 1000)}s`,
+      { type: "train_step", v: 1, repo: name, version: pending.version, build: pending.build, step: "production gate", ok: result.ok, ms: took });
+    log.push(`gate: ran at ${build.sha.slice(0, 12)} for ${ungated.map(entry => entry.build).join(", ")}: ${result.ok ? "passed" : "failed"} in ${Math.round(took / 1000)}s`);
+    if (!result.ok) throw new StepError("pass the release gate", result.output.trim().slice(-2500));
+    store.setCursor(key, JSON.stringify(history.map(entry => Date.parse(entry.at) <= cutoff && !entry.gate ? { ...entry, gate: build.sha } : entry)));
   }
 
   private busyNote(name: string, status: AppStatus): void {
