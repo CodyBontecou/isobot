@@ -13,6 +13,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { NightlyE2e } from "./nightlyE2e.js";
 import { ParityAudit } from "./parity.js";
 import { Experiments, fetchReportJson } from "./experiments.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
@@ -150,6 +151,8 @@ interface Runtime {
   trainGate: TrainGate;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** The nightly e2e regression run (nightlyE2e.ts); off unless a repository sets e2eNightly.enabled. */
+  nightlyE2e: NightlyE2e;
   /** The weekly iOS/Android feature parity audit (parity.ts); off without config.parity. */
   parity: ParityAudit;
   /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
@@ -559,6 +562,11 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const nightlyE2e = new NightlyE2e({
+    config, store, github, repo: repoFor, devices, checks,
+    notify: text => notifier.discord(text),
+    stopping: () => shuttingDown,
+  });
   const parity = new ParityAudit({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
@@ -724,7 +732,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -865,6 +873,8 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the nightly e2e run looks; inside a repository's window it runs that repository's night (one at a time). */
+const NIGHTLY_E2E_EVERY_MS = 5 * 60_000;
 /** How often the parity audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const PARITY_EVERY_MS = 20 * 60_000;
 /** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
@@ -950,6 +960,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastParity = 0;
   let parityRunning = false;
   let siteAuditRunning = false;
+  let lastNightlyE2e = 0;
+  let nightlyE2eRunning = false;
   let lastExperiments = 0;
   let experimentsRunning = false;
   let lastJobReview = 0;
@@ -1090,6 +1102,13 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    for (const repo of rt.nightlyE2e.repos()) {
+      const settings = rt.nightlyE2e.settings(repo);
+      const last = rt.nightlyE2e.snapshot(repo);
+      items.push({ id: `e2e-nightly:${repo}`, name: `Nightly e2e · ${repo.split("/")[1]}`, cadence: `nightly at ${String(settings.hour).padStart(2, "0")}:00`,
+        lastAt: last?.at ?? null, nextAt: nextDailyAt(now, settings.hour).toISOString(), running: nightlyE2eRunning,
+        detail: `.argent/e2e on main (${settings.platforms.join(", ")}), background devices${last ? `; last night ${last.status}` : ""}` });
+    }
     if (rt.parity.enabled()) items.push({ id: "parity", name: "Parity audit", cadence: `weekly, ${WEEKDAYS[rt.parity.limits.weekday]}`,
       lastAt: lastParity ? new Date(lastParity).toISOString() : null, running: parityRunning,
       nextAt: parityRunning ? null : nextWeeklyAt(now, rt.parity.limits.weekday, rt.parity.limits.hours[0]).toISOString(),
@@ -1202,7 +1221,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1400,6 +1419,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
+        }
+        if (leads("e2e-nightly") && !nightlyE2eRunning && Date.now() - lastNightlyE2e > NIGHTLY_E2E_EVERY_MS && rt.nightlyE2e.enabled()) {
+          lastNightlyE2e = Date.now();
+          nightlyE2eRunning = true;
+          // Beside the cycle, one repository at a time (it holds devices for up to its maxMinutes); failures are reported, not thrown.
+          void rt.nightlyE2e.tick().then(report => { if (report) console.log(`[e2e-nightly] ${report.repo}: ${report.status}`); })
+            .catch(error => console.warn(`[e2e-nightly] failed: ${(error as Error).message}`))
+            .finally(() => { nightlyE2eRunning = false; });
         }
         if (leads("parity") && !parityRunning && Date.now() - lastParity > PARITY_EVERY_MS && rt.parity.enabled()) {
           lastParity = Date.now();
@@ -2080,6 +2107,9 @@ const HELP = `isobot runner
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
+  e2e-nightly [run <owner/repo> | status]
+                      Run a repository's nightly e2e suite on main now (run), or print each repository's last night
+                      (status, the default)
   parity [sync [owner/repo] | checkin]
                       Compare the iOS and Android apps of the next repository not audited this week, or the one
                       named, now, and file the drifts (sync), or print each app's last audit (checkin, the default)
@@ -2667,6 +2697,26 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "e2e-nightly": {
+      const [what = "status", arg] = process.argv.slice(3);
+      if (!rt.nightlyE2e.enabled()) {
+        console.error("The nightly e2e run is off: add \"e2eNightly\": { \"enabled\": true, \"setup\": { … } } to a repository with devices.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "run") {
+        // Runs the night now (outside its window), on the same background devices; files or closes the issue too.
+        const report = await rt.nightlyE2e.tick(true, arg);
+        console.log(report ? JSON.stringify(report, null, 1) : "Nothing ran.");
+        if (report?.status === "failing") process.exitCode = 1;
+        return;
+      }
+      for (const repo of rt.nightlyE2e.repos()) {
+        const last = rt.nightlyE2e.snapshot(repo);
+        console.log(`${repo}: ${last ? `${last.night} ${last.status} (${last.runs.filter(r => r.ok).length}/${last.runs.filter(r => !r.refused).length} passed)${last.issue ? ` ${last.issue}` : ""}` : "not run yet"}`);
+      }
       return;
     }
     case "parity": {
