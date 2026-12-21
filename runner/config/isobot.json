@@ -125,14 +125,15 @@
     "instarep.ly": "codybontecou/Instarep.ly",
     "whereday": "codybontecou/whereday",
     "iso.me": "codybontecou/whereday",
-    "vox.md": "codybontecou/vox.md"
+    "vox.md": "codybontecou/vox.md",
+    "thumble": "isolated-tech/Thumble"
   },
   "vox": {
     "conversation": "isobot",
     "autoApprove": true,
     "minAutoApproveConfidence": 0.7,
     "maxProposalsPerNote": 3,
-    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly."
+    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly; \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
   },
   "autoApprove": {
     "sources": [
@@ -769,7 +770,32 @@
           "avd": "isobot-api35"
         }
       },
-      "notes": "Thumble: a phone gamepad for World of Warcraft (ConsolePort). npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
+      "siteAudit": {
+        "site": "thumble.io",
+        "paths": [
+          "apps/website/"
+        ],
+        "sources": [
+          "apps/mobile/src/purchases/",
+          "apps/mobile/src/app/pro.js",
+          "apps/mobile/app.json",
+          "docs/monetization-setup.md",
+          "docs/app-store-release/"
+        ],
+        "storeUrls": [
+          "https://apps.apple.com/app/id6826421489",
+          "https://play.google.com/store/apps/details?id=com.thumble.android"
+        ],
+        "notes": "thumble.io is a Cloudflare Pages site built from apps/website (website.yml deploys main), including the /zh-hans/ translation. Thumble is a general phone game controller; WoW/ConsolePort pages are labelled as a game integration. Receivers for macOS, Windows and Linux download from /download."
+      },
+      "aso": {
+        "appId": "6826421489",
+        "autonomy": "propose",
+        "play": {
+          "packageName": "com.thumble.android"
+        }
+      },
+      "notes": "Thumble: a phone game controller for games on Mac and PC that support a controller; World of Warcraft (ConsolePort) is one integration, not the product, so general copy stays game-neutral. npm workspaces, Node 22+: the Expo (React Native) app for iPhone and Android (apps/mobile, workspace @tapping/mobile; App Store 6826421489 com.thumble.ios, Play com.thumble.android), a shared controller/layout package (packages/controller), profile tools and MCP server (packages/profile-tools), the desktop design workspace (packages/desktop-workspace), native receivers (apps/receiver for macOS, apps/receiver-desktop in Python for Windows/Linux), a Cloudflare cloud Worker (apps/cloud), a downloads Worker (apps/downloads), the WoW addon (addons/) and the website (apps/website). The checks mirror the source jobs of .github/workflows/mobile.yml, desktop-workspace.yml and website.yml; the simulator/emulator smoke tests and native receiver packaging run only in GitHub CI. A merge to main deploys the website through website.yml (Cloudflare Pages). Mobile store builds, receiver installers and the cloud/downloads Workers ship by hand: say in the PR when a change needs one. Keep store and release ledgers (docs/app-store-release/, docs/evidence/) truthful: never record a release, review or test result that didn't happen. AI controller generation stays off by default behind its exact-string flags."
     }
   }
 }

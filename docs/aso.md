@@ -21,7 +21,7 @@ app that measures App Store search. Code: `runner/src/aso.ts`.
    phrases worth measuring. The runner then measures the new phrases (`keywords_import`) and the draft itself
    (`audit.option.add`) through the tracker, and posts the exact diff with those measurements to the staff channel.
 
-4. **Apply.** With `autonomy: "apply"` (all four apps), isobot applies its own proposals; with `propose`, an owner's ✅
+4. **Apply.** With `autonomy: "apply"` (Health.md, GitSync.md, Whereday, Vox.md), isobot applies its own proposals; with `propose` (Thumble, while it is new), an owner's ✅
    does. See [Applying a proposal](#applying-a-proposal).
 5. **Learn.** Each applied change is kept (`aso:<appId>:history`). Once its version is live, the next research run
    sees how ranks moved since, so it keeps what worked and undoes what lost ground.
