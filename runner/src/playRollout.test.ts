@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { validateConfig, type RunnerConfig } from "./config.js";
 import type { PlayIssue } from "./crashes.js";
+import { GoogleApiError } from "./google.js";
 import { nextStage, PlayRollout, stageIndex, type TrackRelease } from "./playRollout.js";
 import { Store } from "./store.js";
 import { testConfig } from "./testing.js";
@@ -27,7 +28,10 @@ class FakePlay {
     if (url.endsWith("/edits") && method === "POST") { this.draft = structuredClone(this.releases); return { id: "e1" }; }
     if (url.endsWith("/edits/e1/tracks/production") && method === "GET") return { track: "production", releases: this.draft };
     if (url.endsWith("/edits/e1/tracks/production") && method === "PUT") {
-      this.draft = (init.body as { releases: TrackRelease[] }).releases;
+      const releases = (init.body as { releases: TrackRelease[] }).releases;
+      // Play rejects a track with two completed releases (HTTP 400 "Only one completed release is allowed.").
+      if (releases.filter(r => r.status === "completed").length > 1) throw new GoogleApiError(400, "HTTP 400: Only one completed release is allowed.");
+      this.draft = releases;
       this.puts.push(this.draft);
       return init.body;
     }
@@ -88,6 +92,8 @@ test("a live rollout holds 2 days at 20%, 5 at 50%, then goes to everyone", asyn
   assert.equal((await rollout.tick(true))[0].action, "advance");
   assert.equal(play.releases[0].status, "completed");
   assert.equal("userFraction" in play.releases[0], false);
+  // Everyone gets it: the completed release it replaces leaves the track.
+  assert.deepEqual(play.releases.map(r => r.name), ["2.1.0"]);
   assert.match(posts.at(-1)!, /\*\*everyone\*\*/);
   assert.equal((await rollout.tick(true))[0].action, "none");
 });

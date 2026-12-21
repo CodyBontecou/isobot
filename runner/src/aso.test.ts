@@ -21,6 +21,8 @@ class FakeTracker implements AsoClient {
   listings: unknown = [{ locale: "en-US", name: CURRENT.name, subtitle: CURRENT.subtitle, keywords: CURRENT.keywords, promotional_text: CURRENT.promotionalText, fetched_at: "2026-11-20T00:00:00Z" }];
   options: unknown[] = [];
   fail: Record<string, string> = {};
+  /** What the `health` tool answers (all well by default). */
+  health: unknown = { at: "", stores: {}, apps: [], databaseBytes: 0, warnings: [] };
   /** Board rows the tracker has after a keywords_import (it measures what it imports). */
   imported: Row[] = [];
   async call(tool: string, args: Record<string, unknown>, options: { wait?: boolean } = {}) {
@@ -28,6 +30,7 @@ class FakeTracker implements AsoClient {
     if (tool === "keywords_import" && this.imported.length) this.board.concepts[0].cells.push(...board(this.imported).concepts[0].cells);
     if (this.fail[tool]) throw new Error(this.fail[tool]);
     if (tool === "board_get") return this.board;
+    if (tool === "health") return this.health;
     if (tool === "listing_get") return this.listings;
     if (tool === "audit_get") return { options: this.options };
     if (tool === "audit.option.add") {
@@ -523,4 +526,32 @@ test("research reads the last measured rank, dated, when the tracker's latest ch
   assert.equal(r.stale, 1);
   assert.equal(r.failure, "Not attempted: Apple rate limit");
   assert.deepEqual(r.cells.map(c => [c.text, c.rank, c.measuredOn ?? null]), [["git sync", 3, null], ["git client", 11, "2026-12-15"]]);
+});
+
+test("each pass reads the tracker's health: a stall is posted once, kept in a shared cursor, and told to research", async () => {
+  const t = setup({ autonomy: "apply" }, "2026-12-21T10:00:00");
+  const health = {
+    at: "2026-12-21T10:00:00Z",
+    stores: { appstore: { pausedUntil: null, blockStreak: 2, lastSuccessAt: "2026-12-14T23:10:00Z", lastFailure: { at: "2026-12-21T09:00:00Z", error: "The App Store is rate-limiting this computer." }, last24h: { ok: 0, failed: 384, skipped: 1000 } } },
+    apps: [], databaseBytes: 1, warnings: [],
+  };
+  t.tracker.health = health;
+  await t.train.checkTracker();
+  assert.equal(t.posts.filter(p => /ASO Tracker/.test(p)).length, 1);
+  assert.match(t.posts.at(-1)!, /App Store searches haven't gone through since 2026-12-14 23:10 UTC/);
+  assert.ok(t.store.cursor("aso:tracker:health"), "kept for the board and the other runners");
+  assert.match(t.train.trackerLine(), /^tracker ⚠️ App Store searches/);
+  await t.train.checkTracker();
+  assert.equal(t.posts.filter(p => /ASO Tracker/.test(p)).length, 1, "not again within the day");
+
+  t.store.setCursor("aso:6758960270:report", "2026-12-21");
+  t.setOutput(DRAFT);
+  await t.train.maybeResearch(t.app);
+  assert.match(t.agents.at(-1)!.prompt, /ASO Tracker problems right now \(ranks below may be days old[\s\S]*- App Store searches haven't gone through/);
+
+  // A tracker too old to have the tool: the pass goes on, and it counts as a failed read.
+  t.tracker.health = { ok: true };
+  await t.train.checkTracker();
+  assert.equal(t.train.trackerState()!.failures, 1);
+  assert.match(t.train.trackerState()!.lastError!, /older than its health tool/);
 });

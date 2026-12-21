@@ -37,6 +37,17 @@ function setup(output: unknown, when = new Date(2026, 11, 9, 3, 0)) {
   return { audit, config, store, github, inputs, posted, setNow: (d: Date) => { now = d; }, setOutput: (o: unknown) => { out = o; } };
 }
 
+test("shared mode audits only the platform-specific code of one cross-platform app", () => {
+  const rules = parityRules("codybontecou/screentime.md", { mode: "shared", ios: ["modules/screen-time/ios"], android: ["modules/screen-time/android"], shared: ["src", "client"], notes: "Data differs by OS." });
+  assert.match(rules, /one cross-platform app \(Expo\/React Native\)/);
+  assert.match(rules, /The cross-platform app: `src`, `client`\. iOS-only native code: `modules\/screen-time\/ios`\. Android-only native code: `modules\/screen-time\/android`\./);
+  assert.match(rules, /Platform\.OS/);
+  assert.match(rules, /Never point `target` at the generated ios\/ or android\/ directories/);
+  assert.match(rules, /Data differs by OS\./);
+  assert.doesNotMatch(rules, /inventory the user-facing features of each app/, "not the two-codebase method");
+  assert.match(parityTask("<!-- isobot:parity:0123456789abcdef -->")!, /never create or edit the generated ios\/ and android\/ directories/);
+});
+
 test("parseDrifts normalizes features, drops drifts without a side, reference or spec", () => {
   const { drifts, features } = parseDrifts({ summary: "x", features: 41.7, drifts: [CSV, { ...CSV, missingOn: "web" }, { ...CSV, reference: [] }, { ...CSV, spec: "" }, { ...CSV, gap: "?", size: "huge" }] });
   assert.equal(features, 41);
@@ -157,4 +168,8 @@ test("validateConfig checks the parity blocks, and the live config's are valid",
   assert.throws(() => validateConfig(config), /parity.ios/);
   config.repos["codybontecou/time.md"].parity = { ios: ["ios"], android: [] };
   assert.throws(() => validateConfig(config), /parity.android/);
+  config.repos["codybontecou/time.md"].parity = { mode: "shared", ios: ["modules/x/ios"], android: ["modules/x/android"] };
+  assert.throws(() => validateConfig(config), /required in shared mode/);
+  config.repos["codybontecou/time.md"].parity = { mode: "hybrid" as "shared", ios: ["a"], android: ["b"], shared: ["c"] };
+  assert.throws(() => validateConfig(config), /parity.mode/);
 });

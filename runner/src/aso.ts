@@ -5,6 +5,7 @@ import type { GitHubApi } from "./github.js";
 import type { AnalyticsView } from "./analytics.js";
 import { PLAY_FIELDS, type PlayField, type PlayListing, type PlayPublisher } from "./google.js";
 import { lostPhrases, mustKeepList, mustKeepRule } from "./listingKeep.js";
+import { nextTrackerState, trackerLine, type TrackerHealth, type TrackerState } from "./asoHealth.js";
 import { parsePlayProposal, playChanged, playFieldName, playProposalMessage, playRules, PLAY_PROPOSAL_SCHEMA, type PlayProposal } from "./play.js";
 import type { PlayAnalytics } from "./playAnalytics.js";
 import type { Store } from "./store.js";
@@ -524,6 +525,8 @@ const DEFAULTS: Required<Omit<AsoLimits, "cli" | "appBinary" | "appPath" | "repo
 };
 /** Snapshots older than this are dropped. */
 const KEEP_DAYS = 120;
+/** The ASO Tracker's last health check (asoHealth.ts). */
+const TRACKER_KEY = "aso:tracker:health";
 
 export class AsoTrain {
   constructor(private deps: AsoDeps) {}
@@ -537,8 +540,13 @@ export class AsoTrain {
     return hour >= this.limits.hours[0] && hour < this.limits.hours[1];
   }
 
-  /** One pass: every app's snapshot and weekly report, then at most one research run. */
+  /** One pass: the tracker's health, every app's snapshot and weekly report, then at most one research run. */
   async tick(): Promise<void> {
+    try {
+      await this.checkTracker();
+    } catch (error) {
+      console.warn(`[aso] tracker health: ${(error as Error).message}`);
+    }
     let researched = false;
     for (const app of asoApps(this.deps.config)) {
       let cells: Cell[] | undefined;
@@ -553,6 +561,49 @@ export class AsoTrain {
         }
       }
     }
+  }
+
+  /** The last tracker health check (a shared cursor, so every runner's board can show it). */
+  trackerState(): TrackerState | null {
+    const raw = this.deps.store.cursor(TRACKER_KEY);
+    return raw ? JSON.parse(raw) as TrackerState : null;
+  }
+
+  /** One line on the tracker for the board's schedule. */
+  trackerLine(): string {
+    return trackerLine(this.trackerState());
+  }
+
+  /**
+   * Reads the tracker's `health` and tells the owner when ranks stop arriving (asoHealth.ts): once when a problem
+   * starts or changes, daily while it lasts, and once when it clears.
+   */
+  async checkTracker(): Promise<TrackerState> {
+    const watched = asoApps(this.deps.config).map(a => ({ id: a.aso.appId, store: a.store }));
+    let read: { health: TrackerHealth } | { error: string };
+    try {
+      const health = await this.deps.tracker.call("health", {}, { timeoutMs: 60_000 }) as TrackerHealth;
+      read = health && typeof health === "object" && health.stores && Array.isArray(health.apps)
+        ? { health }
+        : { error: "the tracker's health answer has no stores (is the tracker older than its health tool?)" };
+    } catch (error) {
+      read = { error: (error as Error).message };
+    }
+    const { state, post } = nextTrackerState(this.trackerState(), read, this.now(), watched);
+    this.deps.store.setCursor(TRACKER_KEY, JSON.stringify(state));
+    if (post) {
+      this.deps.store.event(null, "aso_tracker", post.replace(/\*\*/g, "").slice(0, 1000));
+      await this.deps.notifier.discord(post);
+    }
+    return state;
+  }
+
+  /** For research: what's wrong with the tracker's numbers right now, or "". */
+  private trackerCaveat(): string {
+    const problems = this.trackerState()?.problems ?? [];
+    return problems.length
+      ? `ASO Tracker problems right now (ranks below may be days old; say so, and don't read a missing rank as a lost one):\n${problems.map(p => `- ${p.text}`).join("\n")}`
+      : "";
   }
 
   /** Copies the tracker's latest measured ranks into the runner's daily snapshots; returns the board's cells. */
@@ -1139,6 +1190,7 @@ export class AsoTrain {
       `Current Google Play listing (JSON):\n${JSON.stringify(current, null, 1)}`,
       `Other languages on Play: ${Object.keys(listings).filter(l => l !== language).join(", ") || "none"} (not part of this draft)`,
       `Measured phrases on Google Play (${cells.length} tracked in ${storefront}${seeded ? `; ${seeded} were just seeded from the App Store app's phrases with the most demand` : ""}). phrase | Play rank | results shown | App Store demand:\n${table.join("\n") || "(none measured yet)"}`,
+      this.trackerCaveat(),
       previous ? `Your previous Play proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 6000)}` : "No previous Play proposal.",
       this.outcomes(app),
       ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search; when Play files traffic under "Other" the search share is unknown, not zero, so don't read it as no search traffic):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
@@ -1207,6 +1259,7 @@ export class AsoTrain {
       `App: ${this.name(app)} (App Store id ${appId})`, `Locale: ${locale} · storefront: ${storefront}`, `Today: ${localDay(this.now())}`,
       `Current listing${refresh}:\n${JSON.stringify({ name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, null, 1)}`,
       `Measured phrases (${board.length} tracked in ${storefront}, ${cells.length} with a measurement${freshness}; up to 150 with the highest demand). phrase | rank | demand | difficulty | coverage:\n${table.join("\n") || "(none measured yet)"}`,
+      this.trackerCaveat(),
       previous ? `Your previous proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 4000)}` : "No previous proposal.",
       this.outcomes(app),
       this.aiHints(app),
