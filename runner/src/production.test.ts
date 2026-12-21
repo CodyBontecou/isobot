@@ -346,7 +346,7 @@ test("a fast-lane build waits while a version is in App Review", async () => {
   assert.ok(t.releaseIssue());
 });
 
-test("an approved ASO listing goes onto the staged version before submission, and its failure doesn't stop the release", async () => {
+test("an approved ASO listing goes onto the staged version before What's New and submission, and its failure doesn't stop the release", async () => {
   for (const fails of [false, true]) {
     const t = setup({ listing: async () => { if (fails) throw new Error("asc down"); return "keywords set on 3.0.5"; } });
     t.betas([entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")])]);
@@ -357,7 +357,8 @@ test("an approved ASO listing goes onto the staged version before submission, an
     await t.run();
     const verbs = t.calls.map(c => c.slice(0, 3).join(" "));
     const at = verbs.indexOf(`listing ${OWNER} ${NAME}`);
-    assert.ok(at > verbs.indexOf("release stage --app") && at > verbs.lastIndexOf("localizations update --id"), "after staging and What's New");
+    // Before What's New, so a locale the listing adds (es-MX, say) gets What's New too.
+    assert.ok(at > verbs.indexOf("versions list --app") && at < verbs.indexOf("localizations list --version"), "after staging, before What's New");
     assert.ok(at < verbs.indexOf("review submit --app"), "before submission");
     assert.equal(verbs.at(-1), "review submit --app", fails ? "submitted anyway" : "submitted");
   }
