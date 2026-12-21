@@ -11,7 +11,8 @@ import type { Store } from "./store.js";
  *
  *   - stats/installs/installs_<pkg>_<YYYYMM>_overview.csv: daily user installs and uninstalls
  *   - stats/store_performance/store_performance_<pkg>_<YYYYMM>_traffic_source.csv: store listing visitors and
- *     acquisitions by traffic source (Google Play search, explore, third-party referrals)
+ *     acquisitions by traffic source (Google Play search, explore, third-party referrals). Below Play's privacy
+ *     threshold every column of a day's row reads "Other": the totals are real, the source split is unknown
  *   - stats/ratings/ratings_<pkg>_<YYYYMM>_overview.csv: the average of the day's new ratings (0 when there were
  *     none) and the app's overall average. Play gives no count of ratings, and writes no file before an app's first
  *     rating
@@ -32,6 +33,9 @@ export interface PlayDay {
   /** The same from Google Play search only. */
   searchVisitors?: number;
   searchAcquisitions?: number;
+  /** The part Play put under traffic source "Other": rows it won't attribute (its privacy threshold), not zero search. */
+  otherVisitors?: number;
+  otherAcquisitions?: number;
   userInstalls?: number;
   userUninstalls?: number;
   /** Devices the app is installed on that day (Play's "Active Device Installs"). */
@@ -207,6 +211,8 @@ export function ratingsText(r: PlayRatings): string {
 /**
  * store_performance_…_traffic_source.csv → day → listing visitors and acquisitions, all sources and search only.
  * Rows split by search term are summed into their source; an "all" row, when Play writes one, isn't added twice.
+ * Rows Play groups as "Other" (for small apps, all of them) are counted apart, so the search share is only stated
+ * for visitors whose source Play gave.
  */
 export function parseStorePerformance(rows: Record<string, string>[]): Map<string, PlayDay> {
   const days = new Map<string, PlayDay>();
@@ -223,6 +229,9 @@ export function parseStorePerformance(rows: Record<string, string>[]): Map<strin
     if (source.includes("search")) {
       if (visitors !== undefined) d.searchVisitors = (d.searchVisitors ?? 0) + visitors;
       if (acquisitions !== undefined) d.searchAcquisitions = (d.searchAcquisitions ?? 0) + acquisitions;
+    } else if (source === "other") {
+      if (visitors !== undefined) d.otherVisitors = (d.otherVisitors ?? 0) + visitors;
+      if (acquisitions !== undefined) d.otherAcquisitions = (d.otherAcquisitions ?? 0) + acquisitions;
     }
     days.set(day, d);
   }
@@ -408,14 +417,14 @@ export function unzip(data: Buffer): Map<string, Buffer> {
   return files;
 }
 
-export interface PlayWeek { days: number; visitors: number; acquisitions: number; searchVisitors: number; searchAcquisitions: number; userInstalls: number; userUninstalls: number; orders: number; newOrders: number; refunds: number; charged: Record<string, number>; hasStore: boolean; hasSales: boolean }
+export interface PlayWeek { days: number; visitors: number; acquisitions: number; searchVisitors: number; searchAcquisitions: number; otherVisitors: number; otherAcquisitions: number; userInstalls: number; userUninstalls: number; orders: number; newOrders: number; refunds: number; charged: Record<string, number>; hasStore: boolean; hasSales: boolean }
 
 export function sumPlay(days: { day: string; m: PlayDay }[]): PlayWeek {
-  const w: PlayWeek = { days: days.length, visitors: 0, acquisitions: 0, searchVisitors: 0, searchAcquisitions: 0, userInstalls: 0, userUninstalls: 0, orders: 0, newOrders: 0, refunds: 0, charged: {}, hasStore: false, hasSales: false };
+  const w: PlayWeek = { days: days.length, visitors: 0, acquisitions: 0, searchVisitors: 0, searchAcquisitions: 0, otherVisitors: 0, otherAcquisitions: 0, userInstalls: 0, userUninstalls: 0, orders: 0, newOrders: 0, refunds: 0, charged: {}, hasStore: false, hasSales: false };
   for (const { m } of days) {
     if (m.visitors !== undefined) w.hasStore = true;
     if (m.orders !== undefined || m.refunds !== undefined) w.hasSales = true;
-    for (const k of ["visitors", "acquisitions", "searchVisitors", "searchAcquisitions", "userInstalls", "userUninstalls", "orders", "newOrders", "refunds"] as const) w[k] += m[k] ?? 0;
+    for (const k of ["visitors", "acquisitions", "searchVisitors", "searchAcquisitions", "otherVisitors", "otherAcquisitions", "userInstalls", "userUninstalls", "orders", "newOrders", "refunds"] as const) w[k] += m[k] ?? 0;
     for (const [c, v] of Object.entries(m.charged ?? {})) w.charged[c] = Math.round(((w.charged[c] ?? 0) + v) * 100) / 100;
   }
   return w;
@@ -428,6 +437,17 @@ const addDays = (day: string, by: number) => new Date(Date.parse(`${day}T12:00:0
 /** "2026-11" → "2026-12"; and a month's last day, "2026-11" → "2026-11-30". */
 const nextMonth = (month: string) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 15)).toISOString().slice(0, 7);
 const monthEnd = (month: string) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).toISOString().slice(0, 10);
+
+/**
+ * The search share of a week's listing visitors. Play files a small app's traffic under "Other" (its privacy
+ * threshold), so the share is given only over the visitors Play attributed, and called unknown when it attributed none.
+ */
+export function searchText(a: PlayWeek): string {
+  const attributed = a.visitors - a.otherVisitors;
+  if (attributed <= 0) return `traffic source split unavailable (Play files all ${a.visitors.toLocaleString("en-US")} visitors under "Other", below its privacy threshold; search share unknown, not zero)`;
+  const of = a.otherVisitors ? ` of the ${attributed.toLocaleString("en-US")} visitors Play attributed (${a.otherVisitors.toLocaleString("en-US")} more under "Other")` : " of visitors";
+  return `from search ${pct(a.searchVisitors, attributed)}%${of}, ${a.searchAcquisitions.toLocaleString("en-US")} installs`;
+}
 
 /** The weekly ASO report's Play line: the last 7 days with listing numbers against the 7 before. */
 export function playWeekText(thisWeek: { day: string; m: PlayDay }[], lastWeek: { day: string; m: PlayDay }[]): string | null {
@@ -442,7 +462,7 @@ export function playWeekText(thisWeek: { day: string; m: PlayDay }[], lastWeek: 
     const conv = pct(a.acquisitions, a.visitors);
     const convB = b ? pct(b.acquisitions, b.visitors) : null;
     if (conv !== null) parts.push(`visitor → install ${conv}%${convB !== null ? ` (was ${convB}%)` : ""}`);
-    if (a.visitors) parts.push(`from search ${pct(a.searchVisitors, a.visitors)}% of visitors, ${a.searchAcquisitions.toLocaleString("en-US")} installs`);
+    if (a.visitors) parts.push(searchText(a));
   }
   if (a.userInstalls) parts.push(item("new users", a.userInstalls, b?.userInstalls));
   if (a.hasSales) {
@@ -518,8 +538,9 @@ export class PlayAnalytics {
       ] as const) {
         for (const o of await listObjects(auth, bucket, prefix)) {
           if (!o.name.endsWith(suffix) || !within.some(m => o.name.includes(`_${m}_`))) continue;
-          // ":2": installs files read before active device installs were kept are read once more.
-          const data = await fresh(o.name, parse === parseInstalls ? `${o.generation}:2` : o.generation);
+          // ":2": installs files read before active device installs were kept, and store performance files read
+          // before "Other" traffic was kept apart, are read once more.
+          const data = await fresh(o.name, parse === parseInstalls || parse === parseStorePerformance ? `${o.generation}:2` : o.generation);
           if (data) this.merge(pkg, parse(parseCsv(decodeReport(data))));
         }
       }

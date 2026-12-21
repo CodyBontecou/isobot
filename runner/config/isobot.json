@@ -3,8 +3,8 @@
   "triageMinutes": 2,
   "maxConcurrentJobs": 3,
   "cloudDuties": [
-    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "i18n",
-    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
+    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "parity", "i18n",
+    "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
     "experiments"
   ],
   "deviceBudget": {
@@ -62,11 +62,13 @@
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
+  "parity": { "autoApprove": true },
   "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
   "playRollout": {},
   "betas": {},
+  "reporters": {},
   "pricing": {},
   "searchConsole": {
     "sites": [
@@ -115,6 +117,7 @@
   },
   "trustedAuthors": [],
   "trustedPrAuthors": ["dependabot[bot]"],
+  "fastLand": true,
   "discordCategories": {
     "time.md": "codybontecou/time.md",
     "health.md": "codybontecou/health-md",
@@ -305,6 +308,7 @@
       "ownerAutonomy": "merge",
       "aso": { "appId": "6757763969", "autonomy": "apply", "play": { "packageName": "com.healthmd.android" } },
       "pricing": { "autonomy": "apply" },
+      "parity": {"ios": ["apps/apple/HealthMd", "apps/apple/HealthMdWidgets", "apps/apple/Packages"], "android": ["apps/android"], "shared": ["packages/healthmd-core-rust", "packages/contracts"], "manifest": "docs/features/feature-parity.md", "notes": "packages/contracts/product-capabilities.json is the machine-readable capability ledger: its apple_only, android_only and platform-distinct entries are deliberate, and docs/architecture/cross-platform-unification-policy.md says what must match. Exports must be identical for the same data (the export contract under apps/android/docs/export-contract/). The Apple app also runs on the Mac; Mac-only features, the CLI and the watch app aren't compared."},
       "siteAudit": {
         "site": "healthmd.app",
         "paths": ["apps/website/"],
@@ -391,6 +395,7 @@
       },
       "aso": { "appId": "6758960270", "autonomy": "apply", "play": { "packageName": "com.bontecou.syncmd" } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "parity": {"ios": ["Sync.md", "SyncWidget", "SharedSources", "Packages"], "android": ["android"], "manifest": "android/FEATURE_PARITY.md", "notes": "iOS leads; the Android app is catching up to it. The Obsidian plugin, the workers and oauth-server aren't apps and aren't compared."},
       "siteAudit": {
         "site": "gitsync.md",
         "paths": ["site/"],
@@ -508,8 +513,9 @@
         "indexNow": "$HOME/.local/bin/indexnow submit --host whereday.com --key-dir marketing/public --confirm",
         "notes": "Site source: marketing/ (Cloudflare Pages deploys main). New article: body HTML in marketing/content/<slug>.html (sections with h2 ids, an article-toc nav, no <html>/<head>). Add a PAGES entry in marketing/scripts/build_seo_pages.py with path /blog/<slug>/, section Guides, section_path /blog/, breadcrumb, type BlogPosting, title ('… — Whereday'), headline, description, lede, published, modified, source, optional image/image_alt from /screenshots/, and RELATED next steps. Add a visible link in marketing/public/blog/index.html (the build syncs its JSON-LD). Run python3 marketing/scripts/build_site.py and commit all regenerated marketing/public output; never patch generated HTML. Tools go under /tools/ with local_file_tool: true (no analytics) and get linked from /tools/. App Store CTA: https://apps.apple.com/app/id6761960794 ('Download free for iPhone'). Real dates; change modified only on a material update. Example data is synthetic and labelled as such. Keep the distinction between new-user plans and existing-user rights. English only."
       },
-      "aso": { "appId": "6761960794", "autonomy": "apply", "play": { "packageName": "com.bontecou.whereday" } },
+      "aso": { "appId": "6761960794", "autonomy": "apply", "mustKeep": ["iso.me"], "notes": "iso.me is the app's former name (renamed to Whereday in 2.0, Nov 2026). People still search the App Store for it: Whereday ranked #1 for iso.me until Apple stopped matching the old name on Dec 12, 2026. Keep iso.me in the App Store keyword field.", "play": { "packageName": "com.bontecou.whereday" } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "parity": {"ios": ["IsoMe", "IsoMeWidget", "Shared"], "android": ["android"], "notes": "Earlier iOS-to-Android reconciliation is in android/PARITY_RECONCILIATION.md and android/ios-baseline.json, and output parity (exports, imports, file names, distances) is pinned by the *ParityTest.kt suites under android/. The watch app isn't compared."},
       "siteAudit": {
         "site": "whereday.com",
         "paths": ["marketing/"],
@@ -627,6 +633,7 @@
       },
       "aso": { "appId": "6758967337", "autonomy": "apply", "play": { "packageName": "md.vox.android", "notes": "The Play listing must describe the Wear OS app and its watch-face complication: Google rejected the Wear OS release (December 2026) when an earlier rewrite dropped that section. Keep the \"On your Wear OS watch\" section whole." } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
+      "parity": {"ios": ["Voxboard", "Voxboard App Shared", "Voxboard Keyboard", "Voxboard Share Extension", "Voxboard Widget", "Voxboard Watch", "Voxboard Watch Shared", "Voxboard Watch Widget", "Packages/VoxboardShared"], "android": ["apps/android"], "shared": ["Packages/contracts", "Packages/vox-core-rust"], "notes": "Earlier parity work and its capability ledger: docs/android-ios-parity-execution-plan.md and docs/android-*-parity-*.md. Family plans and discounted family upgrades are deliberately Apple-only (docs/architecture/adr-0024-android-individual-only-monetization.md). The Apple Watch app's counterpart is the Wear OS app under apps/android, so watch features are compared; the Mac app isn't. Markdown written to the vault and its paths must match across platforms (docs/architecture/adr-0002-exact-markdown-logical-path-parity.md)."},
       "siteAudit": {
         "site": "vox.isolated.tech",
         "paths": ["website/", "website-content/"],

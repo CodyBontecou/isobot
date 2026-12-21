@@ -46,11 +46,40 @@ allowlist (`ISOBOT_CHAT_USERS`) count.
   editable app info, and go live with it. The staff channel hears what was written, and where.
 - **🛑** dismisses the proposal. One nobody answers expires after 14 days. A new proposal replaces an unanswered one.
 - While an approved proposal waits for a version, no new research runs, so nothing is drafted over it.
-- The release trains ship to TestFlight, so they never open an App Store version. Whoever prepares an App Store
-  release can run `aso <repo> apply` right after creating the version instead of waiting for the next poll, which
-  matters when the version is created and submitted in one step.
+- The weekly App Store release (`runner/src/production.ts`) stages a version and submits it in the same pass, so
+  the version is never in Prepare for Submission long enough for the poll to find it. The release train therefore
+  hands the staged version to the ASO train before it sets What's New and submits: the waiting name, subtitle,
+  keywords and extra locales go onto it there. A listing write that fails never holds the release; the ASO train
+  posts the failure and keeps the draft for the next version. Whoever stages a version by hand can still run
+  `aso <repo> apply` right after creating it.
 - A failed write is posted once and retried on every poll. Writes go through the runner's `asc` (its App Store
   Connect key), never through ASO Tracker, whose key can't write.
+
+### The owner's own draft
+
+`aso <repo> set <draft.json>` writes a listing the owner decided on, through the same path: it's approved at
+once, the promotional text goes live, and the rest waits for the next version like an approved proposal. Fields
+the file leaves out stay as they are live; Apple's limits are checked first. Research doesn't draft over it until
+it's live, even with `autonomy: "apply"`, and the next research run reads it, with its `note`, as the previous
+proposal.
+
+```jsonc
+{
+  "subtitle": "New subtitle here",
+  "keywords": "word,another,third",
+  "note": "Why, for the staff channel and the next research run",
+  // More locales onto the same version. A storefront can read more than one locale (the US store also indexes
+  // es-MX), so a second locale holds words the first has no room for. A missing locale is created, copying the
+  // description, URLs and name from `copyFrom` (default: the draft's locale).
+  "extraLocales": { "es-MX": { "subtitle": "Second subtitle", "keywords": "more,words,here" } }
+}
+```
+
+### Stale ranks
+
+ASO Tracker empties a phrase's cell when its latest check fails (Apple's rate limit above all). Research then uses
+the newest rank in isobot's own day snapshots, dated, and tells the model how many phrases are stale and why, so
+tracked-but-unmeasured phrases aren't read as untracked.
 
 Proposals also warn when the keyword field has another company's name (Apple, Obsidian, GitHub…): App Review can
 reject that under guideline 2.3.7.
@@ -94,6 +123,7 @@ npm run runner -- aso GitSync.md pending             # the latest proposal and h
 npm run runner -- aso GitSync.md approve             # same as ✅ (also takes a proposal posted before ✅ existed)
 npm run runner -- aso GitSync.md reject              # same as 🛑
 npm run runner -- aso GitSync.md apply               # write an approved proposal now, e.g. right after creating a version
+npm run runner -- aso GitSync.md set draft.json      # the owner's own draft (see above)
 ```
 
 ## Google Play

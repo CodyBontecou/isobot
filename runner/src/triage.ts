@@ -8,6 +8,7 @@ import { CONTROLS, PROPOSAL_CONTROLS, type Notifier } from "./notify.js";
 import type { Decisions } from "./decisions.js";
 import { relatedIssues, type RelatedIssue } from "./issueHygiene.js";
 import type { Store } from "./store.js";
+import { addReporters, reporterFor } from "./reporters.js";
 
 /** New inbound items since the last pass, plus the cursor moves to apply once triage succeeds. */
 export interface Collected {
@@ -389,7 +390,7 @@ export class AppStoreSource implements Source {
         const rating = Number(entry["im:rating"]?.label);
         const meta = [`${rating}/5 stars`, entry["im:version"]?.label && `version ${entry["im:version"].label}`, country.toUpperCase(), entry.updated?.label].filter(Boolean).join(", ");
         items.push({
-          id, source: "appstore", repo, rating,
+          id, source: "appstore", repo, rating, review: { appId: app, title: entry.title?.label ?? "" },
           url: `https://apps.apple.com/${country}/app/id${app}?see-all=reviews`,
           author: entry.author?.name?.label ?? "App Store reviewer",
           text: `[App Store review, ${meta}]\n\n${entry.title?.label ?? ""}\n\n${(entry.content?.label ?? "").slice(0, REVIEW_CHARS)}`,
@@ -437,7 +438,7 @@ export interface TriageReport {
   digest: string;
 }
 
-interface Proposal { title: string; url: string; approved: boolean; /** Added to this existing issue, not filed anew. */ sameAs?: { number: number; state: "open" | "closed" } }
+interface Proposal { title: string; url: string; approved: boolean; number: number; /** Added to this existing issue, not filed anew. */ sameAs?: { number: number; state: "open" | "closed" } }
 
 /** Each repository's issue list for triage, reused for a few minutes: triage runs every couple of minutes. */
 const issueCache = new Map<string, { at: number; list: RelatedIssue[] }>();
@@ -542,6 +543,8 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
         if (item.thread) deps.store.setCursor(filedIssueKey(item.thread), proposal.url);
         // Adding to an issue isn't new work: it doesn't use up the pass's proposals.
         if (!existing) budget--;
+        // A closed issue is already out (or won't be): its reporters would never hear, so only an open one records them.
+        if (deps.config.reporters && (!existing || existing.state === "open")) record(deps, decision, existing?.number ?? proposal.number, [item, ...(decision.alsoFrom ?? []).map(id => byId.get(id)).filter((i): i is TriageItem => Boolean(i))]);
       } catch (error) {
         console.warn(`[triage] proposal for ${decision.id} failed: ${(error as Error).message}`);
       }
@@ -615,7 +618,7 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
     const number = Number(item.id.split("#")[1]);
     await deps.github.comment(owner, repo, number, `## isobot proposal\n\n${decision.spec}${footer}`);
     await deps.github.addLabels(owner, repo, number, approved ? [labels.ready, labels.auto] : [labels.proposed]);
-    return { title: decision.title, url: item.url!, approved };
+    return { title: decision.title, url: item.url!, approved, number };
   }
   // Public repos never get who said it; email links and senders never leave the runner.
   const who = isPublic ? "" : ` from ${item.author}`;
@@ -625,7 +628,19 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
     : `\n\n**Source:** ${item.source} message${who}${link}`;
   const issue = await deps.github.createIssue(owner, repo, decision.title, `${decision.spec}${source}${footer}`,
     [...(approved ? [labels.ready, labels.auto] : [labels.proposed]), ...(kindLabel ? [kindLabel] : [])]);
-  return { title: decision.title, url: issue.url, approved };
+  return { title: decision.title, url: issue.url, approved, number: issue.number };
+}
+
+/** Records who reported `number` (reporters.ts), so they hear back once it's out. Returns how many were new. */
+function record(deps: TriageDeps, decision: TriageDecision, number: number, items: TriageItem[]): number {
+  const [owner, repo] = decision.repo!.split("/");
+  const reporters = items.map(item => reporterFor(item, owner)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  try {
+    return addReporters(deps.store, owner, repo, number, { title: decision.title, kind: decision.kind }, reporters);
+  } catch (error) {
+    console.warn(`[triage] couldn't record reporters of ${decision.repo}#${number}: ${(error as Error).message}`);
+    return 0;
+  }
 }
 
 /**
@@ -645,7 +660,7 @@ async function addToIssue(deps: TriageDeps, decision: TriageDecision, item: Tria
         `This looks like the same problem as #${existing.number}${existing.state === "closed" ? ", which was closed as fixed" : ""}. Follow that issue for updates; if this is different, say how.
 ${marker}`);
     }
-    return { title: `${decision.title} (#${number} → #${existing.number})`, url: item.url ?? url, approved: false, sameAs: { number: existing.number, state: existing.state } };
+    return { title: `${decision.title} (#${number} → #${existing.number})`, url: item.url ?? url, approved: false, number: existing.number, sameAs: { number: existing.number, state: existing.state } };
   }
   const who = isPublic ? "" : ` from ${item.author}`;
   const link = item.url && item.source !== "email" ? `: ${item.url}` : "";
@@ -655,7 +670,7 @@ ${marker}`);
   const after = existing.state === "closed" ? "\n\nThis report came in after the issue was closed. If the fix is already released, it may not have worked: reopen this issue." : "";
   await deps.github.comment(owner, repo, existing.number,
     `## Another report of this problem\n\nFrom ${source}.${decision.spec.trim() ? `\n\n${decision.spec.trim()}` : ""}${after}\n\n<sub>Added by isobot triage instead of a new issue (confidence ${decision.confidence.toFixed(2)}): ${decision.reason}</sub>\n${marker}`);
-  return { title: decision.title, url, approved: false, sameAs: { number: existing.number, state: existing.state } };
+  return { title: decision.title, url, approved: false, number: existing.number, sameAs: { number: existing.number, state: existing.state } };
 }
 
 /** The distinct GitHub issues a message links, as the bridge counts them. */
