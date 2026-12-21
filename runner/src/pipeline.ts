@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { AgentRun, Builder, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
+import type { AgentRun, Builder, FollowUpVerdict, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue, itemSource } from "./dashboard.js";
 import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, failureSummary, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
 import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
@@ -13,6 +13,7 @@ import { failureFeedback, formatChecks } from "./checks.js";
 import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
+import { parityTask } from "./parity.js";
 import { siteAuditTask } from "./siteAudit.js";
 import { experimentTask } from "./experiments.js";
 import type { DiffStat } from "./git.js";
@@ -30,6 +31,7 @@ import { sandboxName } from "./cloud.js";
 import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
 import type { FollowUp, Job, JobKind, Store } from "./store.js";
 import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
+import { fastLandVerdict } from "./fastLand.js";
 
 /** The git operations the pipeline needs; `Repo` implements it, tests fake it. */
 export interface RepoOps {
@@ -137,6 +139,11 @@ export interface PipelineDeps {
   consumeGrant?(id: string): Promise<void>;
 }
 
+/** An issue isobot filed from a review's pre-existing problems (the marker, or the title older ones carry). */
+export function isFollowUpIssue(issue: { title: string; body?: string | null }): boolean {
+  return /<!-- isobot:followups -->/.test(issue.body ?? "") || /^(Fix )?pre-existing problems noticed while reviewing #\d+/i.test(issue.title);
+}
+
 /** Where one job's workspace, builder and checks live. */
 export interface CloudExecutor {
   repo(owner: string, repo: string): RepoOps;
@@ -173,6 +180,11 @@ const BUILDER_TIMEOUT = /\b(?:Claude Code|Codex) timed out after \d+ minutes/;
 const MAX_DEVICE_RERUNS = 2;
 /** How many times a PR left behind by main is sent back to merge it in, before the gate decides as usual. */
 const MAX_MAIN_ROUNDS = 2;
+/** The fast path's rounds of "bring it up to date" (cheap: no builder), for a repo where sibling bumps keep merging first. */
+const FAST_LAND_MAIN_ROUNDS = 6;
+/** How long the fast path waits for GitHub to write the "Update branch" merge commit: polls × interval. */
+const FAST_LAND_HEAD_POLLS = 10;
+const FAST_LAND_HEAD_POLL_MS = 3_000;
 /** Branch protection wants the PR up to date with its base before it merges. */
 const MERGE_BEHIND = /(head branch|branch) (is|was) (not up to date|out of date)/i;
 /**
@@ -273,6 +285,8 @@ interface MergeContext {
   baseSha?: string;
   /** `review` is the final review, made after GitHub CI passed (finalReview); a merge retry doesn't review again. */
   audited?: boolean;
+  /** The fast path (fastLand): no builder, review or device tests ran; GitHub CI is the check. */
+  fast?: boolean;
 }
 
 const leaseKey = (id: string) => `lease:${id}`;
@@ -1014,6 +1028,9 @@ export class Pipeline {
     // A site audit finding: how to bring every page, locale and test in line.
     const siteAudit = siteAuditTask(issue.body);
     if (siteAudit) task = [task, siteAudit].join("\n\n");
+    // A parity audit drift: build the feature the other platform has, the target platform's way.
+    const parity = parityTask(issue.body);
+    if (parity) task = [task, parity].join("\n\n");
     // An experiment decision or design: build exactly that, inside the app's experiment bounds.
     const experiment = experimentTask(issue.body);
     if (experiment) task = [task, experiment].join("\n\n");
@@ -1108,6 +1125,8 @@ export class Pipeline {
         if (pr.merged && pr.mergeCommitSha) return this.adoptMerge(job, pr, policy);
       }
       if (issue.state === "closed") return this.stop(job, issue);
+      // A patch or minor dependency bump you landed: GitHub CI and the gates, without the builder (fastLand.ts).
+      if (!resume && this.isLanding(job) && await this.fastLand(job, issue, policy, repo)) return;
       // A Prompt Tree turn builds on its parent's branch and its PR goes back there (never to main unless that's the base).
       const tree = this.rememberTree(job.id, issue.body);
       if (tree && !resume && !revising && branch !== tree.branch) job = store.update(job.id, { branch: branch = tree.branch });
@@ -1557,7 +1576,11 @@ export class Pipeline {
       if (media.notes.length) await this.deps.notifier.say(job, `📸 Some captures weren't published:\n${media.notes.map(n => `- ${n}`).join("\n")}`);
 
       store.event(job.id, "pr", pr.url, { type: "pr", v: 1, number: pr.number, files: diff.files.length, lines: diff.changedLines });
-      if (limits.fileFollowUps && preExisting.size && job.kind === "issue") await this.fileFollowUps(job, pr, [...preExisting]);
+      if (limits.fileFollowUps && preExisting.size && job.kind === "issue") {
+        // A follow-up's own build never auto-approves the next round of follow-ups: no chain of fixes nobody asked for.
+        const judge = limits.autoApproveFollowUps && !isFollowUpIssue(issue) ? { builder, cwd: workspace!, task, guide: guide ?? undefined } : null;
+        await this.fileFollowUps(job, pr, [...preExisting], judge);
+      }
       const context: MergeContext = {
         sha, prNumber: pr.number, prUrl: pr.url, title: issue.title, diff, checks, review, security: reviewed,
         fingerprint: source.fingerprint, trusted: source.trusted, author: source.author, baseSha,
@@ -1593,6 +1616,74 @@ export class Pipeline {
         if (workspace) await repo.removeWorkspace(branch).catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * The fast path for a dependency bump you landed (fastLand.ts): when every update is a patch or minor version, the
+   * builder, reviewer and device tests are skipped. The PR is brought up to date with the default branch on GitHub,
+   * and GitHub CI on that commit plus the merge gates (autonomy, protected paths, test skips, the stop label, the
+   * breaker) decide, as for any PR. It needs a repo that requires CI. A conflict, a failed CI run or anything this
+   * can't read as patch/minor goes the full way. Returns whether it took the job.
+   */
+  private async fastLand(job: Job, issue: Issue, policy: RepoPolicy, repo: RepoOps): Promise<boolean> {
+    const { github, store, config } = this.deps;
+    if (!config.fastLand || !policy.requireCi || !isOneOf(issue.author, config.trustedPrAuthors ?? [])) return false;
+    // Once fallen back (CI failed, a conflict), the job stays on the full path.
+    if (store.events(job.id, 500).some(e => e.kind === "fast_land_fallback")) return false;
+    const verdict = fastLandVerdict(issue.title, issue.body);
+    if (!verdict.ok) {
+      store.event(job.id, "fast_land_skipped", verdict.why);
+      return false;
+    }
+    let pull = await github.pull(job.owner, job.repo, job.number);
+    if (pull.mergeable === false) {
+      store.event(job.id, "fast_land_fallback", "conflicts with the default branch: the builder resolves it", { type: "fast_land_fallback", v: 1, reason: "conflict" });
+      return false;
+    }
+    if (pull.mergeableState === "behind") {
+      if (!github.updateBranch) return false;
+      const before = pull.headSha;
+      try {
+        await github.updateBranch(job.owner, job.repo, job.number, before);
+      } catch (error) {
+        // GitHub refuses when the head moved or the merge conflicts: the builder brings main in instead.
+        const reason = `GitHub couldn't update the branch (${(error as Error).message.slice(0, 200)})`;
+        store.event(job.id, "fast_land_fallback", reason, { type: "fast_land_fallback", v: 1, reason });
+        return false;
+      }
+      // GitHub writes the merge commit in the background: wait briefly for the new head.
+      for (let i = 0; i < FAST_LAND_HEAD_POLLS && pull.headSha === before; i++) {
+        if (i) await new Promise(resolve => setTimeout(resolve, FAST_LAND_HEAD_POLL_MS));
+        pull = await github.pull(job.owner, job.repo, job.number);
+      }
+      if (pull.headSha === before) throw new TransientError("GitHub hasn't finished updating the branch yet");
+      store.event(job.id, "fast_land_update", `brought up to date with the default branch: ${pull.headSha.slice(0, 12)}`);
+    }
+    const defaultBranch = await github.defaultBranch(job.owner, job.repo);
+    const mainSha = await repo.sync(defaultBranch);
+    const sha = pull.headSha;
+    // The diff the gates read (protected paths, test skips, tripwires), from the PR's own branch.
+    await repo.fetchBranch(pull.headRef ?? job.branch!);
+    const baseSha = await repo.mergeBase(mainSha, sha);
+    const diff = await repo.diffStat(baseSha, sha);
+    const source = await this.taskFor(issue);
+    const bumps = verdict.bumps.map(b => `${b.name} ${b.from} → ${b.to}`);
+    const context: MergeContext = {
+      sha, prNumber: job.number, prUrl: pull.url, title: issue.title, diff,
+      checks: { configured: true, passed: true, results: [{ command: "fast path: GitHub CI is the check", ok: true, output: "" }] },
+      review: { verdict: "approve", confidence: 1, risk: "low", summary: `Fast path: not reviewed. Patch/minor dependency updates (${bumps.slice(0, 5).join(", ")}${bumps.length > 5 ? ", …" : ""}).`, concerns: [] },
+      fingerprint: source.fingerprint, trusted: source.trusted, author: source.author, baseSha, audited: true, fast: true,
+    };
+    store.event(job.id, "fast_land", `${bumps.length} patch/minor update${bumps.length === 1 ? "" : "s"}; waiting for GitHub CI on ${sha.slice(0, 12)}`,
+      { type: "fast_land", v: 1, sha, bumps: verdict.bumps });
+    store.update(job.id, { state: "awaiting_ci" });
+    store.schedule(job.id, "ci", new Date(this.now().getTime() + CI_POLL_MS), context, this.now());
+    await github.comment(job.owner, job.repo, job.number,
+      `⚡ Fast path: every update here is a patch or minor version (${bumps.slice(0, 8).join(", ")}${bumps.length > 8 ? ", …" : ""}), ` +
+      `so isobot skips the builder, review and device tests. It merges once GitHub CI passes on ${sha.slice(0, 12)} and the merge gates agree; ` +
+      `if CI fails, it takes the full path instead.`);
+    await this.feed(job, { phase: "ci", detail: "Fast path: waiting for GitHub CI" });
+    return true;
   }
 
   /**
@@ -1671,24 +1762,55 @@ export class Pipeline {
   }
 
   /**
-   * Pre-existing problems the reviewer noticed: one proposed issue per PR, for the owner to approve or dismiss. They
-   * never held the change back. Filed once (a restart doesn't file again).
+   * Pre-existing problems the reviewer noticed. They never held the change back. With `judge`
+   * (review.autoApproveFollowUps) isobot decides each one: worth fixing → one approved issue, the owner's call → one
+   * proposed issue, not worth it → dropped and said on the job. Without it, or if judging fails, one proposed issue.
+   * Filed once (a restart doesn't file again).
    */
-  private async fileFollowUps(job: Job, pr: PullRequest, items: string[]): Promise<void> {
+  private async fileFollowUps(job: Job, pr: PullRequest, items: string[], judge: { builder: Builder; cwd: string; task: string; guide?: string } | null): Promise<void> {
     const key = `followups:${job.id}:${pr.number}`;
     if (this.deps.store.cursor(key)) return;
+    const list = items.slice(0, 10);
+    let verdicts: FollowUpVerdict[] | null = null;
+    if (judge?.builder.judgeFollowUps) {
+      verdicts = await judge.builder.judgeFollowUps({ cwd: judge.cwd, task: judge.task, items: list, guide: judge.guide }).catch(error => {
+        console.warn(`[review] ${job.id}: judging follow-ups failed: ${(error as Error).message}`);
+        return null;
+      });
+    }
+    const pick = (d: FollowUpVerdict["decision"]) => list.flatMap((item, i) => (verdicts ? verdicts[i].decision : "owner") === d ? [{ item, reason: verdicts?.[i].reason ?? "" }] : []);
+    const fix = pick("fix"), owner = pick("owner"), drop = pick("drop");
+    const line = (x: { item: string; reason: string }) => x.reason ? `- ${x.item}\n  - _isobot:_ ${x.reason}` : `- ${x.item}`;
+    const intro = `While reviewing ${pr.url}, isobot's reviewer noticed these problems in code that change didn't write. They didn't hold it back; they're here so they aren't lost.`;
+    const urls: string[] = [];
     try {
-      const body = [
-        `While reviewing ${pr.url}, isobot's reviewer noticed these problems in code that change didn't write. They didn't hold it back; they're here so they aren't lost.`,
-        "",
-        ...items.slice(0, 10).map(i => `- ${i}`),
-        "",
-        `Add \`${this.labels.ready}\` to have isobot fix them, or close this issue.`,
-      ].join("\n");
-      const issue = await this.deps.github.createIssue(job.owner, job.repo, `Pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.proposed]);
-      this.deps.store.setCursor(key, issue.url);
-      await this.deps.notifier.say(job, `📝 Filed what the reviewer found in older code as a proposal: ${issue.url}`);
+      if (fix.length) {
+        const body = [
+          intro, "", ...fix.map(line), "",
+          `<sub>Approved by isobot's own judgement (review.autoApproveFollowUps); add \`${this.labels.stop}\` to cancel.</sub>`,
+          "<!-- isobot:followups -->",
+        ].join("\n");
+        const issue = await this.deps.github.createIssue(job.owner, job.repo, `Fix pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.ready]);
+        urls.push(issue.url);
+        await this.deps.notifier.say(job, `📝 The reviewer found problems in older code; isobot approved fixing ${fix.length}: ${issue.url}`);
+      }
+      if (owner.length) {
+        const body = [
+          intro, "", ...owner.map(line), "",
+          verdicts ? "isobot left these to you: they need a product, pricing, legal or design decision." : "",
+          `Add \`${this.labels.ready}\` to have isobot fix them, or close this issue.`,
+          "<!-- isobot:followups -->",
+        ].filter(Boolean).join("\n");
+        const issue = await this.deps.github.createIssue(job.owner, job.repo, `Pre-existing problems noticed while reviewing #${pr.number}`.slice(0, 120), body, [this.labels.proposed]);
+        urls.push(issue.url);
+        await this.deps.notifier.say(job, `📝 Filed what the reviewer found in older code as a proposal: ${issue.url}`);
+      }
+      if (drop.length) {
+        await this.deps.notifier.say(job, `🗑️ isobot dropped ${drop.length} older-code note${drop.length === 1 ? "" : "s"} from the review:\n${drop.slice(0, 5).map(d => `- ~~${d.item.slice(0, 160)}~~: ${d.reason.slice(0, 200)}`).join("\n")}`);
+      }
+      this.deps.store.setCursor(key, urls.join(" ") || "dropped");
     } catch (error) {
+      if (urls.length) this.deps.store.setCursor(key, urls.join(" "));
       console.warn(`[review] ${job.id}: follow-up issue failed: ${(error as Error).message}`);
     }
   }
@@ -1862,7 +1984,9 @@ export class Pipeline {
       return;
     }
     store.update(job.id, { state: "merged" });
-    await github.comment(job.owner, job.repo, job.number, `✅ isobot merged ${prUrl} after checks, review (confidence ${context.review.confidence.toFixed(2)}) and policy gates passed.`);
+    await github.comment(job.owner, job.repo, job.number, context.fast
+      ? `✅ isobot merged ${prUrl} on the fast path: patch/minor dependency updates, GitHub CI passed and the policy gates passed (no builder, review or device tests).`
+      : `✅ isobot merged ${prUrl} after checks, review (confidence ${context.review.confidence.toFixed(2)}) and policy gates passed.`);
     await this.feed(job, { phase: "merged" }, `✅ Merged ${prUrl}`, `✅ **${job.owner}/${job.repo}#${job.number}** ${title}: merged <${prUrl}>`);
     await this.afterMerge(store.get(job.id)!, mergeSha, policy);
   }
@@ -1944,6 +2068,15 @@ export class Pipeline {
     // build again, rather than count it as missing CI.
     if (outcome === "none" && await this.conflictsWithMain(job, context)) return;
     store.event(job.id, "ci", outcome, { type: "ci", v: 1, state: outcome, waitedMinutes: Math.round(waited / 60_000) });
+    // The fast path didn't hold: the full path (builder, review, devices) takes the PR from here.
+    if (context.fast && outcome !== "success") {
+      store.event(job.id, "fast_land_fallback", `GitHub CI: ${outcome}`, { type: "fast_land_fallback", v: 1, reason: `GitHub CI: ${outcome}` });
+      store.clearFollowUp(job.id, "ci");
+      store.update(job.id, { state: "queued", revising: true, attempts: 0 });
+      await github.comment(job.owner, job.repo, job.number, `⚡ GitHub CI ${outcome === "failure" ? "failed" : `ended as "${outcome}"`} on the fast path, so isobot takes the full path: the builder fixes it, then review and the gates.`);
+      await this.feed(job, { phase: "queued", detail: "Fast path didn't pass CI; taking the full path" });
+      return;
+    }
     // The merge and release run beside the cycle, like a build, so a long release doesn't hold up claiming.
     const work = (async () => {
       try {
@@ -2016,7 +2149,7 @@ export class Pipeline {
   private async bringUpToDate(job: Job, context: MergeContext, why: string): Promise<boolean> {
     const { store } = this.deps;
     const rounds = store.events(job.id, 500).filter(e => e.kind === "behind_main").length;
-    if (rounds >= MAX_MAIN_ROUNDS) return false;
+    if (rounds >= (context.fast ? FAST_LAND_MAIN_ROUNDS : MAX_MAIN_ROUNDS)) return false;
     store.event(job.id, "behind_main", `round ${rounds + 1}`);
     store.clearFollowUp(job.id, "ci");
     store.update(job.id, { state: "queued", revising: true, attempts: 0 });

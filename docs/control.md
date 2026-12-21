@@ -53,7 +53,7 @@ Since 2026-12-05 every duty that doesn't need a Mac is in `cloudDuties`, except 
 | `auto-retry`, `pr-sweep`, `outcomes` | nothing beyond the base (GitHub token, Claude token for the review eval) |
 | `search-console`, `play-rollout`, `play-train` | the Google service account JSON as a file (`.config/isobot/play-isobot-aso.json`) |
 | `security` | `osv-scanner` and `gitleaks`, in the image (pinned to the Macs' versions) |
-| `site-audit` | Claude |
+| `site-audit`, `parity` | Claude |
 | `experiments` | Claude; each app's report token (ugc.community: `UGC_EXPERIMENTS_TOKEN`, in `RUNNER_ENV_EXTRA`) |
 | `triage` | Pi URL/token (Discord, Vox), IMAP passwords, Claude, `asc` for App Store reviews |
 | `chat`, `board` | Discord bot token, chat channel, board URL/token; chat's App Store tools need `asc` |

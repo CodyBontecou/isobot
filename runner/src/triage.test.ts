@@ -5,8 +5,9 @@ import { triagePrompt, type TriageDecision, type TriageItem } from "./builder.js
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { simpleParser } from "mailparser";
-import { AppStoreSource, autoApproves, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
+import { AppStoreSource, autoApproves, clearIssueCache, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
 import { FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
+import { reportersOf } from "./reporters.js";
 
 const channels = [
   { id: "1000000000000000001", name: "TIME.MD", type: 4, parentId: null },
@@ -473,6 +474,36 @@ test("several proposals each get a message of their own to react on", async () =
   assert.equal(posts.length, 3);
   assert.match(posts[1], /🗳 \*\*First\*\* <https:\/\/github.com\/codybontecou\/time.md\/issues\/1>/);
   assert.deepEqual(reacted(discord), ["1001 ✅", "1001 🧹", "1004 ✅", "1004 🧹"]);
+});
+
+test("triage records who reported each issue, folds same-batch reports in, and adds repeat reports to the existing issue", async () => {
+  const config: RunnerConfig = { ...loadConfig(), autoApprove: undefined, reporters: {} };
+  const store = new Store(":memory:");
+  clearIssueCache();
+  const github = new FakeGitHub();
+  github.add("codybontecou", "time.md", 1, "Export crashes on iPad", []);
+  const builder = new FakeBuilder();
+  builder.triage = async () => ({
+    digest: "",
+    decisions: [
+      { id: "discord:5", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", title: "Fix sync", spec: "…", confidence: 0.9, reason: "", sameAs: null, alsoFrom: ["discord:6"] },
+      { id: "email:me@gmail.com:7:42", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", title: "Export crash", spec: "iPad again", confidence: 0.9, reason: "", sameAs: 1 },
+    ],
+  });
+  const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
+    { id: "discord:5", source: "discord" as const, repo: "codybontecou/time.md", author: "fan", url: "https://discord.com/channels/1/2/5", text: "sync broke" },
+    { id: "discord:6", source: "discord" as const, repo: "codybontecou/time.md", author: "fan2", url: "https://discord.com/channels/1/2/6", text: "sync broke for me too" },
+    { id: "email:me@gmail.com:7:42", source: "email" as const, repo: null, author: "Ann <ann@example.com>", url: null, text: "export crashes" },
+  ] }) }];
+
+  await triage({ config, store, github, builder, notifier: new Notifier(), sources });
+  const filed = reportersOf(store, "codybontecou", "time.md", 2);
+  assert.deepEqual(filed?.reporters.map(r => r.item), ["discord:5", "discord:6"]);
+  assert.deepEqual(reportersOf(store, "codybontecou", "time.md", 1)?.reporters.map(r => r.item), ["email:me@gmail.com:7:42"]);
+  const comments = github.commentsFor("codybontecou", "time.md", 1).join("\n");
+  assert.match(comments, /Another report of this problem/);
+  assert.doesNotMatch(comments, /isobot:reporter|uidvalidity/i, "the reporter record itself never goes in the issue");
+  assert.ok(store.isSeen("triage", "email:me@gmail.com:7:42"));
 });
 
 // The shape Apple Mail sends when forwarding a receipt: multipart/alternative holding only an HTML part

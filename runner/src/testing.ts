@@ -2,7 +2,7 @@ import type { RelatedIssue } from "./issueHygiene.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { AgentRun, Builder, ConcernVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
+import type { AgentRun, Builder, ConcernVerdict, FollowUpInput, FollowUpVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
 import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull, Comparison, WorkflowRun } from "./github.js";
@@ -204,6 +204,13 @@ export class FakeGitHub implements GitHubApi {
     Object.assign(pull, { state: "closed", merged: true, mergeCommitSha: `merge-${number}` });
     this.merged.push(number);
     return `merge-${number}`;
+  }
+  /** PRs brought up to date with their base (updateBranch). */
+  updatedBranches: number[] = [];
+  async updateBranch(_owner: string, _repo: string, number: number): Promise<void> {
+    const pull = this.pulls.get(number)!;
+    this.updatedBranches.push(number);
+    Object.assign(pull, { headSha: `${pull.headSha}+main`, mergeableState: "blocked" });
   }
   async ensureLabels(_owner: string, _repo: string, _labels: Labels): Promise<void> {}
   /** Newest successful deploy per repo, and which commit each deployed commit contains (by default only itself). */
@@ -411,6 +418,7 @@ export class FakeBuilder implements Builder {
   reviewInputs: ReviewInput[] = [];
   /** Set to give the fake verifiers and a security pass (Builder.verify / securityReview are optional). */
   verify?: (input: VerifyInput) => Promise<ConcernVerdict[]>;
+  judgeFollowUps?: (input: FollowUpInput) => Promise<FollowUpVerdict[]>;
   securityReview?: (input: SecurityReviewInput) => Promise<SecurityReview>;
   async review(input: ReviewInput): Promise<Review> {
     this.reviewInputs.push(input);
