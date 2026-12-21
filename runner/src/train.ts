@@ -5,8 +5,10 @@ import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from 
 import { CRASH_MARKER } from "./crashes.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
+import { ownerSkipsPhased, StepError, submitWithPhasedRelease, type Asc } from "./phasedRelease.js";
 import { strayPaths } from "./policy.js";
-import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { overviewMessage, type OtherApp } from "./overview.js";
+import { cleanNotes, fallbackNotes, launchMessage, launchCaptures, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
 import { recordRelease } from "./reporters.js";
@@ -17,7 +19,10 @@ import { Store, type Job } from "./store.js";
  *
  *   1. merged isobot jobs are waiting, the last train left `everyHours` ago, and nothing is in App Review
  *   2. a "ship" issue announces the version and its changes; `holdMinutes` later, unless it has the stop
- *      label or was closed, the runner archives, uploads and submits with `asc publish appstore`
+ *      label or was closed, the runner archives and uploads with `asc publish appstore`, which creates the version
+ *      and attaches the build; then it turns on a 7-day phased release, reads it back, and only then submits the
+ *      version for App Review (phasedRelease.ts). An urgent train skips the phased release only when the owner put
+ *      the hotfix label on its ship issue.
  *   3. the commit gets a `v<version>` tag, the jobs become shipped, and their issues hear about it
  *   4. with `launch` set, once the App Store has the version on sale, the app's public Discord channel
  *      gets a launch post: the user-facing notes and a capture from each change (launch.ts)
@@ -100,6 +105,11 @@ export interface TrainDeps {
   repo(owner: string, repo: string): TrainRepo;
   /** Runs a shell command unsandboxed (it signs and uploads), returning its outcome. */
   run(cwd: string, command: string, timeoutMs: number): Promise<{ ok: boolean; output: string }>;
+  /**
+   * Runs `asc` (it changes App Store Connect). A train that ships to the App Store itself (no `testflight`) needs it:
+   * the version is submitted only after its phased release is confirmed, and without `asc` it isn't submitted at all.
+   */
+  asc?: Asc;
   appStatus(appId: string, platform: string): Promise<AppStatus>;
   /** A TestFlight build's external state (WAITING_FOR_BETA_REVIEW, IN_BETA_TESTING, …), or null if it can't be found. */
   betaState?(appId: string, platform: string, buildNumber: string): Promise<string | null>;
@@ -248,7 +258,8 @@ export function publishCommand(train: TrainConfig, version: string, buildNumber:
     "asc publish appstore", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
     `--version ${q(version)}`, `--metadata-dir ${q(metadataDir)}`,
     `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
-    "--wait --timeout 90m --submit --confirm --output json",
+    // No --submit: the version is submitted after its phased release is confirmed (submitWithPhasedRelease).
+    "--wait --timeout 90m --output json",
   ].join(" ");
 }
 
@@ -519,8 +530,11 @@ export class ReleaseTrain {
         `${beta && train.production ? ", and its build goes to App Review as soon as App Store Connect has processed it, without the beta soak. " +
           "It's uploaded for App Review only: external testers get the fix with the next regular train" : ""}.\n\n`
       : "";
+    const phased = beta ? ""
+      : `\n\n**Phased release:** 7 days, turned on and checked before it's submitted. It only slows automatic updates.` +
+        (pending.hotfix?.length ? ` To release this urgent fix to everyone once approved, add \`${labels.hotfix}\` to this issue before it ships.` : "");
     return `## isobot release train\n\n${fast}Version **${version}** from \`${sha.slice(0, 12)}\` goes to ${where} with:\n\n${list}\n\n` +
-      `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}\n\n${when}`;
+      `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}${phased}\n\n${when}`;
   }
 
   /**
@@ -826,8 +840,9 @@ export class ReleaseTrain {
     }
     const app = appName(train);
     const beta = launch.build ? train.testflight ?? {} : undefined;
+    let files: UploadFile[] = [];
     try {
-      const files = await this.launchMedia(owner, repo, launch);
+      files = await this.launchMedia(owner, repo, launch);
       await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
     } catch (error) {
       const failures = (launch.failures ?? 0) + 1;
@@ -840,12 +855,38 @@ export class ReleaseTrain {
       return;
     }
     store.setCursor(key, "");
+    if (!beta) await this.updateOverview(owner, repo, train, launch.version, files);
     store.event(null, "train", `${name} ${launch.version} launch posted`);
     await notifier.discord(`📣 **${app} ${launch.version}** is ${beta ? `on TestFlight for external testers (build ${launch.build})` : "live on the App Store"}; ` +
       `the launch post is in <#${train.launch.channelId}>.`);
   }
 
-  /** One capture per change (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
+  /**
+   * Edits the app's overview message for a live version (posting it the first time) with the version, links, the
+   * sibling apps and the release's captures. Best effort: the launch is already out, so a failure only warns.
+   */
+  private async updateOverview(owner: string, repo: string, train: TrainConfig, version: string, files: UploadFile[]): Promise<void> {
+    const overview = train.overview;
+    const { store, notifier } = this.deps;
+    if (!overview) return;
+    const key = this.key(owner, repo, "overview");
+    const self = `${owner}/${repo}`;
+    const others: OtherApp[] = [];
+    for (const other of configuredRepos(this.deps.config)) {
+      if (`${other.owner}/${other.repo}` === self) continue;
+      const t = policyFor(this.deps.config, `${other.owner}/${other.repo}`).train;
+      if (t?.launch) others.push({ name: appName(t), url: storeUrl(t) });
+    }
+    try {
+      const text = overviewMessage({ name: appName(train), version, description: overview.description, storeUrl: storeUrl(train), links: overview.links }, others);
+      const id = await notifier.upsert(overview.channelId, text, files, store.cursor(key) || undefined);
+      if (id) store.setCursor(key, id);
+    } catch (error) {
+      console.warn(`[train] ${self}: overview update skipped: ${(error as Error).message}`);
+    }
+  }
+
+  /** One capture per change, or a Before / After pair for UI changes (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
   private async launchMedia(owner: string, repo: string, launch: Launch): Promise<UploadFile[]> {
     const { pullBody, fileAt } = this.deps;
     if (!pullBody || !fileAt) return [];
@@ -855,13 +896,19 @@ export class ReleaseTrain {
       if (!job.prNumber || files.length >= 10) continue;
       try {
         const refs = mediaRefs(await pullBody(owner, repo, job.prNumber), owner, repo);
-        for (const ref of refs) {
+        const captures = launchCaptures(refs);
+        // A Before / After pair goes out together or not at all; alone, "After" is today's single capture.
+        const loaded: UploadFile[] = [];
+        let size = 0;
+        for (const { ref, label } of captures) {
           const data = await fileAt(owner, repo, ref.ref, ref.path);
-          if (data.length > DISCORD_MAX_BYTES || total + data.length > LAUNCH_MAX_BYTES) continue;
-          files.push({ name: `${job.number}-${ref.name}`, data, description: captionFor(ref.name) });
-          total += data.length;
-          break;
+          loaded.push({ name: `${job.number}${label ? `-${label.toLowerCase()}` : ""}-${ref.name}`, data, description: label ? `${label}: ${captionFor(ref.name)}` : captionFor(ref.name) });
+          size += data.length;
         }
+        let kept = loaded;
+        if (loaded.length === 2 && (loaded.some(f => f.data.length > DISCORD_MAX_BYTES) || total + size > LAUNCH_MAX_BYTES || files.length + 2 > 10)) kept = loaded.slice(1);
+        kept = kept.filter(f => f.data.length <= DISCORD_MAX_BYTES && total + f.data.length <= LAUNCH_MAX_BYTES && files.length < 10);
+        for (const file of kept) { files.push(file); total += file.data.length; }
       } catch (error) {
         console.warn(`[train] ${owner}/${repo}#${job.number}: launch capture skipped: ${(error as Error).message}`);
       }
@@ -894,6 +941,28 @@ export class ReleaseTrain {
     if (Date.now() - last < 6 * 3_600_000) return;
     this.lastBusyNote.set(name, Date.now());
     console.log(`[train] ${name}: waiting, App Store version ${status.version} is ${status.state}`);
+  }
+
+  /**
+   * The App Store path's submission, after `asc publish appstore` uploaded the build and attached it: a 7-day phased
+   * release created and confirmed, then App Review. Without the phased release nothing is submitted, unless the train
+   * carries urgent fixes and the owner added the hotfix label to its ship issue.
+   */
+  private async submitPhased(owner: string, repo: string, train: TrainConfig, pending: Pending, buildNumber: string): Promise<{ ok: boolean; output: string }> {
+    const { github } = this.deps;
+    const log: string[] = [];
+    try {
+      const issue = await github.issue(owner, repo, pending.issue);
+      const skip = await ownerSkipsPhased(github, owner, repo, pending.issue, issue.labels, this.deps.config.labels.hotfix, Boolean(pending.hotfix?.length));
+      const { phasedId } = await submitWithPhasedRelease(this.deps.asc!, {
+        appId: train.appId, platform: train.platform ?? "IOS", version: pending.version, buildNumber, phased: !skip,
+      }, log);
+      return { ok: true, output: phasedId ? `7-day phased release ${phasedId}` : "no phased release (urgent fix; the owner added the hotfix label)" };
+    } catch (error) {
+      const step = error instanceof StepError ? error.step : "submit for review";
+      const detail = error instanceof StepError ? error.detail : (error as Error).message;
+      return { ok: false, output: `Uploaded, but not submitted: couldn't ${step}. The version may be left in App Store Connect with its build attached.\n${[...log, detail].join("\n")}` };
+    }
   }
 
   private async ship(owner: string, repo: string, train: TrainConfig, pending: Pending): Promise<void> {
@@ -936,9 +1005,13 @@ export class ReleaseTrain {
         if (!result.ok) break;
       }
       const notes = pending.notes?.whatsNew ?? whatsNew(jobs);
+      const appStore = !fast && !beta;
+      // Refused before anything is archived: without asc the version couldn't get its phased release.
+      if (result.ok && appStore && !this.deps.asc) result = { ok: false, output: "Not shipped: App Store submissions need the runner's asc to turn on and confirm the phased release first." };
       const command = fast ? testflightCommand(train, pending.version, buildNumber, notes, true)
         : beta ? testflightCommand(train, pending.version, buildNumber, notes) : publishCommand(train, pending.version, buildNumber, metadata);
       if (result.ok) result = await this.deps.run(dir, command, 3 * 60 * 60_000);
+      if (result.ok && appStore) result = await this.submitPhased(owner, repo, train, pending, buildNumber);
       if (result.ok) await git.pushTag(pending.sha, tag);
     } finally {
       await git.removeWorkspace(workspace).catch(() => undefined);
@@ -983,7 +1056,8 @@ export class ReleaseTrain {
         : beta ? `TestFlight in ${pending.version} (build ${buildNumber}, external testers after Beta App Review)` : `App Review in ${pending.version}`;
       await github.comment(owner, repo, job.number, `🚀 Submitted to ${where} (#${pending.issue}).`).catch(() => undefined);
     }
-    const review = fast ? "processed, and goes to App Review next (fast lane)" : beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
+    const review = fast ? "processed, and goes to App Review next (fast lane)" : beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review`
+      : `submitted for App Review (${result.output})`;
     await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.`);
     if (changelog) {
       // What shipped is the train's entry now: a later build of this version adds to it unless someone edits it.
