@@ -492,6 +492,76 @@ test("a Dependabot PR you land merges on its own when Dependabot is in trustedPr
   }
 });
 
+function fastSetup(configure: (config: RunnerConfig) => void = () => {}) {
+  return setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: true };
+    config.trustedPrAuthors = ["dependabot[bot]"];
+    config.fastLand = true;
+    configure(config);
+  });
+}
+
+test("fast path: a patch Dependabot PR you land merges on GitHub CI without the builder, review or devices", async () => {
+  const { github, pipeline, store, builder } = fastSetup();
+  github.addPull(OWNER, NAME, 60, "Bump vite from 8.3.4 to 8.4.4 in /apps/practice", "dependabot/npm_and_yarn/vite-8.4.4", ["isobot:land"], "Bumps vite.", "dependabot[bot]");
+  Object.assign(github.pulls.get(60)!, { mergeableState: "behind" });
+  await cycle(pipeline);
+  assert.deepEqual(github.merged, [60]);
+  assert.deepEqual(github.updatedBranches, [60], "brought up to date with main on GitHub first");
+  assert.equal(builder.implementCalls, 0);
+  assert.equal(builder.reviseFeedback.length, 0);
+  assert.equal(builder.reviewTasks.length, 0);
+  assert.equal(store.get("codybontecou/time.md#60")!.state, "merged");
+  const comments = github.commentsFor(OWNER, NAME, 60);
+  assert.ok(comments.some(c => /⚡ Fast path: every update here is a patch or minor version \(vite 8\.3\.4 → 8\.4\.4\)/.test(c)));
+  assert.match(comments.at(-1)!, /merged .* on the fast path/);
+  assert.ok(store.events("codybontecou/time.md#60", 100).some(e => e.kind === "fast_land"));
+});
+
+test("fast path: a major update, the switch off, or a repo that doesn't require CI take the full path", async () => {
+  const cases: [string, (config: RunnerConfig) => void, string][] = [
+    ["major", () => {}, "Bump typescript from 5.9.3 to 7.0.2"],
+    ["off", config => { config.fastLand = false; }, "Bump vite from 8.3.4 to 8.4.4"],
+    ["no CI", config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false }; }, "Bump vite from 8.3.4 to 8.4.4"],
+  ];
+  for (const [name, configure, title] of cases) {
+    const { github, pipeline, store, builder } = fastSetup(configure);
+    github.addPull(OWNER, NAME, 61, title, "dependabot/npm_and_yarn/x", ["isobot:land"], "Bumps.", "dependabot[bot]");
+    await cycle(pipeline);
+    assert.ok(builder.reviewTasks.length > 0, `${name}: reviewed on the full path`);
+    assert.ok(!store.events("codybontecou/time.md#61", 100).some(e => e.kind === "fast_land"), `${name}: no fast path`);
+  }
+});
+
+test("fast path: GitHub CI failing hands the PR to the full path, which then fixes and reviews it", async () => {
+  const { github, pipeline, store, builder } = fastSetup();
+  github.addPull(OWNER, NAME, 62, "Bump vite from 8.3.4 to 8.4.4", "dependabot/npm_and_yarn/vite-8.4.4", ["isobot:land"], "Bumps vite.", "dependabot[bot]");
+  github.ci = "failure";
+  await pipeline.discover();
+  await Promise.all(pipeline.startQueued());
+  assert.equal(store.get("codybontecou/time.md#62")!.state, "awaiting_ci");
+  assert.equal(builder.reviewTasks.length, 0);
+  await cycle(pipeline);
+  assert.equal(store.get("codybontecou/time.md#62")!.state, "queued", "back in the queue for the full path");
+  await cycle(pipeline);
+  const kinds = store.events("codybontecou/time.md#62", 200).map(e => e.kind);
+  assert.ok(kinds.includes("fast_land_fallback"));
+  assert.ok(builder.reviewTasks.length > 0, "the full path reviewed it");
+  assert.ok(github.commentsFor(OWNER, NAME, 62).some(c => /failed on the fast path, so isobot takes the full path/.test(c)));
+  // Once fallen back, it stays on the full path.
+  assert.equal(kinds.filter(k => k === "fast_land").length, 1);
+});
+
+test("fast path: a PR that conflicts with main goes to the builder", async () => {
+  const { github, pipeline, store, builder } = fastSetup();
+  github.addPull(OWNER, NAME, 63, "Bump vite from 8.3.4 to 8.4.4", "dependabot/npm_and_yarn/vite-8.4.4", ["isobot:land"], "Bumps vite.", "dependabot[bot]");
+  Object.assign(github.pulls.get(63)!, { mergeable: false });
+  await pipeline.discover();
+  await Promise.all(pipeline.startQueued());
+  assert.ok(store.events("codybontecou/time.md#63", 100).some(e => e.kind === "fast_land_fallback"));
+  assert.ok(builder.reviseFeedback.length + builder.implementCalls > 0 || builder.reviewTasks.length > 0, "the builder took it");
+});
+
 test("trustedPrAuthors can't approve work: their isobot:land is refused", async () => {
   const { github, pipeline, store } = setup(config => { config.trustedPrAuthors = ["dependabot[bot]"]; });
   github.addPull(OWNER, NAME, 55, "Bump deps", "dependabot/npm/y", ["isobot:land"], "", "dependabot[bot]");

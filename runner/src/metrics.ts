@@ -225,7 +225,7 @@ function recentEvents(events: { day: string; e: import("./sales.js").SubEvents }
 
 function playDay(m: PlayDay): Record<string, number> {
   const v: Record<string, number> = {};
-  for (const f of ["visitors", "acquisitions", "searchVisitors", "searchAcquisitions", "userInstalls", "userUninstalls", "activeDevices", "newOrders", "ratingDaily", "ratingTotal"] as const) {
+  for (const f of ["visitors", "acquisitions", "searchVisitors", "searchAcquisitions", "otherVisitors", "otherAcquisitions", "userInstalls", "userUninstalls", "activeDevices", "newOrders", "ratingDaily", "ratingTotal"] as const) {
     if (typeof m[f] === "number") v[f] = m[f]!;
   }
   return v;
