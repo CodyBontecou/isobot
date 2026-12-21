@@ -61,7 +61,8 @@ jobs:
     # Mac mini self-hosted runner (ci-runner account): hosted macOS queues for hours at
     # times. Public repo, so PRs from forks stay on hosted macOS.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","isobot-mini"]') || 'macos-latest' }}
-    timeout-minutes: 30
+    # Counts time queued for the mini; the steps below catch real hangs.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -72,7 +73,9 @@ jobs:
           cache: npm
           cache-dependency-path: runner/package-lock.json
       - run: npm ci --prefix runner
+        timeout-minutes: 10
       - name: Sandbox tests
+        timeout-minutes: 25
         working-directory: runner
         run: |
           set -o pipefail
