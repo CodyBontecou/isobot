@@ -1026,7 +1026,7 @@ async function loop(rt: Runtime): Promise<void> {
     if (apps.length) {
       const limits = rt.config.aso;
       const weekday = limits?.reportWeekday === undefined ? 1 : limits.reportWeekday;
-      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals`));
+      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals; ${rt.aso.trackerLine()}`));
       items.push(every("aso-poll", "ASO approvals", ASO_POLL_MS, lastAsoPoll, asoPolling, "✅ on proposals, listings waiting for a version"));
       if (weekday !== null) items.push({ id: "aso-report", name: "ASO rank report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, (limits?.hours ?? [8, 22])[0]).toISOString(), running: false });
