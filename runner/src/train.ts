@@ -99,7 +99,7 @@ export interface TrainDeps {
   notifier: Notifier;
   repo(owner: string, repo: string): TrainRepo;
   /** Runs a shell command unsandboxed (it signs and uploads), returning its outcome. */
-  run(cwd: string, command: string, timeoutMs: number): Promise<{ ok: boolean; output: string }>;
+  run(cwd: string, command: string, timeoutMs: number, env?: Record<string, string>): Promise<{ ok: boolean; output: string }>;
   appStatus(appId: string, platform: string): Promise<AppStatus>;
   /** A TestFlight build's external state (WAITING_FOR_BETA_REVIEW, IN_BETA_TESTING, …), or null if it can't be found. */
   betaState?(appId: string, platform: string, buildNumber: string): Promise<string | null>;
@@ -241,9 +241,70 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+const shq = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+/** An Expo app's folder (repo-relative, "." for the root). */
+export function expoDir(train: Pick<TrainConfig, "expo">): string {
+  return path.posix.normalize(train.expo?.dir ?? ".");
+}
+
+/** What `asc publish` archives: the train's project or workspace, or for an Expo app the workspace prebuild makes. */
+export function archiveTarget(train: Pick<TrainConfig, "project" | "workspace" | "expo" | "scheme">): string {
+  if (train.workspace) return `--workspace ${shq(train.workspace)}`;
+  if (train.project) return `--project ${shq(train.project)}`;
+  return `--workspace ${shq(path.posix.join(expoDir(train), "ios", `${train.scheme}.xcworkspace`))}`;
+}
+
+/** One named, timed step of a ship: where it runs (repo-relative), what it runs and for how long at most. */
+export interface ShipStep {
+  name: string;
+  dir: string;
+  command: string;
+  timeoutMs: number;
+}
+
+const STEP_TIMEOUT_MS = 60 * 60_000;
+
+/**
+ * The steps a ship runs in the checkout before the archive. Each is timed on its own (shipStep events and the ship
+ * issue), so a slow train says where its time went.
+ *
+ * Without `expo` that's `prepare`, one step per command. With `expo` (a React Native app whose native projects
+ * `expo prebuild` makes): install the JavaScript dependencies at the repo root, `prepare`, `expo prebuild --platform
+ * ios` in the app's folder (skipped with `prebuild: false`, where ios/ is committed), the release's version and build
+ * number into the generated Info.plist (prebuild writes app.json's literally, so the archive's MARKETING_VERSION and
+ * CURRENT_PROJECT_VERSION flags don't reach it), then `pod install`.
+ *
+ * Every step gets ISOBOT_VERSION and ISOBOT_BUILD_NUMBER in its environment.
+ */
+export function shipSteps(train: TrainConfig): ShipStep[] {
+  const prepare = (train.prepare ?? []).map((command, i, all) =>
+    ({ name: all.length === 1 ? "prepare" : `prepare ${i + 1}`, dir: ".", command, timeoutMs: STEP_TIMEOUT_MS }));
+  const expo = train.expo;
+  if (!expo) return prepare;
+  const dir = expoDir(train);
+  const plist = expo.infoPlist ?? path.posix.join(dir, "ios", train.scheme, "Info.plist");
+  // Expo's CLI and CocoaPods both fail without a UTF-8 locale, which a LaunchAgent doesn't have.
+  const utf8 = "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8";
+  return [
+    { name: "install", dir: ".", command: expo.install ?? "npm ci", timeoutMs: STEP_TIMEOUT_MS },
+    ...prepare,
+    ...(expo.prebuild === false ? [] : [{ name: "prebuild", dir, command: `${utf8} npx expo prebuild --platform ios --no-install`, timeoutMs: STEP_TIMEOUT_MS }]),
+    { name: "version", dir: ".", timeoutMs: 60_000,
+      command: `plutil -replace CFBundleShortVersionString -string "$ISOBOT_VERSION" ${shq(plist)} && plutil -replace CFBundleVersion -string "$ISOBOT_BUILD_NUMBER" ${shq(plist)}` },
+    { name: "pods", dir: path.posix.join(dir, "ios"), command: `${utf8} pod install`, timeoutMs: STEP_TIMEOUT_MS },
+  ];
+}
+
+/** "1m 05s" */
+export function stepDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
 export function publishCommand(train: TrainConfig, version: string, buildNumber: string, metadataDir: string): string {
   const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const target = train.workspace ? `--workspace ${q(train.workspace)}` : `--project ${q(train.project!)}`;
+  const target = archiveTarget(train);
   return [
     "asc publish appstore", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
     `--version ${q(version)}`, `--metadata-dir ${q(metadataDir)}`,
@@ -254,7 +315,7 @@ export function publishCommand(train: TrainConfig, version: string, buildNumber:
 
 export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string, uploadOnly = false): string {
   const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const target = train.workspace ? `--workspace ${q(train.workspace)}` : `--project ${q(train.project!)}`;
+  const target = archiveTarget(train);
   if (uploadOnly) {
     // The fast lane: processed and ready for App Review, never sent to Beta App Review (which would hold it).
     return [
@@ -916,6 +977,9 @@ export class ReleaseTrain {
     let result: { ok: boolean; output: string };
     /** The changelog entry this ship wrote and the file's new text, when it wrote one. */
     let changelog: { entry: string; text: string } | null = null;
+    /** Each step's name and time ("pods 1m 32s"), for the ship issue; the failing step's name, if one failed. */
+    const timings: string[] = [];
+    let failedStep = "";
     try {
       const metadata = path.join(dir, ".isobot-release");
       rmSync(metadata, { recursive: true, force: true });
@@ -930,15 +994,24 @@ export class ReleaseTrain {
           await github.comment(owner, repo, pending.issue, `⚠️ Couldn't add the ${pending.version} entry to \`${train.changelog}\`: ${message}`).catch(() => undefined);
         }
       }
-      result = { ok: true, output: "" };
-      for (const command of train.prepare ?? []) {
-        result = await this.deps.run(dir, command, 60 * 60_000);
-        if (!result.ok) break;
-      }
       const notes = pending.notes?.whatsNew ?? whatsNew(jobs);
       const command = fast ? testflightCommand(train, pending.version, buildNumber, notes, true)
         : beta ? testflightCommand(train, pending.version, buildNumber, notes) : publishCommand(train, pending.version, buildNumber, metadata);
-      if (result.ok) result = await this.deps.run(dir, command, 3 * 60 * 60_000);
+      const env = { ISOBOT_VERSION: pending.version, ISOBOT_BUILD_NUMBER: buildNumber };
+      result = { ok: true, output: "" };
+      for (const step of [...shipSteps(train), { name: "archive and upload", dir: ".", command, timeoutMs: 3 * 60 * 60_000 }]) {
+        const started = Date.now();
+        result = await this.deps.run(path.join(dir, step.dir), step.command, step.timeoutMs, env);
+        const took = Date.now() - started;
+        timings.push(`${step.name} ${stepDuration(took)}`);
+        store.event(null, "train_step", `${name} ${pending.version} ${step.name} ${result.ok ? "ok" : "failed"} in ${stepDuration(took)}`,
+          { type: "train_step", v: 1, repo: name, version: pending.version, build: buildNumber, step: step.name, ok: result.ok, ms: took });
+        console.log(`[train] ${name} ${pending.version}: ${step.name} ${result.ok ? "ok" : "failed"} in ${stepDuration(took)}`);
+        if (!result.ok) {
+          failedStep = step.name;
+          break;
+        }
+      }
       if (result.ok) await git.pushTag(pending.sha, tag);
     } finally {
       await git.removeWorkspace(workspace).catch(() => undefined);
@@ -949,7 +1022,8 @@ export class ReleaseTrain {
     const tail = result.output.trim().slice(-3500);
     if (!result.ok) {
       store.event(null, "train", `${name} ${pending.version} failed`);
-      await github.comment(owner, repo, pending.issue, `❌ Shipping ${pending.version} failed; the changes stay queued for the next train.\n\n\`\`\`\n${tail}\n\`\`\``);
+      await github.comment(owner, repo, pending.issue, `❌ Shipping ${pending.version} failed${failedStep ? ` at **${failedStep}**` : ""}; the changes stay queued for the next train.` +
+        `${timings.length ? `\n\nSteps: ${timings.join(" · ")}` : ""}\n\n\`\`\`\n${tail}\n\`\`\``);
       await this.deps.notifier.discord(`❌ **${name} ${pending.version}** failed to ship. Details: <https://github.com/${name}/issues/${pending.issue}>`);
       return;
     }
@@ -984,7 +1058,8 @@ export class ReleaseTrain {
       await github.comment(owner, repo, job.number, `🚀 Submitted to ${where} (#${pending.issue}).`).catch(() => undefined);
     }
     const review = fast ? "processed, and goes to App Review next (fast lane)" : beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
-    await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.`);
+    await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.` +
+      `${timings.length ? `\n\nSteps: ${timings.join(" · ")}` : ""}`);
     if (changelog) {
       // What shipped is the train's entry now: a later build of this version adds to it unless someone edits it.
       store.setCursor(this.key(owner, repo, `changelog:${pending.version}`), changelog.entry);

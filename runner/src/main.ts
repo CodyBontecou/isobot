@@ -403,8 +403,8 @@ function runtime(): Runtime {
     pullAuthor: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).author,
     pullFiles: (owner, repo, number) => github.pullFiles(owner, repo, number),
     fileAt: (owner, repo, ref, file) => github.fileAt(owner, repo, ref, file),
-    run: async (cwd, command, timeoutMs) => {
-      const result = await sh(command, { cwd, env: workerEnv(), timeoutMs });
+    run: async (cwd, command, timeoutMs, extra) => {
+      const result = await sh(command, { cwd, env: workerEnv(extra), timeoutMs });
       return { ok: result.code === 0 && !result.timedOut, output: `${result.stdout}\n${result.stderr}` };
     },
     appStatus: ascStatus,

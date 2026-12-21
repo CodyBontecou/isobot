@@ -338,6 +338,32 @@ test("with bump, a version PR merges once CI is green, then the build starts fro
   assert.equal(t.github.get(OWNER, NAME, t.ship()[0].number).state, "closed");
 });
 
+test("an Expo app's version PR sets app.json, with no Gradle file (android/ is made by prebuild)", async () => {
+  const t = setup({ paths: ["apps/mobile/"], bump: { json: [{ path: "apps/mobile/app.json", name: "expo.version", code: "expo.android.versionCode" }] } });
+  t.github.files.set("apps/mobile/app.json", JSON.stringify({ expo: { name: "Thumble", version: "1.1.1", android: { package: PKG, versionCode: 3 } } }, null, 2) + "\n");
+  await t.run();
+  t.confirm();
+  t.merge(6, "Fix pairing", ["apps/mobile/src/pair.ts"]);
+  t.advance(3);
+  await t.run();
+  t.advance(61);
+  t.github.ci = "pending";
+  await t.run();
+  const commit = t.github.fileCommits[0];
+  assert.deepEqual(commit.files.map(f => f.path), ["apps/mobile/app.json"]);
+  assert.deepEqual(JSON.parse(commit.files[0].content).expo, { name: "Thumble", version: "2.0.7", android: { package: PKG, versionCode: 42 } });
+});
+
+test("playTrain.bump needs somewhere to write the version", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const playTrain = { packageName: PKG, everyHours: 24, holdMinutes: 60 };
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...playTrain, bump: {} } };
+  assert.throws(() => validateConfig(config), /playTrain.bump needs a gradle file or json files/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...playTrain, bump: { json: [{ path: "app.json", name: "expo.version" }] } } };
+  validateConfig(config);
+});
+
 test("a version PR that fails CI is closed and the build doesn't start", async () => {
   const t = setup({ bump: { gradle: "android/app/build.gradle.kts" } });
   t.github.files.set("android/app/build.gradle.kts", GRADLE);

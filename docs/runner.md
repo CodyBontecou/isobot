@@ -1007,6 +1007,41 @@ hour the runner brings it up to date. When the default branch moved or more work
 commit, every waiting job, the version due now and fresh notes, rewrites the issue and comments what changed. The
 hold timer and your `isobot:ready` stay.
 
+### Timed steps
+
+Each ship runs as named steps: `prepare` (one step per command, `prepare 1`, `prepare 2`, … when there are several),
+the Expo steps below, then `archive and upload` (`asc publish`). Each step is timed: a `train_step` event
+(`{ repo, version, build, step, ok, ms }`) and a `[train]` log line per step, and the ship issue's last comment lists
+them (`Steps: install 41s · prebuild 12s · pods 1m 35s · archive and upload 14m 02s`). A failed ship names the step
+it stopped at. Every step has `ISOBOT_VERSION` and `ISOBOT_BUILD_NUMBER` in its environment.
+
+### Expo (React Native) apps
+
+An Expo app's native project is made by `expo prebuild`, usually at build time (ios/ and android/ in .gitignore), and
+prebuild writes app.json's version and build number into Info.plist as literals, so the archive's
+`MARKETING_VERSION`/`CURRENT_PROJECT_VERSION` flags don't reach the app. Add `expo` to the train:
+
+```json
+"train": { "appId": "6826421489", "scheme": "Thumble", "expo": { "dir": "apps/mobile" }, "...": "..." }
+```
+
+Before the archive the ship then runs, as [timed steps](#timed-steps):
+
+1. `install` at the repo root (where an npm workspace's lockfile is): `expo.install`, default `npm ci`;
+2. the train's `prepare` commands, with node_modules in place and before the native project exists (e.g. the app's
+   own source checks);
+3. `prebuild` in `expo.dir`: `npx expo prebuild --platform ios --no-install` (skipped with `"prebuild": false`, for
+   a bare React Native app whose ios/ is committed);
+4. `version`: the release's version and build number into the app's Info.plist with `plutil` (`expo.infoPlist`,
+   default `<dir>/ios/<scheme>/Info.plist`, where prebuild puts it);
+5. `pods`: `pod install` in `<dir>/ios`.
+
+Without `project` or `workspace`, it archives `<dir>/ios/<scheme>.xcworkspace`. Signing works as for the other apps
+(automatic signing with the team prebuild writes from `ios.appleTeamId`, in the runner Mac's keychain). The steps use a
+UTF-8 locale, which Expo's CLI and CocoaPods need and a LaunchAgent doesn't have. app.json's version isn't
+committed back: the App Store's version (bumped) is the train's, as for the other apps. For Google Play, see
+[play-release-contract.md](play-release-contract.md#expo-apps).
+
 ### TestFlight instead of the App Store
 
 Add `testflight` to a train to send each build to external testers instead of App Review:
@@ -1193,7 +1228,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
    changes (PRs since the last build, with their isobot issues) and model-written notes. Merges that don't touch
    `paths` are skipped. The first train starts from the default branch as it is when the train is switched on.
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
-   `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes), merges it once CI is green,
+   `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes; an Expo app, whose Gradle
+   files prebuild makes, leaves `gradle` out and bumps app.json: `"json": [{ "path": "apps/mobile/app.json", "name":
+   "expo.version", "code": "expo.android.versionCode" }]`), merges it once CI is green,
    and builds from there, so the tagged commit carries the version Play gets (F-Droid and tag-based workflows read
    it). A version PR that fails CI is closed and the work waits for the next train. A merge GitHub refuses because a
    required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
