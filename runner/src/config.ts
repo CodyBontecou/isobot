@@ -1,3 +1,4 @@
+import type { ReportersSettings } from "./reporters.js";
 import type { I18nLimits } from "./i18n.js";
 import type { GovernorConfig } from "./governor.js";
 import type { ArtifactsConfig } from "./artifacts.js";
@@ -73,6 +74,8 @@ export interface RepoPolicy {
   pricing?: PricingAppConfig;
   /** The weekly site consistency audit (siteAudit.ts): the marketing site against the app. Needs the runner-wide `siteAudit`. */
   siteAudit?: SiteAuditConfig;
+  /** The weekly feature parity audit (parity.ts): the iOS app against the Android app. Needs the runner-wide `parity`. */
+  parity?: ParityConfig;
   /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
   jobReview?: JobReviewConfig;
   /** The app's A/B experiments, run by isobot (experiments.ts). Needs the runner-wide `experiments`. */
@@ -290,6 +293,37 @@ export interface SiteAuditConfig {
   storeUrls?: string[];
   /** What the agent should know about this site (legal pages, channels, wording rules). */
   notes?: string;
+}
+
+/** An app with an iOS and an Android codebase, for the weekly feature parity audit (parity.ts). */
+export interface ParityConfig {
+  /** Where the iOS app lives (directories), with its extensions and widgets; not its watchOS or macOS targets. */
+  ios: string[];
+  /** Where the Android app lives (directories). */
+  android: string[];
+  /** Code both apps use (a Rust core, shared formats), when there is any. */
+  shared?: string[];
+  /** A parity manifest kept in the repository (e.g. android/FEATURE_PARITY.md): the agent reads it, builds update it. */
+  manifest?: string;
+  /** What the agent should know: deliberate differences, platform-only features, which side leads. */
+  notes?: string;
+}
+
+export interface ParityLimits {
+  /** True: drifts that don't need the owner are approved as they're opened (isobot:ready + isobot:auto). Default false. */
+  autoApprove?: boolean;
+  /** New issues per repository and week, most user-visible first. Default 3. */
+  issuesPerPass?: number;
+  /** False: report on Discord only, never open issues. Default true. */
+  fileIssues?: boolean;
+  /** Drifts below this confidence aren't filed. Default 0.75. */
+  minConfidence?: number;
+  /** The day of the week the audit runs, 0 = Sunday. Default 3 (Wednesday); a missed day catches up the next day. */
+  weekday?: number;
+  /** Local hours [from, to) the audit runs in. Default [2, 8]. */
+  hours?: [number, number];
+  /** Repositories to audit, owner/repo. Default every repository with a `parity` block. */
+  repos?: string[];
 }
 
 export interface SiteAuditLimits {
@@ -768,6 +802,12 @@ export interface RunnerConfig {
    * after every gate passes. Narrower than `trustedAuthors`: they can't approve work and their comments aren't your notes.
    */
   trustedPrAuthors?: string[];
+  /**
+   * The fast path (fastLand.ts): a `trustedPrAuthors` PR you land whose updates are all patch or minor versions skips
+   * the builder, reviewer and device tests, and merges on GitHub CI and the merge gates. Repos that don't require CI
+   * never take it. Off unless true.
+   */
+  fastLand?: boolean;
   /** Discord category name → owner/repo, for triage of community messages. */
   discordCategories: Record<string, string>;
   /** The owner's Vox.md captures, posted by a Vox HTTP preset to one Pi conversation. */
@@ -790,6 +830,8 @@ export interface RunnerConfig {
   security?: SecurityLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
   siteAudit?: SiteAuditLimits;
+  /** The weekly feature parity audit (parity.ts); per-app settings live in each repo's `parity`. Off without this block. */
+  parity?: ParityLimits;
   /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
   jobReview?: JobReviewLimits;
   /** The experiments duty (experiments.ts); per-app settings live in each repo's `experiments`. Off without this block. */
@@ -806,6 +848,11 @@ export interface RunnerConfig {
   appleAds?: AppleAdsConfig;
   /** Beta posts (betas.ts): TestFlight and Google Play testing builds in each app's Discord channel. Off without this block. */
   betas?: BetaLimits;
+  /**
+   * Reporter updates (reporters.ts): people whose feedback became an issue hear back once its fix is live in a
+   * store, after a hold in the staff channel. Off without this block.
+   */
+  reporters?: ReportersSettings;
   /** The pricing train (pricing.ts); per-app settings live in each repo's `pricing`. Off without this block. */
   pricing?: PricingLimits;
   /** The pull request sweep (prSweep.ts): every open PR in the configured repos, sorted into what needs the owner. On by default. */
@@ -866,6 +913,8 @@ export interface VoxConfig {
   maxProposalsPerNote?: number;
   /** How the owner's product names come out of speech-to-text, for the triage model. */
   hints?: string;
+  /** The Vox notebook the vox-inbox task keeps, shown on the board's Vox view. "~/" is expanded. Default ~/dev/vox-notebook. */
+  notebook?: string;
 }
 
 /** docs/review.md. Every field has a default (REVIEW_DEFAULTS). */
@@ -1214,6 +1263,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (min !== undefined && !(min > 0 && min <= 1)) fail("vox.minAutoApproveConfidence must be in (0, 1]");
     const most = config.vox.maxProposalsPerNote;
     if (most !== undefined && !(Number.isInteger(most) && most >= 1 && most <= 10)) fail("vox.maxProposalsPerNote must be 1-10");
+    if (config.vox.notebook !== undefined && (typeof config.vox.notebook !== "string" || !config.vox.notebook.trim())) fail("vox.notebook must be a path");
   }
   if (config.autoApprove) {
     const a = config.autoApprove;
@@ -1269,6 +1319,16 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("siteAudit.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]?.siteAudit) fail(`siteAudit.repos: ${r} has no siteAudit block in repos`);
   }
+  if (config.parity) {
+    const c = config.parity;
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("parity.autoApprove must be true or false");
+    if (c.fileIssues !== undefined && typeof c.fileIssues !== "boolean") fail("parity.fileIssues must be true or false");
+    if (c.issuesPerPass !== undefined && !(Number.isInteger(c.issuesPerPass) && c.issuesPerPass >= 0 && c.issuesPerPass <= 12)) fail("parity.issuesPerPass must be 0-12");
+    if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("parity.minConfidence must be 0-1");
+    if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("parity.weekday must be 0-6 (0 = Sunday)");
+    if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("parity.hours must be [from, to], hours 0-24");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.parity) fail(`parity.repos: ${r} has no parity block in repos`);
+  }
   if (config.jobReview) {
     const c = config.jobReview;
     const between = (v: unknown, min: number, max: number, whole = false) => v === undefined || (typeof v === "number" && v >= min && v <= max && (!whole || Number.isInteger(v)));
@@ -1313,6 +1373,15 @@ export function validateConfig(config: RunnerConfig): void {
     if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
     if (!Array.isArray(s.paths) || !s.paths.length) fail(`${name}: siteAudit.paths must list where the site's source lives`);
   }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    const p = policy.parity;
+    if (!p) continue;
+    const paths = (v: unknown) => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === "string" && x && !x.startsWith("/") && !x.split("/").includes(".."));
+    if (!paths(p.ios)) fail(`${name}: parity.ios must list the iOS app's directories (repository-relative)`);
+    if (!paths(p.android)) fail(`${name}: parity.android must list the Android app's directories (repository-relative)`);
+    if (p.shared !== undefined && !paths(p.shared)) fail(`${name}: parity.shared must list repository-relative directories`);
+    if (p.manifest !== undefined && !paths([p.manifest])) fail(`${name}: parity.manifest must be a repository-relative path`);
+  }
   if (config.outside) {
     const o = config.outside;
     if (o.reviewModel !== undefined && !(typeof o.reviewModel === "string" && /^[\w.-]+\/[\w.:-]+$/.test(o.reviewModel))) fail("outside.reviewModel must be an OpenRouter model id, e.g. openai/gpt-6.2-sol");
@@ -1352,6 +1421,15 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.betas) {
     const m = config.betas.everyMinutes;
     if (m !== undefined && !(Number.isInteger(m) && m >= 5 && m <= 1440)) fail("betas.everyMinutes must be a whole number from 5 to 1440");
+  }
+  if (config.reporters) {
+    const r = config.reporters;
+    if (r.everyMinutes !== undefined && !(Number.isInteger(r.everyMinutes) && r.everyMinutes >= 5 && r.everyMinutes <= 1440)) fail("reporters.everyMinutes must be a whole number from 5 to 1440");
+    if (r.holdMinutes !== undefined && !(Number.isInteger(r.holdMinutes) && r.holdMinutes >= 0 && r.holdMinutes <= 1440)) fail("reporters.holdMinutes must be a whole number from 0 to 1440");
+    for (const [source, on] of Object.entries(r.sources ?? {})) {
+      if (!["discord", "email", "appstore", "github"].includes(source)) fail(`reporters.sources.${source}: the sources are discord, email, appstore and github`);
+      if (typeof on !== "boolean") fail(`reporters.sources.${source} must be true or false`);
+    }
   }
   if (config.handoff) {
     const h = config.handoff;
@@ -1838,4 +1916,10 @@ function boardEnv(env: NodeJS.ProcessEnv): Environment["board"] {
   if (!url || !token) throw new Error("ISOBOT_BOARD_URL and ISOBOT_BOARD_TOKEN go together");
   if (!/^https:\/\//.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(url)) throw new Error("ISOBOT_BOARD_URL must use HTTPS");
   return { url, token };
+}
+
+/** Where the board's Vox view reads the notebook (vox.notebook, default ~/dev/vox-notebook). */
+export function voxNotebookDir(config: RunnerConfig): string {
+  const dir = config.vox?.notebook ?? "~/dev/vox-notebook";
+  return dir === "~" ? homedir() : dir.startsWith("~/") ? path.join(homedir(), dir.slice(2)) : path.resolve(dir);
 }

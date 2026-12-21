@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { asoApps, validateConfig, type AsoAppConfig } from "./config.js";
-import { applyHint, AsoTrain, boardCells, brandOf, brandWarnings, changedFields, editableAppInfo, failureNotice, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, TRANSIENT_ASC, type AsoClient, type Listing } from "./aso.js";
+import { applyHint, AsoTrain, boardCells, draftProblems, withLastMeasured, brandOf, brandWarnings, changedFields, editableAppInfo, failureNotice, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, TRANSIENT_ASC, type AsoClient, type Listing } from "./aso.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Store } from "./store.js";
 import { FakeGitHub, FakeRepo, testConfig } from "./testing.js";
@@ -46,6 +46,8 @@ class FakeAsc {
   /** The live version: 3.0.1 until a test releases the next one. */
   liveVersion = "3.0.1";
   fail: string | null = null;
+  versionLocales = ["en-US"];
+  infoLocales = ["en-US"];
   async run(args: string[]) {
     this.calls.push(args);
     if (this.fail && args.join(" ").includes(this.fail)) return { ok: false, stdout: "", stderr: "Forbidden" };
@@ -57,6 +59,14 @@ class FakeAsc {
         ...(this.editable ? [{ id: "v310", attributes: attrs("3.1.0", "PREPARE_FOR_SUBMISSION", "2026-11-25T11:00:00Z") }] : []),
       ] }) };
     }
+    if (args[0] === "localizations" && args[1] === "list") {
+      return { ok: true, stderr: "", stdout: JSON.stringify({ data: this.versionLocales.map(locale => ({ id: `vl-${locale}`, attributes: { locale, description: `${locale} description`, supportUrl: "https://gitsync.md/support" } })) }) };
+    }
+    if (args[0] === "localizations" && args[1] === "create") this.versionLocales.push(args[args.indexOf("--locale") + 1]);
+    if (args[0] === "api" && args[1] === "GET") {
+      return { ok: true, stderr: "", stdout: JSON.stringify({ data: this.infoLocales.map(locale => ({ id: `il-${locale}`, attributes: { locale, name: "GitSync.md: Git Client", privacyPolicyUrl: "https://gitsync.md/privacy" } })) }) };
+    }
+    if (args[0] === "api" && args[1] === "POST") return { ok: true, stderr: "", stdout: "{}" };
     if (args[0] === "apps") {
       return { ok: true, stderr: "", stdout: JSON.stringify({ data: [
         { id: "info-live", attributes: { state: "READY_FOR_DISTRIBUTION" } }, ...(this.editable ? [{ id: "info-next", attributes: { state: "PREPARE_FOR_SUBMISSION" } }] : []),
@@ -64,7 +74,7 @@ class FakeAsc {
     }
     return { ok: true, stderr: "", stdout: "{}" };
   }
-  writes() { return this.calls.filter(c => c[0] === "localizations").map(c => c.slice(0, -2).join(" ")); }
+  writes() { return this.calls.filter(c => (c[0] === "localizations" && c[1] !== "list") || (c[0] === "api" && c[1] !== "GET")).map(c => c.slice(0, -2).join(" ")); }
 }
 
 function setup(aso: Partial<AsoAppConfig> = {}, at = "2026-11-23T09:00:00") {
@@ -424,6 +434,24 @@ test("on its own (apply), a proposal is applied without reactions, replaces one 
   assert.match(t.agents.at(-1)!.prompt, /Listing changes isobot made.*\n- 2026-11-30: name, keywords, promotionalText .*live since 2026-12-01; 2026-11-29 → 2026-12-14: ranked 1→1, top 10 0→1.*Up: git notes #80→#9/s);
 });
 
+test("the weekly App Store release takes the approved keywords and name onto the version it just staged", async () => {
+  const t = setup({ autonomy: "apply" });
+  t.store.setCursor("aso:6758960270:report", "2026-11-23");
+  t.setOutput(DRAFT);
+  await t.train.maybeResearch(t.app);
+  assert.equal(t.train.pending(t.app)!.state, "approved", "promotional text live, the rest waits for a version");
+  const [owner, repo] = REPO.split("/");
+  assert.equal(await t.train.applyToStagedVersion("someone", "else"), null, "a repo without ASO has nothing");
+
+  // The release staged its version: the draft goes onto it before submission.
+  t.asc.editable = true;
+  const line = await t.train.applyToStagedVersion(owner.toUpperCase(), repo);
+  assert.match(line!, /set on 3\.1\.0/);
+  assert.ok(t.asc.writes().some(w => w.includes("--keywords")));
+  assert.equal(t.train.pending(t.app)!.state, "done");
+  assert.equal(await t.train.applyToStagedVersion(owner, repo), null, "once applied, the next release has nothing to add");
+});
+
 test("a proposal never adds other companies' names, but keeps ones the live listing already has", () => {
   const current: Listing = { name: "Health.md", subtitle: "Daily Health Journal", keywords: "obsidian,hrv,sleep", promotionalText: "" };
   const p = parseProposal({
@@ -447,4 +475,52 @@ test("an apply failure with no answer from App Store Connect is posted only when
   const real = "asc localizations update failed: Forbidden";
   assert.equal(failureNotice({}, real).quiet, false, "a real error is posted the first time");
   assert.equal(failureNotice({ lastError: real }, real).quiet, true);
+});
+
+test("an owner's draft: checked, approved at once, kept from research, and put on the version the release train stages, extra locale included", async () => {
+  const t = setup({ autonomy: "apply" });
+  assert.deepEqual(draftProblems({ subtitle: "x".repeat(31), keywords: "a, b", extraLocales: { "Spanish": {} } }), [
+    "subtitle is 31 characters (at most 30)", "keywords have spaces after commas, which waste characters", "Spanish isn't an App Store locale code (like es-MX)",
+  ]);
+  await assert.rejects(t.train.setDraft(t.app, { keywords: "a, b" }, "cli"), /doesn't fit/);
+  await assert.rejects(t.train.setDraft(t.app, { subtitle: CURRENT.subtitle }, "cli"), /same as the live listing/);
+
+  await t.train.setDraft(t.app, { subtitle: "New subtitle here", keywords: "word,another", note: "Search is flat; browse fell.",
+    extraLocales: { "es-MX": { subtitle: "Second subtitle", keywords: "more,words,here" } } }, "cli");
+  const p = t.train.pending(t.app)!;
+  assert.equal(p.state, "approved");
+  assert.deepEqual(p.draft, { ...CURRENT, subtitle: "New subtitle here", keywords: "word,another" }, "fields left out stay as they are live");
+  assert.match(t.posts.at(-2)!, /the owner's draft\. Search is flat; browse fell\.\n- Subtitle: Git sync for notes → New subtitle here[\s\S]*- es-MX: subtitle Second subtitle · keywords more,words,here/);
+  assert.match(t.posts.at(-1)!, /The subtitle, keywords and es-MX listing wait for the next App Store version/);
+  assert.equal(JSON.parse(t.store.cursor("aso:6758960270:proposal")!).reason, "Search is flat; browse fell.", "the next research sees why");
+  t.store.setCursor("aso:6758960270:report", "2026-11-23");
+  assert.equal(t.train.researchDue(t.app), false, "research doesn't draft over the owner's draft, even on its own");
+
+  assert.equal(await t.train.applyToStagedVersion("someone", "else"), null, "another app");
+  // The release train stages 3.1.0: the version and a new app info are editable, as App Store Connect has them.
+  t.asc.editable = true;
+  const done = await t.train.applyToStagedVersion("codybontecou", "GitSync.md");
+  assert.match(done!, /The subtitle, keywords and es-MX listing are set on 3\.1\.0 \(prepare for submission\)/);
+  assert.deepEqual(t.asc.writes(), [
+    "localizations update --version v310 --locale en-US --keywords word,another",
+    "localizations update --type app-info --app 6758960270 --app-info info-next --locale en-US --subtitle New subtitle here",
+    "localizations create --version v310 --locale es-MX --description en-US description --if-exists update --keywords more,words,here --support-url https://gitsync.md/support",
+    `api POST /v1/appInfoLocalizations --confirm --body ${JSON.stringify({ data: { type: "appInfoLocalizations", attributes: { locale: "es-MX", name: "GitSync.md: Git Client", subtitle: "Second subtitle", privacyPolicyUrl: "https://gitsync.md/privacy" }, relationships: { appInfo: { data: { type: "appInfos", id: "info-next" } } } } })}`,
+  ]);
+  assert.equal(t.train.pending(t.app)!.state, "done");
+  assert.deepEqual(t.train.history(t.app).map(e => e.version), ["3.1.0"]);
+  assert.equal(await t.train.applyToStagedVersion("codybontecou", "GitSync.md"), null, "done is done");
+});
+
+test("research reads the last measured rank, dated, when the tracker's latest check failed", () => {
+  const cells = boardCells(board([
+    { text: "git sync", rank: 3, checkedAt: "2026-12-20T10:00:00" },
+    { text: "git client", rank: null, checkedAt: "2026-12-20T10:00:00", error: "Not attempted: Apple rate limit" },
+    { text: "never measured", rank: null, checkedAt: "2026-12-20T10:00:00", error: "Not attempted: Apple rate limit" },
+  ]));
+  const last = new Map([["us|git client", { day: "2026-12-15", rank: 11, volume: 68 }]]);
+  const r = withLastMeasured(cells, last);
+  assert.equal(r.stale, 1);
+  assert.equal(r.failure, "Not attempted: Apple rate limit");
+  assert.deepEqual(r.cells.map(c => [c.text, c.rank, c.measuredOn ?? null]), [["git sync", 3, null], ["git client", 11, "2026-12-15"]]);
 });
