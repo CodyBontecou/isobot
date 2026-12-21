@@ -1464,6 +1464,12 @@ Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's
 | `storeUrls` | Live App Store, Google Play and F-Droid pages |
 | `notes` | What the agent should know about the site |
 
+## Parity audit
+
+With `"parity": {}` and a repo's `parity` block, the runner compares each app's iOS and Android codebases once a
+week (`weekday`, default Wednesday, `hours` default 2–8) and files each feature drift as a `parity` issue that isobot
+builds, merges and ships. See [Parity audit](parity.md).
+
 ## Job board review
 
 With `"jobReview": {}` and a repo's `jobReview` block (ugc.community), the runner reviews the board's listing queue
