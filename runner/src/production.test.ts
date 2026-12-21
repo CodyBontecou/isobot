@@ -14,7 +14,7 @@ const key = (what: string) => `train:${REPO}:${what}`.toLowerCase();
 /** Local times, so the weekday and hour match however the machine's clock is set. Nov 24 2026 is a Tuesday. */
 const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
 
-function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date; fastLane?: FastLaneConfig } = {}) {
+function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date; fastLane?: FastLaneConfig; listing?: (owner: string, repo: string) => Promise<string | null> } = {}) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: {
@@ -42,6 +42,7 @@ function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: 
     now: () => now,
     appStatus: async () => app.status,
     betaState: async (_app, _platform, build) => beta.get(build) ?? null,
+    ...(opts.listing ? { listing: async (owner: string, repo: string) => { calls.push(["listing", owner, repo]); return opts.listing!(owner, repo); } } : {}),
     asc: async args => {
       calls.push(args);
       const verb = args.slice(0, 3).join(" ");
@@ -118,6 +119,9 @@ test("the owner's ready label sends a weekly release before its hold ends: it st
   assert.deepEqual(left.map(e => e.build), ["202611240900"], "released builds leave the history; the fresh one waits for next week");
   assert.equal(JSON.parse(t.store.cursor(key("launch-appstore"))!).version, "3.0.5");
   assert.ok(t.posted.some(m => /submitted for App Review with a 7-day phased release/.test(m)));
+  // Each change's reporters hear once 3.0.5 is live (reporters.ts).
+  const release = JSON.parse(t.store.cursor(`reporters-release:appstore:${REPO.toLowerCase()}/86`)!);
+  assert.deepEqual([release.version, release.appId, release.gradual], ["3.0.5", "6758967337", true]);
 });
 
 test("every week, the first one included, goes on its own after the hold, and only once per week", async () => {
@@ -354,4 +358,22 @@ test("a fast-lane build waits while a version is in App Review", async () => {
   t.advance(6);
   await t.run();
   assert.ok(t.releaseIssue());
+});
+
+test("an approved ASO listing goes onto the staged version before What's New and submission, and its failure doesn't stop the release", async () => {
+  for (const fails of [false, true]) {
+    const t = setup({ listing: async () => { if (fails) throw new Error("asc down"); return "keywords set on 3.0.5"; } });
+    t.betas([entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")])]);
+    t.beta.set("202611201000", "IN_BETA_TESTING");
+    await t.run();
+    await t.github.addLabels(OWNER, NAME, t.releaseIssue()!.number, ["isobot:ready"]);
+    t.advance(6);
+    await t.run();
+    const verbs = t.calls.map(c => c.slice(0, 3).join(" "));
+    const at = verbs.indexOf(`listing ${OWNER} ${NAME}`);
+    // Before What's New, so a locale the listing adds (es-MX, say) gets What's New too.
+    assert.ok(at > verbs.indexOf("versions list --app") && at < verbs.indexOf("localizations list --version"), "after staging, before What's New");
+    assert.ok(at < verbs.indexOf("review submit --app"), "before submission");
+    assert.equal(verbs.at(-1), "review submit --app", fails ? "submitted anyway" : "submitted");
+  }
 });

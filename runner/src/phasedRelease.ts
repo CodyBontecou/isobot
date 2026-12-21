@@ -1,4 +1,4 @@
-import type { GitHubApi } from "./github.js";
+import { isOwnLogin, type GitHubApi } from "./github.js";
 
 /**
  * The owner's App Store rule (docs/runner.md, "Phased release"): every new App Store version isobot submits goes out
@@ -58,14 +58,14 @@ export async function ensurePhasedRelease(asc: Asc, versionId: string, log: stri
 
 /**
  * Whether the owner chose to skip the phased release for this urgent release: it carries urgent fixes and the owner's
- * own account (the token's, as for `isobot:ready`) added the hotfix label to its issue. A label someone else added
+ * own account (isOwnLogin, as for `isobot:ready`) added the hotfix label to its issue. A label someone else added
  * doesn't count.
  */
-export async function ownerSkipsPhased(github: Pick<GitHubApi, "labeledBy" | "viewer">, owner: string, repo: string, issue: number,
+export async function ownerSkipsPhased(github: Pick<GitHubApi, "labeledBy" | "identities">, owner: string, repo: string, issue: number,
   labels: string[], hotfixLabel: string, urgent: boolean): Promise<boolean> {
   if (!urgent || !labels.some(l => l.toLowerCase() === hotfixLabel.toLowerCase())) return false;
   const by = await github.labeledBy(owner, repo, issue, hotfixLabel).catch(() => null);
-  return Boolean(by) && by!.toLowerCase() === (await github.viewer()).toLowerCase();
+  return Boolean(by) && await isOwnLogin(github, by!);
 }
 
 export interface SubmitInput {

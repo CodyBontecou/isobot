@@ -137,6 +137,7 @@ test("the first train holds like any other, goes at once on the owner's ready la
   assert.equal(t.store.get(`${REPO}#85`)!.state, "shipped");
   assert.equal(t.github.get(OWNER, NAME, ship.number).state, "closed");
   assert.match(t.github.commentsFor(OWNER, NAME, 86).at(-1)!, /Submitted to App Review in 3\.0\.1/);
+  assert.equal(JSON.parse(t.store.cursor(`reporters-release:appstore:${REPO.toLowerCase()}/85`)!).version, "3.0.1", "straight to App Review: reporters hear once it's live");
   assert.match(t.posted.at(-1)!, /🚀 \*\*codybontecou\/vox.md 3\.0\.1\*\* submitted/);
 });
 
