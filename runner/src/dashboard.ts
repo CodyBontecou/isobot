@@ -84,10 +84,23 @@ export function itemSource(body: string | null | undefined, labels: string[] = [
   return { kind: "github" };
 }
 
-/** A release train's Ship issue or a weekly App Store release issue: its ready label confirms a release, never a build. */
+/**
+ * The headings the trains open their issues with: train.ts's Ship issue, production.ts's weekly and fast-lane App
+ * Store releases, playTrain.ts's Ship Android issue and its weekly and fast-lane Google Play releases.
+ */
+const RELEASE_ISSUE_HEADINGS = [
+  "## isobot release train",
+  "## isobot weekly App Store release",
+  "## isobot fast-lane App Store release",
+  "## isobot Play train",
+  "## isobot weekly Google Play release",
+  "## isobot fast-lane Google Play release",
+];
+
+/** A train's ship or release issue (App Store or Google Play): its ready label confirms a release, never a build. */
 export function isReleaseIssue(body: string | null | undefined): boolean {
-  const text = body ?? "";
-  return text.startsWith("## isobot release train") || text.startsWith("## isobot weekly App Store release");
+  const text = (body ?? "").trimStart();
+  return RELEASE_ISSUE_HEADINGS.some(heading => text.startsWith(heading));
 }
 
 /** The issue a PR body closes, the way the pipeline writes it (`Closes #12`). */

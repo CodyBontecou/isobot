@@ -2540,6 +2540,28 @@ test("a release issue's ready label is the release train's go-ahead, never a bui
   assert.ok(t.github.get(OWNER, NAME, 350).labels.includes("isobot:ready"), "the label stays for the train to read");
 });
 
+test("a Play train's ship issue (or any train issue) is never claimed as a build: its ready label is the train's go-ahead", async () => {
+  // Thumble, 2026-12-21: isobot:ready on "Ship Android Thumble" (isolated-tech/Thumble#44) was claimed, built,
+  // failed with "the builder made no changes", and the label the Play train reads was gone, so it waited out its hold.
+  const t = setup();
+  t.github.add(OWNER, NAME, 360, "Ship Android Time", ["isobot:ready"], "## isobot Play train\n\nThe Android app from `abc` is built by `android-play-release.yml`");
+  t.github.add(OWNER, NAME, 361, "Release Android 2.0.6 to Google Play", ["isobot:ready"], "## isobot weekly Google Play release\n\nInternal build");
+  t.github.add(OWNER, NAME, 362, "Release Android 2.0.7 to Google Play", ["isobot:ready"], "## isobot fast-lane Google Play release 🚑\n\nInternal build");
+  t.github.add(OWNER, NAME, 363, "Release 3.0.5 to the App Store", ["isobot:ready"], "## isobot fast-lane App Store release 🚑\n\nTestFlight build");
+  // A ship issue whose body the owner rewrote: the train's cursor still waits on its number.
+  t.github.add(OWNER, NAME, 364, "Ship Android Time", ["isobot:ready"], "go now please");
+  t.store.setCursor(`play:${REPO}:pending`, JSON.stringify({ issue: 364, sha: "abc", announcedAt: "2026-11-19T11:00:00Z", changes: [] }));
+  // An ordinary issue still builds.
+  t.github.add(OWNER, NAME, 365, "Fix the export", ["isobot:ready"]);
+  const claimed = await t.pipeline.discover();
+  for (const n of [360, 361, 362, 363, 364]) {
+    assert.equal(t.store.get(`${REPO}#${n}`), null, `#${n} isn't a job`);
+    assert.deepEqual(t.github.get(OWNER, NAME, n).labels, ["isobot:ready"], `#${n}: the label stays for the train to read`);
+    assert.equal(t.github.commentsFor(OWNER, NAME, n).length, 0, `#${n}: no "picked this up" comment`);
+  }
+  assert.deepEqual(claimed.map(j => j.number), [365]);
+});
+
 // A runner that never boots a platform leaves work that needs it to another runner.
 
 test("a runner with no Android slot leaves Android work approved for another runner, and builds the rest", async () => {

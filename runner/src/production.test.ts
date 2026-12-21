@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FastLaneConfig, GateConfig, RunnerConfig, ProductionConfig } from "./config.js";
+import { isReleaseIssue } from "./dashboard.js";
 import { GateRunner, gateRecords } from "./gate.js";
 import { Notifier } from "./notify.js";
 import { lastSlot, nextSlot, ProductionRelease, type ProductionDeps } from "./production.js";
@@ -260,6 +261,7 @@ test("a fast-lane build goes to App Review once processed, with a phased release
   const issue = t.releaseIssue()!;
   assert.equal(issue.title, "Release 3.0.5 to the App Store");
   assert.match(issue.body, /fast-lane App Store release/);
+  assert.ok(isReleaseIssue(issue.body), "job discovery leaves it to the train");
   assert.match(issue.body, /carries urgent fixes \(#91\)/);
   assert.match(issue.body, /#85 One-tap recording[\s\S]*#91 Fix crash on launch \(PR #191\) 🚑/, "everything since the last App Store release goes with it");
   assert.match(issue.body, /add `isobot:hotfix` to this issue before it submits/);
