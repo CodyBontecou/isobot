@@ -20,9 +20,12 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    - **Needs you** (`blockers`): what neither code nor a test device can settle (a product decision, a question for
      the reporter, risk from the change's size). They go to you.
    - **Nit**: at most five; shown on the PR, never a round, never blocking.
-   - **Pre-existing**: real bugs in code the change didn't write. They don't count against it; isobot files them as
-     one `isobot:proposed` issue per PR (`review.fileFollowUps`). Security holes never go here (the nightly audit
-     handles old ones).
+   - **Pre-existing**: real bugs in code the change didn't write. They don't count against it (`review.fileFollowUps`).
+     With `review.autoApproveFollowUps` (default on) a fresh agent reads the code and decides each one: worth fixing →
+     one approved (`isobot:ready`) "Fix pre-existing problems…" issue; a product, pricing, purchase, legal or design
+     call → one `isobot:proposed` issue for the owner; not real or not worth it → dropped and listed on the job. If
+     judging fails, or the change is itself a follow-up fix (no chains), everything goes to the proposal. Security
+     holes never go here (the nightly audit handles old ones).
 
    The reviewer follows the repository's **`REVIEW.md`** (also `.github/REVIEW.md` or `docs/REVIEW.md`), read from
    the base commit, so a builder can't rewrite its own review guidance. It's a protected path.
@@ -173,6 +176,59 @@ Web checks (`platform: web`) stay with you for now: the website repositories hav
 `npm run runner -- verify <repo#n>…` sends a PR that was left for you through this: it notes the issue, which queues
 a revision (merge main, review again), and that review's device checks get device rounds.
 
+## Nightly e2e
+
+A PR's device round runs only the tests that PR adds or edits, so a change that breaks an older test isn't seen until
+someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): once a night, each repository with
+`e2eNightly.enabled` gets its whole `.argent/e2e` suite run on `main`. It is off by default.
+
+1. **When.** At the repository's `hour` (local, default 3). It may start up to 4 hours later when another repository's
+   run is still going (one at a time, since they share the devices); after that the night is missed. Stagger the
+   hours of repositories with long suites. The leader runs it (`e2e-nightly` duty, Mac only).
+2. **Devices.** The runner's own job devices, leased as `isobot-nightly-<repo>` through the same `deviceBudget` and
+   `devicepool check-boot --class background` gate as builds: it counts against the background share, never shuts
+   down anyone's device and yields to an interactive session waiting for one. A platform that gets no slot within
+   `deviceWaitMinutes` (30) sits the night out: the feed says so, the issue is left as it was, and the next night
+   tries again. Physical devices are never used.
+3. **Setup.** A fresh device has no app, so the repository's `setup` commands (isobot config, per platform) build
+   `main` and install it, in the checkout under the check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL`.
+   A failed setup counts as a failure and that platform's tests don't run. Keep build output inside the checkout (`-derivedDataPath
+   .derived/nightly`): the checkout is deleted after the run, while Xcode's default DerivedData would keep a new
+   folder for every night's checkout path.
+4. **Tests.** Every test under `.argent/e2e` (nested folders too, not `fixtures/` or `suite.config.yaml`) whose
+   `requires:` names one of the run's platforms, each on its own, exactly as a PR's: `argent e2e run <test>
+   --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` under the check sandbox, with the same refusals (`script:` steps,
+   `run:` fragments, `e2e-execute`, device ids). A refused test is listed, not failed. Tests for other targets
+   (chromium, macos) are left out. Each test gets `testTimeoutMinutes` (10); tests not reached within `maxMinutes`
+   (180, setup included) are listed as not run.
+5. **Results.** A night with failures opens one issue per repository labelled `e2e-nightly` (or updates the open one:
+   new title and body, plus a comment when the set of failing tests changed). It lists each failure with its output
+   tail and the commands that reproduce it on your own simulator or emulator. The first night where every test that
+   ran passed (none skipped or cut off) comments and closes it. Triage leaves the issue alone; add `isobot:ready` to
+   have isobot build a fix. Each night posts one line to the staff channel and records an `e2e_nightly` event.
+   Failure screenshots stay on the runner Mac under the temp directory (`isobot-e2e-nightly/<owner>-<repo>/<night>`,
+   the last 7 nights), outside the checkout; the feed line names the folder.
+
+```json
+"codybontecou/health-md": {
+  "e2eNightly": {
+    "enabled": true,
+    "platforms": ["ios"],
+    "hour": 3,
+    "testTimeoutMinutes": 10,
+    "maxMinutes": 180,
+    "deviceWaitMinutes": 30,
+    "setup": {
+      "ios": ["xcodebuild build -project … -scheme … -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly",
+              "xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/nightly/Build/Products/Debug-iphonesimulator/….app"]
+    }
+  }
+}
+```
+
+`npm run runner -- e2e-nightly run <owner/repo>` runs a night now (same devices, same issue); `e2e-nightly` prints
+each repository's last night.
+
 ## After the merge
 
 Every isobot PR that merges is watched for `review.watchDays` (14) by the leader, every 6 hours
@@ -223,7 +279,8 @@ The runner-wide `review` block in `runner/config/isobot.json`; every field has a
 | `deviceRounds` | 2 | Device rounds per build; 0 sends every device check to you |
 | `security` | `auto` | `auto`, `always` or `off` |
 | `securityMinSeverity` | `high` | Security findings at this or above block |
-| `fileFollowUps` | true | File pre-existing problems as a proposal |
+| `fileFollowUps` | true | File pre-existing problems as issues |
+| `autoApproveFollowUps` | true | isobot decides each one: fix (approved), owner (proposed) or drop |
 | `watchDays` | 14 | How long a merge is watched |
 | `holdDays` | 7 | Breaker pause; 0 turns the breaker off |
 | `badMergeLabel` | `isobot:bad-merge` | |

@@ -13,8 +13,11 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { NightlyE2e } from "./nightlyE2e.js";
+import { ParityAudit } from "./parity.js";
 import { Experiments, fetchReportJson } from "./experiments.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
+import { TrainGate } from "./trainGate.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
@@ -92,6 +95,7 @@ import { followUpLines, inspect } from "./inspect.js";
 import type { ChatToolDeps, LiveStatus } from "./chatTools.js";
 import { ScrawlIntake } from "./scrawl.js";
 import { TreeIntake, TreeReporter } from "./tree.js";
+import { Budget, budgetReport, describePlan, withUsage } from "./budget.js";
 import { AppStoreSource, DiscordSource, EmailSource, GitHubSource, VoxSource, triage, type Source } from "./triage.js";
 
 function loadEnvFiles(): void {
@@ -111,6 +115,8 @@ interface Runtime {
   decisions: Decisions | null;
   /** Severities of queued work, so it starts in priority order (priority.ts). */
   priorities: Priorities;
+  /** The Claude token budget (budget.ts). */
+  budget: Budget;
   /** How many builds this Mac runs right now (governor.ts); null when off. */
   governor: Governor | null;
   /** The job device slots; the governor gives the ceiling only while the Mac is idle (deviceSlots). */
@@ -144,8 +150,14 @@ interface Runtime {
   security: SecurityAudit;
   /** The nightly i18n train (i18n.ts); off without config.i18n. */
   i18n: I18nTrain;
+  /** Checks the trains' own PRs pass before they merge (trainGate.ts); none without a repository's trainChecks. */
+  trainGate: TrainGate;
   /** The weekly site consistency audit (siteAudit.ts); off without config.siteAudit. */
   siteAudit: SiteAudit;
+  /** The nightly e2e regression run (nightlyE2e.ts); off unless a repository sets e2eNightly.enabled. */
+  nightlyE2e: NightlyE2e;
+  /** The weekly iOS/Android feature parity audit (parity.ts); off without config.parity. */
+  parity: ParityAudit;
   /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
   experiments: Experiments;
   /** The job board review (jobReview.ts); off without config.jobReview. */
@@ -245,7 +257,11 @@ function runtime(): Runtime {
     profileFor: (cwd: string) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }),
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
-  const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool);
+  // The Claude token budget (budget.ts): what each call on the subscription costs, and which work may start.
+  const budget = new Budget({ store, settings: config.budget, duties: config.budget?.duties, model: config.budget?.probeModel,
+    token: config.budget?.enabled === false ? undefined : process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || undefined });
+  const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool,
+    { onUsage: (call, usage) => budget.record(call, usage) });
   const local = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget);
   const devices = local.devices;
   const deviceBudget = local.budget;
@@ -355,6 +371,11 @@ function runtime(): Runtime {
   const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence,
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
+    budget: {
+      allows: job => budget.allows(priorities.severityOf(job.id)),
+      scope: job => ({ jobId: job.id, repo: `${job.owner}/${job.repo}`, severity: priorities.severityOf(job.id) }),
+      extraContentSlot: () => budget.plan().extraContentSlot,
+    },
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
     // Owner grants approved after their build moved on revise the job (docs/owner-helper.md).
     ...(env.sandbox ? (() => {
@@ -392,6 +413,11 @@ function runtime(): Runtime {
     const detail = JSON.parse(result.stdout) as { data?: { attributes?: { externalBuildState?: string } } };
     return detail.data?.attributes?.externalBuildState ?? null;
   };
+  // Changes App Store Connect: the release train's App Store submissions and the weekly production release.
+  const ascWrite = async (args: string[]) => {
+    const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 30 * 60_000 });
+    return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
+  };
   const train = new ReleaseTrain({
     config, store, github, notifier, repo: repoFor, runnerId: env.runnerId,
     stopping: () => shuttingDown,
@@ -406,6 +432,7 @@ function runtime(): Runtime {
     },
     appStatus: ascStatus,
     betaState: ascBetaState,
+    asc: ascWrite,
   });
   const production = new ProductionRelease({
     config, store, github, notifier,
@@ -416,10 +443,7 @@ function runtime(): Runtime {
     betaState: ascBetaState,
     // `aso` is built further down; this only runs at submit time.
     listing: (owner, repo) => aso.applyToStagedVersion(owner, repo),
-    asc: async args => {
-      const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 30 * 60_000 });
-      return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, output: `${result.stdout}\n${result.stderr}` };
-    },
+    asc: ascWrite,
   });
   const content = new ContentTrain({
     config, store, github, notifier, repo: repoFor,
@@ -503,13 +527,59 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  // Train checks (trainGate.ts): a train PR touching a repository's trainChecks paths merges only once they pass,
+  // run like that repository's build checks: on a Mac through the relay (cloud, checksOn "mac"), else sandboxed here.
+  const trainGate = new TrainGate({
+    config, store, github,
+    run: async (owner, name, at, commands, timeoutMs) => {
+      const policy = policyFor(config, `${owner}/${name}`);
+      const defaultBranch = await github.defaultBranch(owner, name);
+      const workspace = `train-checks__${at.sha.slice(0, 12)}`;
+      if (policy.executor === "cloudflare" && cloud) {
+        const repo = cloud.repo(owner, name);
+        await repo.sync(defaultBranch);
+        const dir = await repo.createWorkspace(workspace, at.sha);
+        try {
+          return await cloud.checks(dir, commands, { timeoutMs, checksOn: policy.checksOn });
+        } finally {
+          await repo.removeWorkspace(workspace).catch(error => console.warn(`[train-checks] removing ${workspace}: ${(error as Error).message}`));
+        }
+      }
+      const repo = repoFor(owner, name);
+      await repo.sync(defaultBranch);
+      await repo.fetchBranch(at.branch);
+      const dir = await repo.checkoutAt(at.sha, workspace);
+      try {
+        return await checks(dir, commands, { timeoutMs, sandbox: true });
+      } finally {
+        await repo.removeWorkspace(workspace).catch(() => undefined);
+      }
+    },
+    // Checks on this Mac wait for a free build slot (the load governor); a relay task waits for a Mac's own slot.
+    canStart: (owner, name) => {
+      const policy = policyFor(config, `${owner}/${name}`);
+      if (policy.executor === "cloudflare" && cloud) return true;
+      return !governor || pipeline.localJobs < governor.slots(pipeline.localJobs);
+    },
+  });
   const i18n = new I18nTrain({
     config, store, notify: async text => { await notifier.discord(text); },
     github: github as unknown as I18nDeps["github"],
     repos: () => configuredRepos(config).map(r => `${r.owner}/${r.repo}`),
     translate: input => builder.translate(input),
+    gate: trainGate,
   });
   const siteAudit = new SiteAudit({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
+  });
+  const nightlyE2e = new NightlyE2e({
+    config, store, github, repo: repoFor, devices, checks,
+    notify: text => notifier.discord(text),
+    stopping: () => shuttingDown,
+  });
+  const parity = new ParityAudit({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
@@ -569,6 +639,7 @@ function runtime(): Runtime {
       config, store, github, notifier, google: googleAuth,
       notes: input => builder.releaseNotes(input),
       pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
+      gate: trainGate,
     })
     : null;
   const betas = new BetaPosts({
@@ -673,7 +744,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, siteAudit, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -814,6 +885,10 @@ const SECURITY_EVERY_MS = 20 * 60_000;
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const SITE_AUDIT_EVERY_MS = 20 * 60_000;
+/** How often the nightly e2e run looks; inside a repository's window it runs that repository's night (one at a time). */
+const NIGHTLY_E2E_EVERY_MS = 5 * 60_000;
+/** How often the parity audit looks; inside its hours on or after its weekday it audits one repository per look. */
+const PARITY_EVERY_MS = 20 * 60_000;
 /** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
 const EXPERIMENTS_LOOK_MS = 15 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
@@ -894,7 +969,11 @@ async function loop(rt: Runtime): Promise<void> {
   let lastI18n = 0;
   let i18nRunning = false;
   let lastSiteAudit = 0;
+  let lastParity = 0;
+  let parityRunning = false;
   let siteAuditRunning = false;
+  let lastNightlyE2e = 0;
+  let nightlyE2eRunning = false;
   let lastExperiments = 0;
   let experimentsRunning = false;
   let lastJobReview = 0;
@@ -1014,7 +1093,7 @@ async function loop(rt: Runtime): Promise<void> {
     if (apps.length) {
       const limits = rt.config.aso;
       const weekday = limits?.reportWeekday === undefined ? 1 : limits.reportWeekday;
-      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals`));
+      items.push(every("aso", "ASO train", ASO_EVERY_MS, lastAso, asoRunning, `${apps.map(a => a.repo).join(", ")}; daily ranks, weekly proposals; ${rt.aso.trackerLine()}`));
       items.push(every("aso-poll", "ASO approvals", ASO_POLL_MS, lastAsoPoll, asoPolling, "✅ on proposals, listings waiting for a version"));
       if (weekday !== null) items.push({ id: "aso-report", name: "ASO rank report", cadence: `weekly, ${WEEKDAYS[weekday]}`,
         lastAt: null, nextAt: nextWeeklyAt(now, weekday, (limits?.hours ?? [8, 22])[0]).toISOString(), running: false });
@@ -1035,6 +1114,17 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
       detail: `${rt.siteAudit.repos().map(r => r.split("/")[1]).join(", ")}: marketing site against the app (pricing, plans, platforms, features)` });
+    for (const repo of rt.nightlyE2e.repos()) {
+      const settings = rt.nightlyE2e.settings(repo);
+      const last = rt.nightlyE2e.snapshot(repo);
+      items.push({ id: `e2e-nightly:${repo}`, name: `Nightly e2e · ${repo.split("/")[1]}`, cadence: `nightly at ${String(settings.hour).padStart(2, "0")}:00`,
+        lastAt: last?.at ?? null, nextAt: nextDailyAt(now, settings.hour).toISOString(), running: nightlyE2eRunning,
+        detail: `.argent/e2e on main (${settings.platforms.join(", ")}), background devices${last ? `; last night ${last.status}` : ""}` });
+    }
+    if (rt.parity.enabled()) items.push({ id: "parity", name: "Parity audit", cadence: `weekly, ${WEEKDAYS[rt.parity.limits.weekday]}`,
+      lastAt: lastParity ? new Date(lastParity).toISOString() : null, running: parityRunning,
+      nextAt: parityRunning ? null : nextWeeklyAt(now, rt.parity.limits.weekday, rt.parity.limits.hours[0]).toISOString(),
+      detail: `${rt.parity.repos().map(r => r.split("/")[1]).join(", ")}: iOS against Android, drifts filed${rt.parity.limits.autoApprove ? " and built" : ""}` });
     if (rt.experiments.enabled()) items.push(every("experiments", "Experiments", EXPERIMENTS_LOOK_MS, lastExperiments, experimentsRunning,
       `${rt.experiments.repos().map(r => r.split("/")[1]).join(", ")}: A/B results every ${rt.experiments.limits.everyHours} h, decisions by the app's rule, new tests when one ends`));
     if (rt.jobReview.enabled()) {
@@ -1143,7 +1233,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env));
     let renewing = false;
@@ -1207,7 +1297,7 @@ async function loop(rt: Runtime): Promise<void> {
       treePolling = true;
       void (async () => {
         await rt.treeReporter?.flush();
-        if (rt.tree && leads("tree") && !existsSync(pausedFile(rt.env))) await rt.tree.poll();
+        if (rt.tree && leads("tree") && !existsSync(pausedFile(rt.env))) await withUsage({ duty: "tree" }, () => rt.tree!.poll());
       })().catch(error => console.warn(`[tree] poll failed: ${(error as Error).message}`))
         .finally(() => { treePolling = false; });
     }, (rt.config.tree?.pollSeconds ?? 15) * 1000).unref();
@@ -1240,6 +1330,8 @@ async function loop(rt: Runtime): Promise<void> {
         wasOnBattery = battery;
         // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
         const building = !battery && rt.env.builds;
+        // Where the week's Claude limit stands (budget.ts), every probeMinutes; never throws.
+        await rt.budget.refresh();
         if (building) await rt.pipeline.discover();
         // A runner that doesn't build hands its jobs that need a build to the ones that do.
         if (!rt.env.builds) {
@@ -1263,40 +1355,40 @@ async function loop(rt: Runtime): Promise<void> {
         if (leads("trains") || leads("production") || leads("play-train")) {
           trainTicking = true;
           try {
-            if (leads("trains")) await rt.train.tick();
-            if (leads("production")) await rt.production.tick();
-            if (leads("play-train")) await rt.playTrain?.tick();
+            if (leads("trains")) await withUsage({ duty: "trains" }, () => rt.train.tick());
+            if (leads("production")) await withUsage({ duty: "production" }, () => rt.production.tick());
+            if (leads("play-train")) await withUsage({ duty: "play-train" }, async () => rt.playTrain?.tick());
           } finally {
             trainTicking = false;
           }
         }
         lastCycleError = null;
-        if (leads("content") && !contentRunning && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
+        if (leads("content") && !contentRunning && rt.budget.allowsDuty("content") && Date.now() - lastContent > CONTENT_EVERY_MS && contentRepos(rt.config).length) {
           lastContent = Date.now();
           contentRunning = true;
           // Research takes minutes: like triage it runs beside the cycle, one pass at a time.
-          void rt.content.tick().catch(error => console.warn(`[content] failed: ${(error as Error).message}`))
+          void withUsage({ duty: "content" }, () => rt.content.tick()).catch(error => console.warn(`[content] failed: ${(error as Error).message}`))
             .finally(() => { contentRunning = false; });
         }
-        if (leads("aso") && !asoRunning && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
+        if (leads("aso") && !asoRunning && rt.budget.allowsDuty("aso") && Date.now() - lastAso > ASO_EVERY_MS && asoApps(rt.config).length) {
           lastAso = Date.now();
           asoRunning = true;
           // Reading boards and research take minutes: beside the cycle, one pass at a time.
-          void rt.aso.tick().catch(error => console.warn(`[aso] failed: ${(error as Error).message}`))
+          void withUsage({ duty: "aso" }, () => rt.aso.tick()).catch(error => console.warn(`[aso] failed: ${(error as Error).message}`))
             .finally(() => { asoRunning = false; });
         }
         if (leads("scrawl") && rt.scrawl && !scrawlRunning && Date.now() - lastScrawl > (rt.config.scrawl?.pollSeconds ?? 60) * 1000) {
           lastScrawl = Date.now();
           scrawlRunning = true;
           // Building a bundle transcribes the narration, which takes a moment: beside the cycle, one pass at a time.
-          void rt.scrawl.poll().catch(error => console.warn(`[scrawl] poll failed: ${(error as Error).message}`))
+          void withUsage({ duty: "scrawl" }, () => rt.scrawl!.poll()).catch(error => console.warn(`[scrawl] poll failed: ${(error as Error).message}`))
             .finally(() => { scrawlRunning = false; });
         }
         if (leads("aso") && !asoPolling && Date.now() - lastAsoPoll > ASO_POLL_MS && asoApps(rt.config).length) {
           lastAsoPoll = Date.now();
           asoPolling = true;
           // Owners' ✅ on proposals, and approved listings waiting for an editable version.
-          void rt.aso.poll().catch(error => console.warn(`[aso] poll failed: ${(error as Error).message}`))
+          void withUsage({ duty: "aso" }, () => rt.aso.poll()).catch(error => console.warn(`[aso] poll failed: ${(error as Error).message}`))
             .finally(() => { asoPolling = false; });
         }
         if (leads("analytics") && !analyticsRunning && Date.now() - lastAnalytics > ANALYTICS_EVERY_MS && (rt.analytics.apps().length || rt.playAnalytics)) {
@@ -1314,7 +1406,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastCrashes = Date.now();
           crashesRunning = true;
           // Beside the cycle, one pass at a time; a source's failure is kept for the check-in, not thrown.
-          void rt.crashes.tick().then(({ filed }) => { if (filed.length) console.log(`[crashes] opened ${filed.length} issue(s)`); })
+          void withUsage({ duty: "crashes" }, () => rt.crashes.tick()).then(({ filed }) => { if (filed.length) console.log(`[crashes] opened ${filed.length} issue(s)`); })
             .catch(error => console.warn(`[crashes] failed: ${(error as Error).message}`))
             .finally(() => { crashesRunning = false; });
         }
@@ -1322,25 +1414,41 @@ async function loop(rt: Runtime): Promise<void> {
           lastSecurity = Date.now();
           securityRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
-          void rt.security.tick().then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+          void withUsage({ duty: "security" }, () => rt.security.tick()).then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
         }
-        if (leads("i18n") && !i18nRunning && Date.now() - lastI18n > I18N_EVERY_MS && rt.i18n.enabled()) {
+        if (leads("i18n") && !i18nRunning && rt.budget.allowsDuty("i18n") && Date.now() - lastI18n > I18N_EVERY_MS && rt.i18n.enabled()) {
           lastI18n = Date.now();
           i18nRunning = true;
           // Beside the cycle: follows open i18n PRs, and at night translates one repository per look.
-          void rt.i18n.tick().then(({ repo, pr }) => { if (repo) console.log(`[i18n] ${repo}: ${pr ? `opened #${pr}` : "nothing to open"}`); })
+          void withUsage({ duty: "i18n" }, () => rt.i18n.tick()).then(({ repo, pr }) => { if (repo) console.log(`[i18n] ${repo}: ${pr ? `opened #${pr}` : "nothing to open"}`); })
             .catch(error => console.warn(`[i18n] failed: ${(error as Error).message}`))
             .finally(() => { i18nRunning = false; });
         }
-        if (leads("site-audit") && !siteAuditRunning && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
+        if (leads("site-audit") && !siteAuditRunning && rt.budget.allowsDuty("site-audit") && Date.now() - lastSiteAudit > SITE_AUDIT_EVERY_MS && rt.siteAudit.enabled()) {
           lastSiteAudit = Date.now();
           siteAuditRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
-          void rt.siteAudit.tick().then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+          void withUsage({ duty: "site-audit" }, () => rt.siteAudit.tick()).then(({ repo, filed }) => { if (repo) console.log(`[site-audit] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[site-audit] failed: ${(error as Error).message}`))
             .finally(() => { siteAuditRunning = false; });
+        }
+        if (leads("e2e-nightly") && !nightlyE2eRunning && Date.now() - lastNightlyE2e > NIGHTLY_E2E_EVERY_MS && rt.nightlyE2e.enabled()) {
+          lastNightlyE2e = Date.now();
+          nightlyE2eRunning = true;
+          // Beside the cycle, one repository at a time (it holds devices for up to its maxMinutes); failures are reported, not thrown.
+          void rt.nightlyE2e.tick().then(report => { if (report) console.log(`[e2e-nightly] ${report.repo}: ${report.status}`); })
+            .catch(error => console.warn(`[e2e-nightly] failed: ${(error as Error).message}`))
+            .finally(() => { nightlyE2eRunning = false; });
+        }
+        if (leads("parity") && !parityRunning && rt.budget.allowsDuty("parity") && Date.now() - lastParity > PARITY_EVERY_MS && rt.parity.enabled()) {
+          lastParity = Date.now();
+          parityRunning = true;
+          // Beside the cycle, one repository per look; a failure is kept for the check-in, not thrown.
+          void withUsage({ duty: "parity" }, () => rt.parity.tick()).then(({ repo, filed }) => { if (repo) console.log(`[parity] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+            .catch(error => console.warn(`[parity] failed: ${(error as Error).message}`))
+            .finally(() => { parityRunning = false; });
         }
         if (leads("experiments") && !experimentsRunning && Date.now() - lastExperiments > EXPERIMENTS_LOOK_MS && rt.experiments.enabled()) {
           lastExperiments = Date.now();
@@ -1350,11 +1458,11 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[experiments] failed: ${(error as Error).message}`))
             .finally(() => { experimentsRunning = false; });
         }
-        if (leads("job-review") && !jobReviewRunning && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
+        if (leads("job-review") && !jobReviewRunning && rt.budget.allowsDuty("job-review") && Date.now() - lastJobReview > JOB_REVIEW_LOOK_MS && rt.jobReview.enabled()) {
           lastJobReview = Date.now();
           jobReviewRunning = true;
           // Beside the cycle, one repository per look when it's due; a failure is reported and retried in an hour.
-          void rt.jobReview.tick().then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[job-review] ${repo}: ${snapshot.applied.length} applied, ${snapshot.held.length} held, ${snapshot.failed.length} refused`); })
+          void withUsage({ duty: "job-review" }, () => rt.jobReview.tick()).then(({ repo, snapshot }) => { if (repo && snapshot) console.log(`[job-review] ${repo}: ${snapshot.applied.length} applied, ${snapshot.held.length} held, ${snapshot.failed.length} refused`); })
             .catch(error => console.warn(`[job-review] failed: ${(error as Error).message}`))
             .finally(() => { jobReviewRunning = false; });
         }
@@ -1362,21 +1470,21 @@ async function loop(rt: Runtime): Promise<void> {
           lastOutcomes = Date.now();
           outcomesRunning = true;
           // Beside the cycle: the watcher reads GitHub every 6 h itself; an eval (one review per case) only runs when due.
-          void (async () => {
+          void withUsage({ duty: "outcomes" }, async () => {
             const { bad } = await rt.outcomes.tick();
             if (bad.length) console.log(`[outcomes] ${bad.length} bad merge(s): ${bad.map(b => `${b.owner}/${b.repo}#${b.pr}`).join(", ")}`);
-            if (rt.reviewEval.due() && rt.pipeline.activeJobs.length === 0) {
+            if (rt.reviewEval.due() && rt.pipeline.activeJobs.length === 0 && rt.budget.allowsDuty("outcomes")) {
               const run = await rt.reviewEval.run();
               if (run) console.log(`[review-eval] score ${run.score}: caught ${run.caught}/${run.bad}, passed ${run.passed}/${run.clean}`);
             }
-          })().catch(error => console.warn(`[outcomes] failed: ${(error as Error).message}`))
+          }).catch(error => console.warn(`[outcomes] failed: ${(error as Error).message}`))
             .finally(() => { outcomesRunning = false; });
         }
         if (leads("artifacts") && !artifactsRunning && Date.now() - lastArtifactsTry > ARTIFACTS_RETRY_MS && rt.artifacts.enabled()) {
           lastArtifactsTry = Date.now();
           artifactsRunning = true;
           // Lists at most every artifacts.everyHours itself; a failure is logged and tried again half an hour later.
-          void rt.artifacts.tick().then(result => { if (result) console.log(`[artifacts] pushed ${result.pushed}`); })
+          void withUsage({ duty: "artifacts" }, () => rt.artifacts.tick()).then(result => { if (result) console.log(`[artifacts] pushed ${result.pushed}`); })
             .catch(error => console.warn(`[artifacts] failed: ${(error as Error).message}`))
             .finally(() => { artifactsRunning = false; });
         }
@@ -1384,14 +1492,14 @@ async function loop(rt: Runtime): Promise<void> {
           lastRollout = Date.now();
           rolloutRunning = true;
           // Reads Play at most every 3 hours itself; a failure is posted once and retried, never thrown.
-          void rt.playRollout.tick().catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
+          void withUsage({ duty: "play-rollout" }, () => rt.playRollout!.tick()).catch(error => console.warn(`[rollout] failed: ${(error as Error).message}`))
             .finally(() => { rolloutRunning = false; });
         }
         if (leads("search-console") && !searchConsoleRunning && Date.now() - lastSearchConsole > SEARCH_CONSOLE_POLL_MS && rt.searchConsole.enabled()) {
           lastSearchConsole = Date.now();
           searchConsoleRunning = true;
           // Does nothing until a merge or the daily sweep is due; each entry's error is logged inside, never thrown.
-          void rt.searchConsole.tick().catch(error => console.warn(`[search-console] failed: ${(error as Error).message}`))
+          void withUsage({ duty: "search-console" }, () => rt.searchConsole.tick()).catch(error => console.warn(`[search-console] failed: ${(error as Error).message}`))
             .finally(() => { searchConsoleRunning = false; });
         }
         if (leads("apple-ads") && !appleAdsRunning && Date.now() - lastAppleAds > APPLE_ADS_POLL_MS && rt.appleAds.enabled()) {
@@ -1401,11 +1509,11 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.appleAds.tick().catch(error => console.warn(`[apple-ads] failed: ${(error as Error).message}`))
             .finally(() => { appleAdsRunning = false; });
         }
-        if (leads("betas") && !betasRunning && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
+        if (leads("betas") && !betasRunning && rt.budget.allowsDuty("betas") && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
           lastBetas = Date.now();
           betasRunning = true;
           // Each store's read failure is posted once and retried next pass; a failed post is retried, never thrown.
-          void rt.betas.tick().then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
+          void withUsage({ duty: "betas" }, () => rt.betas.tick()).then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
             .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
             .finally(() => { betasRunning = false; });
         }
@@ -1417,18 +1525,18 @@ async function loop(rt: Runtime): Promise<void> {
             .catch(error => console.warn(`[reporters] failed: ${(error as Error).message}`))
             .finally(() => { reportersRunning = false; });
         }
-        if (leads("pricing") && !pricingRunning && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
+        if (leads("pricing") && !pricingRunning && rt.budget.allowsDuty("pricing") && Date.now() - lastPricing > PRICING_EVERY_MS && rt.pricing.enabled()) {
           lastPricing = Date.now();
           pricingRunning = true;
           // Each app's failures are posted once and retried next pass; at most one decision run per pass.
-          void rt.pricing.tick().catch(error => console.warn(`[pricing] failed: ${(error as Error).message}`))
+          void withUsage({ duty: "pricing" }, () => rt.pricing.tick()).catch(error => console.warn(`[pricing] failed: ${(error as Error).message}`))
             .finally(() => { pricingRunning = false; });
         }
         if (leads("pr-sweep") && !prSweepRunning && Date.now() - lastPrPoll > PR_SWEEP_POLL_MS && rt.prSweep.enabled()) {
           lastPrPoll = Date.now();
           prSweepRunning = true;
           // A few GraphQL reads per repo; beside the cycle, one pass at a time. It never merges or pushes.
-          void rt.prSweep.tick().then(result => {
+          void withUsage({ duty: "pr-sweep" }, () => rt.prSweep.tick()).then(result => {
             if (result) console.log(`[pr-sweep] ${result.pulls.length} open PRs, ${result.pulls.filter(p => p.action).length} need you, ${result.closed.length} closed`);
           }).catch(error => console.warn(`[pr-sweep] failed: ${(error as Error).message}`))
             .finally(() => { prSweepRunning = false; });
@@ -1488,7 +1596,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastTriage = Date.now();
           triageRunning = true;
           // Triage runs in the background so a slow pass never delays builds; one pass at a time.
-          void triage(rt).then(report => {
+          void withUsage({ duty: "triage" }, () => triage(rt)).then(report => {
             lastTriageAt = new Date().toISOString();
             if (report.items) console.log(`[triage] ${report.items} items, ${report.proposals.length} proposals`);
           }).catch(error => console.warn(`[triage] failed: ${(error as Error).message}`))
@@ -1612,6 +1720,7 @@ function chatToolDeps(rt: Runtime, live: () => LiveStatus, chatDir: string, disc
     config: rt.config, store: rt.store, github: rt.github, home: rt.env.home, chatDir, live,
     // Checkouts go under the chat's directory, the only place its Read tool can reach.
     repoFor: (owner, repo) => new Repo(rt.env.home, owner, repo, rt.env.githubAuth, undefined, path.join(chatDir, "checkouts")),
+    budget: () => rt.budget.plan(),
     setPaused: paused => paused ? writeFileSync(pausedFile(rt.env), new Date().toISOString()) : rmSync(pausedFile(rt.env), { force: true }),
     card: id => rt.notifier.card({ id }),
     analytics: rt.analytics,
@@ -1913,6 +2022,8 @@ const HELP = `isobot runner
                       or left to Haiku, its shadow triage answers against Claude's, and its auto-retry guesses against
                       how the retries went (docs/runner.md#decision-model)
   status              Show recent jobs
+  budget [--refresh]  The Claude token budget: the week's use, the forecast to the reset, and which severities
+                      may start (--refresh reads the plan's limits now)
   stores [--json | --watch [seconds]]
                       App Store and Google Play money, downloads and subscriptions from the numbers the runner already
                       keeps (no store calls). --watch is a full-screen view that re-reads every 300 s by default
@@ -1939,6 +2050,7 @@ const HELP = `isobot runner
   drain [minutes]     Pause and wait (default 15 min) for running builds to finish; exits 3 if some still run
   handback            With the runner stopped: give up this Mac's claims now, so another runner takes them over
   checks <repo>       Run a repo's configured checks on its default branch, sandboxed like a build
+  train-checks <repo> [pr]  Run a repo's train checks (trainChecks) on a PR's head, or the default branch, and time them
   say <repo#n> <text> Send isobot a note about a job, like replying in its Discord thread
   claude <repo#n> [--new | --builder | --resume <session id>] [--list] [--print] [--session <rex session>] [--client <rex client>]
                       Open a job in Claude Code in a new Rex tab: your last conversation about it, else isobot's
@@ -2012,6 +2124,12 @@ const HELP = `isobot runner
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
+  e2e-nightly [run <owner/repo> | status]
+                      Run a repository's nightly e2e suite on main now (run), or print each repository's last night
+                      (status, the default)
+  parity [sync [owner/repo] | checkin]
+                      Compare the iOS and Android apps of the next repository not audited this week, or the one
+                      named, now, and file the drifts (sync), or print each app's last audit (checkin, the default)
   experiments [sync [owner/repo] | checkin]
                       Read the next app's experiment report now and act on it (sync), or print each app's last
                       look (checkin, the default)
@@ -2050,6 +2168,11 @@ async function main(): Promise<void> {
       console.log(JSON.stringify(report, null, 2));
       return;
     }
+    case "budget": {
+      if (process.argv.slice(3).includes("--refresh")) await rt.budget.refresh(true);
+      for (const line of budgetReport(rt.budget.plan(), rt.budget.settings)) console.log(line);
+      return;
+    }
     case "decisions": {
       const args = process.argv.slice(3);
       const at = args.indexOf("--days");
@@ -2070,6 +2193,7 @@ async function main(): Promise<void> {
         : `runner: ${age < rt.config.pollSeconds * 3000 ? "alive" : "STALE"} (heartbeat ${Math.round(age / 1000)}s ago${beat!.runner ? ` from ${beat!.runner}` : ""})` +
           `${beat!.activeJobs.length ? `, building ${beat!.activeJobs.join(", ")}` : ""}${beat!.queued ? `, ${beat!.queued} queued` : ""}` +
           `${beat!.manuallyPaused ? ", PAUSED" : ""}${rt.store.pausedUntil() ? `, usage-limit pause until ${rt.store.pausedUntil()}` : ""}`);
+      console.log(describePlan(rt.budget.plan()));
       // Every runner's jobs (history.ts); another Mac's are marked @runner.
       for (const job of rt.store.history(30)) {
         console.log(`${job.updatedAt.slice(0, 16)}  ${job.state.padEnd(13)} ${job.id}${job.runner ? ` @${job.runner}` : ""}  ${job.title}${job.prNumber ? `  PR #${job.prNumber}` : ""}${job.notBefore && job.state === "queued" ? `  (retry after ${job.notBefore.slice(11, 16)})` : ""}${job.lastError ? `\n      ↳ ${job.lastError.split("\n")[0].slice(0, 160)}` : ""}${autoRetryLine(rt.store, job) ? `\n      ↻ ${autoRetryLine(rt.store, job)}` : ""}${pursuitLine(rt.store, job) ? `\n      ↻ ${pursuitLine(rt.store, job)}` : ""}`);
@@ -2127,6 +2251,7 @@ async function main(): Promise<void> {
           now, heartbeat: await shownHeartbeat(readHeartbeat(rt.env.home), rt.config.pollSeconds * 3000, cachedWatchdog, now.getTime()), aliveMs: rt.config.pollSeconds * 3000,
           paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
           followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), pursuitLine: job => job.kind === "issue" && canMergeAlone(rt.config, job) ? pursuitLine(rt.store, job) : null, facts: id => origins.facts(id),
+          budget: (({ mode, why, open }) => ({ mode, why, open }))(rt.budget.plan()),
         });
       };
       if (args.includes("--json")) return console.log(JSON.stringify(await snapshot(), null, 2));
@@ -2140,8 +2265,8 @@ async function main(): Promise<void> {
       const rateInBackground = () => {
         if (rating || args.includes("--no-rate")) return;
         rating = true;
-        void origins.rate(shown(), lookup, severityRater(rt.decisions, input => rt.builder.rateSeverity(input)))
-          .catch(() => 0).finally(() => { rating = false; });
+        // The owner's open tab asked for these ratings: their own use, never held (budget.ts).
+        void withUsage({ duty: "board", severity: "owner" }, () => origins.rate(shown(), lookup, severityRater(rt.decisions, input => rt.builder.rateSeverity(input)))).catch(() => 0).finally(() => { rating = false; });
       };
       // Each expanded job's issue description, read once per run.
       const issues = new Map<string, string[] | "loading" | { error: string }>();
@@ -2523,6 +2648,21 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ last: rt.reviewEval.last(), cases: rt.reviewEval.cases().length }, null, 1));
       return;
     }
+    case "train-checks": {
+      // Runs a repo's train checks the way the trains do (a Mac through the relay for checksOn "mac"), and times them.
+      const ref = process.argv[3] && resolveIssue(rt.config, `${process.argv[3]}#1`);
+      if (!ref) { console.error("Usage: train-checks <owner/repo | repo> [pr]"); process.exitCode = 2; return; }
+      const pr = process.argv[4] ? await rt.github.pullDetails(ref.owner, ref.repo, Number(process.argv[4])) : null;
+      const branch = pr?.headRef ?? await rt.github.defaultBranch(ref.owner, ref.repo);
+      const sha = pr?.headSha ?? await rt.repoFor(ref.owner, ref.repo).sync(branch);
+      console.log(`[train-checks] ${new Date().toISOString()} start ${ref.owner}/${ref.repo} at ${sha.slice(0, 12)} (${branch})`);
+      const result = await rt.trainGate.runNow(ref.owner, ref.repo, { sha, branch });
+      if (!result) return console.log(`${ref.owner}/${ref.repo} has no trainChecks configured`);
+      for (const r of result.report.results) console.log(`${r.ok ? "✅" : "❌"} ${r.command}${r.ok ? "" : `\n${r.output}`}`);
+      console.log(`[train-checks] ${new Date().toISOString()} ${result.report.passed ? "PASS" : "FAIL"} in ${result.seconds}s`);
+      if (!result.report.passed) process.exitCode = 1;
+      return;
+    }
     case "i18n": {
       const [what = "status", repo] = process.argv.slice(3);
       if (!rt.i18n.enabled()) { console.error("The i18n train is off: add \"i18n\": { \"languages\": [...] } to the runner config."); process.exitCode = 2; return; }
@@ -2581,6 +2721,42 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.siteAudit.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no site audits recorded: run `site-audit sync`)");
+      return;
+    }
+    case "e2e-nightly": {
+      const [what = "status", arg] = process.argv.slice(3);
+      if (!rt.nightlyE2e.enabled()) {
+        console.error("The nightly e2e run is off: add \"e2eNightly\": { \"enabled\": true, \"setup\": { … } } to a repository with devices.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "run") {
+        // Runs the night now (outside its window), on the same background devices; files or closes the issue too.
+        const report = await rt.nightlyE2e.tick(true, arg);
+        console.log(report ? JSON.stringify(report, null, 1) : "Nothing ran.");
+        if (report?.status === "failing") process.exitCode = 1;
+        return;
+      }
+      for (const repo of rt.nightlyE2e.repos()) {
+        const last = rt.nightlyE2e.snapshot(repo);
+        console.log(`${repo}: ${last ? `${last.night} ${last.status} (${last.runs.filter(r => r.ok).length}/${last.runs.filter(r => !r.refused).length} passed)${last.issue ? ` ${last.issue}` : ""}` : "not run yet"}`);
+      }
+      return;
+    }
+    case "parity": {
+      const [what = "checkin", arg] = process.argv.slice(3);
+      if (!rt.parity.enabled()) {
+        console.error("The parity audit is off: add \"parity\": {} to the runner config and a parity block to each app repository.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, filed } = await rt.parity.tick(true, arg);
+        console.log(!repo ? "Nothing to audit." : filed.length ? `Audited ${repo}. Opened:\n${filed.join("\n")}` : `Audited ${repo}; no new issues.`);
+        if (repo) console.log(JSON.stringify(rt.parity.snapshot(repo), null, 1));
+      }
+      const { lines, flags } = rt.parity.checkIn();
+      console.log([...flags, ...lines].join("\n") || "(no parity audits recorded: run `parity sync`)");
       return;
     }
     case "experiments": {
