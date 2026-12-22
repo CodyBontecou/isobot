@@ -100,6 +100,21 @@ test("helpers: PR numbers, path prefixes, Play names", () => {
   assert.equal(highestName(["2.0.5", "41 (2.0.10)", "beta"]), "2.0.10");
 });
 
+test("a version code an earlier run sent is never reused, even when Play never committed it", async () => {
+  const t = setup();
+  await t.run();
+  t.store.setCursor(key("code"), "45"); // a run uploaded 45, then its commit was refused: Play still lists 41
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  const ship = t.ship()[0];
+  await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches[0]?.inputs.version_code, "46", "the last code sent + 1, not Play's 41 + 1");
+  assert.equal(t.store.cursor(key("code")), "46", "the dispatched code is remembered");
+});
+
 test("the first Play train starts from today's main, holds, goes at once on the owner's ready label, dispatches the workflow and follows the run", async () => {
   const t = setup();
   await t.run();

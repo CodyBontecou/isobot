@@ -430,7 +430,9 @@ export class PlayTrain {
     const { github, store } = this.deps;
     const name = `${owner}/${repo}`;
     const play = await this.playVersions(train.packageName);
-    const versionCode = play.code + 1;
+    // Play only lists committed releases, but an upload whose commit failed (e.g. a missing permission) still uses up
+    // its version code ("Version code 12 has already been used"). So never go below the last code this train sent.
+    const versionCode = Math.max(play.code, Number(store.cursor(playKey(owner, repo, "code")) ?? 0) || 0) + 1;
     const versionName = nextVersion(play.name);
     const isobotId = `isobot-${repo}-${versionCode}`.toLowerCase().replace(/[^a-z0-9-]/g, "-");
     const running: Running = { ...pending, versionCode, versionName, isobotId, startedAt: this.now().toISOString() };
@@ -562,6 +564,7 @@ export class PlayTrain {
     }
     this.set(owner, repo, "running", running);
     this.set(owner, repo, "pending", null);
+    this.set(owner, repo, "code", String(versionCode));
     store.event(null, "play_train", `${name} Android ${versionName} (${versionCode}) dispatched to ${workflow}`);
     await github.comment(owner, repo, pending.issue, `🏗 Dispatched \`${workflow}\` for **${versionName}** (version code ${versionCode}): it builds, signs and uploads to the internal track.`);
   }
