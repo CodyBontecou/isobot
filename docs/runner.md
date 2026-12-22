@@ -1368,6 +1368,13 @@ as a staged rollout (`runner/src/playTrain.ts`).
    A build that reached Play outside the train (the release workflow dispatched by hand) is recognised by the
    `android/v<version>` tag the workflow pushes: when unshipped work contains a commit with such a tag, the train
    treats everything up to it as shipped and only proposes what came after.
+   **Adopting outside uploads.** Each pass (when the train isn't running a build), the runner compares Play's internal
+   track with its records. A version code above every recorded build and above production was uploaded outside the
+   train (its own run failed and someone dispatched the workflow by hand). The runner finds the run (by the
+   `android/v<version>` tag, else a run named with the code that wrote the `play-release` artifact) and records the
+   build with the run's sha and end time as `at` (the 48 h soak still applies) and the changes since `shipped`. It
+   moves `shipped` forward, comments on and closes the open **Ship Android** issues, and emits a `play_train` event.
+   If no run or tag can be found it records nothing and posts one notice per version code.
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes; an Expo app, whose Gradle
    files prebuild makes, leaves `gradle` out and bumps app.json: `"json": [{ "path": "apps/mobile/app.json", "name":
