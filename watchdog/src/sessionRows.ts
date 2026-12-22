@@ -1,7 +1,7 @@
 /**
  * Builder sessions kept for a job (runner/src/sessionStore.ts, docs/runner.md#kept-builder-sessions).
  *
- * One session per job: the latest. The runner sends it redacted and gzipped, base64 text; it is split into chunks
+ * MacBook builder sessions only (cloud ones are in the sandbox Worker's R2, 30 days). One session per job: the latest. The runner sends it redacted and gzipped, base64 text; it is split into chunks
  * here because a Durable Object SQLite value holds 2 MB. Kept free of Cloudflare APIs so it can be tested in Node.
  */
 import type { Sql } from "./storeRows.js";
@@ -9,7 +9,7 @@ import type { Sql } from "./storeRows.js";
 export const SESSION_CHUNK = 1_000_000;
 /** Largest base64 body taken (a 6 MB session compresses to this at most). */
 export const SESSION_BODY_LIMIT = 8_500_000;
-export const SESSION_DAYS = 60;
+export const SESSION_DAYS = 30;
 
 export const validJob = (job: unknown): job is string => typeof job === "string" && /^[\w.-]{1,100}\/[\w.-]{1,100}#\d{1,9}$/.test(job);
 export const validSession = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id);

@@ -184,13 +184,15 @@ test("a new or forked conversation gets its own session id; a resume sends only 
 
 test("a builder session kept in the watchdog shows its location and that opening fetches it", () => {
   const now = new Date("2026-12-04T12:00:00Z");
-  const kept = () => ({ bytes: 204_800, at: "2026-12-04T10:00:00Z" });
+  const kept = () => ({ source: "watchdog" as const, bytes: 204_800, at: "2026-12-04T10:00:00Z" });
   const [builder] = conversations(job(), [], () => null, now, kept);
   assert.match(builder.text, /ran in the cloud or was cleaned up, kept in the watchdog \(200 KB, saved 2 h ago\) · fetched here first, then opens a fork/);
   assert.equal(builder.here, false);
-  assert.deepEqual(builder.fetch, { bytes: 204_800, at: "2026-12-04T10:00:00Z" });
+  assert.deepEqual(builder.fetch, { source: "watchdog", bytes: 204_800, at: "2026-12-04T10:00:00Z" });
   const [peer] = conversations(job({ runner: "MacBook-Pro" }), [], () => null, now, kept);
   assert.match(peer.text, /ran on MacBook-Pro, kept in the watchdog/);
+  const [cloud] = conversations(job(), [], () => null, now, () => ({ source: "cloud" }));
+  assert.match(cloud.text, /kept in the cloud \(R2, 30 days\) · fetched here first, then opens a fork/);
   const [none] = conversations(job(), [], () => null, now);
   assert.match(none.text, /not here · opens a new one with its timeline/, "nothing kept: the old fallback");
   const [local] = conversations(job(), [], id => ({ file: `/x/${id}.jsonl`, modified: now }), now, kept);

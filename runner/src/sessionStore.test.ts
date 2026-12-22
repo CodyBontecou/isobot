@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
-import { fetchSession, httpSessionStore, keepSession, packSession, projectSlug, redactSession, type SessionStoreClient } from "./sessionStore.js";
+import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, packSession, projectSlug, redactSession, type SessionStoreClient } from "./sessionStore.js";
 
 const ID = "7a1d6c8e-1111-4c4c-9a9a-0123456789ab";
 const JOB = "o/r#5";
@@ -62,4 +63,21 @@ test("httpSessionStore talks to the watchdog's session route", async () => {
   assert.equal(calls[0].url, `https://w.example/session/tok?job=o%2Fr%235&session=${ID}`);
   assert.equal(calls[0].body, "aGk=");
   assert.equal((await client.get(JOB, ID))!.toString(), "hi");
+});
+
+test("a cloud session comes from the sandbox's R2 copy of the Container's sessions, not a second store", async () => {
+  const src = mkdtempSync(path.join(tmpdir(), "sess-src-"));
+  mkdirSync(path.join(src, "projects", "-workspace-job-1"), { recursive: true });
+  writeFileSync(path.join(src, "projects", "-workspace-job-1", `${ID}.jsonl`), '{"t":"hello"}\n');
+  const tgz = path.join(src, "sessions.tgz");
+  execFileSync("tar", ["-czf", tgz, "-C", src, "projects"]);
+  const asked: string[] = [];
+  const api = { kept: async (name: string, file: "sessions.tgz") => { asked.push(`${name}/${file}`); return name === "job-1" ? readFileSync(tgz) : null; } };
+  const dir = mkdtempSync(path.join(tmpdir(), "sess-"));
+  const file = await fetchCloudSession(api, "job-1", ID, "/Users/me/dev/app", dir);
+  assert.equal(file, path.join(dir, projectSlug("/Users/me/dev/app"), `${ID}.jsonl`));
+  assert.equal(readFileSync(file!, "utf8"), '{"t":"hello"}\n');
+  assert.deepEqual(asked, ["job-1/sessions.tgz"]);
+  assert.equal(await fetchCloudSession(api, "other", ID, "/x", dir), null, "nothing kept");
+  assert.equal(await fetchCloudSession(api, "job-1", "7a1d6c8e-9999-4c4c-9a9a-0123456789ab", "/x", dir), null, "not in the archive");
 });

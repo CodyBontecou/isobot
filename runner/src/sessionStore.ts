@@ -1,16 +1,20 @@
 /**
  * Builder sessions kept after the job (docs/runner.md#kept-builder-sessions).
  *
- * A builder's Claude Code session (`~/.claude/projects/<cwd>/<id>.jsonl`) lives where the build ran: in a cloud
- * Container (gone at its next restart) or on the MacBook (reachable while it's on). When a builder or revise step
- * ends, the session is redacted, compressed and sent to the watchdog under the job id; the queue's "open" on any
- * Mac fetches it back into its own ~/.claude/projects and forks it. One session per job (the latest); the watchdog
- * drops it with the job's history after SESSION_DAYS.
+ * A builder's Claude Code session (`~/.claude/projects/<cwd>/<id>.jsonl`) lives where the build ran. Two copies
+ * outlive it, and the queue's "open" fetches whichever has it into its own ~/.claude/projects and forks it:
+ * - Cloud builds: the sandbox Worker's R2 copy of the Container's sessions (`sessions.tgz`, cloud.ts keepSessions,
+ *   30 days). Nothing new is stored for them: fetchCloudSession reads that copy.
+ * - MacBook builds, which nothing else keeps: when a builder or revise step ends, the session is redacted,
+ *   compressed and sent to the watchdog under the job id (one per job, the latest, 30 days).
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { redact } from "./chatTools.js";
+import { findSession } from "./claudeTab.js";
+import { run } from "./proc.js";
 
 /** Compressed bytes sent at most; a longer session isn't kept (the open falls back to a new conversation). */
 export const SESSION_MAX_BYTES = 6_000_000;
@@ -119,4 +123,32 @@ export function httpSessionStore(heartbeatUrl: string, fetchImpl: typeof fetch =
       return Buffer.from(await response.text(), "base64");
     },
   };
+}
+
+/**
+ * Brings a cloud job's session back from the sandbox Worker's R2 copy (`sessions.tgz`, the Container's
+ * ~/.claude/projects) into the project folder for `cwd`. Null when nothing is kept or it doesn't hold the session.
+ */
+export async function fetchCloudSession(api: { kept?(name: string, file: "sessions.tgz"): Promise<Buffer | null> }, sandbox: string, sessionId: string, cwd: string, projectsDir: string): Promise<string | null> {
+  if (!validSessionId(sessionId) || !api.kept) return null;
+  const data = await api.kept(sandbox, "sessions.tgz");
+  if (!data) return null;
+  const tmp = mkdtempSync(path.join(tmpdir(), "isobot-sessions-"));
+  try {
+    const archive = path.join(tmp, "sessions.tgz");
+    writeFileSync(archive, data, { mode: 0o600 });
+    const out = path.join(tmp, "x");
+    mkdirSync(out);
+    const unpacked = await run("tar", ["-xzf", archive, "-C", out], { cwd: tmp, timeoutMs: 120_000 });
+    if (unpacked.code !== 0) throw new Error(`tar: ${(unpacked.stderr || unpacked.stdout).trim().slice(0, 200) || `exit ${unpacked.code}`}`);
+    const found = findSession(sessionId, path.join(out, "projects"));
+    if (!found) return null;
+    const dir = path.join(projectsDir, projectSlug(cwd));
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${sessionId}.jsonl`);
+    copyFileSync(found, file);
+    return file;
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }

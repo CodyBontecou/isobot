@@ -35,7 +35,7 @@ test("a session is stored in chunks and read back whole; a job keeps only its la
 test("sessions older than the retention are dropped on the next save", () => {
   const db = sql();
   putSession(db, "o/r#1", A, "QUJD", 1000);
-  putSession(db, "o/r#2", B, "QUJD", 1000 + 61 * DAY);
+  putSession(db, "o/r#2", B, "QUJD", 1000 + 31 * DAY);
   assert.equal(latestSession(db, "o/r#1"), null);
   assert.ok(latestSession(db, "o/r#2"));
   assert.ok(validJob(JOB) && !validJob("../x"));
