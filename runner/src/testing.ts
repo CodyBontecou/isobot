@@ -235,6 +235,11 @@ export class FakeGitHub implements GitHubApi {
     const commits = base === "main" ? [] : this.history.slice(from + 1, to + 1);
     return { head: tip, commits: commits.map(({ sha, message }) => ({ sha, message })), files: [...new Set(commits.flatMap(c => c.files))] };
   }
+  /** Tags for tagCommits(): name → commit. */
+  tags = new Map<string, string>();
+  async tagCommits(_owner: string, _repo: string, prefix: string): Promise<{ name: string; sha: string }[]> {
+    return [...this.tags].filter(([name]) => name.startsWith(prefix)).map(([name, sha]) => ({ name, sha }));
+  }
   /** Files each PR changed, for pullFiles(). */
   prFiles = new Map<number, string[]>();
   async pullFiles(_owner: string, _repo: string, number: number): Promise<string[]> {

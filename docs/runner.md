@@ -1365,6 +1365,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
 1. **Build.** At most once every `everyHours`, when merged work touches `paths`, a **Ship Android** issue lists the
    changes (PRs since the last build, with their isobot issues) and model-written notes. Merges that don't touch
    `paths` are skipped. The first train starts from the default branch as it is when the train is switched on.
+   A build that reached Play outside the train (the release workflow dispatched by hand) is recognised by the
+   `android/v<version>` tag the workflow pushes: when unshipped work contains a commit with such a tag, the train
+   treats everything up to it as shipped and only proposes what came after.
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes; an Expo app, whose Gradle
    files prebuild makes, leaves `gradle` out and bumps app.json: `"json": [{ "path": "apps/mobile/app.json", "name":

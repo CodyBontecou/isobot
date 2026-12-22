@@ -107,6 +107,9 @@ interface PendingPromotion {
 
 interface Shipped { sha: string; at: string }
 
+/** The tag prefix the release workflow pushes after an upload (play-release-contract.md: `android/v<version_name>`). */
+const RELEASE_TAG_PREFIX = "android/v";
+
 export function playKey(owner: string, repo: string, what: string): string {
   return `play:${owner}/${repo}:${what}`.toLowerCase();
 }
@@ -290,6 +293,14 @@ export class PlayTrain {
     }
     const diff = await github.compare!(owner, repo, shipped.sha, branch);
     if (diff.head === shipped.sha) return;
+    const tagged = await this.releaseTagged(owner, repo, diff.commits);
+    if (tagged) {
+      // A release built outside the train (a hand-dispatched run of the release workflow) tagged this commit:
+      // what it contains is on Play already, so the train only ships what came after it.
+      this.set(owner, repo, "shipped", { sha: tagged.sha, at: now.toISOString() } satisfies Shipped);
+      store.event(null, "play_train", `${name}: ${tagged.name} already ships ${tagged.sha.slice(0, 12)}; Play train moves on from there`);
+      return;
+    }
     if (diff.files && !touches(diff.files, train.paths)) {
       // Merged work that doesn't touch the Android app: nothing to build, and later notes shouldn't list it.
       this.set(owner, repo, "shipped", { sha: diff.head, at: now.toISOString() } satisfies Shipped);
@@ -313,6 +324,18 @@ export class PlayTrain {
     await this.deps.notifier.discord(`${hotfix.length ? "🚑" : "🤖"} **${name}** Android build is next: ${changes.length} change${changes.length === 1 ? "" : "s"}` +
       `${hotfix.length ? `, fast lane for ${hotfix.map(n => `#${n}`).join(", ")}` : ""}. ` +
       `Builds in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on <${issue.url}>`);
+  }
+
+  /** The newest of `commits` an `android/v*` release tag points at (the release workflow tags what it uploaded), or null. */
+  private async releaseTagged(owner: string, repo: string, commits: { sha: string }[]): Promise<{ name: string; sha: string } | null> {
+    if (!commits.length || !this.deps.github.tagCommits) return null;
+    const tags = await this.deps.github.tagCommits(owner, repo, RELEASE_TAG_PREFIX).catch(() => []);
+    if (!tags.length) return null;
+    for (const commit of [...commits].reverse()) {
+      const tag = tags.find(t => t.sha === commit.sha);
+      if (tag) return { name: tag.name, sha: commit.sha };
+    }
+    return null;
   }
 
   /** The changes in `commits`, newest last, with the isobot issue each fixed (from its `isobot/<n>-…` branch). */
