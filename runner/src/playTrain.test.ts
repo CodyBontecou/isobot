@@ -687,3 +687,52 @@ test("the normal path is unchanged: a build the train records isn't adopted agai
   assert.equal(JSON.parse(t.store.cursor(key("builds"))!).length, 1);
   assert.equal(t.posted.filter(p => /outside the Play train|couldn't find/.test(p)).length, 0);
 });
+
+test("adopting: a run found by its version code (no tag) counts even when a later step failed, with the artifact", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.runs.push({ id: 9, name: "manual Android Play release 2.0.7 (42)", status: "completed", conclusion: "failure", headSha: built,
+    url: `https://github.com/${REPO}/actions/runs/9`, createdAt: "2026-11-16T11:00:00.000Z", updatedAt: "2026-11-16T11:30:00.000Z" });
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "a failed run without the upload artifact isn't the upload");
+  t.github.artifacts.set(9, ["play-release"]);
+  t.advance(3);
+  await t.run();
+  const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
+  assert.deepEqual([builds[0].versionCode, builds[0].sha, builds[0].at], [42, built, "2026-11-16T11:30:00.000Z"]);
+});
+
+test("adopting: a tag with no findable run is adopted with the soak starting now", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.tags.set("android/v2.0.7", built);
+  t.advance(3);
+  await t.run();
+  const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
+  assert.equal(builds[0].at, new Date("2026-11-16T12:03:00Z").toISOString());
+});
+
+test("adopting: nothing happens while the train runs a build, for a build older than shipped, or one already on production", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.tags.set("android/v2.0.7", built);
+  t.store.setCursor(key("running"), JSON.stringify({ issue: 50, versionCode: 42, versionName: "2.0.7", isobotId: "x", startedAt: "2026-11-16T12:00:00Z", runId: 1, sha: built, changes: [], notes: { headline: "", items: [], whatsNew: "" }, announcedAt: "2026-11-16T12:00:00Z" }));
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "running: left to follow()");
+  t.store.setCursor(key("running"), "");
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c9", at: "2026-11-16T12:00:00Z" })); // the train is already past the tag
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "older than shipped: not adopted");
+  assert.equal(t.posted.filter(p => /couldn't find/.test(p)).length, 0, "and no notice either");
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: "2026-11-16T12:00:00Z" }));
+  t.play.tracks.find(x => x.track === "production")!.releases = [{ name: "2.0.7", versionCodes: ["42"], status: "completed" }];
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "already on production: not adopted");
+});
