@@ -115,6 +115,40 @@ test("a version code an earlier run sent is never reused, even when Play never c
   assert.equal(t.store.cursor(key("code")), "46", "the dispatched code is remembered");
 });
 
+test("a release tag from a hand-dispatched build counts as shipped: no ship issue for what it carries", async () => {
+  const t = setup();
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  const built = t.github.history.at(-1)!.sha;
+  t.github.tags.set("android/v2.0.7", built); // the release workflow, run by hand, uploaded and tagged it
+  t.github.tags.set("ios/v9.9.9", "c0");
+  t.advance(3);
+  await t.run();
+  assert.equal(t.ship().length, 0, "nothing to ship: the tagged release carries it");
+  assert.equal(JSON.parse(t.store.cursor(key("shipped"))!).sha, built, "shipped moves to the tagged commit");
+  t.merge(7, "Fix Android widget", ["android/app/Widget.kt"]);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.ship().length, 1, "later work still ships");
+  assert.match(t.ship()[0].body, /Fix Android widget/);
+  assert.doesNotMatch(t.ship()[0].body, /Fix Android sync/, "the hand-shipped change isn't listed again");
+});
+
+test("a release tag in the middle of unshipped work moves shipped to it, and the rest still ships", async () => {
+  const t = setup();
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.github.tags.set("android/v2.0.7", t.github.history.at(-1)!.sha);
+  t.merge(7, "Fix Android widget", ["android/app/Widget.kt"]);
+  t.advance(3);
+  await t.run();
+  t.advance(3);
+  await t.run();
+  assert.equal(t.ship().length, 1);
+  assert.match(t.ship()[0].body, /Fix Android widget/);
+  assert.doesNotMatch(t.ship()[0].body, /Fix Android sync/);
+});
+
 test("the first Play train starts from today's main, holds, goes at once on the owner's ready label, dispatches the workflow and follows the run", async () => {
   const t = setup();
   await t.run();

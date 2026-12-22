@@ -174,6 +174,8 @@ export interface GitHubApi {
   contains(owner: string, repo: string, base: string, head: string): Promise<boolean>;
   /** Commits and files from `base` to `head` (SHAs or branch names). */
   compare?(owner: string, repo: string, base: string, head: string): Promise<Comparison>;
+  /** Tags whose name starts with `prefix` ("android/v"), each with the commit it points at (annotated tags peeled). */
+  tagCommits?(owner: string, repo: string, prefix: string): Promise<{ name: string; sha: string }[]>;
   /** Starts a workflow_dispatch run of `workflow` (its file name) on `ref`. */
   dispatchWorkflow?(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void>;
   /** Dispatched runs of `workflow` created at or after `since`, newest first. */
@@ -667,6 +669,18 @@ export class GitHub implements GitHubApi {
     const files = (data.files?.length ?? 0) >= 300 || data.total_commits > commits.length ? null : (data.files ?? []).map(f => f.filename);
     const headSha = commits.at(-1)?.sha ?? data.merge_base_commit.sha;
     return { head: data.status === "identical" ? data.merge_base_commit.sha : headSha, commits, files };
+  }
+
+  async tagCommits(owner: string, repo: string, prefix: string): Promise<{ name: string; sha: string }[]> {
+    const { data } = await this.octokit.git.listMatchingRefs({ owner, repo, ref: `tags/${prefix}`, per_page: 100 });
+    const out: { name: string; sha: string }[] = [];
+    for (const ref of data) {
+      let { sha, type } = ref.object;
+      // An annotated tag points at a tag object; peel it (a tag of a tag is followed a few levels at most).
+      for (let i = 0; type === "tag" && i < 3; i++) ({ data: { object: { sha, type } } } = await this.octokit.git.getTag({ owner, repo, tag_sha: sha }));
+      if (type === "commit") out.push({ name: ref.ref.replace(/^refs\/tags\//, ""), sha });
+    }
+    return out;
   }
 
   async dispatchWorkflow(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void> {
