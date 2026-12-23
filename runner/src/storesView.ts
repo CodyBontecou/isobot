@@ -70,7 +70,8 @@ export interface StoresSnapshot {
 }
 
 const round = (n: number) => Math.round(n * 100) / 100;
-const shortName = (name: string) => name.split(":")[0].trim();
+/** The app's own name, without the store title's tagline: "Health.md: Export", "Health.md — Health Data Export". */
+export const shortName = (name: string) => name.split(/:|\s[-–—|·]\s/)[0].trim() || name.trim();
 
 export function addDays(day: string, n: number): string {
   const d = new Date(`${day}T00:00:00Z`);
@@ -306,6 +307,8 @@ export function cut(s: string, width: number): string {
 }
 
 const pad = (s: string, n: number) => s + " ".repeat(Math.max(0, n - visibleWidth(s)));
+/** A plain name that fits its column with a space after it, so a long one can't push the row's numbers right. */
+const fit = (s: string, n: number) => (visibleWidth(s) < n ? s : `${cut(s, n - 2).trimEnd()}…`);
 const lpad = (s: string, n: number) => " ".repeat(Math.max(0, n - visibleWidth(s))) + s;
 
 function shortDay(day: string | null): string {
@@ -389,7 +392,7 @@ export function storesLines(snap: StoresSnapshot, o: ViewOptions): { lines: stri
     g.rows.forEach((r, i) => {
       const subs = r.subs ? String(r.subs.paid) : dim("–");
       const trials = r.store === "appstore" && r.subs ? String(r.subs.trials) : dim("–");
-      lines.push(`  ${pad(i === 0 ? bold(g.name) : "", 14)}${pad(r.store === "appstore" ? "iOS" : "Play", 7)}${lpad(money(r.proceeds[p].now), 10)}${lpad(delta(r.proceeds[p]), 9)}${dl(String(r.downloads[p].now), delta(r.downloads[p]))}${lpad(subs, 7)}${lpad(trials, 8)}${lpad(r.mrr !== null ? money(r.mrr) : dim("–"), 9)}${wide ? `  ${dim(r.store === "play" && r.downloadsThrough !== r.through ? `${shortDay(r.through)}, installs ${shortDay(r.downloadsThrough)}` : shortDay(r.through))}` : ""}`);
+      lines.push(`  ${pad(i === 0 ? bold(fit(g.name, 14)) : "", 14)}${pad(r.store === "appstore" ? "iOS" : "Play", 7)}${lpad(money(r.proceeds[p].now), 10)}${lpad(delta(r.proceeds[p]), 9)}${dl(String(r.downloads[p].now), delta(r.downloads[p]))}${lpad(subs, 7)}${lpad(trials, 8)}${lpad(r.mrr !== null ? money(r.mrr) : dim("–"), 9)}${wide ? `  ${dim(r.store === "play" && r.downloadsThrough !== r.through ? `${shortDay(r.through)}, installs ${shortDay(r.downloadsThrough)}` : shortDay(r.through))}` : ""}`);
     });
   }
   lines.push(`  ${pad(bold("Total"), 21)}${lpad(bold(money(t.proceeds[p].now)), 10)}${lpad(delta(t.proceeds[p]), 9)}${dl(bold(String(t.downloads[p].now)), delta(t.downloads[p]))}${lpad(String(t.paid + t.playActive), 7)}${lpad(String(t.trials), 8)}${lpad(money(t.mrr), 9)}`);
@@ -406,7 +409,7 @@ export function storesLines(snap: StoresSnapshot, o: ViewOptions): { lines: stri
       const conv = views && downloads !== undefined ? `${Math.round((downloads / views) * 100)}%` : "";
       const n = (v: number | undefined) => (v === undefined ? dim("–") : String(Math.round(v)));
       const trend = sparkline(r.daily.slice(-30).map(d => d.downloads));
-      lines.push(`  ${pad(i === 0 ? bold(g.name) : "", 14)}${pad(ios ? "iOS" : "Play", 7)}${lpad(n(views), 8)}${lpad(n(downloads), 8)}${lpad(dim(conv), 7)}${lpad(n(ios ? f.installs : f.userInstalls), 10)}${lpad(n(ios ? f.deletions : f.userUninstalls), 9)}${lpad(n(f.sessions), 10)}${lpad(n(f.activeDevices), 9)}  ${yellow(trend)}`);
+      lines.push(`  ${pad(i === 0 ? bold(fit(g.name, 14)) : "", 14)}${pad(ios ? "iOS" : "Play", 7)}${lpad(n(views), 8)}${lpad(n(downloads), 8)}${lpad(dim(conv), 7)}${lpad(n(ios ? f.installs : f.userInstalls), 10)}${lpad(n(ios ? f.deletions : f.userUninstalls), 9)}${lpad(n(f.sessions), 10)}${lpad(n(f.activeDevices), 9)}  ${yellow(trend)}`);
     });
   }
   lines.push(dim("  iOS: Apple's analytics (page views, first downloads, installs, deletions, sessions). Play: store visitors, acquisitions, installs, uninstalls, active devices."));
