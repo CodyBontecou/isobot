@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { contentPolicy, policyFor, validateConfig, type ContentConfig, type RunnerConfig } from "./config.js";
-import { ContentTrain, contentEvidenceKey, CONTENT_BUILD_RULES, parseResearch, parseSearchTotals, publishedUrls, researchDue, type ContentDeps } from "./content.js";
+import { ContentTrain, contentEvidenceKey, CONTENT_BUILD_RULES, parseResearch, parseSearchTotals, publishedUrls, contentTurn, researchDue, weeklyResearchDue, type ContentDeps } from "./content.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Notifier } from "./notify.js";
 import { Pipeline, type PipelineDeps } from "./pipeline.js";
@@ -175,6 +175,27 @@ test("research is spread across the day's hours and holds back when the backlog 
   assert.equal(researchDue({ ...base, now: at(12), doneToday: 1, last: at(6).toISOString(), backlog: 3 }), false);
 });
 
+test("a weekly site is spaced by its slots, retries a failed run within the day, and 0 pauses it", () => {
+  const at = (day: number, h: number) => new Date(2026, 10, day, h);
+  const base = { perWeek: 2, hours: [6, 22] as [number, number], backlog: 0, slot: null, last: null };
+  assert.equal(weeklyResearchDue({ ...base, now: at(2, 9) }), true);
+  assert.equal(weeklyResearchDue({ ...base, now: at(2, 5) }), false);
+  const done = at(2, 9).toISOString();
+  assert.equal(weeklyResearchDue({ ...base, now: at(5, 20), slot: done, last: done }), false);
+  assert.equal(weeklyResearchDue({ ...base, now: at(5, 21), slot: done, last: done }), true);
+  // Failed at 21:00 on the 5th: the slot is still open, but not straight away.
+  assert.equal(weeklyResearchDue({ ...base, now: at(6, 1), slot: done, last: at(5, 21).toISOString() }), false);
+  assert.equal(weeklyResearchDue({ ...base, now: at(6, 6), slot: done, last: at(5, 21).toISOString() }), true);
+  assert.equal(weeklyResearchDue({ ...base, now: at(9, 9), backlog: 3 }), false);
+  assert.equal(weeklyResearchDue({ ...base, now: at(9, 9), perWeek: 0 }), false);
+});
+
+test("the mix takes turns, and no mix leaves the choice to research", () => {
+  assert.deepEqual([0, 1, 2].map(n => contentTurn(["new", "refresh"], n)), ["new", "refresh", "new"]);
+  assert.equal(contentTurn(["refresh"], 7), "refresh");
+  assert.equal(contentTurn(undefined, 0), null);
+});
+
 test("published URLs are read from the builder's summary and kept to the site", () => {
   const summary = "Wrote it.\n\nPublished URLs: https://timemd.app/blog/csv/, <https://www.timemd.app/guides/x/>, https://evil.example/x, http://timemd.app/insecure";
   assert.deepEqual(publishedUrls(summary, "timemd.app"), ["https://timemd.app/blog/csv/", "https://www.timemd.app/guides/x/"]);
@@ -228,6 +249,51 @@ test("research files a public brief with the content, ready and auto labels, and
   // Not due again until the next slot.
   await t.content.tick();
   assert.equal(t.agentCalls.length, 1);
+});
+
+const proposal = (kind: string, title: string) => ({
+  action: "propose", kind, title, brief: "Brief", targetQueries: [], targetUrl: "", privateEvidence: "", reason: "", creditsStart: 1000, creditsEnd: 970,
+});
+
+test("a weekly site alternates new pages and updates, and skips a proposal out of turn", async () => {
+  const { config, store, github } = setup({ perDay: undefined, perWeek: 1, mix: ["new", "refresh"], focus: "CSV exports only." });
+  let now = new Date(2026, 10, 4, 9);
+  const t = train(config, store, github, { now: () => now });
+  t.outputs.push(proposal("guide", "New guide"));
+  await t.content.tick();
+  assert.match(t.agentCalls[0].prompt, /must be a new page/);
+  assert.match(t.agentCalls[0].prompt, /CSV exports only\./);
+  assert.match(t.agentCalls[0].prompt, /1 piece a week/);
+  now = new Date(2026, 10, 10, 9);
+  await t.content.tick();
+  assert.equal(t.agentCalls.length, 1, "six days on, not due");
+  now = new Date(2026, 10, 11, 9);
+  t.outputs.push(proposal("post", "Another new one"));
+  await t.content.tick();
+  assert.match(t.agentCalls[1].prompt, /must be an update/);
+  assert.equal((await github.issuesWithLabel(OWNER, NAME, "isobot:content")).length, 1, "a new page on an update's turn is not filed");
+  now = new Date(2026, 10, 18, 9);
+  t.outputs.push(proposal("refresh", "Refresh the CSV guide"));
+  await t.content.tick();
+  assert.match(t.agentCalls[2].prompt, /must be an update/, "the skipped turn is still open");
+  assert.equal((await github.issuesWithLabel(OWNER, NAME, "isobot:content")).length, 2);
+});
+
+test("a weekly site's failed run is tried again the same day, and a paused site never researches", async () => {
+  const weekly = setup({ perDay: undefined, perWeek: 1 });
+  let now = new Date(2026, 10, 4, 9), calls = 0;
+  const t = train(weekly.config, weekly.store, weekly.github, { now: () => now, agent: async () => { calls++; throw new Error("overloaded"); } });
+  await t.content.tick();
+  now = new Date(2026, 10, 4, 10);
+  await t.content.tick();
+  assert.equal(calls, 1);
+  now = new Date(2026, 10, 4, 14);
+  await t.content.tick();
+  assert.equal(calls, 2);
+  const paused = setup({ perDay: undefined, perWeek: 0 });
+  const p = train(paused.config, paused.store, paused.github);
+  await p.content.tick();
+  assert.equal(p.agentCalls.length, 0);
 });
 
 test("a failed research run gives its slot back, and a usage-limit pause holds research", async () => {
@@ -374,6 +440,16 @@ test("content configuration is validated", () => {
   assert.throws(() => validateConfig(config), /content\.checks must build the site/);
   config.repos[REPO] = { content: { ...SITE, perDay: 20 } };
   assert.throws(() => validateConfig(config), /content\.perDay must be 1-12/);
+  config.repos[REPO] = { content: { ...SITE, perWeek: 2 } };
+  assert.throws(() => validateConfig(config), /perDay or perWeek, not both/);
+  config.repos[REPO] = { content: { ...SITE, perDay: undefined } };
+  assert.throws(() => validateConfig(config), /perDay or perWeek, not both/);
+  config.repos[REPO] = { content: { ...SITE, perDay: undefined, perWeek: 8 } };
+  assert.throws(() => validateConfig(config), /content\.perWeek must be 0-7/);
+  config.repos[REPO] = { content: { ...SITE, mix: ["old"] as never } };
+  assert.throws(() => validateConfig(config), /content\.mix must list/);
+  config.repos[REPO] = { content: { ...SITE, perDay: undefined, perWeek: 0 } };
+  validateConfig(config);
   config.repos[REPO] = { content: { ...SITE, allowedPaths: [] } };
   assert.throws(() => validateConfig(config), /content\.allowedPaths/);
   config.repos[REPO] = { content: { ...SITE, minReviewConfidence: 1.5 } };
