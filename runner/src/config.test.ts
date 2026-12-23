@@ -54,11 +54,11 @@ test("beta post settings are checked", () => {
   config.betas = { everyMinutes: 1 };
   assert.throws(() => validateConfig(config), /betas\.everyMinutes/);
   config.betas = {};
-  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "general" };
+  config.repos["codybontecou/time.md"].betas = { channelId: "general" };
   assert.throws(() => validateConfig(config), /betas\.channelId must be a Discord channel id/);
-  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "1498086728475480226", appId: "6754865693", packageName: "not a package" };
+  config.repos["codybontecou/time.md"].betas = { channelId: "1498086728475480226", appId: "6754865693", packageName: "not a package" };
   assert.throws(() => validateConfig(config), /betas\.packageName/);
-  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "1498086728475480226", appId: "6754865693", joinUrl: "https://testflight.apple.com/join/abc" };
+  config.repos["codybontecou/time.md"].betas = { channelId: "1498086728475480226", appId: "6754865693", joinUrl: "https://testflight.apple.com/join/abc" };
   assert.doesNotThrow(() => validateConfig(config));
 });
 
