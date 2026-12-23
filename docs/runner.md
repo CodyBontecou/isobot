@@ -1404,11 +1404,12 @@ needs release rights for production (the same as Play rollouts).
 
 ## Content train
 
-A repo with `content` in its policy gets website content written for search, every day, by the
+A repo with `content` in its policy gets website content written for search, on its own pace, by the
 content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (gitsync.md), Whereday
-(whereday.com), Vox.md (vox.isolated.tech) and ugc.community run it at three pieces a day each.
+(whereday.com), Vox.md (vox.isolated.tech) and ugc.community run it. Each site's pace is its `perWeek`
+(0-7; 0 pauses new pieces and keeps the weekly report and AI audit) or `perDay` (1-12), and never both.
 
-1. **Research.** `perDay` times a day, spread evenly over `content.hours` (06:00–22:00 by default),
+1. **Research.** `perWeek` times a week, evenly spaced, or `perDay` times a day, within `content.hours` (06:00–22:00 by default),
    a Claude run reads the site in a fresh checkout of main and the site's OpenSEO project: its
    context and research log, 28 days of Search Console data, and keyword, SERP and competitor
    tools within `maxCreditsPerRun`, and the gaps from the latest AI visibility audit (step 6). It picks
@@ -1416,6 +1417,9 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
    several apps (for "best X" and "X alternatives" questions), or a refresh of a page that already
    gets impressions. It skips when
    nothing is worth doing, and holds back while three or more content issues are still open.
+   `mix` fixes what each piece is, in turn: `["new", "refresh"]` alternates, `["refresh"]` only updates existing
+   pages. A turn passes when its piece is filed, and a proposal of the wrong sort is skipped. `focus` tells research
+   which topics to stick to or leave alone. On a weekly site a failed run is tried again after 5 hours; a skip waits for the next slot.
 2. **Issue.** The brief becomes an issue labelled `isobot:content`, `isobot:ready` and `isobot:auto`,
    and 📝 goes to the staff channel. The repos are public, so the brief has no Search Console numbers:
    those stay in the runner's store and reach the builder through the task.
@@ -1494,7 +1498,7 @@ settings deny `mcp__plugin_openseo_openseo`); only the research, publish, report
 a fixed list of tools. None of them can delete anything or change OpenSEO schedules and trackers.
 
 Run one now with `npm run runner -- content <repo> research` (files an issue; add `--dry-run` to print the brief and file nothing) or
-`npm run runner -- content <repo> report`. To stop a site, set its `content.autonomy` to `off`
+`npm run runner -- content <repo> report`. To pause new pieces, set `perWeek` to 0. To stop a site entirely, reports included, set its `content.autonomy` to `off`
 (or `pr` to review every post yourself; nothing is dropped then). To stop one post, add `isobot:stop`
 to its issue. To build a dropped piece again, reopen its issue and comment `retry`.
 
@@ -1502,7 +1506,8 @@ to its issue. To build a dropped piece again, reopen its issue and comment `retr
 "content": {
   "site": "healthmd.app",
   "openseoProjectId": "a62f2923-…",
-  "perDay": 3,
+  "perWeek": 2,
+  "mix": ["new", "refresh"],
   "allowedPaths": ["apps/website/**"],
   "checks": ["npm --prefix apps/website ci && npm --prefix apps/website run build"],
   "indexNow": "node apps/website/scripts/submit-indexnow.mjs",

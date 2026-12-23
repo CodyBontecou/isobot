@@ -295,7 +295,8 @@
         "executor": "cloudflare",
         "deploy": { "environment": "Production" },
         "openseoProjectId": "a62f2923-f6c2-4e4e-9d81-96e77e85532b",
-        "perDay": 3,
+        "perWeek": 1,
+        "mix": ["refresh"],
         "allowedPaths": [
           "apps/website/content/blog/*.md",
           "apps/website/content/blog/_review/*.md",
@@ -381,7 +382,8 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "3663814f-99f6-40c7-b9c9-99cc78d4db40",
-        "perDay": 3,
+        "perWeek": 2,
+        "mix": ["new", "refresh"],
         "allowedPaths": [
           "site/blog/**",
           "site/compare/**",
@@ -495,7 +497,9 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "0e1fd2af-8434-4364-a635-ef57be220fa4",
-        "perDay": 3,
+        "perWeek": 1,
+        "mix": ["new", "refresh"],
+        "focus": "Location history: finding, viewing, exporting, importing and keeping it on iPhone, Android and Apple Watch, and the apps people use for it. Write no more guides on how long a citizen of one country can stay in another.",
         "allowedPaths": [
           "marketing/content/**",
           "marketing/scripts/build_seo_pages.py",
@@ -587,7 +591,7 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "b399ac99-f23c-40ca-8817-00d4316e8934",
-        "perDay": 3,
+        "perWeek": 0,
         "allowedPaths": [
           "website-content/guides/**",
           "scripts/website/test_*.py",
@@ -750,7 +754,7 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "deploy.yml" },
         "openseoProjectId": "628a4296-f7f0-45fb-9652-73c134e3275a",
-        "perDay": 3,
+        "perWeek": 0,
         "allowedPaths": [
           "content/tutorials/*.mdx",
           "content/tutorials.generated.json",
