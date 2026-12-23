@@ -132,6 +132,9 @@ export interface RepoPolicy {
 
 export type Executor = "local" | "cloudflare";
 
+export const CONTENT_TURNS = ["new", "refresh"] as const;
+export type ContentTurn = typeof CONTENT_TURNS[number];
+
 /**
  * One marketing site fed by the content train. Content jobs replace the repo's checks, protected paths and
  * release steps with these (they keep its devices, for verified walkthroughs and screenshots), never ship through the release train, and merge on `autonomy`.
@@ -141,8 +144,17 @@ export interface ContentConfig {
   site: string;
   /** The OpenSEO project for the site (list_projects). */
   openseoProjectId: string;
-  /** Content issues (and so research runs) per day. */
-  perDay: number;
+  /** Content issues (and so research runs) per day, 1-12. Set this or `perWeek`, not both. */
+  perDay?: number;
+  /** Pieces per week, 0-7, evenly spaced. 0 pauses new pieces; the weekly search report and AI audit still run. */
+  perWeek?: number;
+  /**
+   * What each piece must be, in turn: `["new", "refresh"]` alternates a new page and an update of an existing one,
+   * `["refresh"]` only updates. A turn passes once its piece is filed. Without it, research chooses freely.
+   */
+  mix?: ContentTurn[];
+  /** Which topics research should stick to or leave alone on this site. Goes to research only, not the builder. */
+  focus?: string;
   /** Files a content change may touch; anything else leaves the merge to a human. */
   allowedPaths: string[];
   /** Commands that build and validate the site; required to merge. */
@@ -1799,7 +1811,11 @@ export function validateConfig(config: RunnerConfig): void {
       const c = policy.content;
       if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(c.site ?? "")) fail(`${name}: content.site must be a host name like example.com`);
       if (!/^[\w-]{8,}$/.test(c.openseoProjectId ?? "")) fail(`${name}: content.openseoProjectId must be an OpenSEO project id`);
-      if (!(Number.isInteger(c.perDay) && c.perDay >= 1 && c.perDay <= 12)) fail(`${name}: content.perDay must be 1-12`);
+      if ((c.perDay === undefined) === (c.perWeek === undefined)) fail(`${name}: content needs perDay or perWeek, not both`);
+      if (c.perDay !== undefined && !(Number.isInteger(c.perDay) && c.perDay >= 1 && c.perDay <= 12)) fail(`${name}: content.perDay must be 1-12`);
+      if (c.perWeek !== undefined && !(Number.isInteger(c.perWeek) && c.perWeek >= 0 && c.perWeek <= 7)) fail(`${name}: content.perWeek must be 0-7`);
+      if (c.mix !== undefined && !(Array.isArray(c.mix) && c.mix.length > 0 && c.mix.every(turn => CONTENT_TURNS.includes(turn)))) fail(`${name}: content.mix must list "new" and/or "refresh"`);
+      if (c.focus !== undefined && (typeof c.focus !== "string" || !c.focus.trim())) fail(`${name}: content.focus must be a non-empty text`);
       if (!Array.isArray(c.allowedPaths) || c.allowedPaths.length === 0) fail(`${name}: content.allowedPaths must list the site's files`);
       if (c.minReviewConfidence !== undefined && !(c.minReviewConfidence > 0 && c.minReviewConfidence <= 1)) fail(`${name}: content.minReviewConfidence must be in (0, 1]`);
       if (c.autonomy !== undefined && !["off", "pr", "merge"].includes(c.autonomy)) fail(`${name}: unknown content.autonomy "${c.autonomy}"`);
