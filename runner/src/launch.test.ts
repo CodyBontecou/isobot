@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cleanNotes, fallbackNotes, isPurchaseNote, LAUNCH_MAX_CHARS, launchCaptures, launchMessage, mediaRefs, summaryText } from "./launch.js";
+import { cleanNotes, cleanTranslations, fallbackNotes, isPurchaseNote, LAUNCH_MAX_CHARS, launchCaptures, launchMessage, mediaRefs, summaryText } from "./launch.js";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -87,4 +87,18 @@ test("UI changes launch with a Before / After pair, others with one capture", ()
   assert.deepEqual(names([ref("02-after-sheet.png")]), ["-:02-after-sheet.png"]);
   assert.deepEqual(names([ref("01-before-sheet.png")]), []);
   assert.deepEqual(names([ref("01-flow.png"), ref("02-other.png")]), ["-:01-flow.png"]);
+});
+
+test("What's New translations keep only the locales asked for, without links, mentions or empty text", () => {
+  const value = { translations: [
+    { locale: "zh-Hans", text: " 新增：\r\n• 自动保存延迟 https://evil.example \n\n\n\n• 修复 " },
+    { locale: "fr-FR", text: "Pas demandé" },
+    { locale: "ja", text: "  " },
+    { locale: "ko", text: "가".repeat(4000) },
+  ] };
+  const out = cleanTranslations(value, ["zh-Hans", "ja", "ko"]);
+  assert.deepEqual(Object.keys(out), ["zh-Hans"]);
+  assert.match(out["zh-Hans"], /^新增：\n• 自动保存延迟/);
+  assert.doesNotMatch(out["zh-Hans"], /https|\n{3}/);
+  assert.deepEqual(cleanTranslations(null, ["ja"]), {});
 });

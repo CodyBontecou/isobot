@@ -1273,6 +1273,10 @@ What's New. Internal-only changes are left out, and links and mentions are strip
 shows both during the hold, so close it or add `isobot:stop` if the wording is wrong. If the model
 is unavailable, What's New falls back to the bullet list of issue titles.
 
+The weekly App Store release (and the fast lane) translates What's New for every locale of the version that isn't
+English, 13 locales per model call, just before it's set. A locale whose translation fails gets the English text;
+the release never waits for one. The runner's `production` event says how many were translated and how long it took.
+
 Add `launch` to a train to tell users when a version is out:
 
 ```json
