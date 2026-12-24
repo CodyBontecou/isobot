@@ -40,7 +40,7 @@
     "maxConcurrentJobs": 1,
     "maxCreditsPerRun": 100,
     "maxCreditsPerDay": 1500,
-    "minCreditsRemaining": 300,
+    "minCreditsRemaining": 100,
     "reportWeekday": 1,
     "hours": [6, 22]
   },
