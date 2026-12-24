@@ -310,19 +310,19 @@ test("a failed research run gives its slot back, and a usage-limit pause holds r
 
 test("research stops below the credit floor and says so once a day", async () => {
   const { config, store, github } = setup();
-  store.setCursor("content:credits:balance", "120");
+  store.setCursor("content:credits:balance", "20");
   const t = train(config, store, github);
-  t.outputs.push({ creditsRemaining: 120 });
+  t.outputs.push({ creditsRemaining: 20 });
   await t.content.tick();
   store.setCursor(`content:${REPO}:last`.toLowerCase(), "");
   await t.content.tick();
   assert.deepEqual(t.agentCalls.map(c => c.allowedTools), [["mcp__plugin_openseo_openseo__whoami"]], "only the live balance check ran, no research");
-  assert.equal(t.posted.filter(p => /Content research paused: OpenSEO balance 120/.test(p)).length, 1);
+  assert.equal(t.posted.filter(p => /Content research paused: OpenSEO balance 20/.test(p)).length, 1);
 });
 
 test("a low stored balance is re-checked live, and research resumes once credits are back", async () => {
   const { config, store, github } = setup();
-  store.setCursor("content:credits:balance", "120");
+  store.setCursor("content:credits:balance", "20");
   const t = train(config, store, github);
   t.outputs.push({ creditsRemaining: 900 });
   t.outputs.push({
@@ -338,21 +338,21 @@ test("a low stored balance is re-checked live, and research resumes once credits
 
 test("a live balance still below the floor keeps the pause, and is not re-checked within the hour", async () => {
   const { config, store, github } = setup();
-  store.setCursor("content:credits:balance", "120");
+  store.setCursor("content:credits:balance", "20");
   let now = new Date(2026, 10, 18, 9);
   const t = train(config, store, github, { now: () => now });
-  t.outputs.push({ creditsRemaining: 150 });
+  t.outputs.push({ creditsRemaining: 50 });
   await t.content.tick();
   assert.equal(t.agentCalls.length, 1);
-  assert.equal(store.cursor("content:credits:balance"), "150");
+  assert.equal(store.cursor("content:credits:balance"), "50");
   now = new Date(2026, 10, 18, 9, 30);
   await t.content.maybeResearch({ owner: OWNER, repo: NAME, content: config.repos[REPO].content! }, true);
   assert.equal(t.agentCalls.length, 1);
   now = new Date(2026, 10, 18, 10, 5);
-  t.outputs.push({ creditsRemaining: 160 });
+  t.outputs.push({ creditsRemaining: 60 });
   await t.content.maybeResearch({ owner: OWNER, repo: NAME, content: config.repos[REPO].content! }, true);
   assert.equal(t.agentCalls.length, 2);
-  assert.equal(store.cursor("content:credits:balance"), "160");
+  assert.equal(store.cursor("content:credits:balance"), "60");
 });
 
 test("merged content is recorded once its pages are live, with the site's IndexNow script", async () => {
