@@ -715,6 +715,7 @@ export class AsoTrain {
     // for it to land. On its own (apply), a newer draft simply replaces one of isobot's own that isn't live yet.
     const waiting = this.pending(app);
     if (waiting?.state === "approved" && (mode === "propose" || waiting.approvedBy !== "auto")) return false;
+    if (app.aso.researchFrom && localDay(this.now()) < app.aso.researchFrom) return false;
     if (this.measuringUntil(app)) return false;
     const last = this.deps.store.cursor(this.key(app, "research"));
     return !last || this.now().getTime() - Date.parse(last) >= this.limits.researchEveryDays * 86_400_000 - 3_600_000;

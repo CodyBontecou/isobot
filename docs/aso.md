@@ -124,6 +124,9 @@ Per app: `locale` (default `en-US`), `storefront` (default `us`), `notes` (brand
 or `MAC_OS`) for where an approved proposal is written. Proposals always keep the brand at
 the start of the name. A field over Apple's limit falls back to the current text.
 
+`researchFrom` (`YYYY-MM-DD`) holds the App Store listing research until that day, for when someone is judging the
+last change by hand. Owner drafts still apply, and Google Play isn't affected. A past date does nothing.
+
 `mustKeep` lists phrases the listing must keep, enforced in code rather than asked of the model: wherever the live
 text has one, a drafted field that drops it falls back to the live text (the staff message says which and why). It
 is judged on the whole draft, so moving a phrase from one field to another is fine, and a plural counts. The prompt

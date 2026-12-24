@@ -212,6 +212,11 @@ export interface AsoAppConfig {
    * applied on an owner's ✅; apply: research and apply them without asking. Default propose.
    */
   autonomy?: "off" | "report" | "propose" | "apply";
+  /**
+   * YYYY-MM-DD: App Store listing research starts on this local day at the earliest, e.g. while someone is judging
+   * the last change by hand. Owner drafts and approved ones still apply; Google Play isn't affected.
+   */
+  researchFrom?: string;
   /** The App Store platform an approved proposal is written to. Default IOS. */
   platform?: "IOS" | "MAC_OS";
   /** The same app on Google Play: its ranks, weekly report and listing proposals run alongside the App Store's. */
@@ -1835,6 +1840,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (policy.aso) {
       const a = policy.aso;
       if (!/^\d{6,12}$/.test(a.appId ?? "")) fail(`${name}: aso.appId must be an App Store app id`);
+      if (a.researchFrom !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(a.researchFrom) || Number.isNaN(Date.parse(a.researchFrom)))) fail(`${name}: aso.researchFrom must be YYYY-MM-DD`);
       if (a.locale !== undefined && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,4})*$/.test(a.locale)) fail(`${name}: aso.locale must be an App Store Connect locale like en-US`);
       if (a.storefront !== undefined && !/^[a-z]{2}$/.test(a.storefront)) fail(`${name}: aso.storefront must be a two-letter storefront like us`);
       if (a.autonomy !== undefined && !["off", "report", "propose", "apply"].includes(a.autonomy)) fail(`${name}: unknown aso.autonomy "${a.autonomy}"`);
