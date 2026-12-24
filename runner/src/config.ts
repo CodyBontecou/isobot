@@ -539,9 +539,9 @@ export interface SearchConsoleConfig {
 
 /** Apple Ads (Search Ads) management (appleAds.ts, docs/apple-ads.md). Credentials live in runner.env. */
 export interface AppleAdsConfig {
-  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the org, together. The owner sets it. */
+  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the ad account, together. The owner sets it. */
   weeklyCap: number;
-  /** The org's currency, which budgets and the cap are in. Default "USD". */
+  /** The ad account's currency, which budgets and the cap are in. Default "USD". */
   currency?: string;
   /** "report": read, report and enforce the cap only. "auto": also pause, cut bids and budgets, add negative keywords
    * and shift budget, after a first report-only week. "off": nothing. Default "report". */
@@ -552,13 +552,16 @@ export interface AppleAdsConfig {
   apps?: string[];
   /** Days of data each decision looks at. Default 14. */
   lookbackDays?: number;
-  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 20. */
+  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 10. */
   pauseAfterSpend?: number;
-  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 5. */
+  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 4. */
   negativeAfterSpend?: number;
-  /** Above this estimated cost per paying user a keyword's bid is cut by a quarter. Default 40. */
+  /** The share of a new paying user's first payment that ads may cost, worked out per app from its sales. Above it a
+   * keyword's bid is cut by a quarter. Default 0.7. */
+  maxCostShare?: number;
+  /** The most any app may pay per paying user, and the limit for one with too few sales to work it out. Default 20. */
   maxCostPerPayingUser?: number;
-  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 5. */
+  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 2. */
   maxCostPerInstall?: number;
   /** Changes made in one daily pass at most. Default 20. */
   maxChangesPerDay?: number;
@@ -1219,7 +1222,7 @@ export interface Environment {
   /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
   gscOwner?: string;
   /** Apple Ads API credentials (ISOBOT_APPLE_ADS_*), when the client id is set. */
-  appleAds?: { clientId: string; teamId: string; keyId: string; orgId: string; keyPath: string };
+  appleAds?: { clientId: string; teamId: string; keyId: string; adAccountId?: string; keyPath: string };
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1306,6 +1309,7 @@ function validateAppleAds(config: RunnerConfig, fail: (message: string) => never
     const v = a[key];
     if (v !== undefined && !(typeof v === "number" && v > 0)) fail(`appleAds.${key} must be more than 0`);
   }
+  if (a.maxCostShare !== undefined && !(typeof a.maxCostShare === "number" && a.maxCostShare > 0 && a.maxCostShare <= 1)) fail("appleAds.maxCostShare must be more than 0 and at most 1");
   if (a.maxChangesPerDay !== undefined && !(Number.isInteger(a.maxChangesPerDay) && a.maxChangesPerDay >= 0 && a.maxChangesPerDay <= 200)) fail("appleAds.maxChangesPerDay must be 0-200");
 }
 
@@ -2116,16 +2120,16 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   };
 }
 
-/** Apple Ads API credentials: all four ids, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
+/** Apple Ads API credentials: the three ids Apple shows, the ad account id when there are several, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
 function appleAdsEnv(env: NodeJS.ProcessEnv): Environment["appleAds"] {
   const get = (name: string) => env[`ISOBOT_APPLE_ADS_${name}`]?.trim() || "";
   const clientId = get("CLIENT_ID");
   if (!clientId) return undefined;
-  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), orgId = get("ORG_ID");
-  if (!teamId || !keyId || !orgId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID, ISOBOT_APPLE_ADS_KEY_ID and ISOBOT_APPLE_ADS_ORG_ID");
-  if (!/^\d+$/.test(orgId)) throw new Error("ISOBOT_APPLE_ADS_ORG_ID must be the org's numeric id");
+  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), adAccountId = get("AD_ACCOUNT_ID") || undefined;
+  if (!teamId || !keyId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID and ISOBOT_APPLE_ADS_KEY_ID");
+  if (adAccountId && !/^\d+$/.test(adAccountId)) throw new Error("ISOBOT_APPLE_ADS_AD_ACCOUNT_ID must be the ad account's numeric id");
   const keyPath = (get("KEY") || "~/.config/isobot/apple-ads.pem").replace(/^~(?=\/)/, homedir());
-  return { clientId, teamId, keyId, orgId, keyPath };
+  return { clientId, teamId, keyId, adAccountId, keyPath };
 }
 
 function envLimit(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {
