@@ -445,6 +445,7 @@ function runtime(): Runtime {
     config, store, github, notifier, gate, repo: repoFor,
     stopping: () => shuttingDown,
     notes: input => builder.releaseNotes(input),
+    translate: input => builder.translateWhatsNew(input),
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
     appStatus: ascStatus,
     betaState: ascBetaState,
