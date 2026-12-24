@@ -439,6 +439,13 @@ test("on its own (apply), a proposal is applied without reactions, replaces one 
   assert.match(t.agents.at(-1)!.prompt, /Listing changes isobot made.*\n- 2026-11-30: name, keywords, promotionalText .*live since 2026-12-01; 2026-11-29 → 2026-12-14: ranked 1→1, top 10 0→1.*Up: git notes #80→#9/s);
 });
 
+test("researchFrom holds listing research until its day", () => {
+  const t = setup({ autonomy: "apply", researchFrom: "2026-11-25" }, "2026-11-24T09:00:00");
+  assert.equal(t.train.researchDue(t.app), false);
+  t.setNow("2026-11-25T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true);
+});
+
 test("the measuring window counts searched fields only, bounds an unreleased version, and can be turned off", () => {
   const t = setup({ autonomy: "apply" }, "2026-11-24T09:00:00");
   const history = (e: object) => t.store.setCursor("aso:6758960270:history", JSON.stringify([{ at: "2026-11-20T09:00:00", draft: DRAFT, ...e }]));
