@@ -363,7 +363,7 @@ How App Store search works, and the rules you must follow:
 - Keep the brand at the start of the name exactly as it is now. Name and subtitle must read naturally to a person: no keyword lists.
 - Every claim must be true of the app. Check what the app actually does in this checkout (its source, README and existing App Store text); when you can't verify a capability, leave it out.
 ${mustKeepRule(mustKeepList(mustKeep))}
-How to read the data in the prompt: rank is the app's position in App Store search for that phrase (1 is the top; "—" means outside the first 200). Demand is ASO Tracker's 0-100 estimate from Apple's autocomplete and result relevance, not Apple's search volume. Difficulty is 0-100, from how established the top apps are. Phrases "in listing" are already covered by the current text.
+How to read the data in the prompt: rank is the app's position in App Store search for that phrase (1 is the top; "—" means outside the first 200). Demand is ASO Tracker's 0-100 estimate: how many of the top 50 results use the phrase in their name or subtitle, plus a boost when Apple's autocomplete suggests it (often missing). It shows how many apps target the phrase, not how many people search for it, so never pick a phrase on it alone: a high number over results with almost no ratings usually means copycat apps. Weigh relevance, attainable rank and the app's own search impressions and installs first. Difficulty is 0-100, from how established the top apps are. Phrases "in listing" are already covered by the current text.
 Aim for phrases with real demand where the app is relevant and the difficulty is attainable. Free up keyword-field space held by words that rank nowhere and have little demand. Keep what already ranks well unless a clearly better phrase needs the room.
 List up to 20 newPhrases you want measured that aren't tracked yet (search phrases a person would type, lower case), each with a short concept label.
 In rationale, say what changes and why, per field, citing the measurements. Return action "skip" with the reason when the current listing is already the best you can justify.
@@ -535,7 +535,7 @@ export function editableAppInfo(json: unknown): string | null {
 }
 
 const DEFAULTS: Required<Omit<AsoLimits, "cli" | "appBinary" | "appPath" | "reportWeekday" | "googleKey" | "playReportsBucket">> & { reportWeekday: number | null } = {
-  reportWeekday: 1, researchEveryDays: 7, hours: [8, 22],
+  reportWeekday: 1, researchEveryDays: 7, measureDays: 18, hours: [8, 22],
 };
 /** Snapshots older than this are dropped. */
 const KEEP_DAYS = 120;
@@ -692,6 +692,19 @@ export class AsoTrain {
     }
   }
 
+  /**
+   * When the app's last App Store change to a searched field (name, subtitle, keywords) has been live for
+   * `measureDays`, or null once it has. A new draft before then would replace a change nobody could judge yet.
+   * A change on a version that isn't live yet counts from its draft, so a version that never ships can't block for good.
+   */
+  measuringUntil(app: App): Date | null {
+    if (isPlay(app)) return null;
+    const since = this.history(app).filter(e => e.version && e.fields.some(f => f !== "promotionalText")).map(e => Date.parse(e.liveAt ?? e.at));
+    if (!since.length) return null;
+    const until = Math.max(...since) + this.limits.measureDays * 86_400_000;
+    return this.now().getTime() < until ? new Date(until) : null;
+  }
+
   /** Whether an app's next listing research is due. */
   researchDue(app: App): boolean {
     const mode = app.aso.autonomy ?? "propose";
@@ -702,6 +715,7 @@ export class AsoTrain {
     // for it to land. On its own (apply), a newer draft simply replaces one of isobot's own that isn't live yet.
     const waiting = this.pending(app);
     if (waiting?.state === "approved" && (mode === "propose" || waiting.approvedBy !== "auto")) return false;
+    if (this.measuringUntil(app)) return false;
     const last = this.deps.store.cursor(this.key(app, "research"));
     return !last || this.now().getTime() - Date.parse(last) >= this.limits.researchEveryDays * 86_400_000 - 3_600_000;
   }

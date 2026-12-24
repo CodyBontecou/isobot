@@ -587,6 +587,8 @@ export interface AsoLimits {
   reportWeekday?: number | null;
   /** Days between listing research runs per app. Default 7. */
   researchEveryDays?: number;
+  /** Days an App Store name, subtitle or keyword change stays live before research may draft the next one. 0 turns it off. Default 18. */
+  measureDays?: number;
   /** Local hours [from, to) research and reports run in. Default [8, 22]. */
   hours?: [number, number];
   /** Google service account key (JSON) for Play listings and Play Console reports. Default ~/.config/isobot/play-isobot-aso.json. */
@@ -1651,6 +1653,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!a.cli?.trim()) fail("aso.cli must be the ASO Tracker CLI's path");
     if (a.reportWeekday !== undefined && a.reportWeekday !== null && !(Number.isInteger(a.reportWeekday) && a.reportWeekday >= 0 && a.reportWeekday <= 6)) fail("aso.reportWeekday must be 0-6 or null");
     if (a.researchEveryDays !== undefined && !(Number.isInteger(a.researchEveryDays) && a.researchEveryDays >= 1 && a.researchEveryDays <= 90)) fail("aso.researchEveryDays must be 1-90");
+    if (a.measureDays !== undefined && !(Number.isInteger(a.measureDays) && a.measureDays >= 0 && a.measureDays <= 90)) fail("aso.measureDays must be 0-90");
     if (a.hours !== undefined && !(Array.isArray(a.hours) && a.hours.length === 2 && a.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && a.hours[0] < a.hours[1])) {
       fail("aso.hours must be [from, to) local hours with from < to");
     }
