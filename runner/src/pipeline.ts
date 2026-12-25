@@ -151,7 +151,7 @@ export interface PipelineDeps {
 /** The pipeline's view of the token budget (budget.ts). */
 export interface JobBudget {
   /** Whether this job may start on the subscription now. */
-  allows(job: Job): boolean;
+  allows(job: Pick<Job, "id">): boolean;
   /** Who the job's model calls are for, for the usage records. */
   scope(job: Job): UsageScope;
   /** Near the weekly reset with budget to spare: one more content slot. */
@@ -877,7 +877,9 @@ export class Pipeline {
     for (const job of store.inState("queued")) {
       if (this.running.has(job.id) || store.cursor(handOffKey(job.id))) continue;
       if (this.takes(job) && !(this.onMac(job) && battery)) {
-        if (!this.onMac(job) || !this.fresh(job) || ++waiting <= this.parityLimit) continue;
+        if (!this.onMac(job) || !this.fresh(job)) continue;
+        // One the token budget holds goes back too, so it doesn't keep this Mac from work that may start.
+        if (!this.budgetHolds(job) && ++waiting <= this.parityLimit) continue;
       }
       const raw = store.cursor(leaseKey(job.id));
       if (!raw) continue;
@@ -922,10 +924,15 @@ export class Pipeline {
     return job.attempts === 0 && job.prNumber === null && !this.deps.store.cursor(checkpointKey(job.id));
   }
 
-  /** The Macs' parity jobs this runner has queued or building, handed-off ones aside. */
+  /** A queued job the token budget won't let start now (startQueued has the same rule: a revision always starts). */
+  private budgetHolds(job: Pick<Job, "id" | "state" | "revising">): boolean {
+    return job.state === "queued" && !job.revising && this.deps.budget?.allows(job) === false;
+  }
+
+  /** The Macs' parity jobs this runner builds or could start: not the handed-off ones, nor those the budget holds. */
   private macParityHeld(counts: (job: Job) => boolean = () => true): number {
     return this.deps.store.inState("queued", "building")
-      .filter(job => this.onMac(job) && !this.deps.store.cursor(handOffKey(job.id)) && counts(job)).length;
+      .filter(job => this.onMac(job) && !this.deps.store.cursor(handOffKey(job.id)) && !this.budgetHolds(job) && counts(job)).length;
   }
 
   /**
@@ -945,6 +952,7 @@ export class Pipeline {
     if (!this.deps.mac || this.builds === "off" || this.macParityHeld() >= this.parityLimit) return false;
     if (this.deps.slots && this.deps.slots(this.localJobs) <= this.localJobs) return false;
     if (this.missingDevices(issue.owner, issue.repo, "issue", true).length) return false;
+    if (this.deps.budget?.allows({ id: storeId(issue.owner, issue.repo, issue.number) }) === false) return false;
     this.deps.store.setCursor(placeKey(storeId(issue.owner, issue.repo, issue.number)), "mac");
     return true;
   }
@@ -978,7 +986,8 @@ export class Pipeline {
 
   /** Whether handOffQueued may have something to give: this runner builds only some work, or a Mac's parity jobs wait. */
   handsOff(battery: boolean): boolean {
-    return this.builds !== "on" || (this.deps.config.parity?.executor === "mac" && (battery || !this.deps.mac || this.macParityHeld() > this.parityLimit));
+    return this.builds !== "on" || (this.deps.config.parity?.executor === "mac" && (battery || !this.deps.mac || this.macParityHeld() > this.parityLimit
+      || this.deps.store.inState("queued").some(job => this.onMac(job) && this.budgetHolds(job) && !this.deps.store.cursor(handOffKey(job.id)))));
   }
 
   /** The issues named in "Blocked by" / "Depends on" lines of the issue that are still open, as `#12` or `owner/repo#12`. */
