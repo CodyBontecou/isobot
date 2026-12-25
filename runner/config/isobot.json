@@ -479,7 +479,7 @@
       "devices": {
         "ios": { "deviceType": "iPhone 17" }
       },
-      "notes": "imghost (App Store 6758588596, com.codybontecou.imghost): iOS and macOS image host app with share extensions (frontend/imghost/imghost.xcodeproj, schemes imghost, ShareExtension, imghostMac, MacShareExtension), a Cloudflare Worker backend with D1 (backend/img-host, vitest tests) and a static landing site (landing/). Follow CLAUDE.md: backend JSON uses snake_case, and Debug builds point at the production backend on purpose. The checks mirror .github/workflows/ci.yml (backend typecheck and tests, iOS Simulator build). Check visible changes on the job's simulator with argent. Never deploy the Worker or run remote D1 migrations from a job: say in the PR when a change needs a deploy or migration. It has paying subscribers: keep purchases and existing uploads working."
+      "notes": "imghost (App Store 6758588596, com.codybontecou.imghost): iOS and macOS image host app with share extensions (frontend/imghost/imghost.xcodeproj, schemes imghost, ShareExtension, imghostMac, MacShareExtension), a Cloudflare Worker backend with D1 (backend/img-host, vitest tests) and a static landing site (landing/). Follow CLAUDE.md: backend JSON uses snake_case, and Debug builds point at the production backend on purpose. GitHub CI (.github/workflows/ci.yml) runs the backend typecheck and tests on Ubuntu; the iOS Simulator build runs only in these runner checks. Check visible changes on the job's simulator with argent. Never deploy the Worker or run remote D1 migrations from a job: say in the PR when a change needs a deploy or migration. It has paying subscribers: keep purchases and existing uploads working."
     },
     "codybontecou/pocketcut": {
       "executor": "cloudflare",
