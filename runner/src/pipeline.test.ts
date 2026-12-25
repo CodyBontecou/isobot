@@ -2336,6 +2336,31 @@ test("on battery a Mac offers its parity jobs, doesn't start them, and takes one
   assert.ok(store.get(id(408))!.prNumber);
 });
 
+test("a parity job the token budget holds doesn't keep a Mac from one that may start, and comes back when it opens", async () => {
+  const held = new Set<string>();
+  const budget = { allows: (job: { id: string }) => !held.has(job.id), scope: () => ({}), extraContentSlot: () => false } as unknown as Deps["budget"];
+  const { github, pipeline, store, builder } = paritySetup({ builds: "parity", budget });
+  github.add(OWNER, NAME, 420, "iOS parity: Low", ["isobot:ready"]);
+  await pipeline.discover();
+  // Rated low only after it was claimed.
+  held.add(id(420));
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(false), [id(420)]);
+  assert.deepEqual(await pipeline.adoptLapsed(), [], "not taken back while the budget holds it");
+
+  github.add(OWNER, NAME, 421, "iOS parity: Medium", ["isobot:ready"]);
+  held.add(id(422));
+  github.add(OWNER, NAME, 422, "iOS parity: Known low", ["isobot:ready"]);
+  assert.deepEqual((await pipeline.discover()).map(j => j.number), [421]);
+  assert.ok(github.get(OWNER, NAME, 422).labels.includes("isobot:ready"), "a known low one stays approved");
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+
+  held.clear();
+  assert.deepEqual((await pipeline.adoptLapsed()).map(j => j.id), [id(420)]);
+  assert.equal(store.get(id(420))!.state, "queued");
+});
+
 test("a PR's revision that moves to a Mac takes its unread note along", async () => {
   const control = paritySetup({ builds: "on", mac: false });
   const parity = (control.pipeline as unknown as { deps: Deps }).deps.config.parity!;

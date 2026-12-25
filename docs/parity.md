@@ -90,7 +90,7 @@ Mac (95% of sandbox time over Dec 21-25, 2026).
   leaves these issues approved, and hands over the ones it had.
 - **One at a time.** A Mac claims a parity build only when it could start it: under `maxBuilds`, with a free slot from
   the [load governor](runner.md#load-governor), and with the devices the repository needs. The rest stay approved for
-  whichever Mac has room next. On battery (`ISOBOT_PAUSE_ON_BATTERY`) a Mac offers its waiting ones to the others.
+  whichever Mac has room next, and so do those the [token budget](runner.md#token-budget) holds. On battery (`ISOBOT_PAUSE_ON_BATTERY`) a Mac offers its waiting ones to the others.
 - **No Mac up:** they wait. They never fall back to the cloud.
 - **Confinement.** The [builder sandbox](runner.md#builder-sandbox): no credentials, runner state or keychain, and none
   of the owner's own files or other checkouts.
