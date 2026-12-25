@@ -21,12 +21,13 @@ import { TrainGate } from "./trainGate.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
-import { PlayRollout, planText } from "./playRollout.js";
+import { liveProductionRelease, PlayRollout, planText } from "./playRollout.js";
 import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
 import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
+import { recordBuiltFrom, ReleaseDiscovery } from "./reporterDiscovery.js";
 import { ReporterUpdates } from "./reporters.js";
 import { appStoreReplier, discordReplier, emailReplier, stopChecker } from "./reporterSend.js";
 import type { CheckReport } from "./policy.js";
@@ -181,6 +182,8 @@ interface Runtime {
   pricing: PricingTrain;
   /** Updates to the people who reported a change, once it's live (reporters.ts); off without config.reporters. */
   reporters: ReporterUpdates;
+  /** Finds the releases carrying closed issues' fixes for `reporters` (reporterDiscovery.ts). */
+  reporterDiscovery: ReleaseDiscovery;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
   /** Open isobot-filed issues that duplicate one just fixed, closed (issueHygiene.ts); on unless issueSweep is false. */
@@ -660,12 +663,38 @@ function runtime(): Runtime {
     notify: text => notifier.discord(text),
   });
   const reporterDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+  // Finds the releases that carry closed issues' fixes, however they shipped (reporterDiscovery.ts).
+  const reporterDiscovery = new ReleaseDiscovery({
+    config, store,
+    github: {
+      issueFix: (owner, repo, number) => github.issueFix!(owner, repo, number),
+      contains: (owner, repo, base, head) => github.contains(owner, repo, base, head),
+      tagCommits: (owner, repo, prefix) => github.tagCommits!(owner, repo, prefix),
+      latestDeploy: (owner, repo, deploy) => github.latestDeploy(owner, repo, deploy),
+      changedFiles: (owner, repo, sha) => github.changedFiles!(owner, repo, sha),
+    },
+    liveAppStore: async (appId, platform) => {
+      const asc = async (args: string[]) => {
+        const result = await run("asc", [...args, "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+        if (result.code !== 0 || result.timedOut) throw new Error(`asc ${args.slice(0, 2).join(" ")} failed: ${(result.stderr || result.stdout).trim().slice(-300)}`);
+        return JSON.parse(result.stdout) as unknown;
+      };
+      const list = await asc(["versions", "list", "--app", appId, "--platform", platform, "--state", "READY_FOR_DISTRIBUTION"]) as { data?: { id: string }[] };
+      const id = list.data?.[0]?.id;
+      if (!id) return null;
+      const view = await asc(["versions", "view", "--version-id", id, "--include-build"]) as { versionString?: string; buildVersion?: string };
+      return view.versionString && view.buildVersion ? { version: view.versionString, build: view.buildVersion } : null;
+    },
+    ...(googleAuth ? { livePlay: (pkg: string) => liveProductionRelease(googleAuth, pkg) } : {}),
+    notify: text => notifier.discord(text, undefined, { handoff: false }),
+  });
   const reporters = new ReporterUpdates({
     config, store, github,
     notify: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
     // Without a bot nothing can be held for a 🛑, so nothing is sent (the duty skips them).
     stopped: reporterDiscord ? stopChecker(reporterDiscord) : async () => true,
     appStatus: ascStatus,
+    discover: () => reporterDiscovery.tick(),
     ...(reporterDiscord ? { discordReply: discordReplier(reporterDiscord) } : {}),
     ...(env.imap.length ? { emailReply: emailReplier(env.imap) } : {}),
     appStoreReply: appStoreReplier(async args => {
@@ -754,7 +783,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -2877,6 +2906,24 @@ async function main(): Promise<void> {
       }
       if (process.argv[3] === "run") {
         for (const line of await rt.reporters.tick()) console.log(line);
+        return;
+      }
+      if (process.argv[3] === "built-from") {
+        // A hand-made store build no tag or TestFlight history traces: which commit it came from.
+        const [repoName, kind, version, sha] = process.argv.slice(4);
+        const [owner, repo] = (repoName ?? "").split("/");
+        if (!owner || !repo || (kind !== "appstore" && kind !== "play") || !version || !/^[0-9a-f]{7,40}$/i.test(sha ?? "")) {
+          console.error("usage: reporters built-from <owner/repo> <appstore|play> <version> <commit>");
+          process.exitCode = 2;
+          return;
+        }
+        const full = await rt.github.commitSha?.(owner, repo, sha) ?? sha;
+        recordBuiltFrom(rt.store, owner, repo, kind, version, full);
+        console.log(`${owner}/${repo} ${kind} ${version} is built from ${full}; the next reporters pass checks which reported fixes it carries.`);
+        return;
+      }
+      if (process.argv[3] === "live") {
+        for (const line of await rt.reporterDiscovery.describe()) console.log(line);
         return;
       }
       const pending = rt.reporters.pending();
