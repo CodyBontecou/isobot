@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { personalPaths } from "./builder.js";
 import { runChecks } from "./checks.js";
 import { runnerSecretPaths, sandboxProfile } from "./sandbox.js";
 import { canSandbox } from "./testing.js";
@@ -56,6 +57,30 @@ test("sandboxed checks can write ~/.android (Gradle's debug keystore lock) but n
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("sandboxed checks can't read the owner's own files or the checkouts beside isobot's", { skip: !mac }, async () => {
+  const workspace = mkdtempSync(path.join(tmpdir(), "isobot-sbx-ws-"));
+  const home = mkdtempSync(path.join(homedir(), ".isobot-sbx-home-"));
+  for (const dir of ["Documents", "dev/other", "dev/isobot"]) {
+    mkdirSync(path.join(home, dir), { recursive: true });
+    writeFileSync(path.join(home, dir, "file.txt"), "private\n");
+  }
+  const personal = personalPaths(home, path.join(home, "dev"));
+  const read = (dir: string) => `cat "${home}/${dir}/file.txt" >/dev/null 2>&1`;
+  try {
+    const closed = await runChecks(workspace, ["Documents", "dev/other", "dev/isobot"].map(dir => `! ${read(dir)}`),
+      { sandboxProfile: sandboxProfile({ workspace, secrets: [], personal }, home), timeoutMs: 60_000 });
+    assert.deepEqual(closed.results.map(r => r.ok), [true, true, true]);
+    const secret = path.join(home, "dev", "isobot", "file.txt");
+    const agent = await runChecks(workspace, [`! ${read("dev/other")}`, `ls "${home}/dev/isobot"`, `! ${read("dev/isobot")}`],
+      { sandboxProfile: sandboxProfile({ workspace, secrets: [secret], personal, allowRead: [path.join(home, "dev", "isobot")] }, home), timeoutMs: 60_000 });
+    assert.deepEqual(agent.results.map(r => r.ok), [true, true, true], "isobot's own checkout is allowed back, a secret in it isn't");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+  assert.ok(!personalPaths("/Users/me", "/Users/me").includes("/Users/me"), "never the whole home folder");
+  assert.ok(!personalPaths("/Users/me", "/Users").includes("/Users"));
 });
 
 test("the same commands run unsandboxed only when no profile is given", { skip: !mac }, async () => {

@@ -76,6 +76,26 @@ the stores automatically: store builds still go out by hand.
 `maxBuilds` is how many parity builds each runner has going at once, revisions of their PRs included (default: no
 limit). Two runners at `1` make two in all. A held job stays queued, and its repository's other work goes ahead of it.
 
+<a id="mac"></a>
+### Where parity builds run
+
+`"executor": "mac"` builds the audit's own issues on a Mac runner itself, even in a repository whose other work builds
+in a [cloud sandbox](cloud-builds.md). A parity build spends nearly all its time in Xcode, Gradle, simulators and
+emulators, which a cloud build reaches through the relay: its sandbox stays open, and billed, while it waits for the
+Mac (95% of sandbox time over Dec 21-25, 2026).
+
+- **Which issues.** Only those isobot's own account wrote. Anyone can type "iOS parity:" into a title; such an issue
+  builds in the sandbox like the repository's other work.
+- **Who builds.** Macs with `ISOBOT_BUILDS=on`, or `=parity` for one that builds nothing else. The control container
+  leaves these issues approved, and hands over the ones it had.
+- **One at a time.** A Mac claims a parity build only when it could start it: under `maxBuilds`, with a free slot from
+  the [load governor](runner.md#load-governor), and with the devices the repository needs. The rest stay approved for
+  whichever Mac has room next. On battery (`ISOBOT_PAUSE_ON_BATTERY`) a Mac offers its waiting ones to the others.
+- **No Mac up:** they wait. They never fall back to the cloud.
+- **Confinement.** The [builder sandbox](runner.md#builder-sandbox): no credentials, runner state or keychain, and none
+  of the owner's own files or other checkouts.
+- **Undo.** Remove `executor`: queued parity jobs and later revisions build in the cloud again.
+
 Per repository:
 
 | `parity` | |

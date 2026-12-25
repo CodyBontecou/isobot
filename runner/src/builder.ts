@@ -708,6 +708,19 @@ export function defaultDenyPaths(home = homedir()): string[] {
     .map(entry => `${home}/${entry}`);
 }
 
+/**
+ * The owner's own files, which no build needs and a cloud sandbox never has on its disk: documents, mail, messages,
+ * browser profiles, Claude's transcripts, and the other checkouts beside isobot's (`checkouts`, main.ts).
+ */
+export function personalPaths(home = homedir(), checkouts?: string): string[] {
+  const own = ["Documents", "Desktop", "Downloads", "Movies", "Music", "Pictures", ".claude/projects", ".claude/history.jsonl",
+    ...["Messages", "Mail", "Safari", "Cookies", "Calendars", "Mobile Documents", "CloudStorage"].map(entry => `Library/${entry}`),
+    ...["AddressBook", "CallHistoryDB", "MobileSync", "Google", "BraveSoftware", "Firefox", "Arc", "1Password", "Slack", "discord", "Claude", "rex", "isobot-owner"]
+      .map(entry => `Library/Application Support/${entry}`)].map(entry => `${home}/${entry}`);
+  // Only a folder of checkouts inside the home folder (~/dev), never the home folder itself or something above it.
+  return checkouts && checkouts.startsWith(`${home}/`) ? [...own, checkouts] : own;
+}
+
 /** Places a builder must never modify: runner state, shell startup, Claude settings, login items. */
 export function defaultNoWritePaths(home = homedir()): string[] {
   return [".claude", ".claude.json", ".config", ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile", ".gitconfig", "Library/LaunchAgents"]
@@ -727,6 +740,8 @@ const rulePath = (p: string) => `/${p.startsWith("/") ? p : `/${p}`}`;
 export interface BuilderPaths {
   /** Runner secrets and state the builder must not read or write (runner.env, sqlite, clones, logs). */
   secrets: string[];
+  /** The owner's own files (personalPaths), closed to the builder's shell and file tools. */
+  personal?: string[];
   /** Directories the builder must not modify (e.g. the isobot checkout running this code). */
   noWrite: string[];
 }
@@ -749,7 +764,7 @@ export function builderSettings(extra: Record<string, unknown>, paths: BuilderPa
         ...filesystem,
         // Xcode's build service saves atomically via the system temp area (/private/var/folders), not $TMPDIR.
         allowWrite: [...defaultBuildCaches(home), "/private/var/folders", "/private/tmp", ...(filesystem.allowWrite ?? [])],
-        denyRead: [...denyRead, ...(filesystem.denyRead ?? [])],
+        denyRead: [...denyRead, ...(paths.personal ?? []), ...(filesystem.denyRead ?? [])],
         denyWrite: [...noWrite, ...(filesystem.denyWrite ?? [])],
       },
     },
@@ -757,7 +772,8 @@ export function builderSettings(extra: Record<string, unknown>, paths: BuilderPa
       ...permissions,
       deny: [
         ...(permissions.deny ?? []),
-        ...denyRead.flatMap(p => [`Read(${rulePath(p)})`, `Read(${rulePath(p)}/**)`]),
+        // Claude Code reads its own session's long tool output back from .claude/projects: only the shell is kept out.
+        ...[...denyRead, ...(paths.personal ?? []).filter(p => !p.endsWith("/.claude/projects"))].flatMap(p => [`Read(${rulePath(p)})`, `Read(${rulePath(p)}/**)`]),
         // Edit rules cover every file-editing tool (Write rules are ignored); the sandbox's denyWrite covers the shell.
         ...noWrite.flatMap(p => [`Edit(${rulePath(p)})`, `Edit(${rulePath(p)}/**)`]),
       ],

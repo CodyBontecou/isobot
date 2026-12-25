@@ -92,14 +92,15 @@ export type HistoryJob = Job & { runner: string | null };
  * dependencies, and a queued one whose repository already builds a job of its kind waits on that build (cloud builds
  * run one content and one issue job per repository): neither would start sooner, so neither keeps every other
  * repository's retries and pursuits waiting. The same goes for a parity job on a runner already at `maxParityBuilds`
- * (config.parity.maxBuilds).
+ * (config.parity.maxBuilds). With `parityOnMacs` (config.parity.executor) no parity job counts: those wait for a
+ * Mac's own slot, which the cloud work these duties start doesn't take.
  */
-export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }, maxParityBuilds = Infinity): HistoryJob[] {
+export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }, maxParityBuilds = Infinity, parityOnMacs = false): HistoryJob[] {
   const lane = (job: HistoryJob) => `${job.owner}/${job.repo} ${job.kind === "content" ? "content" : "issue"}`.toLowerCase();
   const active = store.historyInState("building");
   const building = new Set(active.map(lane));
   const parityFull = (runner: string | null) => active.filter(job => job.runner === runner && isParityJob(job)).length >= maxParityBuilds;
-  return store.historyInState("queued").filter(job => !building.has(lane(job)) && !(isParityJob(job) && parityFull(job.runner)));
+  return store.historyInState("queued").filter(job => !building.has(lane(job)) && !(isParityJob(job) && (parityOnMacs || parityFull(job.runner))));
 }
 
 /** Whether a job builds an issue the parity audit opened, by the title it gives them (parity.ts `file`). */

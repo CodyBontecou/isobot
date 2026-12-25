@@ -41,6 +41,8 @@ export interface AutoRetryDeps {
   store: Store;
   /** config.parity.maxBuilds: parity jobs held by it don't count as pending work. */
   maxParityBuilds?: number;
+  /** config.parity.executor is "mac": parity jobs wait for a Mac's own slot, so none count as pending work. */
+  parityOnMacs?: boolean;
   github: {
     issue(owner: string, repo: string, number: number): Promise<Pick<Issue, "state"> & Partial<Pick<Issue, "title" | "body">>>;
     /** For a "made no changes" failure: whether anyone added to the issue since. Without it such jobs aren't retried. */
@@ -151,7 +153,7 @@ export async function autoRetry(deps: AutoRetryDeps, now = new Date()): Promise<
   const result: AutoRetryResult = { retried: [], closed: [], skipped: [], waiting: [] };
   const leading = deps.leading ?? true;
   // Only idle capacity: work queued on any runner that could start goes first (pendingWork).
-  const idle = pendingWork(store, deps.maxParityBuilds).length === 0;
+  const idle = pendingWork(store, deps.maxParityBuilds, deps.parityOnMacs).length === 0;
   const recent = (job: Job) => now.getTime() - Date.parse(job.updatedAt) < MAX_AGE_MS;
   // Each job's newest copy across runners: a failure another Mac has since retried or built isn't one any more.
   const candidates: HistoryJob[] = store.historyInState("failed", "stopped").filter(recent)
