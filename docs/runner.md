@@ -185,7 +185,8 @@ their own Container and use next to nothing on the Mac, so they don't take its s
 `content.maxConcurrentJobs`: a queued cloud job starts right away, even while you're gaming or the Mac is strained.
 Two limits remain: one content build and one issue build per repository at a time (two posts to one site would edit
 the same shared files, while a fix shouldn't wait out a post that can take two hours), and
-`maxCloudJobs` (default 8) across all repositories, as a cost backstop.
+`maxCloudJobs` (default 8) across all repositories, as a cost backstop. Parity builds have their own, lower limit,
+[`parity.maxBuilds`](parity.md#settings).
 
 ### Priority order
 

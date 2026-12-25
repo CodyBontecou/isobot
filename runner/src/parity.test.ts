@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { loadConfig, validateConfig } from "./config.js";
 import { itemSource } from "./dashboard.js";
 import { driftId, ParityAudit, parityRules, parityTask, parseDrifts } from "./parity.js";
-import { Store } from "./store.js";
+import { isParityJob, Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
 
 const CSV = {
@@ -75,6 +75,7 @@ test("a week's audit files drifts, approves the buildable ones, and doesn't refi
   const issues = [...github.issues.values()];
   const csv = issues.find(i => i.title === "Android parity: Android can't export workouts as CSV")!;
   assert.deepEqual(csv.labels, ["isobot:ready", "isobot:auto", "parity"]);
+  assert.ok(issues.length && issues.every(isParityJob), "parity.maxBuilds knows them by these titles");
   assert.match(csv.body, /\*\*Reference \(iOS, the behaviour to match\):\*\*\n- `apps\/apple\/HealthMd\/Export\/CSVExporter\.swift:12`/);
   assert.match(csv.body, /feature-parity\.md/);
   assert.match(parityTask(csv.body)!, /Feature parity rules/);

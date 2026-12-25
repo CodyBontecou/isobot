@@ -91,12 +91,20 @@ export type HistoryJob = Job & { runner: string | null };
  * Queued work that idle-only duties (auto-retry, PR pursuit) should step aside for. A blocked job waits on its
  * dependencies, and a queued one whose repository already builds a job of its kind waits on that build (cloud builds
  * run one content and one issue job per repository): neither would start sooner, so neither keeps every other
- * repository's retries and pursuits waiting.
+ * repository's retries and pursuits waiting. The same goes for a parity job on a runner already at `maxParityBuilds`
+ * (config.parity.maxBuilds).
  */
-export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }): HistoryJob[] {
+export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }, maxParityBuilds = Infinity): HistoryJob[] {
   const lane = (job: HistoryJob) => `${job.owner}/${job.repo} ${job.kind === "content" ? "content" : "issue"}`.toLowerCase();
-  const building = new Set(store.historyInState("building").map(lane));
-  return store.historyInState("queued").filter(job => !building.has(lane(job)));
+  const active = store.historyInState("building");
+  const building = new Set(active.map(lane));
+  const parityFull = (runner: string | null) => active.filter(job => job.runner === runner && isParityJob(job)).length >= maxParityBuilds;
+  return store.historyInState("queued").filter(job => !building.has(lane(job)) && !(isParityJob(job) && parityFull(job.runner)));
+}
+
+/** Whether a job builds an issue the parity audit opened, by the title it gives them (parity.ts `file`). */
+export function isParityJob(job: Pick<Job, "title">): boolean {
+  return /^(?:iOS|Android) parity: /.test(job.title);
 }
 
 /** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */

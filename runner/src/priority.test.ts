@@ -152,3 +152,32 @@ test("Pipeline.startQueued: a cloud repository without a sandbox builds as local
   pipeline.startQueued();
   assert.deepEqual(started, [1], "it takes the one local slot");
 });
+
+test("Pipeline.startQueued: parity builds stop at parity.maxBuilds, revisions included, and leave their repository to other work", async () => {
+  const config = testConfig();
+  config.parity = { maxBuilds: 1 };
+  for (const n of ["a", "b", "c"]) config.repos[`me/${n}`] = { ...config.defaults, executor: "cloudflare" } as unknown as typeof config.repos[string];
+  const store = new Store(":memory:");
+  const cloud = {} as unknown as NonNullable<ConstructorParameters<typeof Pipeline>[0]["cloud"]>;
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, cloud } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  store.enqueue("me", "a", 1, "iOS parity: one");
+  store.enqueue("me", "b", 2, "Android parity: two");
+  store.enqueue("me", "b", 3, "An ordinary fix");
+  store.enqueue("me", "c", 4, "Android parity: a revision");
+  store.update("me/c#4", { revising: true });
+  const started: number[] = [];
+  let finish = () => {};
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => {
+    started.push(j.number);
+    store.update(j.id, { state: "building" });
+    await new Promise<void>(resolve => { if (j.number === 1) finish = resolve; });
+  };
+  const [first] = pipeline.startQueued();
+  assert.deepEqual(started, [1, 3], "one parity build; the held one doesn't block its repository's fix");
+  pipeline.startQueued();
+  assert.deepEqual(started, [1, 3], "still held on the next pass");
+  finish();
+  await first;
+  pipeline.startQueued();
+  assert.deepEqual(started, [1, 3, 4], "the next parity job starts once a slot is free");
+});

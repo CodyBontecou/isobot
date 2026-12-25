@@ -385,6 +385,11 @@ export interface ParityLimits {
   hours?: [number, number];
   /** Repositories to audit, owner/repo. Default every repository with a `parity` block. */
   repos?: string[];
+  /**
+   * Parity builds each runner has going at once, revisions of their PRs included. They mostly wait on the runner's few
+   * test devices, so more of them side by side hold paid Containers open without finishing sooner. Default no limit.
+   */
+  maxBuilds?: number;
 }
 
 export interface SiteAuditLimits {
@@ -1482,6 +1487,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("parity.minConfidence must be 0-1");
     if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("parity.weekday must be 0-6 (0 = Sunday)");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("parity.hours must be [from, to], hours 0-24");
+    if (c.maxBuilds !== undefined && !(Number.isInteger(c.maxBuilds) && c.maxBuilds >= 1 && c.maxBuilds <= 32)) fail("parity.maxBuilds must be 1-32");
     for (const r of c.repos ?? []) if (!config.repos[r]?.parity) fail(`parity.repos: ${r} has no parity block in repos`);
   }
   if (config.jobReview) {
