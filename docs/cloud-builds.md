@@ -23,7 +23,7 @@ local.
 
 - **No Mac slots.** A cloud job doesn't count against the Mac's build slots or the load governor, so the
   content sites build side by side: one content job and one issue job per repository at a time (a fix doesn't
-  wait behind a post), `maxCloudJobs` (default 8) in all
+  wait behind a post), `maxCloudJobs` (default 8) in all, `parity.maxBuilds` for [parity](parity.md) builds
   ([runner.md](runner.md#load-governor)).
 - **No devices.** The Container is Linux, so `devices` are skipped. Content builds fall back
   to tracing a walkthrough through the source instead of running it on a simulator (the

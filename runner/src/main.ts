@@ -1566,7 +1566,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
+          void autoRetry({ store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
             // Shadow only (decisions.ts): Jev's guess at how the retry goes, kept for `runner decisions`.
             shadow: rt.decisions ? (job, attempt) => rt.decisions!.retryShadow(job, attempt, lastBuildSummary(rt.store, job.id)) : undefined }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
@@ -1589,7 +1589,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastPursuit = Date.now();
           pursuitRunning = true;
           void pursuePrs({
-            store: rt.store, github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
+            store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
             labels: { review: rt.config.labels.review, stop: rt.config.labels.stop },
             canMerge: job => canMergeAlone(rt.config, job),
           }).then(result => {

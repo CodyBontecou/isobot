@@ -70,8 +70,11 @@ the stores automatically: store builds still go out by hand.
 ## Settings
 
 ```json
-"parity": { "autoApprove": true, "issuesPerPass": 3, "minConfidence": 0.75, "weekday": 3, "hours": [2, 8], "fileIssues": true }
+"parity": { "autoApprove": true, "issuesPerPass": 3, "minConfidence": 0.75, "weekday": 3, "hours": [2, 8], "fileIssues": true, "maxBuilds": 1 }
 ```
+
+`maxBuilds` is how many parity builds each runner has going at once, revisions of their PRs included (default: no
+limit). Two runners at `1` make two in all. A held job stays queued, and its repository's other work goes ahead of it.
 
 Per repository:
 

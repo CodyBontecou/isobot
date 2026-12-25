@@ -30,7 +30,7 @@ import { activeHold } from "./outcomes.js";
 import { describeTripwires, outsideOrigin, recentMerges, type SecondOpinion, type SecondOpinionAsk } from "./tripwires.js";
 import { sandboxName } from "./cloud.js";
 import { blockingFindings, findingConcern, needsSecurityReview } from "./prSecurity.js";
-import type { FollowUp, Job, JobKind, Store } from "./store.js";
+import { isParityJob, type FollowUp, type Job, type JobKind, type Store } from "./store.js";
 import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
 import { fastLandVerdict } from "./fastLand.js";
 import { playKey } from "./playTrain.js";
@@ -184,7 +184,7 @@ const MAX_ATTEMPTS = 5;
 export const DEFAULT_MAX_CLOUD_JOBS = 8;
 
 /** Where a running build runs, for startQueued's limits. */
-interface Lane { cloud: boolean; content: boolean; repo: string }
+interface Lane { cloud: boolean; content: boolean; parity: boolean; repo: string }
 /** Owner notes applied within one build before the rest wait for the PR revision. */
 const MAX_NOTE_ROUNDS = 5;
 /** Rounds a content builder gets to take back files outside the site's allowed paths before review. */
@@ -904,7 +904,8 @@ export class Pipeline {
    * "cloudflare"`) run in their own Container and use next to nothing here, so they don't take the Mac's slots: they
    * start whenever they're queued, one content job and one issue job at a time per repository (two posts to one site
    * would edit the same shared files, but a fix shouldn't wait out a post that may take two hours), up to
-   * config.maxCloudJobs in all as a cost backstop. Returns the promises for the jobs it started.
+   * config.maxCloudJobs in all as a cost backstop. Parity builds, here or in the cloud, stop at
+   * config.parity.maxBuilds; one that's held leaves its repository free for other work. Returns the promises for the jobs it started.
    */
   startQueued(): Promise<void>[] {
     const started: Promise<void>[] = [];
@@ -919,11 +920,14 @@ export class Pipeline {
     // One cloud lane per repository and kind: content posts queue behind each other, fixes behind each other.
     const cloudKey = (lane: Lane) => `${lane.repo} ${lane.content ? "content" : "issue"}`;
     const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(cloudKey));
+    const parityLimit = this.deps.config.parity?.maxBuilds ?? Infinity;
+    let parity = lanes.filter(lane => lane.parity).length;
     const slots = this.deps.slots ? this.deps.slots(local) : this.deps.config.maxConcurrentJobs;
     const runnable = this.deps.store.runnable();
     for (const job of this.deps.startOrder ? this.deps.startOrder(runnable) : runnable) {
       if (this.running.has(job.id)) continue;
       const lane = this.laneOf(job);
+      if (lane.parity && parity >= parityLimit) continue;
       if (lane.cloud) {
         if (cloud >= cloudLimit || cloudRepos.has(cloudKey(lane))) continue;
         cloud++;
@@ -938,6 +942,7 @@ export class Pipeline {
         local++;
         if (lane.content) localContent++;
       }
+      if (lane.parity) parity++;
       this.running.add(job.id);
       this.lanes.set(job.id, lane);
       const build = budget ? withUsage(budget.scope(job), () => this.build(job)) : this.build(job);
@@ -949,7 +954,7 @@ export class Pipeline {
   /** Where a job builds: a cloud sandbox (when the runner has one and the policy asks for it) or this Mac. */
   private laneOf(job: Job): Lane {
     const policy = this.policyOf(job.owner, job.repo, job.kind);
-    return { cloud: policy.executor === "cloudflare" && !!this.deps.cloud, content: job.kind === "content", repo: `${job.owner}/${job.repo}`.toLowerCase() };
+    return { cloud: policy.executor === "cloudflare" && !!this.deps.cloud, content: job.kind === "content", parity: isParityJob(job), repo: `${job.owner}/${job.repo}`.toLowerCase() };
   }
 
   /** Builds running on this Mac, for the governor: cloud builds don't count. */
