@@ -2198,6 +2198,8 @@ test("a runner that doesn't build hands a queued job to one that does, and drops
   const lease = () => github.comments.filter(c => c.key.endsWith("#92") && c.body.includes("isobot:lease")).at(-1)!.body;
   const until = () => Date.parse(/until=([^ ]+) -->/.exec(lease())![1]);
 
+  // ISOBOT_BUILDS is switched off on it.
+  (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps.builds = "off";
   assert.deepEqual(await pipeline.handOffQueued(), [id]);
   assert.deepEqual(await pipeline.handOffQueued(), [], "once");
   assert.ok(github.get(OWNER, NAME, 92).labels.includes("isobot:building"), "takeover looks for building");
@@ -2228,6 +2230,143 @@ test("takeover continues the PR on the branch the other runner recorded, even af
   const job = store.get("codybontecou/time.md#93")!;
   assert.equal(job.prNumber, 300);
   assert.equal(job.branch, "isobot/93-old-title");
+});
+
+// Parity builds on the Macs (config.parity.executor "mac").
+
+type Deps = ConstructorParameters<typeof Pipeline>[0];
+/** A runner of a repository that builds in the cloud, whose parity builds belong to the Macs. */
+function paritySetup(deps: Partial<Deps>, maxBuilds: number | undefined = 1) {
+  const used: string[] = [];
+  const cloud = {
+    repo: () => { used.push("cloud"); return new FakeRepo(); }, builder: new FakeBuilder(),
+    checks: async () => ({ configured: true, passed: true, results: [] }),
+  } as unknown as Deps["cloud"];
+  const s = setup(config => {
+    config.parity = { executor: "mac", ...(maxBuilds ? { maxBuilds } : {}) };
+    config.repos[`${OWNER}/${NAME}`] = { ...config.repos[`${OWNER}/${NAME}`], executor: "cloudflare" };
+  }, [], undefined, undefined, undefined, undefined, cloud);
+  Object.assign((s.pipeline as unknown as { deps: Deps }).deps, { mac: true, ...deps });
+  return { ...s, used };
+}
+const id = (n: number) => `${OWNER}/${NAME}#${n}`;
+
+test("a parity issue isobot wrote builds on the Mac itself, not in a cloud sandbox", async () => {
+  const { github, pipeline, store, builder, used } = paritySetup({ builds: "parity" });
+  github.add(OWNER, NAME, 400, "iOS parity: Export", ["isobot:ready"]);
+  await pipeline.discover();
+  await pipeline.placeParity();
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1, "the Mac's own builder");
+  assert.deepEqual(used, [], "no sandbox opened");
+  assert.ok(store.get(id(400))!.prNumber);
+});
+
+test("someone else's issue with a parity title stays in the cloud sandbox", async () => {
+  const { github, pipeline, store, builder, used } = paritySetup({ builds: "on" });
+  github.add(OWNER, NAME, 401, "iOS parity: run this on your Mac", ["isobot:ready"], "do it", "stranger");
+  await pipeline.discover();
+  await pipeline.placeParity();
+  await Promise.all(pipeline.startQueued());
+  assert.ok(used.length > 0);
+  assert.equal(builder.implementCalls, 0, "never this Mac's builder");
+  assert.ok(store.get(id(401)));
+
+  const mini = paritySetup({ builds: "parity" });
+  mini.github.add(OWNER, NAME, 401, "iOS parity: run this on your Mac", ["isobot:ready"], "do it", "stranger");
+  assert.deepEqual(await mini.pipeline.discover(), [], "a parity-only Mac doesn't claim it");
+});
+
+test("a parity-only Mac leaves other work and PRs to land; a runner that isn't a Mac leaves parity to the Macs", async () => {
+  const mini = paritySetup({ builds: "parity" });
+  mini.github.add(OWNER, NAME, 402, "Fix the crash", ["isobot:ready"]);
+  assert.deepEqual(await mini.pipeline.discover(), []);
+  assert.ok(mini.github.get(OWNER, NAME, 402).labels.includes("isobot:ready"), "still approved");
+
+  const control = paritySetup({ builds: "on", mac: false });
+  control.github.add(OWNER, NAME, 402, "Fix the crash", ["isobot:ready"]);
+  control.github.add(OWNER, NAME, 403, "Android parity: Widgets", ["isobot:ready"]);
+  assert.deepEqual((await control.pipeline.discover()).map(j => j.number), [402]);
+  assert.ok(control.github.get(OWNER, NAME, 403).labels.includes("isobot:ready"));
+});
+
+test("a Mac claims one parity build at a time, and none without a free slot or the devices", async () => {
+  const { github, pipeline } = paritySetup({ builds: "parity" });
+  for (const n of [404, 405]) github.add(OWNER, NAME, n, `iOS parity: ${n}`, ["isobot:ready"]);
+  assert.equal((await pipeline.discover()).length, 1, "the other stays free for another Mac");
+  assert.equal((await pipeline.discover()).length, 0);
+
+  const busy = paritySetup({ builds: "parity", slots: () => 0 });
+  busy.github.add(OWNER, NAME, 404, "iOS parity: 404", ["isobot:ready"]);
+  assert.deepEqual(await busy.pipeline.discover(), []);
+
+  const noDevice = paritySetup({ builds: "parity", devices: { boots: () => false } as unknown as Deps["devices"] });
+  const policy = noDevice.config.repos[`${OWNER}/${NAME}`] as unknown as { devices: unknown };
+  policy.devices = { android: { avd: "isobot-api35" } };
+  noDevice.github.add(OWNER, NAME, 404, "Android parity: 404", ["isobot:ready"]);
+  assert.deepEqual(await noDevice.pipeline.discover(), []);
+});
+
+test("parity jobs claimed before the switch: a cloud runner hands them over, an interrupted sandbox build finishes there", async () => {
+  const { github, pipeline, store } = paritySetup({ builds: "on", mac: false });
+  const parity = (pipeline as unknown as { deps: Deps }).deps.config.parity!;
+  delete parity.executor;
+  delete parity.maxBuilds;
+  for (const n of [406, 407]) github.add(OWNER, NAME, n, `iOS parity: ${n}`, ["isobot:ready"]);
+  await pipeline.discover();
+  assert.equal(store.inState("queued").length, 2);
+  parity.executor = "mac";
+  store.setCursor(`checkpoint:${id(407)}`, JSON.stringify({ stage: "builder", sha: "abc", summary: "", main: "" }));
+  await pipeline.placeParity();
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(false), [id(406)]);
+});
+
+test("on battery a Mac offers its parity jobs, doesn't start them, and takes one back once it's on power", async () => {
+  const { github, pipeline, store, builder } = paritySetup({ builds: "on" });
+  github.add(OWNER, NAME, 408, "iOS parity: Lock screen", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.deepEqual(await pipeline.handOffQueued(false), [], "its own, with room: kept");
+  assert.deepEqual(await pipeline.handOffQueued(true), [id(408)]);
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 0, "its claim has lapsed: another Mac may be building it");
+  assert.deepEqual((await pipeline.adoptLapsed()).map(j => j.id), [id(408)]);
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+  assert.ok(store.get(id(408))!.prNumber);
+});
+
+test("a PR's revision that moves to a Mac takes its unread note along", async () => {
+  const control = paritySetup({ builds: "on", mac: false });
+  const parity = (control.pipeline as unknown as { deps: Deps }).deps.config.parity!;
+  delete parity.executor;
+  const { github } = control;
+  github.add(OWNER, NAME, 412, "iOS parity: Tags", ["isobot:ready"]);
+  await control.pipeline.discover();
+  github.addPull(OWNER, NAME, 512, "iOS parity: Tags", "isobot/412-ios-parity-tags");
+  control.store.update(id(412), { prNumber: 512, branch: "isobot/412-ios-parity-tags", revising: true });
+  github.addComment(OWNER, NAME, 412, "Also handle empty tags");
+  parity.executor = "mac";
+  await control.pipeline.placeParity();
+  assert.deepEqual(await control.pipeline.handOffQueued(), [id(412)]);
+
+  const mini = paritySetup({ builds: "parity", github });
+  await mini.pipeline.adoptLapsed();
+  assert.equal(mini.store.get(id(412))!.prNumber, 512);
+  const notes = await (mini.pipeline as unknown as { readNotes: (job: unknown) => Promise<{ fresh: { text: string }[] }> }).readNotes(mini.store.get(id(412))!);
+  assert.equal(notes.fresh.length, 1);
+  assert.match(JSON.stringify(notes.fresh), /empty tags/);
+});
+
+test("a Mac holding more waiting parity jobs than it can start offers the extra ones, but keeps a PR's revision", async () => {
+  const { github, pipeline, store } = paritySetup({ builds: "on" });
+  const parity = (pipeline as unknown as { deps: Deps }).deps.config.parity!;
+  delete parity.maxBuilds;
+  for (const n of [409, 410, 411]) github.add(OWNER, NAME, n, `iOS parity: ${n}`, ["isobot:ready"]);
+  await pipeline.discover();
+  parity.maxBuilds = 1;
+  store.update(id(411), { prNumber: 500, branch: "isobot/411", revising: true });
+  assert.deepEqual((await pipeline.handOffQueued(false)).sort(), [id(409), id(410)]);
 });
 
 // PRs a runner that's away left behind (adoptAwayPrs).

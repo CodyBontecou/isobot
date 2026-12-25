@@ -219,10 +219,11 @@ test("the control role leads with the watchdog's lease and builds only when told
   const base = { ISOBOT_GITHUB_TOKEN: "t", ISOBOT_HEARTBEAT_URL: "https://w.example/ping/abc" };
   const control = loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control" });
   assert.equal(control.role, "control");
-  assert.equal(control.builds, false);
-  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control", ISOBOT_BUILDS: "on" }).builds, true);
-  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto" }).builds, true);
-  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "off" }).builds, false);
+  assert.equal(control.builds, "off");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control", ISOBOT_BUILDS: "on" }).builds, "on");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto" }).builds, "on");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "off" }).builds, "off");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "parity" }).builds, "parity");
   assert.throws(() => loadEnvironment({ ...base, ISOBOT_BUILDS: "sometimes" }), /ISOBOT_BUILDS/);
   assert.throws(() => loadEnvironment({ ISOBOT_GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "control" }), /needs ISOBOT_HEARTBEAT_URL/);
 });

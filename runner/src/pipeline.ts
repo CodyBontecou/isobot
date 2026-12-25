@@ -11,7 +11,7 @@ import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
-import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
+import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Builds, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { parityTask } from "./parity.js";
@@ -116,6 +116,10 @@ export interface PipelineDeps {
   role?: "primary" | "builder" | "auto" | "control";
   /** auto role: whether this runner leads right now (leader.ts). A runner that doesn't only cleans up after itself. */
   leading?: () => boolean;
+  /** ISOBOT_BUILDS (config.ts); default "on". */
+  builds?: Builds;
+  /** This runner is a Mac, so it can take the builds `parity.executor: "mac"` keeps there. */
+  mac?: boolean;
   /** Cloud builds (cloud.ts), for repos and content sites with `executor: "cloudflare"`. */
   cloud?: CloudExecutor;
   /**
@@ -314,6 +318,8 @@ const SECOND_OPINION_RETRY_MS = 60 * 60_000;
 const MAX_SECOND_OPINION_FAILURES = 6;
 /** Set while a job is handed off to a runner that builds (handOffQueued). */
 const handOffKey = (id: string) => `handoff:${id}`;
+/** Where a parity job builds: "mac" (config.parity.executor) or "policy", like its repository's other work (placeParity). */
+const placeKey = (id: string) => `parity-place:${id}`;
 const progressKey = (id: string) => `progress:${id}`;
 const checkpointKey = (id: string) => `checkpoint:${id}`;
 /** A Prompt Tree job's node and branches (tree.ts), read from its issue's marker and kept for the job's later events. */
@@ -449,6 +455,8 @@ export class Pipeline {
           if (this.isTrainIssue(owner, repo, issue)) continue;
           // Needs a device this Mac never boots (deviceBudget 0): left, approval and all, for a runner that does.
           if (this.missingDevices(owner, repo, this.kindOf(owner, repo, issue)).length) continue;
+          // Left approved for a runner that builds it, or for a Mac with room (parity.executor).
+          if (!(await this.mayClaim(issue))) continue;
           // Approval is the trust boundary: only you (or trustedAuthors) may start a build.
           const approval = await github.labeled(owner, repo, issue.number, this.labels.ready);
           const approver = approval?.by ?? null;
@@ -517,6 +525,7 @@ export class Pipeline {
   private async discoverLand(owner: string, repo: string): Promise<Job[]> {
     const { github, store } = this.deps;
     const claimed: Job[] = [];
+    if (this.builds === "parity") return claimed;
     let pulls: Issue[];
     try {
       pulls = await github.pullsWithLabel(owner, repo, this.labels.land);
@@ -573,10 +582,10 @@ export class Pipeline {
    * The devices the repo's builds need that this runner never boots (its deviceBudget for them is 0). Such work
    * is left for a runner that has them, instead of claimed and failed. Cloud builds use no Mac devices.
    */
-  missingDevices(owner: string, repo: string, kind: JobKind): Platform[] {
+  missingDevices(owner: string, repo: string, kind: JobKind, onMac = false): Platform[] {
     const policy = this.policyOf(owner, repo, kind);
     const devices = this.deps.devices;
-    if (policy.executor === "cloudflare" || !devices?.boots) return [];
+    if ((policy.executor === "cloudflare" && !onMac) || !devices?.boots) return [];
     const missing = platformsOf(policy.devices).filter(platform => !devices.boots!(platform));
     if (missing.length) {
       const key = `${owner}/${repo}:${missing.join(",")}`;
@@ -726,7 +735,10 @@ export class Pipeline {
           if (this.isTrainIssue(owner, repo, issue)) continue;
           if (this.missingDevices(owner, repo, pull ? "issue" : this.kindOf(owner, repo, issue)).length) continue;
           const local = store.get(storeId(owner, repo, issue.number));
-          if (local && [...HELD_STATES, "pr_open", "awaiting_ship"].includes(local.state)) continue;
+          // One this Mac handed off (on battery, or more than it had room for) and nobody took: it may take it back.
+          const handedOff = local?.state === "queued" && Boolean(store.cursor(handOffKey(local.id)));
+          if (local && !handedOff && [...HELD_STATES, "pr_open", "awaiting_ship"].includes(local.state)) continue;
+          if (pull ? this.builds === "parity" : !(await this.mayClaim(issue))) continue;
           const comments = await github.issueComments(owner, repo, issue.number);
           const leases = allLeases(comments, viewer);
           const last = leases.at(-1);
@@ -734,6 +746,10 @@ export class Pipeline {
           if (!last || leases.some(l => Date.parse(l.until) > this.now().getTime())) continue;
           // The branch the other runner built on (shared history): the title, and with it the slug, may have changed.
           const knownBranch = store.historyJob(storeId(owner, repo, issue.number))?.branch ?? null;
+          if (handedOff) {
+            store.forget(local!.id);
+            store.setCursor(handOffKey(local!.id), "");
+          }
           const job = store.enqueue(owner, repo, issue.number, issue.title, pull ? "issue" : this.kindOf(owner, repo, issue));
           if (!job) continue;
           let pr: PullRequest | null = null;
@@ -753,7 +769,11 @@ export class Pipeline {
             `Add the \`${this.labels.stop}\` label at any time to stop.`;
           if (!(await this.claim(store.get(job.id)!, maxCommentId(comments), text))) continue;
           store.event(job.id, "claim", `took over from ${last.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "adopted", holder: last.runner });
+          // Notes the last runner never acted on (a PR pursuit round it was queued for) are still to do here.
+          const position = notesRead(comments.find(c => c.id === last.id)?.body ?? "");
+          if (position && store.cursor(`notes-since:${job.id}`) === null) store.setCursor(`notes-since:${job.id}`, position.since);
           await this.listenForNotes(job);
+          if (position) store.setCursor(`notes-read:${job.id}`, position.read);
           await this.feed(store.get(job.id)!, { phase: "queued", title: issue.title, detail: `Taken over from \`${last.runner}\`` });
           adopted.push(store.get(job.id)!);
         } catch (error) {
@@ -830,7 +850,7 @@ export class Pipeline {
       if (!raw) continue;
       try {
         const lease = JSON.parse(raw) as { commentId: number; until: string; text: string };
-        await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, past)}`);
+        await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, past)}${this.notesPosition(job.id)}`);
         store.setCursor(leaseKey(job.id), JSON.stringify({ ...lease, until: past.toISOString() }));
         store.event(job.id, "claim", "handed back", { type: "claim", v: 1, runner: this.runnerId, outcome: "handed_back" });
         given.push(job.id);
@@ -848,28 +868,117 @@ export class Pipeline {
    * issues. The issue gets that label and a lapsed claim; the local job stays (renewEach no longer renews it) until
    * the taker's claim shows up, then it is dropped as taken over.
    */
-  async handOffQueued(): Promise<string[]> {
+  async handOffQueued(battery = false): Promise<string[]> {
     const { github, store } = this.deps;
     const given: string[] = [];
     const past = new Date(this.now().getTime() - 1000);
+    // Parity builds waiting here behind this Mac's limit, never started: another Mac may have room now.
+    let waiting = this.macParityHeld((job) => job.state !== "queued" || !this.fresh(job));
     for (const job of store.inState("queued")) {
       if (this.running.has(job.id) || store.cursor(handOffKey(job.id))) continue;
+      if (this.takes(job) && !(this.onMac(job) && battery)) {
+        if (!this.onMac(job) || !this.fresh(job) || ++waiting <= this.parityLimit) continue;
+      }
       const raw = store.cursor(leaseKey(job.id));
       if (!raw) continue;
       try {
         const lease = JSON.parse(raw) as { commentId: number; until: string; text: string };
         await github.addLabels(job.owner, job.repo, job.number, [this.labels.building]);
         await github.removeLabel(job.owner, job.repo, job.number, this.labels.review).catch(() => undefined);
-        await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, past)}`);
+        await github.updateComment(job.owner, job.repo, lease.commentId, `${lease.text}\n\n${leaseMarker(this.runnerId, past)}${this.notesPosition(job.id)}`);
         store.setCursor(leaseKey(job.id), JSON.stringify({ ...lease, until: past.toISOString() }));
         store.setCursor(handOffKey(job.id), past.toISOString());
-        store.event(job.id, "claim", "handed off: this runner doesn't build", { type: "claim", v: 1, runner: this.runnerId, outcome: "handed_back" });
+        store.event(job.id, "claim", this.onMac(job) ? "handed off to a Mac with room for it" : "handed off: this runner doesn't build", { type: "claim", v: 1, runner: this.runnerId, outcome: "handed_back" });
         given.push(job.id);
       } catch (error) {
         console.warn(`[lease] ${job.id}: couldn't hand it off: ${(error as Error).message}`);
       }
     }
     return given;
+  }
+
+  /** For a claim given up: how far this runner read the owner's notes, so the next one acts on the rest. */
+  private notesPosition(id: string): string {
+    const [since, read] = ["since", "read"].map(name => this.deps.store.cursor(`notes-${name}:${id}`));
+    return since && read ? `\n<!-- isobot:notes since=${since} read=${read} -->` : "";
+  }
+
+  private get builds(): Builds { return this.deps.builds ?? "on"; }
+
+  private get parityLimit(): number { return this.deps.config.parity?.maxBuilds ?? Infinity; }
+
+  /** A job this Mac builds itself, not in a cloud sandbox (config.parity.executor, placeParity). */
+  private onMac(job: Pick<Job, "id">): boolean {
+    return this.deps.config.parity?.executor === "mac" && this.deps.store.cursor(placeKey(job.id)) === "mac";
+  }
+
+  /** Whether this runner builds the job: the Macs' parity builds on a Mac, everything else where ISOBOT_BUILDS is on. */
+  private takes(job: Pick<Job, "id">): boolean {
+    return this.onMac(job) ? Boolean(this.deps.mac) && this.builds !== "off" : this.builds === "on";
+  }
+
+  /** Queued and never built: moving it to another runner loses nothing. */
+  private fresh(job: Job): boolean {
+    return job.attempts === 0 && job.prNumber === null && !this.deps.store.cursor(checkpointKey(job.id));
+  }
+
+  /** The Macs' parity jobs this runner has queued or building, handed-off ones aside. */
+  private macParityHeld(counts: (job: Job) => boolean = () => true): number {
+    return this.deps.store.inState("queued", "building")
+      .filter(job => this.onMac(job) && !this.deps.store.cursor(handOffKey(job.id)) && counts(job)).length;
+  }
+
+  /**
+   * `parity.executor: "mac"` covers the issues isobot's own audit wrote. A title is anyone's to type, so the author
+   * decides: anyone else's issue builds where its repository's policy says, in the cloud sandbox.
+   */
+  private async macParity(issue: Pick<Issue, "title" | "author">): Promise<boolean> {
+    return this.deps.config.parity?.executor === "mac" && isParityJob(issue) && isOneOf(issue.author, await this.ownLogins());
+  }
+
+  /**
+   * Whether this runner may claim the issue now. A Mac claims a parity build only when it could start it, so one
+   * that's busy, on battery or asleep doesn't sit on a queue another Mac could work through.
+   */
+  private async mayClaim(issue: Issue): Promise<boolean> {
+    if (!(await this.macParity(issue))) return this.builds === "on";
+    if (!this.deps.mac || this.builds === "off" || this.macParityHeld() >= this.parityLimit) return false;
+    if (this.deps.slots && this.deps.slots(this.localJobs) <= this.localJobs) return false;
+    if (this.missingDevices(issue.owner, issue.repo, "issue", true).length) return false;
+    this.deps.store.setCursor(placeKey(storeId(issue.owner, issue.repo, issue.number)), "mac");
+    return true;
+  }
+
+  /**
+   * Settles where each queued parity job builds, before anything starts: new ones, and the ones claimed before
+   * `parity.executor` was set (a revision of an open PR moves too, continuing its pushed branch). An interrupted cloud
+   * build with work kept in its sandbox finishes there first.
+   */
+  async placeParity(): Promise<void> {
+    const { store, github } = this.deps;
+    if (this.deps.config.parity?.executor !== "mac") return;
+    for (const job of store.inState("queued")) {
+      if (!isParityJob(job) || this.running.has(job.id) || store.cursor(placeKey(job.id)) || store.cursor(checkpointKey(job.id))) continue;
+      try {
+        const mac = await this.macParity(await github.issue(job.owner, job.repo, job.number));
+        // The builder's session lives in the cloud sandbox: a Mac starts a new one from the job's history.
+        if (mac && job.sessionId) store.update(job.id, { sessionId: null });
+        store.setCursor(placeKey(job.id), mac ? "mac" : "policy");
+      } catch (error) {
+        console.warn(`[parity] ${job.id}: couldn't tell where it builds: ${(error as Error).message}`);
+      }
+    }
+  }
+
+  /** False while nobody knows yet whether a parity job is a Mac's (GitHub didn't answer placeParity): it waits a pass. */
+  private placed(job: Job): boolean {
+    const { store } = this.deps;
+    return this.deps.config.parity?.executor !== "mac" || Boolean(store.cursor(placeKey(job.id)) || store.cursor(checkpointKey(job.id)));
+  }
+
+  /** Whether handOffQueued may have something to give: this runner builds only some work, or a Mac's parity jobs wait. */
+  handsOff(battery: boolean): boolean {
+    return this.builds !== "on" || (this.deps.config.parity?.executor === "mac" && (battery || !this.deps.mac || this.macParityHeld() > this.parityLimit));
   }
 
   /** The issues named in "Blocked by" / "Depends on" lines of the issue that are still open, as `#12` or `owner/repo#12`. */
@@ -898,6 +1007,12 @@ export class Pipeline {
     return kind === "content" && policy.content ? contentPolicy(policy) : policy;
   }
 
+  /** A job's policy: its repository's, except that the Macs' parity builds run on this Mac. */
+  private jobPolicy(job: Pick<Job, "id" | "owner" | "repo" | "kind">): RepoPolicy {
+    const policy = this.policyOf(job.owner, job.repo, job.kind);
+    return this.onMac(job) && this.deps.mac ? { ...policy, executor: "local" } : policy;
+  }
+
   /**
    * Starts queued jobs up to the concurrency limits. Local builds share this Mac's slots (the governor's, or
    * config.maxConcurrentJobs), with content work capped at content.maxConcurrentJobs. Cloud builds (`executor:
@@ -920,14 +1035,15 @@ export class Pipeline {
     // One cloud lane per repository and kind: content posts queue behind each other, fixes behind each other.
     const cloudKey = (lane: Lane) => `${lane.repo} ${lane.content ? "content" : "issue"}`;
     const cloudRepos = new Set(lanes.filter(lane => lane.cloud).map(cloudKey));
-    const parityLimit = this.deps.config.parity?.maxBuilds ?? Infinity;
+    const parityLimit = this.parityLimit;
     let parity = lanes.filter(lane => lane.parity).length;
     const slots = this.deps.slots ? this.deps.slots(local) : this.deps.config.maxConcurrentJobs;
     const runnable = this.deps.store.runnable();
     for (const job of this.deps.startOrder ? this.deps.startOrder(runnable) : runnable) {
-      if (this.running.has(job.id)) continue;
+      // Another runner's to build, or already offered to one.
+      if (this.running.has(job.id) || !this.takes(job) || this.deps.store.cursor(handOffKey(job.id))) continue;
       const lane = this.laneOf(job);
-      if (lane.parity && parity >= parityLimit) continue;
+      if (lane.parity && (parity >= parityLimit || !this.placed(job))) continue;
       if (lane.cloud) {
         if (cloud >= cloudLimit || cloudRepos.has(cloudKey(lane))) continue;
         cloud++;
@@ -953,7 +1069,7 @@ export class Pipeline {
 
   /** Where a job builds: a cloud sandbox (when the runner has one and the policy asks for it) or this Mac. */
   private laneOf(job: Job): Lane {
-    const policy = this.policyOf(job.owner, job.repo, job.kind);
+    const policy = this.jobPolicy(job);
     return { cloud: policy.executor === "cloudflare" && !!this.deps.cloud, content: job.kind === "content", parity: isParityJob(job), repo: `${job.owner}/${job.repo}`.toLowerCase() };
   }
 
@@ -997,7 +1113,7 @@ export class Pipeline {
   }
 
   /** This Mac (deps.repo, builder, sandboxed checks), or a Cloudflare build sandbox when the policy says so. */
-  private executor(job: Job, policy = this.policyOf(job.owner, job.repo, job.kind)): Executor {
+  private executor(job: Job, policy = this.jobPolicy(job)): Executor {
     if (policy.executor === "cloudflare") {
       const cloud = this.deps.cloud;
       if (!cloud) throw new Error("this repository builds on Cloudflare (`executor: \"cloudflare\"`), but the runner has no build sandbox: set ISOBOT_SANDBOX_URL and ISOBOT_SANDBOX_TOKEN");
@@ -1123,7 +1239,7 @@ export class Pipeline {
 
   async build(job: Job): Promise<void> {
     const { github, store } = this.deps;
-    const policy = this.policyOf(job.owner, job.repo, job.kind);
+    const policy = this.jobPolicy(job);
     let ex: Executor;
     try {
       ex = this.executor(job, policy);
@@ -2100,7 +2216,7 @@ export class Pipeline {
     const context = JSON.parse(followUp.payload) as MergeContext;
     const waited = this.now().getTime() - Date.parse(followUp.createdAt);
     const state = await github.ciState(job.owner, job.repo, context.sha);
-    const policy = this.policyOf(job.owner, job.repo, job.kind);
+    const policy = this.jobPolicy(job);
     let outcome: string | null = null;
     // A raced merge in a repo that doesn't require CI only waits out checks still running (GitHub may require them);
     // the first merge didn't wait for CI, so the retry doesn't either.
@@ -2430,7 +2546,7 @@ export class Pipeline {
           store.finishEffect(mergeKey(job.id, pr.number), job.id, pr.mergeCommitSha);
           store.update(job.id, { state: "merged" });
           await this.feed(job, { phase: "merged" }, `✅ ${pr.url} was merged.`);
-          await this.afterMerge(store.get(job.id)!, pr.mergeCommitSha, this.policyOf(job.owner, job.repo, job.kind));
+          await this.afterMerge(store.get(job.id)!, pr.mergeCommitSha, this.jobPolicy(job));
         } else if (pr.state === "closed") {
           store.update(job.id, { state: "closed" });
           await github.removeLabel(job.owner, job.repo, job.number, this.labels.review);
@@ -2463,7 +2579,7 @@ export class Pipeline {
       try {
         await github.removeLabel(job.owner, job.repo, job.number, this.labels.ship);
         const pr = await github.pull(job.owner, job.repo, job.prNumber!);
-        const policy = this.policyOf(job.owner, job.repo, job.kind);
+        const policy = this.jobPolicy(job);
         await this.feed(job, { phase: "shipping" });
         // Your ship label is the go-ahead, also to run a ship step a restart interrupted again.
         const key = releaseKey(job.id, "ship", pr.mergeCommitSha!);
@@ -2658,7 +2774,7 @@ export class Pipeline {
           if (ship?.status === "started") await this.reportInterrupted(job, ship.key, "ship", mergeSha);
           continue;
         }
-        const policy = this.policyOf(job.owner, job.repo, job.kind);
+        const policy = this.jobPolicy(job);
         if (job.state !== "merged" || !policy.release.onMerge.length) continue;
         const release = store.effect(releaseKey(job.id, "merge", mergeSha));
         if (!release || release.status === "started" || release.status === "requested") await this.afterMerge(job, mergeSha, policy);
@@ -3022,6 +3138,12 @@ function reviewFeedback(review: Review, shortfalls: string[], reconsider = false
 /** Names the approval (the label event) a claim answers, beside its lease; see Pipeline.claim. */
 export function approvalMarker(event: number): string {
   return `<!-- isobot:claim-for=${event} -->`;
+}
+
+/** The reading position in a claim another runner gave up (Pipeline.notesPosition). */
+function notesRead(body: string): { since: string; read: string } | null {
+  const match = /<!-- isobot:notes since=(\d+) read=(\d+) -->/.exec(body);
+  return match ? { since: match[1], read: match[2] } : null;
 }
 
 export function leaseMarker(runner: string, until: Date): string {

@@ -37,7 +37,7 @@ import { homedir, tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { builderSettings, ClaudeCodeBuilder } from "./builder.js";
+import { builderSettings, ClaudeCodeBuilder, personalPaths } from "./builder.js";
 import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
@@ -250,18 +250,20 @@ function runtime(): Runtime {
   const secrets = runnerSecretPaths(env.home, process.env, process.cwd());
   // Builders and checks also stay out of the staff chat's files (the owner's uploads and checkouts).
   const builderSecrets = [...secrets, path.join(env.home, "chat")];
+  // Nor the owner's own files, and the other checkouts beside isobot's: a cloud sandbox never had those to read.
+  const personal = personalPaths(homedir(), path.dirname(ISOBOT_ROOT));
   const shimDir = ensureShims(env.home);
   const extraWrite = ((config.builder.settings?.sandbox as { filesystem?: { allowWrite?: string[] } } | undefined)?.filesystem?.allowWrite) ?? [];
   const mcpDir = path.join(env.home, "mcp");
   const shellTool = {
     configDir: mcpDir,
-    profileFor: (cwd: string) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }),
+    profileFor: (cwd: string) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite }),
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
   // The Claude token budget (budget.ts): what each call on the subscription costs, and which work may start.
   const budget = new Budget({ store, settings: config.budget, duties: config.budget?.duties, model: config.budget?.probeModel,
     token: config.budget?.enabled === false ? undefined : process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || undefined });
-  const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool,
+  const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, personal, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool,
     { onUsage: (call, usage) => budget.record(call, usage) });
   const local = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget);
   const devices = local.devices;
@@ -277,7 +279,7 @@ function runtime(): Runtime {
   // Checks execute builder-written code, so they get the same confinement as the builder's shell.
   const checks = (cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }) => runChecks(cwd, commands, {
     timeoutMs: options.timeoutMs, env: options.env,
-    sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }) : undefined,
+    sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
   const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubAuth);
@@ -298,7 +300,7 @@ function runtime(): Runtime {
       return Buffer.from(await response.arrayBuffer());
     },
     // Builder-written code, so the same confinement as checks and a local builder's shell tool.
-    run: (cwd, command, extra, timeoutMs) => run(...sandboxed(command, sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite })), {
+    run: (cwd, command, extra, timeoutMs) => run(...sandboxed(command, sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite })), {
       cwd, timeoutMs, env: workerEnv({ PATH: `${shimDir}:${process.env.PATH ?? ""}`, ...extra }),
     }),
   }) : null;
@@ -314,7 +316,7 @@ function runtime(): Runtime {
     bin: env.codexBin, model: config.builder.codex.model, effort: config.builder.codex.effort,
     local: {
       codexHome: env.codexHome, shellTool: { ...shellTool, configDir: mcpDir }, shimDir,
-      profileFor: (cwd, codexHome) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: [...extraWrite, codexHome] }),
+      profileFor: (cwd, codexHome) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowRead: [ISOBOT_ROOT], allowWrite: [...extraWrite, codexHome] }),
     },
   }) : undefined;
   const cloud = cloudExecutor(config, env, repoFor);
@@ -369,7 +371,7 @@ function runtime(): Runtime {
     download: (url, maxBytes) => downloadCapped(url, maxBytes),
     frames: ffmpegFrames,
   };
-  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence,
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence, builds: env.builds, mac: process.platform === "darwin",
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     budget: {
@@ -1274,7 +1276,7 @@ async function loop(rt: Runtime): Promise<void> {
     setInterval(() => void renew(), RENEW_MS).unref();
   }
   const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
-    : rt.env.role === "control" ? ` (control: ${leadership?.leads("cloud") ? "leads" : "waiting for"} the cloud lane${rt.env.builds ? ", builds" : ""})`
+    : rt.env.role === "control" ? ` (control: ${leadership?.leads("cloud") ? "leads" : "waiting for"} the cloud lane${rt.env.builds !== "off" ? ", builds" : ""})`
     : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
   await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
   // Cloud builds' Xcode and device commands, on any runner with a relay token (builders included).
@@ -1337,13 +1339,15 @@ async function loop(rt: Runtime): Promise<void> {
         if (battery !== wasOnBattery) console.log(battery ? "[runner] on battery: taking no new work" : "[runner] on power again");
         wasOnBattery = battery;
         // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
-        const building = !battery && rt.env.builds;
+        // "parity": only the Macs' parity builds (config.parity.executor).
+        const building = !battery && rt.env.builds !== "off";
         // Where the week's Claude limit stands (budget.ts), every probeMinutes; never throws.
         await rt.budget.refresh();
         if (building) await rt.pipeline.discover();
-        // A runner that doesn't build hands its jobs that need a build to the ones that do.
-        if (!rt.env.builds) {
-          const given = await rt.pipeline.handOffQueued().catch(error => { console.warn(`[lease] hand-off: ${(error as Error).message}`); return []; });
+        // A runner hands its queued jobs that it won't build to the ones that will.
+        await rt.pipeline.placeParity();
+        if (rt.pipeline.handsOff(battery)) {
+          const given = await rt.pipeline.handOffQueued(battery).catch(error => { console.warn(`[lease] hand-off: ${(error as Error).message}`); return []; });
           if (given.length) console.log(`[runner] handed off to a runner that builds: ${given.join(", ")}`);
         }
         // Another Mac's lapsed claims (it slept or was switched off mid-job): every runner with room takes them over.
@@ -1566,7 +1570,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
+          void autoRetry({ store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, parityOnMacs: rt.config.parity?.executor === "mac", github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
             // Shadow only (decisions.ts): Jev's guess at how the retry goes, kept for `runner decisions`.
             shadow: rt.decisions ? (job, attempt) => rt.decisions!.retryShadow(job, attempt, lastBuildSummary(rt.store, job.id)) : undefined }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
@@ -1589,7 +1593,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastPursuit = Date.now();
           pursuitRunning = true;
           void pursuePrs({
-            store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
+            store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, parityOnMacs: rt.config.parity?.executor === "mac", github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
             labels: { review: rt.config.labels.review, stop: rt.config.labels.stop },
             canMerge: job => canMergeAlone(rt.config, job),
           }).then(result => {
@@ -1885,8 +1889,8 @@ async function doctor(rt: Runtime): Promise<boolean> {
   };
   report(true, `Runner \`${rt.env.runnerId}\``, rt.env.role === "builder"
     ? "builder: builds approved issues only (no triage, chat, board, handoff, trains or store reads)"
-    : rt.env.role === "auto" ? `auto: ${rt.env.builds ? "builds, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
-    : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds ? " and builds" : ", no builds"}`
+    : rt.env.role === "auto" ? `auto: ${rt.env.builds === "on" ? "builds, and " : rt.env.builds === "parity" ? "builds parity work only, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
+    : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds !== "off" ? " and builds" : ", no builds"}`
     : "primary: every duty");
   if (rt.env.role === "control") {
     // Claude Code's sandbox (failIfUnavailable) needs bubblewrap with user namespaces on Linux; without it every

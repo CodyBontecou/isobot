@@ -390,6 +390,12 @@ export interface ParityLimits {
    * test devices, so more of them side by side hold paid Containers open without finishing sooner. Default no limit.
    */
   maxBuilds?: number;
+  /**
+   * Where the builds of the audit's own issues run. "mac": on a Mac runner itself, not in a cloud sandbox that stays
+   * open (and billed) while it waits for that Mac. Each Mac claims one when it has room; with no Mac up they wait.
+   * Only issues isobot opened itself count, whatever a title says. Default: like the repository's other work.
+   */
+  executor?: "mac";
 }
 
 export interface SiteAuditLimits {
@@ -1158,6 +1164,9 @@ export interface Labels {
  * control: the always-on control container on Cloudflare (docs/control.md). It leads only the `cloud` lane (the
  * duties in `cloudDuties`), takes it back whenever it's up, and builds only with ISOBOT_BUILDS=on.
  */
+/** What a runner builds (ISOBOT_BUILDS): everything, nothing new, or only the Macs' parity builds. */
+export type Builds = "on" | "off" | "parity";
+
 export type RunnerRole = "primary" | "builder" | "auto" | "control";
 
 export function runnerRole(value: string | undefined): RunnerRole {
@@ -1205,9 +1214,10 @@ export interface Environment {
   /**
    * ISOBOT_BUILDS: whether this runner claims and starts new builds (on by default; off by default for the control
    * role). Off, it still sees the jobs it already has through CI, merge and release, then builds nothing more:
-   * how a Mac hands building to the control container (docs/control.md, "Phase 4").
+   * how a Mac hands building to the control container (docs/control.md, "Phase 4"). "parity": it builds only what
+   * `parity.executor: "mac"` gives the Macs.
    */
-  builds: boolean;
+  builds: Builds;
   /**
    * This Mac's own limits, over the shared config's (applyRunnerLimits): ISOBOT_MAX_CONCURRENT_JOBS,
    * ISOBOT_DEVICES_IOS and ISOBOT_DEVICES_ANDROID. A laptop you also work on can take fewer jobs and devices.
@@ -1487,6 +1497,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("parity.minConfidence must be 0-1");
     if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("parity.weekday must be 0-6 (0 = Sunday)");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("parity.hours must be [from, to], hours 0-24");
+    if (c.executor !== undefined && c.executor !== "mac") fail('parity.executor must be "mac" (or left out)');
     if (c.maxBuilds !== undefined && !(Number.isInteger(c.maxBuilds) && c.maxBuilds >= 1 && c.maxBuilds <= 32)) fail("parity.maxBuilds must be 1-32");
     for (const r of c.repos ?? []) if (!config.repos[r]?.parity) fail(`parity.repos: ${r} has no parity block in repos`);
   }
@@ -2089,8 +2100,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     throw new Error(`ISOBOT_RUNNER_ROLE=${role} needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog`);
   }
   const buildsSetting = env.ISOBOT_BUILDS?.trim().toLowerCase();
-  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on" or "off", not "${env.ISOBOT_BUILDS}"`);
-  const builds = buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control";
+  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no|parity)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on", "off" or "parity", not "${env.ISOBOT_BUILDS}"`);
+  const builds: Builds = buildsSetting === "parity" ? "parity" : (buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control") ? "on" : "off";
   const imap = imapAccounts(env);
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {

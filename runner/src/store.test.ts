@@ -97,4 +97,5 @@ test("pending work: a parity job held by parity.maxBuilds doesn't count, another
   assert.deepEqual(pendingWork(store, 1).map(j => j.id), ["c", "d"]);
   assert.deepEqual(pendingWork(store, 2).map(j => j.id), ["b", "c", "d"]);
   assert.deepEqual(pendingWork(store).map(j => j.id), ["b", "c", "d"], "no limit unless it's set");
+  assert.deepEqual(pendingWork(store, 1, true).map(j => j.id), ["d"], "parity on the Macs never holds up cloud work");
 });
