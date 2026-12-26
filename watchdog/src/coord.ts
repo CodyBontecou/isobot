@@ -20,6 +20,8 @@ export interface Lease {
   until: number;
   /** Whether the holder is the preferred runner. */
   preferred: boolean;
+  /** Whether the holder is the lane's backup (the always-on Mac for `cloud`): ahead of other Macs, behind the preferred one. */
+  backup?: boolean;
   /** A preferred runner waiting for the holder to hand over, and when it last asked. */
   yieldTo: string | null;
   yieldAt?: number;
@@ -28,7 +30,10 @@ export interface Lease {
 export interface ClaimRequest {
   runnerId: string;
   preferred: boolean;
+  backup?: boolean;
 }
+
+const rank = (r: { preferred: boolean; backup?: boolean }) => r.preferred ? 2 : r.backup ? 1 : 0;
 
 export interface ClaimResult {
   lease: Lease;
@@ -42,16 +47,17 @@ export function claim(lease: Lease | null, request: ClaimRequest, now: number, t
     // Free, or its holder went quiet: whoever asks first. A new epoch even when the same runner takes it back,
     // since it may have written nothing in between but can't know whether someone else did.
     return {
-      lease: { holder: request.runnerId, epoch: (lease?.epoch ?? 0) + 1, until: now + ttlMs, preferred: request.preferred, yieldTo: null },
+      lease: { holder: request.runnerId, epoch: (lease?.epoch ?? 0) + 1, until: now + ttlMs, preferred: request.preferred, ...(request.backup ? { backup: true } : {}), yieldTo: null },
       leading: true,
     };
   }
   if (lease.holder === request.runnerId) {
     // A preferred runner that stopped asking (it went away again) is no longer waiting.
     const waiting = lease.yieldTo && now - (lease.yieldAt ?? 0) < ttlMs ? { yieldTo: lease.yieldTo, yieldAt: lease.yieldAt } : { yieldTo: null, yieldAt: undefined };
-    return { lease: { ...lease, ...waiting, until: now + ttlMs, preferred: request.preferred }, leading: true };
+    const { backup: _before, ...held } = lease;
+    return { lease: { ...held, ...waiting, until: now + ttlMs, preferred: request.preferred, ...(request.backup ? { backup: true } : {}) }, leading: true };
   }
-  if (request.preferred && !lease.preferred) {
+  if (rank(request) > rank(lease)) {
     return { lease: { ...lease, yieldTo: request.runnerId, yieldAt: now }, leading: false };
   }
   return { lease, leading: false };

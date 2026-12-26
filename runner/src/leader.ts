@@ -44,7 +44,7 @@ export interface ClaimReply {
 }
 
 export interface Coordinator {
-  claim(runnerId: string, preferred: boolean, lane?: Lane): Promise<ClaimReply>;
+  claim(runnerId: string, preferred: boolean, lane?: Lane, backup?: boolean): Promise<ClaimReply>;
   release(runnerId: string, epoch: number, lane?: Lane): Promise<void>;
   /** `epochs`: the epoch of each lane this runner holds; the watchdog takes the push if any of them is current. */
   push(runnerId: string, epochs: Partial<Record<Lane, number>>, rows: SharedRow[], seed?: boolean): Promise<{ ok: boolean; version: number; reason?: string }>;
@@ -80,7 +80,7 @@ export function httpCoordinator(heartbeatUrl: string, fetchImpl: typeof fetch = 
     return await response.json() as T;
   };
   return {
-    claim: (runnerId, preferred, lane = "main") => call("POST", "lease", { runnerId, preferred, lane }),
+    claim: (runnerId, preferred, lane = "main", backup = false) => call("POST", "lease", { runnerId, preferred, lane, ...(backup ? { backup } : {}) }),
     release: async (runnerId, epoch, lane = "main") => { await call("POST", "release", { runnerId, epoch, lane }); },
     // `epoch` too, for a watchdog from before lanes, which reads only that (main's).
     push: (runnerId, epochs, rows, seed = false) => call("POST", "shared", { runnerId, epochs, ...(epochs.main !== undefined ? { epoch: epochs.main } : {}), rows, seed }),
@@ -101,6 +101,8 @@ export interface LaneOptions {
   lane: Lane;
   /** Takes this lane back whenever it's up (the always-on Mac for `main`, the control container for `cloud`). */
   preferred: boolean;
+  /** Takes this lane from any runner but the preferred one: the always-on Mac, while the control container is away. */
+  backup?: boolean;
 }
 
 export interface LeadershipOptions {
@@ -210,7 +212,7 @@ export class Leadership {
     const before = lane.holder;
     let reply: ClaimReply;
     try {
-      reply = await this.o.coordinator.claim(this.o.runnerId, lane.options.preferred, name);
+      reply = await this.o.coordinator.claim(this.o.runnerId, lane.options.preferred, name, lane.options.backup);
     } catch (error) {
       // The watchdog is unreachable (or this runner is offline): keep leading only while no one else can have taken over.
       if (lane.leading && this.now() - lane.renewedAt > LEASE_MS - STOP_MARGIN_MS) {
