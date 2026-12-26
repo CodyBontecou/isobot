@@ -58,7 +58,7 @@
   "crashes": { "autoApprove": true },
   "i18n": {
     "languages": ["ar", "bn", "da", "de", "es", "fi", "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt-BR", "ru", "sv", "ta", "th", "tr", "uk", "ur", "vi", "zh-Hans", "zh-Hant"],
-    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/time.md", "codybontecou/screentime.md", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
+    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/time.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
@@ -132,6 +132,9 @@
     "whereday": "codybontecou/whereday",
     "iso.me": "codybontecou/whereday",
     "vox.md": "codybontecou/vox.md",
+    "instarep.ly": "codybontecou/Instarep.ly",
+    "imghost": "codybontecou/imghost",
+    "elide": "codybontecou/pocketcut",
     "thumble": "isolated-tech/Thumble"
   },
   "vox": {
@@ -139,7 +142,7 @@
     "autoApprove": true,
     "minAutoApproveConfidence": 0.7,
     "maxProposalsPerNote": 3,
-    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
+    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly; \"image host\" or \"img host\" = imghost (codybontecou/imghost); \"Elide\" or \"Rescript\" = Elide (codybontecou/pocketcut); \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
   },
   "autoApprove": {
     "sources": [
@@ -160,6 +163,9 @@
       "6758960270": "codybontecou/GitSync.md",
       "6761960794": "codybontecou/whereday",
       "6758967337": "codybontecou/vox.md",
+      "6754865693": "codybontecou/Instarep.ly",
+      "6758588596": "codybontecou/imghost",
+      "6796594117": "codybontecou/pocketcut",
       "6826421489": "isolated-tech/Thumble"
     },
     "countries": [
@@ -194,6 +200,8 @@
       { "project": "GitSync.md", "repo": "codybontecou/GitSync.md", "match": ["GitSync"] },
       { "project": "time.md", "repo": "codybontecou/time.md", "match": ["time.md", "screentime"] },
       { "project": "Instarep.ly", "repo": "codybontecou/Instarep.ly", "match": ["Instarep"] },
+      { "project": "imghost", "repo": "codybontecou/imghost", "match": ["imghost"] },
+      { "project": "Elide", "repo": "codybontecou/pocketcut", "match": ["Elide"] },
       { "project": "isobot", "repo": "codybontecou/isobot", "match": ["isobot"] },
       { "project": "B-Line", "match": ["B-Line", "B Line", "Fleet Map"] },
       { "project": "Thumble", "repo": "isolated-tech/Thumble", "match": ["Thumble"] },
@@ -443,6 +451,44 @@
         "bump": {"gradle": "android/app/build.gradle.kts", "changelog": "android/CHANGELOG.android.md"},
         "fastLane": {}
       }
+    },
+    "codybontecou/Instarep.ly": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
+      "checks": [
+        "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO",
+        "cd worker/onboarding-analytics && npm ci --no-audit --no-fund && npm test && npm run typecheck"
+      ],
+      "devices": {
+        "ios": {
+          "deviceType": "iPhone 17",
+          "install": "xcodebuild build -project InstaReply/InstaReply.xcodeproj -scheme InstaReply -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
+        }
+      },
+      "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a Cloudflare worker under worker/onboarding-analytics. The app has no test target, so the runner checks that it builds and runs the worker's tests and typecheck; GitHub CI (.github/workflows/ci.yml) runs the worker checks too. Check visible changes on the job's simulator with argent."
+    },
+    "codybontecou/imghost": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
+      "checks": [
+        "xcodebuild build -project frontend/imghost/imghost.xcodeproj -scheme imghost -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO",
+        "cd backend/img-host && npm ci --no-audit --no-fund && npx tsc --noEmit -p . && npm test"
+      ],
+      "devices": {
+        "ios": { "deviceType": "iPhone 17" }
+      },
+      "notes": "imghost (App Store 6758588596, com.codybontecou.imghost): iOS and macOS image host app with share extensions (frontend/imghost/imghost.xcodeproj, schemes imghost, ShareExtension, imghostMac, MacShareExtension), a Cloudflare Worker backend with D1 (backend/img-host, vitest tests) and a static landing site (landing/). Follow CLAUDE.md: backend JSON uses snake_case, and Debug builds point at the production backend on purpose. GitHub CI (.github/workflows/ci.yml) runs the backend typecheck and tests on Ubuntu; the iOS Simulator build runs only in these runner checks. Check visible changes on the job's simulator with argent. Never deploy the Worker or run remote D1 migrations from a job: say in the PR when a change needs a deploy or migration. It has paying subscribers: keep purchases and existing uploads working."
+    },
+    "codybontecou/pocketcut": {
+      "executor": "cloudflare",
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm run typecheck --workspaces --if-present && npm run check:contracts",
+        "npm test && npm run social-api:types"
+      ],
+      "notes": "Elide (App Store 6796594117, tech.isolated.rescript), a transcript-based media editor. npm workspaces: Elide Studio (apps/studio, a Tauri 2 app for macOS, iOS and Android with Rust under apps/studio/src-tauri), the original web client (apps/web), the site (apps/site), the social-api Worker (apps/social-api) and shared packages (packages/core, workflows, platform-tauri, platform-web). The checks mirror .github/workflows/ci.yml; native Tauri builds aren't part of them, so say in the PR when a change touches Rust or native code and needs a device build. Keep editing, transcription and source media local by default; AI features stay consent-gated. Keep release ledgers and docs truthful: never record a build, review or test result that didn't happen. Store builds ship by hand."
     },
     "isolated-tech/tether": {
       "executor": "cloudflare",
