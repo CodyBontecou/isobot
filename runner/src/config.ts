@@ -1166,6 +1166,8 @@ export interface Labels {
  */
 /** What a runner builds (ISOBOT_BUILDS): everything, nothing new, or only the Macs' parity builds. */
 export type Builds = "on" | "off" | "parity";
+/** The control container's runner id (control/boot.mjs). */
+export const CONTROL_RUNNER_ID = "control";
 
 export type RunnerRole = "primary" | "builder" | "auto" | "control";
 
@@ -1215,9 +1217,12 @@ export interface Environment {
    * ISOBOT_BUILDS: whether this runner claims and starts new builds (on by default; off by default for the control
    * role). Off, it still sees the jobs it already has through CI, merge and release, then builds nothing more:
    * how a Mac hands building to the control container (docs/control.md, "Phase 4"). "parity": it builds only what
-   * `parity.executor: "mac"` gives the Macs.
+   * `parity.executor: "mac"` gives the Macs. "auto": "parity" while the control container leads the cloud lane, "on"
+   * while it's away (standby.ts autoBuilds), so a Mac follows the container's mode by itself.
    */
-  builds: Builds;
+  builds: Builds | "auto";
+  /** ISOBOT_STANDBY=1 (set by the control Worker): the container is a backup and leaves once a Mac leads (standby.ts). */
+  standby: boolean;
   /**
    * This Mac's own limits, over the shared config's (applyRunnerLimits): ISOBOT_MAX_CONCURRENT_JOBS,
    * ISOBOT_DEVICES_IOS and ISOBOT_DEVICES_ANDROID. A laptop you also work on can take fewer jobs and devices.
@@ -2100,8 +2105,9 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     throw new Error(`ISOBOT_RUNNER_ROLE=${role} needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog`);
   }
   const buildsSetting = env.ISOBOT_BUILDS?.trim().toLowerCase();
-  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no|parity)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on", "off" or "parity", not "${env.ISOBOT_BUILDS}"`);
-  const builds: Builds = buildsSetting === "parity" ? "parity" : (buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control") ? "on" : "off";
+  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no|parity|auto)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on", "off", "parity" or "auto", not "${env.ISOBOT_BUILDS}"`);
+  if (buildsSetting === "auto" && role !== "auto") throw new Error("ISOBOT_BUILDS=auto is for a Mac in the auto role");
+  const builds: Environment["builds"] = buildsSetting === "parity" || buildsSetting === "auto" ? buildsSetting : (buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control") ? "on" : "off";
   const imap = imapAccounts(env);
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
@@ -2122,6 +2128,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     runnerId: (env.ISOBOT_RUNNER_ID?.trim() || hostname().split(".")[0] || "runner").replace(/[^\w.-]+/g, "-"),
     role,
     builds,
+    standby: role === "control" && env.ISOBOT_STANDBY === "1",
     leaderPreferred: /^(1|true|yes)$/i.test(env.ISOBOT_LEADER_PREFERRED?.trim() ?? ""),
     limits: {
       maxConcurrentJobs: envLimit(env, "ISOBOT_MAX_CONCURRENT_JOBS", 1, 8),

@@ -20,6 +20,8 @@
   // Every minute: start the runner if it isn't running (a crash, an eviction, a new deploy).
   "triggers": { "crons": ["* * * * *"] },
   "durable_objects": { "bindings": [{ "name": "CONTROL", "class_name": "ControlRunner" }] },
+  // Who leads, for standby mode (docs/control.md).
+  "services": [{ "binding": "WATCHDOG", "service": "isobot-watchdog" }],
   "containers": [
     {
       "class_name": "ControlRunner",

@@ -11,7 +11,7 @@ import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
-import { configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Builds, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
+import { CONTROL_RUNNER_ID, configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Builds, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { parityTask } from "./parity.js";
@@ -118,7 +118,7 @@ export interface PipelineDeps {
   /** auto role: whether this runner leads right now (leader.ts). A runner that doesn't only cleans up after itself. */
   leading?: () => boolean;
   /** ISOBOT_BUILDS (config.ts); default "on". */
-  builds?: Builds;
+  builds?: Builds | (() => Builds);
   /** This runner is a Mac, so it can take the builds `parity.executor: "mac"` keeps there. */
   mac?: boolean;
   /** Cloud builds (cloud.ts), for repos and content sites with `executor: "cloudflare"`. */
@@ -246,6 +246,11 @@ export const LEASE_MS = 15 * 60_000;
  * left (adoptAwayPrs()). Its building jobs are taken over much sooner, by their lapsed claims (adoptLapsed()).
  */
 export const AWAY_MS = 12 * 3_600_000;
+/**
+ * The control container isn't a Mac someone closed for the night: gone this long it's on standby or down, and may
+ * not be back for weeks. Its open PRs move sooner. (A deploy restarts it within a minute or two.)
+ */
+export const CONTROL_AWAY_MS = 15 * 60_000;
 const LEASE_RENEW_MS = 10 * 60_000;
 /** Job states in which this runner holds the issue's claim. */
 const HELD_STATES = ["queued", "blocked", "building", "awaiting_ci"];
@@ -800,18 +805,29 @@ export class Pipeline {
    *   release, the content publish) stays with the other runner, which does it when it's back.
    * - still open: this runner takes the job over (`pr_open`, with a claim comment), so your notes on it, PR pursuit
    *   and the PR sweep reach it again. A job that was waiting for CI waits for you or for pursuit here: its CI
-   *   wait lived on the other Mac. The other runner drops its copy when it's back (followUp(), renewEach()).
+   *   wait lived on the other Mac.
+   * The control container's PRs move after CONTROL_AWAY_MS, merged ones too: on standby it may not be back to finish
+   * them. The other runner drops its copy when it's back (followUp(), renewEach()).
    */
   async adoptAwayPrs(lastSeen: Record<string, number>): Promise<{ adopted: string[]; reconciled: string[] }> {
     const { github, store } = this.deps;
     const result = { adopted: [] as string[], reconciled: [] as string[] };
     const now = this.now().getTime();
-    const away = (runner: string) => now - (lastSeen[runner] ?? 0) > AWAY_MS;
     for (const job of store.historyInState("pr_open", "awaiting_ci")) {
-      if (job.runner === null || job.runner === this.runnerId || job.prNumber === null || !away(job.runner)) continue;
-      if (now - Date.parse(job.updatedAt) < AWAY_MS) continue;
+      if (job.runner === null || job.runner === this.runnerId || job.prNumber === null) continue;
+      // A job waiting for CI keeps the long wait: taken over, it would lose that wait.
+      const control = job.runner === CONTROL_RUNNER_ID && job.state === "pr_open";
+      const limit = control ? CONTROL_AWAY_MS : AWAY_MS;
+      if (now - (lastSeen[job.runner] ?? 0) <= limit || now - Date.parse(job.updatedAt) < limit) continue;
       try {
         const pr = await github.pull(job.owner, job.repo, job.prNumber);
+        if (control && (pr.merged || pr.state === "closed")) {
+          // Nobody else will do what its merge still needs (the content publish): followUp() here sees it and does.
+          store.adoptPeerJob(job, "pr_open");
+          store.event(job.id, "claim", `took over from ${job.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "adopted", holder: job.runner });
+          result.adopted.push(job.id);
+          continue;
+        }
         if (pr.merged || pr.state === "closed") {
           const state = pr.merged ? "merged" : "closed";
           store.adoptPeerJob(job, state);
@@ -826,7 +842,7 @@ export class Pipeline {
         const comments = await github.issueComments(job.owner, job.repo, job.number);
         const hours = Math.round((now - (lastSeen[job.runner] ?? Date.parse(job.updatedAt))) / 3_600_000);
         const local = store.adoptPeerJob(job, "pr_open");
-        const text = `♻️ isobot's runner \`${job.runner}\` hasn't been seen for ${hours} h, so \`${this.runnerId}\` follows PR #${job.prNumber} now: ` +
+        const text = `♻️ isobot's runner \`${job.runner}\` ${control ? "is on standby or offline" : `hasn't been seen for ${hours} h`}, so \`${this.runnerId}\` follows PR #${job.prNumber} now: ` +
           `your notes on it reach isobot again. Add the \`${this.labels.stop}\` label at any time to stop.`;
         if (!(await this.claim(local, maxCommentId(comments), text))) continue;
         store.event(job.id, "claim", `took over from ${job.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "adopted", holder: job.runner });
@@ -906,13 +922,22 @@ export class Pipeline {
     return given;
   }
 
+  /** Whether every queued job here with a claim has been handed off (handOffQueued): nothing is left to start. */
+  handedOff(): boolean {
+    const { store } = this.deps;
+    return store.inState("queued").every(job => !store.cursor(leaseKey(job.id)) || Boolean(store.cursor(handOffKey(job.id))));
+  }
+
   /** For a claim given up: how far this runner read the owner's notes, so the next one acts on the rest. */
   private notesPosition(id: string): string {
     const [since, read] = ["since", "read"].map(name => this.deps.store.cursor(`notes-${name}:${id}`));
     return since && read ? `\n<!-- isobot:notes since=${since} read=${read} -->` : "";
   }
 
-  private get builds(): Builds { return this.deps.builds ?? "on"; }
+  private get builds(): Builds {
+    const { builds } = this.deps;
+    return typeof builds === "function" ? builds() : builds ?? "on";
+  }
 
   private get parityLimit(): number { return this.deps.config.parity?.maxBuilds ?? Infinity; }
 

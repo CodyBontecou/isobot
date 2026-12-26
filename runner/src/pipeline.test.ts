@@ -2532,6 +2532,39 @@ test("a runner that's around and a stopped issue are left alone", async () => {
   assert.equal(store.get("codybontecou/time.md#113"), null);
 });
 
+test("the control container's PRs move within minutes, merged ones to be finished here; its CI waits stay", async () => {
+  const { github, pipeline, store, clock } = setup();
+  for (const [number, pr] of [[114, 314], [115, 315], [116, 316]] as const) {
+    github.add(OWNER, NAME, number, "Change", []);
+    github.addPull(OWNER, NAME, pr, "Change", `isobot/${number}-guide`);
+  }
+  await github.merge(OWNER, NAME, 315);
+  peerPrJob(store, clock, "control", 114, 314);
+  peerPrJob(store, clock, "control", 115, 315);
+  peerPrJob(store, clock, "control", 116, 316, "awaiting_ci");
+  assert.deepEqual(await pipeline.adoptAwayPrs({ control: clock.t - 10 * 60_000 }), { adopted: [], reconciled: [] }, "a deploy's restart");
+  const { adopted } = await pipeline.adoptAwayPrs({ control: clock.t - 16 * 60_000 });
+  assert.deepEqual(adopted.sort(), ["codybontecou/time.md#114", "codybontecou/time.md#115"]);
+  assert.match(github.commentsFor(OWNER, NAME, 114).at(-1)!, /`control` is on standby or offline, so `runner` follows PR #314 now/);
+  await pipeline.followUp();
+  assert.notEqual(store.get("codybontecou/time.md#115")!.state, "pr_open", "the merge is followed up here");
+  assert.equal(store.get("codybontecou/time.md#116"), null);
+});
+
+test("a runner that stops building hands its queue on: handedOff says when nothing is left to start", async () => {
+  const { github, pipeline } = setup();
+  github.add(OWNER, NAME, 117, "Work", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.equal(pipeline.handedOff(), false);
+  let builds: "on" | "off" = "on";
+  (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps.builds = () => builds;
+  assert.deepEqual(await pipeline.handOffQueued(), [], "it builds: it keeps its queue");
+  builds = "off";
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(), ["codybontecou/time.md#117"]);
+  assert.equal(pipeline.handedOff(), true);
+});
+
 test("back after being away, a runner drops the PR job the leader took over", async () => {
   const { github, pipeline, store } = setup();
   github.add(OWNER, NAME, 114, "Change", []);

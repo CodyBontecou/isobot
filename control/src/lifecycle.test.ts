@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BOOT_GRACE_MS, CRASH_PAUSE_MS, decideStart, PLANNED_STOP, runnerEnv, runnerFiles, type RunnerState, started } from "./lifecycle.js";
+import { BOOT_GRACE_MS, cloudHolder, CRASH_PAUSE_MS, decideStandby, decideStart, PLANNED_STOP, runnerEnv, runnerFiles, type RunnerState, started, UNCOVERED_MS, UNKNOWN_MS, watchdogToken } from "./lifecycle.js";
 
 const T = Date.UTC(2026, 11, 4, 12);
 const fresh: RunnerState = { startedAt: null, starts: 0, lastReason: null, exitedAt: null, lastExit: null, recentStarts: [] };
@@ -45,4 +45,27 @@ test("runnerFiles merges RUNNER_FILES_<NAME> into RUNNER_FILES and skips one tha
   });
   assert.deepEqual(JSON.parse(merged.json!), { ".asc/a": b64("a"), ".config/isobot/github-apps/isobot/private-key.pem": b64("k") });
   assert.deepEqual(merged.skipped, ["RUNNER_FILES_BROKEN"]);
+});
+
+test("on standby it starts only once no Mac has led for a while, or the watchdog stays silent", () => {
+  assert.deepEqual(decideStandby({ since: 1, unknown: false }, "mini", T), { uncovered: null, start: false, reason: "standby: mini leads" });
+  const first = decideStandby(null, null, T);
+  assert.equal(first.start, false);
+  assert.equal(decideStandby(first.uncovered, null, T + UNCOVERED_MS - 1).start, false);
+  assert.equal(decideStandby(first.uncovered, null, T + UNCOVERED_MS).start, true);
+  const silent = decideStandby(first.uncovered, undefined, T + UNCOVERED_MS);
+  assert.equal(silent.start, false, "not knowing is timed on its own");
+  assert.equal(decideStandby(silent.uncovered, undefined, T + UNCOVERED_MS + UNKNOWN_MS).start, true);
+});
+
+test("the cloud lane's holder counts only while its lease runs", () => {
+  assert.equal(cloudHolder({ leases: { cloud: { holder: "mini", until: T + 1 } } }, T), "mini");
+  assert.equal(cloudHolder({ leases: { cloud: { holder: "mini", until: T } } }, T), null);
+  assert.equal(cloudHolder({}, T), null);
+});
+
+test("watchdogToken reads the heartbeat URL, the last one winning", () => {
+  assert.equal(watchdogToken("A=1\nISOBOT_HEARTBEAT_URL=https://w.example/ping/one\nB=2"), "one");
+  assert.equal(watchdogToken('ISOBOT_HEARTBEAT_URL="https://w.example/ping/one/"\nISOBOT_HEARTBEAT_URL=https://w.example/ping/two'), "two");
+  assert.equal(watchdogToken("#ISOBOT_HEARTBEAT_URL=https://w.example/ping/x"), null);
 });
