@@ -469,6 +469,16 @@ check, when) and checks the ones that are due on every cycle. So:
 `status` and `inspect` list what's pending and when it's next checked. 🧹 or the stop label ends
 a wait like it ends a build.
 
+<a id="kept-builder-sessions"></a>
+## Kept builder sessions
+
+A builder's Claude Code session lives where the build ran, so the queue could fork it only on that Mac. Two copies outlive it, both for 30 days; there is no second store for cloud builds.
+
+- **Cloud builds** already keep the Container's sessions in the sandbox Worker's R2 (`sessions.tgz`, [cloud-builds.md](cloud-builds.md)). Opening the builder on a Mac with `ISOBOT_SANDBOX_URL` and its token fetches that archive, takes the one session out of it and writes it to `~/.claude/projects/<cwd-slug>/<id>.jsonl`. It isn't redacted: it stays in the private R2 bucket behind the sandbox token.
+- **MacBook builds** (local builds, which nothing else keeps): when a builder or revise step ends, the runner redacts the session (`redactSession`: `redact()` from `chatTools.ts` plus bearer tokens, private keys, Slack/AWS/Anthropic/Google keys and `*TOKEN=`-style assignments), gzips it and sends it to the watchdog (`POST /session/<token>?job=…&session=…`). It needs `ISOBOT_HEARTBEAT_URL` and a deployed watchdog. One session per job is kept (the latest); a save also drops sessions older than 30 days. A session over about 6 MB compressed isn't kept; a failed save is a `session_kept` event and never fails the build.
+
+Opening a job's builder (`o` or its line in the queue, `runner claude`) with no local session file tries the cloud copy for a cloud repo, then the watchdog, then forks the fetched file as usual. The line says where it ran and where it's kept (cloud R2, or the watchdog with size and age) and that opening fetches it first. The cloud line isn't checked against R2 (no cheap way to ask), so after 30 days the fetch finds nothing and the builder opens as a new conversation seeded with the issue and timeline, as it does whenever no copy exists or a fetch fails. Codex builds (thread ids) aren't kept. The `o` order doesn't change.
+
 <a id="store-mirror"></a>
 ## Store mirror
 

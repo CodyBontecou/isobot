@@ -43,7 +43,7 @@ import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
-import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript } from "./cloud.js";
+import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript, sandboxName } from "./cloud.js";
 import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
@@ -76,7 +76,9 @@ import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from 
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
-import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
+import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, type SessionStoreClient, type StoredSession } from "./sessionStore.js";
+import { transcriptPath } from "./buildTimeline.js";
+import { bestConversation, type KeptCopy, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
 import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
@@ -383,6 +385,10 @@ function runtime(): Runtime {
       extraContentSlot: () => budget.plan().extraContentSlot,
     },
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
+    // Builder sessions that ran on this Mac are kept in the watchdog, so any Mac can fork them later (sessionStore.ts).
+    // Cloud ones are already kept in the sandbox Worker's R2 (cloud.ts keepSessions): nothing more is stored.
+    keepSession: env.heartbeatUrl ? async (job, cwd, sessionId, remote) => remote ? null
+      : keepSession(sessionStoreFor(env.heartbeatUrl!), async () => readFileSync(transcriptPath(homedir(), cwd, sessionId!), "utf8"), job.id, sessionId) : undefined,
     // Owner grants approved after their build moved on revise the job (docs/owner-helper.md).
     ...(env.sandbox ? (() => {
       const relay = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
@@ -823,6 +829,41 @@ function asoClient(config: RunnerConfig, home: string): AsoClient {
   };
 }
 
+const sessionStores = new Map<string, SessionStoreClient>();
+function sessionStoreFor(heartbeatUrl: string): SessionStoreClient {
+  let client = sessionStores.get(heartbeatUrl);
+  if (!client) sessionStores.set(heartbeatUrl, client = httpSessionStore(heartbeatUrl));
+  return client;
+}
+
+/**
+ * Where a job's builder session is kept besides the Mac it ran on: a cloud job's in the sandbox Worker's R2 copy (not
+ * checked: there's no cheap way to ask), a MacBook job's in the watchdog (as the list last saw it, refreshed in the
+ * background).
+ */
+const keptSessions = new Map<string, { at: number; found: StoredSession | null }>();
+function keptSession(rt: Runtime, jobId: string, redraw?: () => void): (sessionId: string) => KeptCopy | null {
+  return sessionId => {
+    if (cloudJob(rt, jobId)) return { source: "cloud" };
+    const url = rt.env.heartbeatUrl;
+    if (!url) return null;
+    const hit = keptSessions.get(jobId);
+    if (!hit || Date.now() - hit.at > 60_000) {
+      keptSessions.set(jobId, { at: Date.now(), found: hit?.found ?? null });
+      sessionStoreFor(url).latest(jobId)
+        .then(found => { keptSessions.set(jobId, { at: Date.now(), found }); if (found?.sessionId !== hit?.found?.sessionId) redraw?.(); })
+        .catch(() => undefined);
+    }
+    return hit?.found?.sessionId === sessionId ? { source: "watchdog", bytes: hit.found.bytes, at: hit.found.at } : null;
+  };
+}
+
+/** Whether the job's repo builds in the cloud and this runner can reach the sandbox Worker's copy of its sessions. */
+function cloudJob(rt: Runtime, jobId: string): boolean {
+  const job = rt.store.historyJob(jobId);
+  return Boolean(rt.env.sandbox && job?.branch && cloudRepos(rt.config).includes(`${job.owner}/${job.repo}`));
+}
+
 /** Claude Code's projects directory, where every session on this Mac is kept. */
 function claudeProjects(): string {
   return path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects");
@@ -832,7 +873,7 @@ function claudeProjects(): string {
 function jobConversations(rt: Runtime, jobId: string, find: (id: string) => SessionInfo | null = id => sessionInfo(id, claudeProjects())): Conversation[] {
   const job = rt.store.historyJob(jobId);
   // An issue isobot hasn't built has no builder, but conversations you opened on it still count.
-  return conversations(job ?? { sessionId: null, runner: null }, rt.store.historyEventRecords(jobId), find, new Date());
+  return conversations(job ?? { sessionId: null, runner: null }, rt.store.historyEventRecords(jobId), find, new Date(), keptSession(rt, jobId));
 }
 
 /**
@@ -861,7 +902,7 @@ async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: str
   const workspace = job.branch ? rt.repoFor(job.owner, job.repo).workspacePath(job.branch) : null;
   const dev = path.join(homedir(), "dev");
   const checkout = [job.repo, job.repo.toLowerCase()].map(r => path.join(dev, r)).find(dir => existsSync(path.join(dir, ".git"))) ?? null;
-  const tab = claudeTab({
+  const tabInputs = (sessionFile: string | null): Parameters<typeof claudeTab>[0] => ({
     job: { ...job, ref: `${job.owner}/${job.repo}#${job.number}` },
     issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
     prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
@@ -869,17 +910,41 @@ async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: str
     followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
     describe: e => describeEvent(e.kind, e.detail, e.data),
     // A peer's builder session lives on that Mac.
-    sessionFile: job.runner ? null : sessionInfo(job.sessionId, claudeProjects())?.file ?? null,
+    sessionFile,
     workspace: workspace && existsSync(path.join(workspace, ".git")) ? workspace : null,
     checkout, fallbackCwd: existsSync(dev) ? dev : homedir(), now: new Date(),
-    choice, newSessionId: randomUUID(),
+    choice, newSessionId,
   });
+  const newSessionId = randomUUID();
+  let tab = claudeTab(tabInputs(job.runner ? null : sessionInfo(job.sessionId, claudeProjects())?.file ?? null));
+  // The builder's session isn't on this Mac: fetch a kept copy into the directory the tab opens in. A cloud job's is
+  // the sandbox Worker's R2 copy; a MacBook job's is in the watchdog.
+  let fetched = "";
+  if (choice.kind === "builder" && !tab.resumed && job.sessionId && !options.print) {
+    const sources: { from: string; get: () => Promise<string | null> }[] = [];
+    if (rt.env.sandbox && job.branch && cloudRepos(rt.config).includes(`${job.owner}/${job.repo}`)) {
+      const api = new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token);
+      sources.push({ from: "the cloud copy", get: () => fetchCloudSession(api, sandboxName(job.owner, job.repo, job.branch!), job.sessionId!, tab.cwd, claudeProjects()) });
+    }
+    if (rt.env.heartbeatUrl) sources.push({ from: "the watchdog", get: () => fetchSession(sessionStoreFor(rt.env.heartbeatUrl!), jobId, job.sessionId!, tab.cwd, claudeProjects()) });
+    for (const source of sources) {
+      try {
+        const file = await source.get();
+        if (!file) continue;
+        tab = claudeTab(tabInputs(file));
+        fetched = `, fetched from ${source.from} first`;
+        break;
+      } catch (error) {
+        fetched = ` (couldn't fetch the kept session from ${source.from}: ${(error as Error).message.split("\n")[0].slice(0, 120)})`;
+      }
+    }
+  }
   if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
   await openRexTab(tab, { session: options.session, client: options.client, focus: options.focus });
   if (tab.sessionId) {
     rt.store.event(jobId, "opened_in_claude", options.via ? `from ${options.via}: ${tab.summary}` : tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
   }
-  return tab.summary;
+  return `${tab.summary}${fetched}`;
 }
 
 /** `owner/repo#12`, or `repo#12` for a configured repository. */

@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { claim, type HistoryRow, isLane, type Lane, LANES, LEASE_MS, type Lease, leaseKey, mayWriteAny, pushEpochs, release, type SharedRow, validHistory, validRows } from "./coord.js";
 import { onAlarm, onPing, RETRY_MS, type Step, type WatchState } from "./watch.js";
+import { ensureSessions, getSession, latestSession, putSession, SESSION_BODY_LIMIT, validJob, validSession } from "./sessionRows.js";
 import { ensureStoreRows, parseStorePush, pullStoreRows, pushStoreRows, type Sql, STORE_BODY_LIMIT, type StoreRow, storeSummary, validRunner } from "./storeRows.js";
 
 interface Env {
@@ -14,7 +15,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    const match = /^\/(ping|status|lease|release|shared|history|store)\/([^/]+)$/.exec(url.pathname);
+    const match = /^\/(ping|status|lease|release|shared|history|store|session)\/([^/]+)$/.exec(url.pathname);
     if (!match || !env.PING_TOKEN || !sameSecret(match[2], env.PING_TOKEN)) return new Response("not found", { status: 404 });
     const watchdog = env.WATCHDOG.getByName("runner");
     const route = `${request.method} ${match[1]}`;
@@ -36,6 +37,24 @@ export default {
       const push = parseStorePush(await request.text());
       if (typeof push === "string") return new Response(push, { status: push === "body too large" ? 413 : 400 });
       return Response.json(await watchdog.pushStore(push.runner, push.rows));
+    }
+    // Builder sessions kept for a job (sessionRows.ts).
+    if (route === "GET session" || route === "POST session") {
+      const job = url.searchParams.get("job");
+      if (!validJob(job)) return new Response("bad job", { status: 400 });
+      const session = url.searchParams.get("session");
+      if (route === "POST session") {
+        if (!validSession(session)) return new Response("bad session", { status: 400 });
+        if (Number(request.headers.get("content-length") ?? 0) > SESSION_BODY_LIMIT) return new Response("body too large", { status: 413 });
+        const body = await request.text();
+        if (body.length > SESSION_BODY_LIMIT || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return new Response("bad body", { status: 400 });
+        await watchdog.putSession(job, session, body);
+        return new Response("ok");
+      }
+      if (session === null) return Response.json(await watchdog.latestSession(job));
+      if (!validSession(session)) return new Response("bad session", { status: 400 });
+      const found = await watchdog.getSession(job, session);
+      return found === null ? new Response("not found", { status: 404 }) : new Response(found);
     }
     if (route === "GET shared") {
       const since = Number(url.searchParams.get("since") ?? 0);
@@ -109,6 +128,19 @@ export class Watchdog extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS history_version ON history (version)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS history_at ON history (kind, at)");
     ensureStoreRows(this.sql);
+    ensureSessions(this.sql);
+  }
+
+  async putSession(job: string, session: string, base64: string): Promise<void> {
+    putSession(this.sql, job, session, base64, Date.now());
+  }
+
+  async getSession(job: string, session: string): Promise<string | null> {
+    return getSession(this.sql, job, session);
+  }
+
+  async latestSession(job: string): Promise<{ sessionId: string; bytes: number; at: string } | null> {
+    return latestSession(this.sql, job);
   }
 
   /** The store copies' SQL (storeRows.ts), over this object's SQLite. */

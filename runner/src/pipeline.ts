@@ -116,6 +116,11 @@ export interface PipelineDeps {
   role?: "primary" | "builder" | "auto" | "control";
   /** auto role: whether this runner leads right now (leader.ts). A runner that doesn't only cleans up after itself. */
   leading?: () => boolean;
+  /**
+   * Keeps a finished builder step's session (sessionStore.ts) so it can be forked on another Mac later; `remote`
+   * says it ran in the job's cloud sandbox. Returns a line to log when it couldn't be kept. Never throws.
+   */
+  keepSession?(job: Job, cwd: string, sessionId: string | null, remote: boolean): Promise<string | null>;
   /** ISOBOT_BUILDS (config.ts); default "on". */
   builds?: Builds;
   /** This runner is a Mac, so it can take the builds `parity.executor: "mac"` keeps there. */
@@ -1371,6 +1376,8 @@ export class Pipeline {
         this.setProgress(job.id, { stage: "builder", summary: "", main: mainSummary, media: mediaDir });
         const result = await call({ sessionId: from, newSessionId });
         store.update(job.id, { sessionId: result.sessionId ?? from ?? newSessionId });
+        const kept = await this.deps.keepSession?.(job, workspace!, result.sessionId ?? from ?? newSessionId, ex.remote).catch(() => null);
+        if (kept) store.event(job.id, "session_kept", kept);
         mainSummary ||= result.summary;
         this.setProgress(job.id, { stage: "verify", summary: result.summary, main: mainSummary, media: mediaDir });
         return result;
