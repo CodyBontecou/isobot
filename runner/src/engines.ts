@@ -1,7 +1,7 @@
 import type { IssueMatch, MatchInput } from "./issueHygiene.js";
 import type { AgentRun, Builder, ConcernVerdict, ReviewInput, ReviseInput, SecurityReview, SecurityReviewInput, TriageInput, VerifyInput } from "./builder.js";
 import { UsageLimitError } from "./errors.js";
-import type { ReleaseNotes, ReleaseNotesInput } from "./launch.js";
+import type { ReleaseNotes, ReleaseNotesInput, WhatsNewTranslationInput } from "./launch.js";
 import type { Review, TriageResult } from "./builder.js";
 
 /**
@@ -115,5 +115,9 @@ export class RoutedBuilder implements Builder {
 
   releaseNotes(input: ReleaseNotesInput): Promise<ReleaseNotes> {
     return this.route("build", b => b.releaseNotes?.(input));
+  }
+
+  translateWhatsNew(input: WhatsNewTranslationInput): Promise<Record<string, string>> {
+    return this.route("build", b => b.translateWhatsNew?.(input));
   }
 }

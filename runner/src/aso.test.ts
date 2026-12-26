@@ -431,10 +431,34 @@ test("on its own (apply), a proposal is applied without reactions, replaces one 
   t.asc.liveVersion = "3.1.0";
   await t.train.poll();
   assert.ok(t.train.history(t.app)[0].liveAt, "noticed the version going live");
-  t.setNow("2026-12-14T09:00:00");
-  t.store.setCursor("aso:6758960270:report", "2026-12-14");
+  t.setNow("2026-12-15T09:00:00");
+  assert.equal(t.train.researchDue(t.app), false, "two weeks live is still being measured");
+  t.setNow("2026-12-19T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true, "18 days live is enough to judge");
   await t.train.maybeResearch(t.app);
   assert.match(t.agents.at(-1)!.prompt, /Listing changes isobot made.*\n- 2026-11-30: name, keywords, promotionalText .*live since 2026-12-01; 2026-11-29 → 2026-12-14: ranked 1→1, top 10 0→1.*Up: git notes #80→#9/s);
+});
+
+test("researchFrom holds listing research until its day", () => {
+  const t = setup({ autonomy: "apply", researchFrom: "2026-11-25" }, "2026-11-24T09:00:00");
+  assert.equal(t.train.researchDue(t.app), false);
+  t.setNow("2026-11-25T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true);
+});
+
+test("the measuring window counts searched fields only, bounds an unreleased version, and can be turned off", () => {
+  const t = setup({ autonomy: "apply" }, "2026-11-24T09:00:00");
+  const history = (e: object) => t.store.setCursor("aso:6758960270:history", JSON.stringify([{ at: "2026-11-20T09:00:00", draft: DRAFT, ...e }]));
+  history({ fields: ["promotionalText"] });
+  assert.equal(t.train.researchDue(t.app), true, "promotional text isn't searched");
+  history({ fields: ["keywords"], version: "3.1.0" });
+  assert.equal(t.train.researchDue(t.app), false, "staged but not live yet");
+  t.setNow("2026-12-09T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true, "a version that never went live doesn't block for good");
+  history({ fields: ["keywords"], version: "3.1.0", liveAt: "2026-12-01T09:00:00" });
+  assert.equal(t.train.researchDue(t.app), false);
+  t.config.aso!.measureDays = 0;
+  assert.equal(t.train.researchDue(t.app), true, "off");
 });
 
 test("the weekly App Store release takes the approved keywords and name onto the version it just staged", async () => {

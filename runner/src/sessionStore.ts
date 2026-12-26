@@ -8,13 +8,10 @@
  * - MacBook builds, which nothing else keeps: when a builder or revise step ends, the session is redacted,
  *   compressed and sent to the watchdog under the job id (one per job, the latest, 30 days).
  */
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { redact } from "./chatTools.js";
-import { findSession } from "./claudeTab.js";
-import { run } from "./proc.js";
 
 /** Compressed bytes sent at most; a longer session isn't kept (the open falls back to a new conversation). */
 export const SESSION_MAX_BYTES = 6_000_000;
@@ -125,30 +122,59 @@ export function httpSessionStore(heartbeatUrl: string, fetchImpl: typeof fetch =
   };
 }
 
+/** Largest sessions.tgz content read (bytes uncompressed): the archive is written by the build Container. */
+const ARCHIVE_MAX_BYTES = 500_000_000;
+
+/**
+ * The bytes of one regular file in a tar archive, read in memory: nothing is extracted to disk, so a link or a path
+ * in the archive can't write or point anywhere. The archive comes from the build Container, so it's untrusted:
+ * it is rejected whole (throws) if any entry is a symlink, hard link, device or other non-file, has an absolute
+ * path or a ".." segment, or if it is malformed. Returns null when no entry is `wanted`.
+ */
+export function readTarFile(tar: Buffer, wanted: (name: string) => boolean): Buffer | null {
+  let found: Buffer | null = null;
+  let longName: string | null = null;
+  let paxPath: string | null = null;
+  for (let at = 0; at + 512 <= tar.length;) {
+    const header = tar.subarray(at, at + 512);
+    if (header.every(b => b === 0)) break;
+    const field = (from: number, length: number) => header.toString("utf8", from, from + length).replace(/\0.*$/s, "");
+    const size = parseInt(field(124, 12).trim() || "0", 8);
+    if (!Number.isFinite(size) || size < 0 || at + 512 + size > tar.length) throw new Error("malformed archive");
+    const type = String.fromCharCode(header[156] || 0x30);
+    const data = tar.subarray(at + 512, at + 512 + size);
+    at += 512 + Math.ceil(size / 512) * 512;
+    if (type === "L") { longName = data.toString("utf8").replace(/\0.*$/s, ""); continue; }
+    if (type === "x") { paxPath = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString("utf8"))?.[1] ?? paxPath; continue; }
+    if (type === "g") continue;
+    const prefix = field(345, 155);
+    const name = paxPath ?? longName ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
+    longName = paxPath = null;
+    if (type !== "0" && type !== "5") throw new Error(`unsafe archive entry ${JSON.stringify(name)} (type ${type})`);
+    if (name.startsWith("/") || /^[A-Za-z]:/.test(name) || name.split("/").includes("..") || name.includes("\0") || name.includes("\\")) {
+      throw new Error(`unsafe archive path ${JSON.stringify(name)}`);
+    }
+    if (type === "0" && wanted(name)) found = Buffer.from(data);
+  }
+  return found;
+}
+
 /**
  * Brings a cloud job's session back from the sandbox Worker's R2 copy (`sessions.tgz`, the Container's
  * ~/.claude/projects) into the project folder for `cwd`. Null when nothing is kept or it doesn't hold the session.
+ * Only `projects/<folder>/<sessionId>.jsonl` is read (readTarFile); a hostile archive throws.
  */
 export async function fetchCloudSession(api: { kept?(name: string, file: "sessions.tgz"): Promise<Buffer | null> }, sandbox: string, sessionId: string, cwd: string, projectsDir: string): Promise<string | null> {
   if (!validSessionId(sessionId) || !api.kept) return null;
   const data = await api.kept(sandbox, "sessions.tgz");
   if (!data) return null;
-  const tmp = mkdtempSync(path.join(tmpdir(), "isobot-sessions-"));
-  try {
-    const archive = path.join(tmp, "sessions.tgz");
-    writeFileSync(archive, data, { mode: 0o600 });
-    const out = path.join(tmp, "x");
-    mkdirSync(out);
-    const unpacked = await run("tar", ["-xzf", archive, "-C", out], { cwd: tmp, timeoutMs: 120_000 });
-    if (unpacked.code !== 0) throw new Error(`tar: ${(unpacked.stderr || unpacked.stdout).trim().slice(0, 200) || `exit ${unpacked.code}`}`);
-    const found = findSession(sessionId, path.join(out, "projects"));
-    if (!found) return null;
-    const dir = path.join(projectsDir, projectSlug(cwd));
-    mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `${sessionId}.jsonl`);
-    copyFileSync(found, file);
-    return file;
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+  const tar = gunzipSync(data, { maxOutputLength: ARCHIVE_MAX_BYTES });
+  const expected = new RegExp(`^(?:\\./)?projects/[^/]+/${sessionId}\\.jsonl$`, "i");
+  const session = readTarFile(tar, name => expected.test(name));
+  if (!session) return null;
+  const dir = path.join(projectsDir, projectSlug(cwd));
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  writeFileSync(file, session, { mode: 0o600 });
+  return file;
 }

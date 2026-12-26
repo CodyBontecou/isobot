@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -80,4 +80,42 @@ test("a cloud session comes from the sandbox's R2 copy of the Container's sessio
   assert.deepEqual(asked, ["job-1/sessions.tgz"]);
   assert.equal(await fetchCloudSession(api, "other", ID, "/x", dir), null, "nothing kept");
   assert.equal(await fetchCloudSession(api, "job-1", "7a1d6c8e-9999-4c4c-9a9a-0123456789ab", "/x", dir), null, "not in the archive");
+});
+
+test("a hostile sessions.tgz from the container is refused: links, absolute and .. paths, and nothing is written outside", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "sess-evil-"));
+  const outside = path.join(dir, "outside");
+  mkdirSync(outside);
+  const build = (name: string, setup: (root: string) => void) => {
+    const root = mkdtempSync(path.join(dir, "root-"));
+    mkdirSync(path.join(root, "projects", "p"), { recursive: true });
+    writeFileSync(path.join(root, "projects", "p", `${ID}.jsonl`), "{}\n");
+    setup(root);
+    const out = path.join(dir, `${name}.tgz`);
+    execFileSync("tar", ["-czf", out, "-C", root, "projects", ...(name === "abs" ? [] : [])]);
+    return readFileSync(out);
+  };
+  const projects = path.join(dir, "projects-out");
+  const cases: Record<string, Buffer> = {
+    symlinkDir: build("symlinkDir", r => symlinkSync(outside, path.join(r, "projects", "p", "link"))),
+    symlinkFile: build("symlinkFile", r => symlinkSync("/etc/passwd", path.join(r, "projects", "q.jsonl"))),
+    hardlink: build("hardlink", r => linkSync(path.join(r, "projects", "p", `${ID}.jsonl`), path.join(r, "projects", "p", "hard"))),
+  };
+  // Absolute and ".." names, which tar -c won't write by default: P keeps the name as given.
+  const src = path.join(dir, "src.txt");
+  writeFileSync(src, "x");
+  execFileSync("tar", ["-czPf", path.join(dir, "abs.tgz"), "--transform", `s|.*|/tmp/evil/${ID}.jsonl|`, src]);
+  cases.abs = readFileSync(path.join(dir, "abs.tgz"));
+  execFileSync("tar", ["-czPf", path.join(dir, "dots.tgz"), "--transform", `s|.*|projects/../../${ID}.jsonl|`, src]);
+  cases.dots = readFileSync(path.join(dir, "dots.tgz"));
+  for (const [name, archive] of Object.entries(cases)) {
+    await assert.rejects(fetchCloudSession({ kept: async () => archive }, "job", ID, "/Users/me/app", projects), /unsafe archive/, name);
+  }
+  assert.equal(existsSync(projects), false, "nothing was written");
+  assert.deepEqual(readdirSync(outside), []);
+  // Only the expected file is read: other regular files in the archive are ignored.
+  const fine = build("fine", r => writeFileSync(path.join(r, "projects", "p", "other.jsonl"), "no"));
+  const file = await fetchCloudSession({ kept: async () => fine }, "job", ID, "/Users/me/app", projects);
+  assert.equal(readFileSync(file!, "utf8"), "{}\n");
+  assert.deepEqual(readdirSync(path.dirname(file!)), [`${ID}.jsonl`]);
 });
