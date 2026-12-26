@@ -21,6 +21,41 @@ export const CRASH_WINDOW_MS = 30 * 60_000;
 export const CRASH_STARTS = 5;
 export const CRASH_PAUSE_MS = 10 * 60_000;
 
+/** `always`: the runner is up all the time. `standby`: only while no Mac leads (docs/control.md, "Standby"). */
+export type Mode = "always" | "standby";
+export const isMode = (value: unknown): value is Mode => value === "always" || value === "standby";
+
+/** No Mac has led for this long: long enough for one to restart or update itself. */
+export const UNCOVERED_MS = 5 * 60_000;
+/** The watchdog hasn't answered for this long: better a runner too many than none. */
+export const UNKNOWN_MS = 15 * 60_000;
+
+/** Since when no Mac has been known to lead, and whether that's because the watchdog didn't answer. */
+export interface Uncovered { since: number; unknown: boolean }
+
+/**
+ * In standby, whether a container that's off should come up. `holder` leads the cloud lane now; null: nobody does;
+ * undefined: the watchdog didn't answer.
+ */
+export function decideStandby(uncovered: Uncovered | null, holder: string | null | undefined, now: number): { uncovered: Uncovered | null; start: boolean; reason: string } {
+  if (holder) return { uncovered: null, start: false, reason: `standby: ${holder} leads` };
+  const unknown = holder === undefined;
+  const next = uncovered?.unknown === unknown ? uncovered : { since: now, unknown };
+  const start = now - next.since >= (unknown ? UNKNOWN_MS : UNCOVERED_MS);
+  return { uncovered: next, start, reason: `standby: ${unknown ? "the watchdog doesn't answer" : "no Mac leads"}` };
+}
+
+/** The lane's holder from the watchdog's status, while its lease runs. */
+export function cloudHolder(status: { leases?: { cloud?: { holder: string; until: number } | null } }, now: number): string | null {
+  const lease = status.leases?.cloud;
+  return lease && lease.until > now ? lease.holder : null;
+}
+
+/** The watchdog's token: the end of ISOBOT_HEARTBEAT_URL (…/ping/<token>) in the runner's env. The last line wins. */
+export function watchdogToken(env: string): string | null {
+  return [...env.matchAll(/^\s*(?:export\s+)?ISOBOT_HEARTBEAT_URL=["']?\S*\/ping\/([^/\s"'?#]+)/gm)].at(-1)?.[1] ?? null;
+}
+
 export function decideStart(state: RunnerState, running: boolean, now: number): { start: boolean; reason: string } {
   if (running) return { start: false, reason: "running" };
   const recent = state.recentStarts.filter(at => now - at < CRASH_WINDOW_MS);

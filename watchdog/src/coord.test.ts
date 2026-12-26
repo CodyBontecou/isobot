@@ -108,3 +108,17 @@ test("lanes: each has its own lease key; a push needs any one lane still held un
   assert.equal(pushEpochs({ epochs: { moon: 1 } }), null);
   assert.equal(pushEpochs({ epoch: "x" }), null);
 });
+
+test("the backup takes a lane from an ordinary runner, never from the preferred one", () => {
+  const at = 1_000_000;
+  const book = claim(null, { runnerId: "MacBook-Pro", preferred: false }, at).lease;
+  const asked = claim(book, { runnerId: "mini", preferred: false, backup: true }, at + 1).lease;
+  assert.equal(asked.yieldTo, "mini");
+  const mini = claim(release(asked, "MacBook-Pro", asked.epoch, at + 2), { runnerId: "mini", preferred: false, backup: true }, at + 3);
+  assert.equal(mini.leading, true);
+  assert.equal(claim(mini.lease, { runnerId: "MacBook-Pro", preferred: false }, at + 4).lease.yieldTo, null);
+  const back = claim(mini.lease, { runnerId: "control", preferred: true }, at + 5).lease;
+  assert.equal(back.yieldTo, "control", "the control container gets it back when it's switched on again");
+  const control = claim(release(back, "mini", back.epoch, at + 6), { runnerId: "control", preferred: true }, at + 7).lease;
+  assert.equal(claim(control, { runnerId: "mini", preferred: false, backup: true }, at + 8).lease.yieldTo, null);
+});

@@ -1,0 +1,32 @@
+name: Control mode
+
+# Switches the control container between always on and standby, a backup for the Macs (docs/control.md, "Standby"):
+#   gh workflow run control-mode.yml -f mode=standby     (or always, or status to only look)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [status, always, standby]
+        default: status
+
+permissions: {}
+
+concurrency:
+  group: deploy-cloud
+  cancel-in-progress: false
+
+jobs:
+  mode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CONTROL_URL: https://isobot-control.costream.workers.dev
+          CONTROL_API_TOKEN: ${{ secrets.CONTROL_API_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$MODE" != status ]; then
+            curl -fsS -X POST "$CONTROL_URL/mode/$CONTROL_API_TOKEN?set=$MODE" --max-time 150 | jq -e --arg m "$MODE" 'if .mode == $m then . else error("not switched") end'
+          fi
+          curl -fsS "$CONTROL_URL/status/$CONTROL_API_TOKEN" --max-time 30 | jq '{mode, running, uncovered, startedAt, lastReason, lastExit}'
