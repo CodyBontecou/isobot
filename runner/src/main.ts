@@ -663,6 +663,19 @@ function runtime(): Runtime {
     notify: text => notifier.discord(text),
   });
   const reporterDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+  /** The version live on the App Store for a platform and its build (not the newest version, which may be in review). */
+  const ascLiveVersion = async (appId: string, platform: string) => {
+    const asc = async (args: string[]) => {
+      const result = await run("asc", [...args, "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+      if (result.code !== 0 || result.timedOut) throw new Error(`asc ${args.slice(0, 2).join(" ")} failed: ${(result.stderr || result.stdout).trim().slice(-300)}`);
+      return JSON.parse(result.stdout) as unknown;
+    };
+    const list = await asc(["versions", "list", "--app", appId, "--platform", platform, "--state", "READY_FOR_DISTRIBUTION"]) as { data?: { id: string }[] };
+    const id = list.data?.[0]?.id;
+    if (!id) return null;
+    const view = await asc(["versions", "view", "--version-id", id, "--include-build"]) as { versionString?: string; buildVersion?: string };
+    return view.versionString && view.buildVersion ? { version: view.versionString, build: view.buildVersion } : null;
+  };
   // Finds the releases that carry closed issues' fixes, however they shipped (reporterDiscovery.ts).
   const reporterDiscovery = new ReleaseDiscovery({
     config, store,
@@ -673,18 +686,7 @@ function runtime(): Runtime {
       latestDeploy: (owner, repo, deploy) => github.latestDeploy(owner, repo, deploy),
       changedFiles: (owner, repo, sha) => github.changedFiles!(owner, repo, sha),
     },
-    liveAppStore: async (appId, platform) => {
-      const asc = async (args: string[]) => {
-        const result = await run("asc", [...args, "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
-        if (result.code !== 0 || result.timedOut) throw new Error(`asc ${args.slice(0, 2).join(" ")} failed: ${(result.stderr || result.stdout).trim().slice(-300)}`);
-        return JSON.parse(result.stdout) as unknown;
-      };
-      const list = await asc(["versions", "list", "--app", appId, "--platform", platform, "--state", "READY_FOR_DISTRIBUTION"]) as { data?: { id: string }[] };
-      const id = list.data?.[0]?.id;
-      if (!id) return null;
-      const view = await asc(["versions", "view", "--version-id", id, "--include-build"]) as { versionString?: string; buildVersion?: string };
-      return view.versionString && view.buildVersion ? { version: view.versionString, build: view.buildVersion } : null;
-    },
+    liveAppStore: ascLiveVersion,
     ...(googleAuth ? { livePlay: (pkg: string) => liveProductionRelease(googleAuth, pkg) } : {}),
     notify: text => notifier.discord(text, undefined, { handoff: false }),
   });
@@ -693,7 +695,12 @@ function runtime(): Runtime {
     notify: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
     // Without a bot nothing can be held for a 🛑, so nothing is sent (the duty skips them).
     stopped: reporterDiscord ? stopChecker(reporterDiscord) : async () => true,
-    appStatus: ascStatus,
+    // The live version, not the newest: while a later version waits for review, `asc status` names that one, and the
+    // updates for the version already live would wait for it.
+    appStatus: async (appId, platform) => {
+      const live = await ascLiveVersion(appId, platform);
+      return live ? { version: live.version, state: "READY_FOR_DISTRIBUTION" } : { version: null, state: null };
+    },
     discover: () => reporterDiscovery.tick(),
     ...(reporterDiscord ? { discordReply: discordReplier(reporterDiscord) } : {}),
     ...(env.imap.length ? { emailReply: emailReplier(env.imap) } : {}),

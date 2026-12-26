@@ -30,8 +30,9 @@ means automatic updates arrive over the next days.
 2. **Which version carries it.** The release steps record the issues they ship as isobot jobs: the weekly App Store
    release (production.ts) and a train that goes straight to App Review (train.ts) when they submit; the Play train
    when it promotes to production (playTrain.ts). Everything else is found by release discovery (below).
-3. **Live.** The `reporters` duty asks App Store Connect (`asc status`, at most every 20 minutes per app) until the
-   version, or a later one that replaced it, is `READY_FOR_DISTRIBUTION`. Play has no such state while Google
+3. **Live.** The `reporters` duty asks App Store Connect for the version that is `READY_FOR_DISTRIBUTION` (at most
+   every 20 minutes per app) until it is the release's version or a later one that replaced it. It asks for the live
+   version, not the newest: while a later version waits for review, the one already live still counts. Play has no such state while Google
    reviews a release, so Play counts as live 24 hours after promotion. A version that isn't live after 30 days is
    dropped without updates.
 4. **The hold.** The duty posts every update it's about to send in the staff channel, with the text, and a 🛑.
