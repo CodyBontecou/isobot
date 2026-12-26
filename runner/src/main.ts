@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { ciEvidence, infraOnly } from "./ciErrors.js";
 import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
@@ -2582,6 +2583,25 @@ async function main(): Promise<void> {
         chatUsers: { ids, source: chatEnv ?? "The Discord bot's owner (ISOBOT_CHAT_USERS and ISOBOT_ALLOWED_USERS are unset)" },
         repo: ref ? `${ref.owner}/${ref.repo}` : target,
       }));
+      return;
+    }
+    case "ci": {
+      // What a builder would be told about a PR's failing CI, or an Actions run's (ciErrors.ts). Changes nothing.
+      const target = process.argv[3] ?? "";
+      const run = /github\.com\/([\w.-]+)\/([\w.-]+)\/actions\/runs\/(\d+)/.exec(target);
+      const ref = run ? null : resolveIssue(rt.config, target);
+      if (!run && !ref) {
+        console.error("Usage: ci <repo#pr | Actions run URL>");
+        process.exitCode = 2;
+        return;
+      }
+      const found = run ? await rt.github.runFailures(run[1], run[2], Number(run[3]))
+        : await rt.github.ciFailures(ref!.owner, ref!.repo, (await rt.github.pull(ref!.owner, ref!.repo, ref!.number)).headSha);
+      if (!found) return console.log("That run came from a fork: isobot doesn't show its logs to a builder.");
+      const evidence = ciEvidence([{ title: `Commit ${found.sha.slice(0, 12)}`, failures: found.failures }], false);
+      console.log(evidence?.text ?? "No failing CI jobs.");
+      if (found.pending) console.log(`\n${found.pending} checks still running.`);
+      if (infraOnly(found.failures)) console.log("\nOnly the CI machine failed: isobot would run these jobs again.");
       return;
     }
     case "release": {

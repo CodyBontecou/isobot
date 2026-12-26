@@ -1,3 +1,4 @@
+import type { CiFailure, CiFailures } from "./ciErrors.js";
 import { Octokit } from "@octokit/rest";
 import { closesIssue, itemSource, type BoardItem } from "./dashboard.js";
 import type { PullDetails } from "./chatTools.js";
@@ -163,6 +164,12 @@ export interface GitHubApi {
   ciState(owner: string, repo: string, sha: string): Promise<CiState>;
   /** Each check run and commit status on a commit with its result, for the final review. Optional for fakes. */
   ciJobs?(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]>;
+  /** The failing checks on a commit with their logs (ciErrors.ts), for the builder; `logs` false leaves the logs out. Optional for fakes. */
+  ciFailures?(owner: string, repo: string, sha: string, logs?: boolean): Promise<CiFailures>;
+  /** The failing jobs of one Actions run; null when the run came from a fork, whose logs strangers write. */
+  runFailures?(owner: string, repo: string, runId: number): Promise<CiFailures | null>;
+  /** Runs a finished Actions run's failed jobs again. */
+  rerunFailed?(owner: string, repo: string, runId: number): Promise<void>;
   merge(owner: string, repo: string, number: number, sha: string, title: string): Promise<string>;
   /**
    * Merges the base branch into the PR's branch on GitHub ("Update branch"), only if its head is still `headSha`.
@@ -682,6 +689,55 @@ export class GitHub implements GitHubApi {
     ];
   }
 
+  async ciFailures(owner: string, repo: string, sha: string, logs = true): Promise<CiFailures> {
+    const runs = await this.octokit.paginate(this.octokit.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
+    const bad = runs.filter(run => run.status === "completed" && !OK_CONCLUSIONS.has(run.conclusion ?? ""));
+    // A cancelled job was usually cut off by the one that failed; it only counts when nothing else did.
+    const failed = bad.some(run => run.conclusion !== "cancelled") ? bad.filter(run => run.conclusion !== "cancelled") : bad;
+    const pending = runs.filter(run => run.status !== "completed").length;
+    const bare = (run: (typeof runs)[number]) => ({ id: run.id, name: run.name, conclusion: run.conclusion ?? "", url: run.html_url ?? "", runId: null, runner: null, steps: [], log: null, notes: [] });
+    if (!logs) return { sha, failures: failed.map(bare), pending };
+    const failures = await Promise.all(failed.slice(0, MAX_CI_LOGS).map(async run => {
+      const annotations = run.output.annotations_count
+        ? await this.octokit.checks.listAnnotations({ owner, repo, check_run_id: run.id, per_page: 20 }).then(r => r.data, () => []) : [];
+      const notes = annotations.filter(a => a.annotation_level === "failure" && a.message && !/^Process completed with exit code/.test(a.message))
+        .map(a => `${a.path && a.path !== ".github" ? `${a.path}:${a.start_line}: ` : ""}${a.message!.replace(/\s+/g, " ")}`);
+      // An Actions check run and its job share an id.
+      if (run.app?.slug === "github-actions") {
+        const job = await this.octokit.actions.getJobForWorkflowRun({ owner, repo, job_id: run.id }).then(r => r.data, () => null);
+        if (job) return { ...await this.ciFailure(owner, repo, job), notes };
+      }
+      const said = [run.output.title, run.output.summary].filter(Boolean).join(": ").replace(/\s+/g, " ").slice(0, 600);
+      return { ...bare(run), notes: said ? [said, ...notes] : notes };
+    }));
+    return { sha, failures, pending };
+  }
+
+  async runFailures(owner: string, repo: string, runId: number): Promise<CiFailures | null> {
+    const { data: run } = await this.octokit.actions.getWorkflowRun({ owner, repo, run_id: runId });
+    if (run.head_repository?.id !== run.repository.id) return null;
+    const jobs = await this.octokit.paginate(this.octokit.actions.listJobsForWorkflowRun, { owner, repo, run_id: runId, per_page: 100 });
+    const failed = jobs.filter(job => job.status === "completed" && !OK_CONCLUSIONS.has(job.conclusion ?? "") && job.conclusion !== "cancelled");
+    return {
+      sha: run.head_sha, pending: jobs.filter(job => job.status !== "completed").length,
+      failures: await Promise.all(failed.slice(0, MAX_CI_LOGS).map(job => this.ciFailure(owner, repo, job))),
+    };
+  }
+
+  async rerunFailed(owner: string, repo: string, runId: number): Promise<void> {
+    await this.octokit.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: runId });
+  }
+
+  private async ciFailure(owner: string, repo: string, job: ActionsJob): Promise<CiFailure> {
+    const log = await this.octokit.actions.downloadJobLogsForWorkflowRun({ owner, repo, job_id: job.id })
+      .then(r => typeof r.data === "string" ? r.data : null, () => null);
+    return {
+      id: job.id, name: job.name, conclusion: job.conclusion ?? "", url: job.html_url ?? "", runId: job.run_id, runner: job.runner_name || null, log, notes: [],
+      steps: (job.steps ?? []).filter(s => s.conclusion && !OK_CONCLUSIONS.has(s.conclusion) && s.conclusion !== "cancelled")
+        .map(s => ({ name: s.name, startedAt: s.started_at ?? null, completedAt: s.completed_at ?? null })),
+    };
+  }
+
   async latestDeploy(owner: string, repo: string, deploy: DeploySignal): Promise<string | null> {
     if (deploy.workflow) {
       const { data } = await this.octokit.actions.listWorkflowRuns({
@@ -882,10 +938,18 @@ export function rollupState(state: string | undefined): "success" | "failure" | 
   return "pending";
 }
 
+const OK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+/** Failing jobs whose logs are read for one build. */
+const MAX_CI_LOGS = 10;
+
+interface ActionsJob {
+  id: number; run_id: number; name: string; conclusion: string | null; html_url: string | null; runner_name?: string | null;
+  steps?: { name: string; conclusion: string | null; started_at?: string | null; completed_at?: string | null }[];
+}
+
 export function combineCi(runs: { status: string; conclusion: string | null }[], statuses: string[]): CiState {
   if (runs.length === 0 && statuses.length === 0) return "none";
-  const okConclusions = new Set(["success", "neutral", "skipped"]);
-  if (runs.some(run => run.status === "completed" && !okConclusions.has(run.conclusion ?? ""))) return "failure";
+  if (runs.some(run => run.status === "completed" && !OK_CONCLUSIONS.has(run.conclusion ?? ""))) return "failure";
   if (statuses.some(state => state === "failure" || state === "error")) return "failure";
   if (runs.some(run => run.status !== "completed") || statuses.some(state => state === "pending")) return "pending";
   return "success";
