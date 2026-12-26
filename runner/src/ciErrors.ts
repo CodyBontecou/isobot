@@ -52,7 +52,7 @@ const MAX_LINE = 400;
 // eslint-disable-next-line no-control-regex
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 const STAMP = /^\uFEFF?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+Z ?/;
-const ERROR = /(\berror\b ?[:[(]|\berror TS\d|##\[error\]|^e: |\bFAILED\b|\bfailed:|\bfailed with\b|Failing tests|AssertionError|\bassert(ion)? failed|\bXCTAssert|^\s*(✖|✗|×|not ok\b)|^FAIL\b|Traceback|\bpanicked at\b|Exception(:| in\b)|^Caused by:|What went wrong|Could not (resolve|download|GET|find)|Toolchain validation failed|\*\* .* FAILED \*\*|::error)/i;
+const ERROR = /(\berror\b ?[:[(]|\berror TS\d|##\[error\]|^e: |\bFAILED\b|\bfailed:|\bfailed with\b|Failing tests|AssertionError|\bassert(ion)? failed|\bXCTAssert|^\s*(✖|✗|×|not ok\b)|^FAIL\b|Traceback|\bpanicked at\b|Exception(:| in\b)|^Caused by:|What went wrong|Could not (resolve|download|GET|find)|^[A-Z][\w ]{3,80} (validation|check) failed: \S|\*\* .* FAILED \*\*|::error)/i;
 /** The lines that name the cause: a compiler's or a test's own error, not a program's log that mentions one. */
 const STRONG = /(\S+:\d+(:\d+)?: (fatal )?error\b|\berror TS\d|\berror\[E\d+\]|^e: |^::error|^##\[error\]|AssertionError|^\s*(✖|✗|×|not ok\b)|^\s*FAIL\b|\bpanicked at\b|^\w*(Error|Exception): |Toolchain validation failed|Execution failed for task|^Caused by: |Could not (resolve|download|GET|find))/;
 /** Stack frames inside the build tools: a Gradle failure prints a hundred of them between its headline and its cause. */

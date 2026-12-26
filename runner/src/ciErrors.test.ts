@@ -35,6 +35,13 @@ test("a Gradle failure shows its root cause, not the build tool's stack (GitSync
   assert.match(ciSummary([job]), /2\.5\.0 is too recent/);
 });
 
+test("a check script's own message comes before Gradle's wrapper around it (vox.md#653)", () => {
+  const job = failure({ log: log("Physical capture evidence validation failed: recovery source identity differs", "", "> Task :validatePhysicalCaptureEvidence FAILED",
+    ...Array.from({ length: 30 }, (_, i) => `> Task :other${i}`), "* What went wrong:", "Execution failed for task ':validatePhysicalCaptureEvidence'.", "> Process 'command 'python3'' finished with non-zero exit value 1") });
+  assert.match(excerpt(job), /recovery source identity differs/);
+  assert.match(ciSummary([job]), /recovery source identity differs/);
+});
+
 test("machine failures are told apart from the change's own", () => {
   const dns = failure({ log: log("Tests passed", "##[error]Failed to CreateArtifact: Unable to make request: ENOTFOUND") });
   const limited = failure({ log: log("Execution failed for task ':app:x'.", "> Could not GET 'https://repo'. Received status code 429 from server: Too Many Requests") });
