@@ -72,6 +72,8 @@ export interface WorkflowRun {
   headSha: string;
   url: string;
   createdAt: string;
+  /** When the run last changed: for a completed run, about when it ended. */
+  updatedAt?: string;
 }
 
 /** What changed between two commits: the head's SHA, the commits (oldest first) and the files, or null when too many to list. */
@@ -906,8 +908,8 @@ function toIssue(owner: string, repo: string, item: {
   };
 }
 
-function toRun(run: { id: number; display_title?: string; name?: string | null; status: string | null; conclusion: string | null; head_sha: string; html_url: string; created_at: string }): WorkflowRun {
-  return { id: run.id, name: run.display_title ?? run.name ?? "", status: run.status ?? "", conclusion: run.conclusion, headSha: run.head_sha, url: run.html_url, createdAt: run.created_at };
+function toRun(run: { id: number; display_title?: string; name?: string | null; status: string | null; conclusion: string | null; head_sha: string; html_url: string; created_at: string; updated_at?: string }): WorkflowRun {
+  return { id: run.id, name: run.display_title ?? run.name ?? "", status: run.status ?? "", conclusion: run.conclusion, headSha: run.head_sha, url: run.html_url, createdAt: run.created_at, updatedAt: run.updated_at };
 }
 
 /** A request that failed looking up GitHub's address (ENOTFOUND, EAI_AGAIN), anywhere in its cause chain. */
