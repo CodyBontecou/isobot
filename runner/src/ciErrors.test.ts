@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ciEvidence, excerpt, failureKey, infraOnly, linkedRuns, type CiFailure } from "./ciErrors.js";
+import { ciEvidence, ciSummary, excerpt, failureKey, infraOnly, linkedRuns, type CiFailure } from "./ciErrors.js";
 
 const T = "2026-12-26T13:29:39";
 const log = (...lines: string[]) => lines.map(l => `${T}.1234567Z ${l}`).join("\n");
@@ -23,6 +23,16 @@ test("a long log keeps the first errors and stays inside its limit", () => {
   const text = excerpt(failure({ log: log(...Array.from({ length: 4000 }, (_, i) => `File${String.fromCharCode(97 + i % 26)}${"x".repeat(i % 90)}.swift:${i}:1: error: broken`)) }), 3000);
   assert.ok(text.length <= 3020, String(text.length));
   assert.match(text, /^Filea\.swift:0:1/);
+});
+
+test("a Gradle failure shows its root cause, not the build tool's stack (GitSync.md#316)", () => {
+  const frames = Array.from({ length: 150 }, (_, i) => `\tat org.gradle.internal.Step${i}.run(Step.java:${i})`);
+  const job = failure({ log: log("* Exception is:", "org.gradle.api.tasks.TaskExecutionException: Execution failed for task ':core:compileKotlin'.", ...frames,
+    "Caused by: org.gradle.workers.WorkExecutionException: A failure occurred while executing Work", ...frames,
+    "Caused by: com.semmle.KotlinVersionTooRecentError: Kotlin version 2.5.0 is too recent.", "\t... 32 more") });
+  assert.match(excerpt(job), /2\.5\.0 is too recent/);
+  assert.doesNotMatch(excerpt(job), /Step\.java/);
+  assert.match(ciSummary([job]), /2\.5\.0 is too recent/);
 });
 
 test("machine failures are told apart from the change's own", () => {

@@ -54,7 +54,11 @@ const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 const STAMP = /^\uFEFF?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+Z ?/;
 const ERROR = /(\berror\b ?[:[(]|\berror TS\d|##\[error\]|^e: |\bFAILED\b|\bfailed:|\bfailed with\b|Failing tests|AssertionError|\bassert(ion)? failed|\bXCTAssert|^\s*(✖|✗|×|not ok\b)|^FAIL\b|Traceback|\bpanicked at\b|Exception(:| in\b)|^Caused by:|What went wrong|Could not (resolve|download|GET|find)|Toolchain validation failed|\*\* .* FAILED \*\*|::error)/i;
 /** The lines that name the cause: a compiler's or a test's own error, not a program's log that mentions one. */
-const STRONG = /(\S+:\d+(:\d+)?: (fatal )?error\b|\berror TS\d|\berror\[E\d+\]|^e: |^::error|^##\[error\]|AssertionError|^\s*(✖|✗|×|not ok\b)|^\s*FAIL\b|\bpanicked at\b|^\w*(Error|Exception): |Toolchain validation failed|Execution failed for task|Could not (resolve|download|GET|find))/;
+const STRONG = /(\S+:\d+(:\d+)?: (fatal )?error\b|\berror TS\d|\berror\[E\d+\]|^e: |^::error|^##\[error\]|AssertionError|^\s*(✖|✗|×|not ok\b)|^\s*FAIL\b|\bpanicked at\b|^\w*(Error|Exception): |Toolchain validation failed|Execution failed for task|^Caused by: |Could not (resolve|download|GET|find))/;
+/** Stack frames inside the build tools: a Gradle failure prints a hundred of them between its headline and its cause. */
+const TOOL_FRAME = /^\s+at (java|javax|jdk|sun|kotlin|org\.gradle|org\.jetbrains|com\.android\.build|org\.junit)[./]|^\s+\.\.\. \d+ more$/;
+/** Errors that only say another error happened. */
+const WRAPPER = /Execution failed for task|A failure occurred while executing|^##\[error\]/;
 /** Lines that match ERROR but say nothing about what broke (an app's own timestamped log among them). */
 const NOISE = /(Process completed with exit code|if-no-files-found|continue-on-error|warnings?-as-errors|0 failed\b|0 errors?\b|^\s*(set -|shell: )|^stderr \| |^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+\S* \S+\[\d+:|^Failed frontend command)/i;
 
@@ -93,7 +97,7 @@ export function excerpt(failure: Pick<CiFailure, "steps" | "log">, max = MAX_JOB
     if (/^##\[group\]Run /.test(line)) group = true;
     // What follows is the runner tidying up, in the same second as the failure.
     if (/^Post job cleanup\.$/.test(line)) break;
-    if (!group) lines.push(line);
+    if (!group && !TOOL_FRAME.test(line)) lines.push(line);
     if (/^##\[endgroup\]/.test(line)) group = false;
   }
   if (!lines.length) return "";
@@ -170,7 +174,9 @@ export function infraOnly(failures: CiFailure[]): boolean {
 function errorLines(failure: CiFailure): string[] {
   const lines = excerpt(failure).split("\n").filter(line => (ERROR.test(line) || STRONG.test(line)) && !NOISE.test(line));
   const strong = lines.filter(line => STRONG.test(line));
-  return strong.length ? strong : lines;
+  const named = strong.length ? strong : lines;
+  // The cause before the lines that wrap it: the first one is the job's one-line summary.
+  return [...named.filter(line => !WRAPPER.test(line)), ...named.filter(line => WRAPPER.test(line))];
 }
 
 /** What failed, the same for the same errors whatever the commit, times and line numbers: a loop that isn't moving. */
