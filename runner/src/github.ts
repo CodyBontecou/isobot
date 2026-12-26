@@ -178,6 +178,12 @@ export interface GitHubApi {
   compare?(owner: string, repo: string, base: string, head: string): Promise<Comparison>;
   /** Tags whose name starts with `prefix` ("android/v"), each with the commit it points at (annotated tags peeled). */
   tagCommits?(owner: string, repo: string, prefix: string): Promise<{ name: string; sha: string }[]>;
+  /** The files one commit changed (against its first parent), or null past GitHub's 300-file list. */
+  changedFiles?(owner: string, repo: string, sha: string): Promise<string[] | null>;
+  /** The full SHA of a commit (a short SHA, tag or branch); throws if the repo has no such commit. */
+  commitSha?(owner: string, repo: string, ref: string): Promise<string>;
+  /** Whether an issue is closed, and the commits that fixed it (reporter release discovery, reporterDiscovery.ts). */
+  issueFix?(owner: string, repo: string, number: number): Promise<IssueFix>;
   /** Starts a workflow_dispatch run of `workflow` (its file name) on `ref`. */
   dispatchWorkflow?(owner: string, repo: string, workflow: string, ref: string, inputs: Record<string, string>): Promise<void>;
   /** Dispatched runs of `workflow` created at or after `since`, newest first. */
@@ -196,6 +202,33 @@ export interface GitHubApi {
 }
 
 /** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
+export interface IssueFix {
+  state: "open" | "completed" | "not_planned";
+  closedAt: string | null;
+  /** Merge commits of the merged PRs that closed it, or the commit that closed it. */
+  commits: string[];
+}
+
+const ISSUE_FIX_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      state stateReason closedAt
+      closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { merged mergeCommit { oid } } }
+      timelineItems(last: 5, itemTypes: [CLOSED_EVENT]) {
+        nodes { ... on ClosedEvent { closer { __typename ... on PullRequest { merged mergeCommit { oid } } ... on Commit { oid } } } }
+      }
+    }
+  }
+}`;
+
+interface IssueFixQuery {
+  repository: { issue: {
+    state: "OPEN" | "CLOSED"; stateReason: string | null; closedAt: string | null;
+    closedByPullRequestsReferences: { nodes: ({ merged: boolean; mergeCommit: { oid: string } | null } | null)[] } | null;
+    timelineItems: { nodes: ({ closer?: { __typename: string; merged?: boolean; mergeCommit?: { oid: string } | null; oid?: string } | null } | null)[] } | null;
+  } | null } | null;
+}
+
 export type DeploySignal = { workflow: string; environment?: never } | { environment: string; workflow?: never };
 
 type HookOptions = { method?: string; headers?: Record<string, string> } & Record<string, unknown>;
@@ -671,6 +704,31 @@ export class GitHub implements GitHubApi {
     const files = (data.files?.length ?? 0) >= 300 || data.total_commits > commits.length ? null : (data.files ?? []).map(f => f.filename);
     const headSha = commits.at(-1)?.sha ?? data.merge_base_commit.sha;
     return { head: data.status === "identical" ? data.merge_base_commit.sha : headSha, commits, files };
+  }
+
+  async changedFiles(owner: string, repo: string, sha: string): Promise<string[] | null> {
+    const { data } = await this.octokit.repos.getCommit({ owner, repo, ref: sha, per_page: 300 });
+    const files = data.files ?? [];
+    return files.length >= 300 ? null : files.map(f => f.filename);
+  }
+
+  async commitSha(owner: string, repo: string, ref: string): Promise<string> {
+    const { data } = await this.octokit.repos.getCommit({ owner, repo, ref, per_page: 1 });
+    return data.sha;
+  }
+
+  async issueFix(owner: string, repo: string, number: number): Promise<IssueFix> {
+    const data = await this.octokit.graphql<IssueFixQuery>(ISSUE_FIX_QUERY, { owner, name: repo, number });
+    const issue = data.repository?.issue;
+    if (!issue) throw new Error(`${owner}/${repo}#${number} not found`);
+    if (issue.state === "OPEN") return { state: "open", closedAt: null, commits: [] };
+    const commits = new Set<string>();
+    for (const pr of issue.closedByPullRequestsReferences?.nodes ?? []) if (pr?.merged && pr.mergeCommit?.oid) commits.add(pr.mergeCommit.oid);
+    // The last close is the one that counts: a PR merged with "Fixes #n", or a commit pushed with it.
+    const closer = (issue.timelineItems?.nodes ?? []).filter(Boolean).at(-1)?.closer;
+    if (closer?.__typename === "PullRequest" && closer.merged && closer.mergeCommit?.oid) commits.add(closer.mergeCommit.oid);
+    if (closer?.__typename === "Commit" && closer.oid) commits.add(closer.oid);
+    return { state: issue.stateReason === "NOT_PLANNED" || issue.stateReason === "DUPLICATE" ? "not_planned" : "completed", closedAt: issue.closedAt, commits: [...commits] };
   }
 
   async tagCommits(owner: string, repo: string, prefix: string): Promise<{ name: string; sha: string }[]> {

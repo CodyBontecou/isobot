@@ -40,7 +40,7 @@
     "maxConcurrentJobs": 1,
     "maxCreditsPerRun": 100,
     "maxCreditsPerDay": 1500,
-    "minCreditsRemaining": 300,
+    "minCreditsRemaining": 100,
     "reportWeekday": 1,
     "hours": [6, 22]
   },
@@ -58,11 +58,11 @@
   "crashes": { "autoApprove": true },
   "i18n": {
     "languages": ["ar", "bn", "da", "de", "es", "fi", "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt-BR", "ru", "sv", "ta", "th", "tr", "uk", "ur", "vi", "zh-Hans", "zh-Hant"],
-    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/time.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
+    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/time.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
-  "parity": { "autoApprove": true, "issuesPerPass": 12 },
+  "parity": { "autoApprove": true, "issuesPerPass": 12, "maxBuilds": 1, "executor": "mac" },
   "experiments": { "autoApprove": true, "everyHours": 6 },
   "jobReview": { "everyHours": 12, "minConfidence": 0.8, "featuredMinConfidence": 0.9 },
   "review": {},
@@ -129,10 +129,12 @@
     "health.md": "codybontecou/health-md",
     "gitsync.md": "codybontecou/GitSync.md",
     "sync.md": "codybontecou/GitSync.md",
-    "instarep.ly": "codybontecou/Instarep.ly",
     "whereday": "codybontecou/whereday",
     "iso.me": "codybontecou/whereday",
     "vox.md": "codybontecou/vox.md",
+    "instarep.ly": "codybontecou/Instarep.ly",
+    "imghost": "codybontecou/imghost",
+    "elide": "codybontecou/pocketcut",
     "thumble": "isolated-tech/Thumble"
   },
   "vox": {
@@ -140,7 +142,7 @@
     "autoApprove": true,
     "minAutoApproveConfidence": 0.7,
     "maxProposalsPerNote": 3,
-    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly; \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
+    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly; \"image host\" or \"img host\" = imghost (codybontecou/imghost); \"Elide\" or \"Rescript\" = Elide (codybontecou/pocketcut); \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
   },
   "autoApprove": {
     "sources": [
@@ -159,9 +161,11 @@
     "apps": {
       "6757763969": "codybontecou/health-md",
       "6758960270": "codybontecou/GitSync.md",
-      "6754865693": "codybontecou/Instarep.ly",
       "6761960794": "codybontecou/whereday",
       "6758967337": "codybontecou/vox.md",
+      "6754865693": "codybontecou/Instarep.ly",
+      "6758588596": "codybontecou/imghost",
+      "6796594117": "codybontecou/pocketcut",
       "6826421489": "isolated-tech/Thumble"
     },
     "countries": [
@@ -196,6 +200,8 @@
       { "project": "GitSync.md", "repo": "codybontecou/GitSync.md", "match": ["GitSync"] },
       { "project": "time.md", "repo": "codybontecou/time.md", "match": ["time.md", "screentime"] },
       { "project": "Instarep.ly", "repo": "codybontecou/Instarep.ly", "match": ["Instarep"] },
+      { "project": "imghost", "repo": "codybontecou/imghost", "match": ["imghost"] },
+      { "project": "Elide", "repo": "codybontecou/pocketcut", "match": ["Elide"] },
       { "project": "isobot", "repo": "codybontecou/isobot", "match": ["isobot"] },
       { "project": "B-Line", "match": ["B-Line", "B Line", "Fleet Map"] },
       { "project": "Thumble", "repo": "isolated-tech/Thumble", "match": ["Thumble"] },
@@ -295,7 +301,8 @@
         "executor": "cloudflare",
         "deploy": { "environment": "Production" },
         "openseoProjectId": "a62f2923-f6c2-4e4e-9d81-96e77e85532b",
-        "perDay": 3,
+        "perWeek": 1,
+        "mix": ["refresh"],
         "allowedPaths": [
           "apps/website/content/blog/*.md",
           "apps/website/content/blog/_review/*.md",
@@ -372,7 +379,8 @@
           "install": "xcodebuild build -project Sync.md.xcodeproj -scheme Sync.md -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
-          "avd": "isobot-api35"
+          "avd": "isobot-api35",
+          "install": "cd android && ./gradlew --console=plain --no-daemon :app:installDebug"
         }
       },
       "notes": "iOS git client (Sync.md.xcodeproj, scheme Sync.md) plus an Android app under android/. CURRENT_PROJECT_VERSION must stay a 12-digit YYYYMMDDHHMM value. The runner's checks run the SyncMDTests unit suite on the job's simulator, like PR CI (xctest.yml). For Android changes, run the relevant Gradle tests (connected ones through the isobot shell on the job's emulator) and check the app there with argent.",
@@ -381,7 +389,8 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "3663814f-99f6-40c7-b9c9-99cc78d4db40",
-        "perDay": 3,
+        "perWeek": 2,
+        "mix": ["new", "refresh"],
         "allowedPaths": [
           "site/blog/**",
           "site/compare/**",
@@ -407,7 +416,7 @@
         "indexNow": "$HOME/.local/bin/indexnow submit --host gitsync.md --key-dir site --confirm",
         "notes": "Site source: site/ (hand-written HTML; Cloudflare Pages deploys main). New guide: site/blog/<slug>.html, copying the head and layout of an existing guide such as site/blog/git-lfs-ios.html; media in site/blog/<slug>/. Canonical URLs and internal links are extensionless (https://gitsync.md/blog/<slug>). Required: description, og:title/description/url/image and twitter:card; og:image and twitter:image pointing to a local 1200x630 PNG at site/social/blog/<slug>.png with matching width, height, type and alt meta (scripts/build_social_cards.py crashes when run whole on main, so call its render(title, category, path) function directly from a short Python snippet); BlogPosting JSON-LD with author.url https://gitsync.md/about and a visible /about author link; exactly one BreadcrumbList Home > /blog/ > page with matching visible breadcrumbs. By hand: the card and JSON-LD entry in site/blog/index.html, a <loc> in site/sitemap.xml (it must list exactly the indexable pages), a link from at least one related guide, and an llms.txt entry when relevant. Header CTA is /#download; the aside CTA is /v/web-homepage-<NNN> with a number not used by another page (existing posts use 101-110); Google Play: https://play.google.com/store/apps/details?id=com.bontecou.syncmd. Comparison pages go in site/compare/, free tools in site/tools/<slug>.html (client-side only). English only."
       },
-      "aso": { "appId": "6758960270", "autonomy": "apply", "play": { "packageName": "com.bontecou.syncmd", "repoListing": { "title": "android/app/src/main/play/listings/{locale}/title.txt", "shortDescription": "android/app/src/main/play/listings/{locale}/short-description.txt", "fullDescription": "android/app/src/main/play/listings/{locale}/full-description.txt" } } },
+      "aso": { "appId": "6758960270", "autonomy": "apply", "researchFrom": "2027-01-13", "play": { "packageName": "com.bontecou.syncmd", "repoListing": { "title": "android/app/src/main/play/listings/{locale}/title.txt", "shortDescription": "android/app/src/main/play/listings/{locale}/short-description.txt", "fullDescription": "android/app/src/main/play/listings/{locale}/full-description.txt" } } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
       "parity": {"ios": ["Sync.md", "SyncWidget", "SharedSources", "Packages"], "android": ["android"], "manifest": "android/FEATURE_PARITY.md", "notes": "iOS leads; the Android app is catching up to it. The Obsidian plugin, the workers and oauth-server aren't apps and aren't compared."},
       "siteAudit": {
@@ -459,6 +468,28 @@
       },
       "notes": "iOS app with a custom keyboard extension (InstaReply/InstaReply.xcodeproj, schemes InstaReply and InstaReplyKeyboard) plus a Cloudflare worker under worker/onboarding-analytics. The app has no test target, so the runner checks that it builds and runs the worker's tests and typecheck; GitHub CI (.github/workflows/ci.yml) runs the worker checks too. Check visible changes on the job's simulator with argent."
     },
+    "codybontecou/imghost": {
+      "executor": "cloudflare",
+      "macRelay": true,
+      "checksOn": "mac",
+      "checks": [
+        "xcodebuild build -project frontend/imghost/imghost.xcodeproj -scheme imghost -destination 'generic/platform=iOS Simulator' -quiet CODE_SIGNING_ALLOWED=NO",
+        "cd backend/img-host && npm ci --no-audit --no-fund && npx tsc --noEmit -p . && npm test"
+      ],
+      "devices": {
+        "ios": { "deviceType": "iPhone 17" }
+      },
+      "notes": "imghost (App Store 6758588596, com.codybontecou.imghost): iOS and macOS image host app with share extensions (frontend/imghost/imghost.xcodeproj, schemes imghost, ShareExtension, imghostMac, MacShareExtension), a Cloudflare Worker backend with D1 (backend/img-host, vitest tests) and a static landing site (landing/). Follow CLAUDE.md: backend JSON uses snake_case, and Debug builds point at the production backend on purpose. GitHub CI (.github/workflows/ci.yml) runs the backend typecheck and tests on Ubuntu; the iOS Simulator build runs only in these runner checks. Check visible changes on the job's simulator with argent. Never deploy the Worker or run remote D1 migrations from a job: say in the PR when a change needs a deploy or migration. It has paying subscribers: keep purchases and existing uploads working."
+    },
+    "codybontecou/pocketcut": {
+      "executor": "cloudflare",
+      "checks": [
+        "npm ci --no-audit --no-fund",
+        "npm run typecheck --workspaces --if-present && npm run check:contracts",
+        "npm test && npm run social-api:types"
+      ],
+      "notes": "Elide (App Store 6796594117, tech.isolated.rescript), a transcript-based media editor. npm workspaces: Elide Studio (apps/studio, a Tauri 2 app for macOS, iOS and Android with Rust under apps/studio/src-tauri), the original web client (apps/web), the site (apps/site), the social-api Worker (apps/social-api) and shared packages (packages/core, workflows, platform-tauri, platform-web). The checks mirror .github/workflows/ci.yml; native Tauri builds aren't part of them, so say in the PR when a change touches Rust or native code and needs a device build. Keep editing, transcription and source media local by default; AI features stay consent-gated. Keep release ledgers and docs truthful: never record a build, review or test result that didn't happen. Store builds ship by hand."
+    },
     "isolated-tech/tether": {
       "executor": "cloudflare",
       "macRelay": true,
@@ -486,7 +517,8 @@
           "install": "xcodebuild build -project IsoMe.xcodeproj -scheme IsoMe -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot-install -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM='' && for app in .derived/isobot-install/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
         },
         "android": {
-          "avd": "isobot-api35"
+          "avd": "isobot-api35",
+          "install": "cd android && ./gradlew --console=plain --no-daemon :app:installMapQa"
         }
       },
       "notes": "iOS app (Xcode project IsoMe.xcodeproj, scheme IsoMe) plus Android under android/. The runner's checks run the IsoMe XCTest suite on the job's simulator (scripts/test-ios.sh), like PR CI, except one StoreKit restore test that waits forever on an Apple Account prompt on a simulator without App Store sign-in. Android's emulator suite takes hours and runs nightly in CI (android-heavy-tests.yml), so for Android changes run just the relevant connected tests through the isobot shell, e.g. `cd android && ./gradlew :app:connectedMapQaAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=<the test classes you touched>`, plus the unit tests in android-tests.yml.",
@@ -495,7 +527,9 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "0e1fd2af-8434-4364-a635-ef57be220fa4",
-        "perDay": 3,
+        "perWeek": 1,
+        "mix": ["new", "refresh"],
+        "focus": "Location history: finding, viewing, exporting, importing and keeping it on iPhone, Android and Apple Watch, and the apps people use for it. Write no more guides on how long a citizen of one country can stay in another.",
         "allowedPaths": [
           "marketing/content/**",
           "marketing/scripts/build_seo_pages.py",
@@ -527,7 +561,7 @@
         "indexNow": "$HOME/.local/bin/indexnow submit --host whereday.com --key-dir marketing/public --confirm",
         "notes": "Site source: marketing/ (Cloudflare Pages deploys main). New article: body HTML in marketing/content/<slug>.html (sections with h2 ids, an article-toc nav, no <html>/<head>). Add a PAGES entry in marketing/scripts/build_seo_pages.py with path /blog/<slug>/, section Guides, section_path /blog/, breadcrumb, type BlogPosting, title ('… — Whereday'), headline, description, lede, published, modified, source, optional image/image_alt from /screenshots/, and RELATED next steps. Add a visible link in marketing/public/blog/index.html (the build syncs its JSON-LD). Run python3 marketing/scripts/build_site.py and commit all regenerated marketing/public output; never patch generated HTML. Tools go under /tools/ with local_file_tool: true (no analytics) and get linked from /tools/. App Store CTA: https://apps.apple.com/app/id6761960794 ('Download free for iPhone'). Real dates; change modified only on a material update. Example data is synthetic and labelled as such. Keep the distinction between new-user plans and existing-user rights. English only."
       },
-      "aso": { "appId": "6761960794", "autonomy": "apply", "mustKeep": ["iso.me"], "notes": "iso.me is the app's former name (renamed to Whereday in 2.0, Nov 2026). People still search the App Store for it: Whereday ranked #1 for iso.me until Apple stopped matching the old name on Dec 12, 2026. Keep iso.me in the App Store keyword field.", "play": { "packageName": "com.bontecou.whereday", "repoListing": { "title": "metadata/whereday/play/{locale}/title.txt", "shortDescription": "metadata/whereday/play/{locale}/short_description.txt", "fullDescription": "metadata/whereday/play/{locale}/full_description.txt" } } },
+      "aso": { "appId": "6761960794", "autonomy": "apply", "researchFrom": "2027-01-13", "mustKeep": ["iso.me"], "notes": "iso.me is the app's former name (renamed to Whereday in 2.0, Nov 2026). People still search the App Store for it: Whereday ranked #1 for iso.me until Apple stopped matching the old name on Dec 12, 2026. Keep iso.me in the App Store keyword field.", "play": { "packageName": "com.bontecou.whereday", "repoListing": { "title": "metadata/whereday/play/{locale}/title.txt", "shortDescription": "metadata/whereday/play/{locale}/short_description.txt", "fullDescription": "metadata/whereday/play/{locale}/full_description.txt" } } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
       "parity": {"ios": ["IsoMe", "IsoMeWidget", "Shared"], "android": ["android"], "notes": "Earlier iOS-to-Android reconciliation is in android/PARITY_RECONCILIATION.md and android/ios-baseline.json, and output parity (exports, imports, file names, distances) is pinned by the *ParityTest.kt suites under android/. The watch app isn't compared."},
       "siteAudit": {
@@ -587,7 +621,7 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "b399ac99-f23c-40ca-8817-00d4316e8934",
-        "perDay": 3,
+        "perWeek": 0,
         "allowedPaths": [
           "website-content/guides/**",
           "scripts/website/test_*.py",
@@ -645,7 +679,7 @@
         "indexNow": "$HOME/.local/bin/indexnow submit --host vox.isolated.tech --key-dir website --confirm",
         "notes": "Site sources: website-content/; everything in website/ is generated and committed (Cloudflare Pages deploys main). New guide: website-content/guides/<slug>.html, starting with a JSON comment {slug (equal to the filename), title, description, subtitle, eyebrow, requirements, published, modified, image: /screenshots/...}, then body HTML (answer-box, toc nav, h2 ids, relative links like ../other-slug/). Add \"section\": \"compare\" for /compare/. By hand: a card and JSON-LD entry in website-content/pages/blog/index.html, contextual links from related guides and docs, an entry in website-content/llms.txt, and an English campaign in downloads.json (unique, 30 characters max). Then run build_locales.py --extract, translate every new or changed key in all 22 non-English locales/*.json (metadata status requires-human-review, source machine; follow docs/localization-glossary.md; keep app UI labels, URLs, code and placeholders exact), run build_locales.py --sync-campaigns, then npm run website:build && npm run website:check, and commit the generated website/**. Never set VOX_WEBSITE_PILOT. Don't touch the shared nav or footer (that regenerates the privacy pages). App Store links come from downloads.json."
       },
-      "aso": { "appId": "6758967337", "autonomy": "apply", "play": { "packageName": "md.vox.android", "notes": "The Play listing must describe the Wear OS app and its watch-face complication: Google rejected the Wear OS release (December 2026) when an earlier rewrite dropped that section. Keep the \"On your Wear OS watch\" section whole.", "repoListing": { "title": "apps/android/play-console/listing/{locale}/title.txt", "shortDescription": "apps/android/play-console/listing/{locale}/short-description.txt", "fullDescription": "apps/android/play-console/listing/{locale}/full-description.txt" } } },
+      "aso": { "appId": "6758967337", "autonomy": "apply", "researchFrom": "2027-01-13", "play": { "packageName": "md.vox.android", "notes": "The Play listing must describe the Wear OS app and its watch-face complication: Google rejected the Wear OS release (December 2026) when an earlier rewrite dropped that section. Keep the \"On your Wear OS watch\" section whole.", "repoListing": { "title": "apps/android/play-console/listing/{locale}/title.txt", "shortDescription": "apps/android/play-console/listing/{locale}/short-description.txt", "fullDescription": "apps/android/play-console/listing/{locale}/full-description.txt" } } },
       "pricing": { "autonomy": "apply", "siteIssues": true },
       "parity": {"ios": ["Voxboard", "Voxboard App Shared", "Voxboard Keyboard", "Voxboard Share Extension", "Voxboard Widget", "Voxboard Watch", "Voxboard Watch Shared", "Voxboard Watch Widget", "Packages/VoxboardShared"], "android": ["apps/android"], "shared": ["Packages/contracts", "Packages/vox-core-rust"], "notes": "Earlier parity work and its capability ledger: docs/android-ios-parity-execution-plan.md and docs/android-*-parity-*.md. Family plans and discounted family upgrades are deliberately Apple-only (docs/architecture/adr-0024-android-individual-only-monetization.md). The Apple Watch app's counterpart is the Wear OS app under apps/android, so watch features are compared; the Mac app isn't. Markdown written to the vault and its paths must match across platforms (docs/architecture/adr-0002-exact-markdown-logical-path-parity.md)."},
       "siteAudit": {
@@ -699,9 +733,9 @@
       ],
       "devices": {
         "ios": { "deviceType": "iPhone 17" },
-        "android": { "avd": "isobot-api35" }
+        "android": { "avd": "isobot-api35", "install": "([ -d node_modules ] || npm ci --no-audit --no-fund) && EXPO_PUBLIC_SAMPLE_DATA=1 EXPO_PUBLIC_ALLOW_SAMPLE=1 npx expo prebuild --platform android --no-install && cd android && EXPO_PUBLIC_SAMPLE_DATA=1 EXPO_PUBLIC_ALLOW_SAMPLE=1 ./gradlew --console=plain --no-daemon :app:installRelease" }
       },
-      "notes": "Expo (React Native) app for iPhone and Android, plus an Electron Mac app under desktop/ and a browser extension under extension/. Plain JavaScript with JSDoc, checked by tsc (checkJs); follow AGENTS.md (keep core/ free of dependencies and I/O, no network uploads of usage records, configure native code through app.json/Expo, never edit the generated ios/ and android/). The runner's checks match GitHub CI (.github/workflows/check.yml). For app changes, build a Debug app on the job's simulator (npx expo run:ios --device $ISOBOT_IOS_SIMULATOR) with Metro started as EXPO_PUBLIC_SAMPLE_DATA=1, and run the Argent e2e tests in .argent/e2e that cover what you touched (argent e2e run <name> --platform ios --device $ISOBOT_IOS_SIMULATOR; run onboarding-first-note first on a fresh install). Simulators have no Screen Time data, so use sample mode. Desktop e2e tests (platform chromium) need an unlocked console session on the Mac."
+      "notes": "Expo (React Native) app for iPhone and Android, plus an Electron Mac app under desktop/ and a browser extension under extension/. Plain JavaScript with JSDoc, checked by tsc (checkJs); follow AGENTS.md (keep core/ free of dependencies and I/O, no network uploads of usage records, configure native code through app.json/Expo, never edit the generated ios/ and android/). The runner's checks match GitHub CI (.github/workflows/check.yml). For app changes, build a Debug app on the job's simulator (npx expo run:ios --device $ISOBOT_IOS_SIMULATOR) with Metro started as EXPO_PUBLIC_SAMPLE_DATA=1, and run the Argent e2e tests in .argent/e2e that cover what you touched (argent e2e run <name> --platform ios --device $ISOBOT_IOS_SIMULATOR; run onboarding-first-note first on a fresh install). Simulators have no Screen Time data, so use sample mode. For Android, the runner installs a standalone sample build before the e2e tests (devices.android.install: prebuild, then Gradle installRelease with EXPO_PUBLIC_SAMPLE_DATA=1 and EXPO_PUBLIC_ALLOW_SAMPLE=1 (a Release build ignores sample mode without it; QA only, release scripts refuse it), signed with the debug key, no Metro needed); build the same way yourself through the isobot shell and run tests with argent e2e run <name> --platform android --device $ANDROID_SERIAL. A test that needs other bundle-time flags (EXPO_PUBLIC_SKIP_ONBOARDING, EXPO_PUBLIC_DEV_PRO) must rebuild with them itself. Desktop e2e tests (platform chromium) need an unlocked console session on the Mac."
     },
     "codybontecou/isobot": {
       "executor": "cloudflare",
@@ -750,7 +784,7 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "deploy.yml" },
         "openseoProjectId": "628a4296-f7f0-45fb-9652-73c134e3275a",
-        "perDay": 3,
+        "perWeek": 0,
         "allowedPaths": [
           "content/tutorials/*.mdx",
           "content/tutorials.generated.json",

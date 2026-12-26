@@ -132,6 +132,9 @@ export interface RepoPolicy {
 
 export type Executor = "local" | "cloudflare";
 
+export const CONTENT_TURNS = ["new", "refresh"] as const;
+export type ContentTurn = typeof CONTENT_TURNS[number];
+
 /**
  * One marketing site fed by the content train. Content jobs replace the repo's checks, protected paths and
  * release steps with these (they keep its devices, for verified walkthroughs and screenshots), never ship through the release train, and merge on `autonomy`.
@@ -141,8 +144,17 @@ export interface ContentConfig {
   site: string;
   /** The OpenSEO project for the site (list_projects). */
   openseoProjectId: string;
-  /** Content issues (and so research runs) per day. */
-  perDay: number;
+  /** Content issues (and so research runs) per day, 1-12. Set this or `perWeek`, not both. */
+  perDay?: number;
+  /** Pieces per week, 0-7, evenly spaced. 0 pauses new pieces; the weekly search report and AI audit still run. */
+  perWeek?: number;
+  /**
+   * What each piece must be, in turn: `["new", "refresh"]` alternates a new page and an update of an existing one,
+   * `["refresh"]` only updates. A turn passes once its piece is filed. Without it, research chooses freely.
+   */
+  mix?: ContentTurn[];
+  /** Which topics research should stick to or leave alone on this site. Goes to research only, not the builder. */
+  focus?: string;
   /** Files a content change may touch; anything else leaves the merge to a human. */
   allowedPaths: string[];
   /** Commands that build and validate the site; required to merge. */
@@ -200,6 +212,11 @@ export interface AsoAppConfig {
    * applied on an owner's ✅; apply: research and apply them without asking. Default propose.
    */
   autonomy?: "off" | "report" | "propose" | "apply";
+  /**
+   * YYYY-MM-DD: App Store listing research starts on this local day at the earliest, e.g. while someone is judging
+   * the last change by hand. Owner drafts and approved ones still apply; Google Play isn't affected.
+   */
+  researchFrom?: string;
   /** The App Store platform an approved proposal is written to. Default IOS. */
   platform?: "IOS" | "MAC_OS";
   /** The same app on Google Play: its ranks, weekly report and listing proposals run alongside the App Store's. */
@@ -368,6 +385,17 @@ export interface ParityLimits {
   hours?: [number, number];
   /** Repositories to audit, owner/repo. Default every repository with a `parity` block. */
   repos?: string[];
+  /**
+   * Parity builds each runner has going at once, revisions of their PRs included. They mostly wait on the runner's few
+   * test devices, so more of them side by side hold paid Containers open without finishing sooner. Default no limit.
+   */
+  maxBuilds?: number;
+  /**
+   * Where the builds of the audit's own issues run. "mac": on a Mac runner itself, not in a cloud sandbox that stays
+   * open (and billed) while it waits for that Mac. Each Mac claims one when it has room; with no Mac up they wait.
+   * Only issues isobot opened itself count, whatever a title says. Default: like the repository's other work.
+   */
+  executor?: "mac";
 }
 
 export interface SiteAuditLimits {
@@ -522,9 +550,9 @@ export interface SearchConsoleConfig {
 
 /** Apple Ads (Search Ads) management (appleAds.ts, docs/apple-ads.md). Credentials live in runner.env. */
 export interface AppleAdsConfig {
-  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the org, together. The owner sets it. */
+  /** The hard cap: the weekly budgets (daily budget × 7) of every enabled campaign in the ad account, together. The owner sets it. */
   weeklyCap: number;
-  /** The org's currency, which budgets and the cap are in. Default "USD". */
+  /** The ad account's currency, which budgets and the cap are in. Default "USD". */
   currency?: string;
   /** "report": read, report and enforce the cap only. "auto": also pause, cut bids and budgets, add negative keywords
    * and shift budget, after a first report-only week. "off": nothing. Default "report". */
@@ -535,13 +563,16 @@ export interface AppleAdsConfig {
   apps?: string[];
   /** Days of data each decision looks at. Default 14. */
   lookbackDays?: number;
-  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 20. */
+  /** A keyword that spent this much with no installs is paused (2× for an ad group, 3× for a campaign). Default 10. */
   pauseAfterSpend?: number;
-  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 5. */
+  /** A search term that spent this much with no installs becomes an exact negative keyword. Default 4. */
   negativeAfterSpend?: number;
-  /** Above this estimated cost per paying user a keyword's bid is cut by a quarter. Default 40. */
+  /** The share of a new paying user's first payment that ads may cost, worked out per app from its sales. Above it a
+   * keyword's bid is cut by a quarter. Default 0.7. */
+  maxCostShare?: number;
+  /** The most any app may pay per paying user, and the limit for one with too few sales to work it out. Default 20. */
   maxCostPerPayingUser?: number;
-  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 5. */
+  /** For an app with no paying users to estimate from: above this cost per install a keyword's bid is cut. Default 2. */
   maxCostPerInstall?: number;
   /** Changes made in one daily pass at most. Default 20. */
   maxChangesPerDay?: number;
@@ -572,6 +603,8 @@ export interface AsoLimits {
   reportWeekday?: number | null;
   /** Days between listing research runs per app. Default 7. */
   researchEveryDays?: number;
+  /** Days an App Store name, subtitle or keyword change stays live before research may draft the next one. 0 turns it off. Default 18. */
+  measureDays?: number;
   /** Local hours [from, to) research and reports run in. Default [8, 22]. */
   hours?: [number, number];
   /** Google service account key (JSON) for Play listings and Play Console reports. Default ~/.config/isobot/play-isobot-aso.json. */
@@ -1131,6 +1164,9 @@ export interface Labels {
  * control: the always-on control container on Cloudflare (docs/control.md). It leads only the `cloud` lane (the
  * duties in `cloudDuties`), takes it back whenever it's up, and builds only with ISOBOT_BUILDS=on.
  */
+/** What a runner builds (ISOBOT_BUILDS): everything, nothing new, or only the Macs' parity builds. */
+export type Builds = "on" | "off" | "parity";
+
 export type RunnerRole = "primary" | "builder" | "auto" | "control";
 
 export function runnerRole(value: string | undefined): RunnerRole {
@@ -1178,9 +1214,10 @@ export interface Environment {
   /**
    * ISOBOT_BUILDS: whether this runner claims and starts new builds (on by default; off by default for the control
    * role). Off, it still sees the jobs it already has through CI, merge and release, then builds nothing more:
-   * how a Mac hands building to the control container (docs/control.md, "Phase 4").
+   * how a Mac hands building to the control container (docs/control.md, "Phase 4"). "parity": it builds only what
+   * `parity.executor: "mac"` gives the Macs.
    */
-  builds: boolean;
+  builds: Builds;
   /**
    * This Mac's own limits, over the shared config's (applyRunnerLimits): ISOBOT_MAX_CONCURRENT_JOBS,
    * ISOBOT_DEVICES_IOS and ISOBOT_DEVICES_ANDROID. A laptop you also work on can take fewer jobs and devices.
@@ -1200,7 +1237,7 @@ export interface Environment {
   /** ISOBOT_GSC_OWNER: the Google account added as an owner of each site the Search Console reconcile verifies. */
   gscOwner?: string;
   /** Apple Ads API credentials (ISOBOT_APPLE_ADS_*), when the client id is set. */
-  appleAds?: { clientId: string; teamId: string; keyId: string; orgId: string; keyPath: string };
+  appleAds?: { clientId: string; teamId: string; keyId: string; adAccountId?: string; keyPath: string };
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1287,6 +1324,7 @@ function validateAppleAds(config: RunnerConfig, fail: (message: string) => never
     const v = a[key];
     if (v !== undefined && !(typeof v === "number" && v > 0)) fail(`appleAds.${key} must be more than 0`);
   }
+  if (a.maxCostShare !== undefined && !(typeof a.maxCostShare === "number" && a.maxCostShare > 0 && a.maxCostShare <= 1)) fail("appleAds.maxCostShare must be more than 0 and at most 1");
   if (a.maxChangesPerDay !== undefined && !(Number.isInteger(a.maxChangesPerDay) && a.maxChangesPerDay >= 0 && a.maxChangesPerDay <= 200)) fail("appleAds.maxChangesPerDay must be 0-200");
 }
 
@@ -1459,6 +1497,8 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("parity.minConfidence must be 0-1");
     if (c.weekday !== undefined && !(Number.isInteger(c.weekday) && c.weekday >= 0 && c.weekday <= 6)) fail("parity.weekday must be 0-6 (0 = Sunday)");
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("parity.hours must be [from, to], hours 0-24");
+    if (c.executor !== undefined && c.executor !== "mac") fail('parity.executor must be "mac" (or left out)');
+    if (c.maxBuilds !== undefined && !(Number.isInteger(c.maxBuilds) && c.maxBuilds >= 1 && c.maxBuilds <= 32)) fail("parity.maxBuilds must be 1-32");
     for (const r of c.repos ?? []) if (!config.repos[r]?.parity) fail(`parity.repos: ${r} has no parity block in repos`);
   }
   if (config.jobReview) {
@@ -1635,6 +1675,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!a.cli?.trim()) fail("aso.cli must be the ASO Tracker CLI's path");
     if (a.reportWeekday !== undefined && a.reportWeekday !== null && !(Number.isInteger(a.reportWeekday) && a.reportWeekday >= 0 && a.reportWeekday <= 6)) fail("aso.reportWeekday must be 0-6 or null");
     if (a.researchEveryDays !== undefined && !(Number.isInteger(a.researchEveryDays) && a.researchEveryDays >= 1 && a.researchEveryDays <= 90)) fail("aso.researchEveryDays must be 1-90");
+    if (a.measureDays !== undefined && !(Number.isInteger(a.measureDays) && a.measureDays >= 0 && a.measureDays <= 90)) fail("aso.measureDays must be 0-90");
     if (a.hours !== undefined && !(Array.isArray(a.hours) && a.hours.length === 2 && a.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && a.hours[0] < a.hours[1])) {
       fail("aso.hours must be [from, to) local hours with from < to");
     }
@@ -1799,7 +1840,11 @@ export function validateConfig(config: RunnerConfig): void {
       const c = policy.content;
       if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(c.site ?? "")) fail(`${name}: content.site must be a host name like example.com`);
       if (!/^[\w-]{8,}$/.test(c.openseoProjectId ?? "")) fail(`${name}: content.openseoProjectId must be an OpenSEO project id`);
-      if (!(Number.isInteger(c.perDay) && c.perDay >= 1 && c.perDay <= 12)) fail(`${name}: content.perDay must be 1-12`);
+      if ((c.perDay === undefined) === (c.perWeek === undefined)) fail(`${name}: content needs perDay or perWeek, not both`);
+      if (c.perDay !== undefined && !(Number.isInteger(c.perDay) && c.perDay >= 1 && c.perDay <= 12)) fail(`${name}: content.perDay must be 1-12`);
+      if (c.perWeek !== undefined && !(Number.isInteger(c.perWeek) && c.perWeek >= 0 && c.perWeek <= 7)) fail(`${name}: content.perWeek must be 0-7`);
+      if (c.mix !== undefined && !(Array.isArray(c.mix) && c.mix.length > 0 && c.mix.every(turn => CONTENT_TURNS.includes(turn)))) fail(`${name}: content.mix must list "new" and/or "refresh"`);
+      if (c.focus !== undefined && (typeof c.focus !== "string" || !c.focus.trim())) fail(`${name}: content.focus must be a non-empty text`);
       if (!Array.isArray(c.allowedPaths) || c.allowedPaths.length === 0) fail(`${name}: content.allowedPaths must list the site's files`);
       if (c.minReviewConfidence !== undefined && !(c.minReviewConfidence > 0 && c.minReviewConfidence <= 1)) fail(`${name}: content.minReviewConfidence must be in (0, 1]`);
       if (c.autonomy !== undefined && !["off", "pr", "merge"].includes(c.autonomy)) fail(`${name}: unknown content.autonomy "${c.autonomy}"`);
@@ -1816,6 +1861,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (policy.aso) {
       const a = policy.aso;
       if (!/^\d{6,12}$/.test(a.appId ?? "")) fail(`${name}: aso.appId must be an App Store app id`);
+      if (a.researchFrom !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(a.researchFrom) || Number.isNaN(Date.parse(a.researchFrom)))) fail(`${name}: aso.researchFrom must be YYYY-MM-DD`);
       if (a.locale !== undefined && !/^[a-z]{2,3}(-[A-Za-z0-9]{2,4})*$/.test(a.locale)) fail(`${name}: aso.locale must be an App Store Connect locale like en-US`);
       if (a.storefront !== undefined && !/^[a-z]{2}$/.test(a.storefront)) fail(`${name}: aso.storefront must be a two-letter storefront like us`);
       if (a.autonomy !== undefined && !["off", "report", "propose", "apply"].includes(a.autonomy)) fail(`${name}: unknown aso.autonomy "${a.autonomy}"`);
@@ -2054,8 +2100,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
     throw new Error(`ISOBOT_RUNNER_ROLE=${role} needs ISOBOT_HEARTBEAT_URL (…/ping/<token>): the leader lease lives in the watchdog`);
   }
   const buildsSetting = env.ISOBOT_BUILDS?.trim().toLowerCase();
-  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on" or "off", not "${env.ISOBOT_BUILDS}"`);
-  const builds = buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control";
+  if (buildsSetting && !/^(on|off|1|0|true|false|yes|no|parity)$/.test(buildsSetting)) throw new Error(`ISOBOT_BUILDS must be "on", "off" or "parity", not "${env.ISOBOT_BUILDS}"`);
+  const builds: Builds = buildsSetting === "parity" ? "parity" : (buildsSetting ? /^(on|1|true|yes)$/.test(buildsSetting) : role !== "control") ? "on" : "off";
   const imap = imapAccounts(env);
   const home = env.ISOBOT_HOME ?? path.join(homedir(), "Library", "Application Support", "isobot");
   return {
@@ -2091,16 +2137,16 @@ export function loadEnvironment(env: NodeJS.ProcessEnv = process.env): Environme
   };
 }
 
-/** Apple Ads API credentials: all four ids, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
+/** Apple Ads API credentials: the three ids Apple shows, the ad account id when there are several, and the private key's path (default ~/.config/isobot/apple-ads.pem). */
 function appleAdsEnv(env: NodeJS.ProcessEnv): Environment["appleAds"] {
   const get = (name: string) => env[`ISOBOT_APPLE_ADS_${name}`]?.trim() || "";
   const clientId = get("CLIENT_ID");
   if (!clientId) return undefined;
-  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), orgId = get("ORG_ID");
-  if (!teamId || !keyId || !orgId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID, ISOBOT_APPLE_ADS_KEY_ID and ISOBOT_APPLE_ADS_ORG_ID");
-  if (!/^\d+$/.test(orgId)) throw new Error("ISOBOT_APPLE_ADS_ORG_ID must be the org's numeric id");
+  const teamId = get("TEAM_ID"), keyId = get("KEY_ID"), adAccountId = get("AD_ACCOUNT_ID") || undefined;
+  if (!teamId || !keyId) throw new Error("ISOBOT_APPLE_ADS_CLIENT_ID needs ISOBOT_APPLE_ADS_TEAM_ID and ISOBOT_APPLE_ADS_KEY_ID");
+  if (adAccountId && !/^\d+$/.test(adAccountId)) throw new Error("ISOBOT_APPLE_ADS_AD_ACCOUNT_ID must be the ad account's numeric id");
   const keyPath = (get("KEY") || "~/.config/isobot/apple-ads.pem").replace(/^~(?=\/)/, homedir());
-  return { clientId, teamId, keyId, orgId, keyPath };
+  return { clientId, teamId, keyId, adAccountId, keyPath };
 }
 
 function envLimit(env: NodeJS.ProcessEnv, name: string, min: number, max: number): number | undefined {

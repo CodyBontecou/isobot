@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { pendingWork, Store } from "./store.js";
+import { pendingWork, Store, type HistoryJob } from "./store.js";
 
 test("enqueue is idempotent while active and re-queues after a finish", () => {
   const store = new Store(":memory:");
@@ -83,4 +83,19 @@ test("pending work: queued jobs that could start, not ones behind their reposito
   store.enqueue("o", "site", 6, "A fix beside the post");
   store.enqueue("o", "site", 7, "The next post", "content");
   assert.deepEqual(pendingWork(store).map(job => job.id).sort(), ["o/free#4", "o/site#6"], "a fix isn't held up by its site's post; the next post is");
+});
+
+test("pending work: a parity job held by parity.maxBuilds doesn't count, another runner's or an ordinary one does", () => {
+  const job = (id: string, title: string, runner: string | null, state: string) => ({ id, owner: "o", repo: id, title, runner, state, kind: "issue" }) as unknown as HistoryJob;
+  const jobs = [
+    job("a", "iOS parity: building", null, "building"),
+    job("b", "Android parity: held here", null, "queued"),
+    job("c", "Android parity: free on the other runner", "laptop", "queued"),
+    job("d", "Fix the parity: table", null, "queued"),
+  ];
+  const store = { historyInState: (...states: string[]) => jobs.filter(j => states.includes(j.state)) };
+  assert.deepEqual(pendingWork(store, 1).map(j => j.id), ["c", "d"]);
+  assert.deepEqual(pendingWork(store, 2).map(j => j.id), ["b", "c", "d"]);
+  assert.deepEqual(pendingWork(store).map(j => j.id), ["b", "c", "d"], "no limit unless it's set");
+  assert.deepEqual(pendingWork(store, 1, true).map(j => j.id), ["d"], "parity on the Macs never holds up cloud work");
 });

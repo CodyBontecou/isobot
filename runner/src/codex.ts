@@ -5,14 +5,14 @@ import path from "node:path";
 import {
   BUILDER_RULES, CONTENT_REVIEW_RULES, mediaEnv, openShellTool, parseReview, parseTriage, parseVerdicts, RELEASE_NOTES_RULES, RELEASE_NOTES_SCHEMA,
   releaseNotesPrompt, REVIEW_RULES, REVIEW_SCHEMA, reviewPrompt, revisePrompt, implementPrompt, securityPrompt, TRIAGE_RULES, TRIAGE_SCHEMA, triagePrompt,
-  VERIFY_RULES, VERIFY_SCHEMA, verifyPrompt,
+  VERIFY_RULES, VERIFY_SCHEMA, verifyPrompt, WHATS_NEW_TRANSLATION_RULES, WHATS_NEW_TRANSLATION_SCHEMA, whatsNewTranslationPrompt,
   type AgentRun, type Builder, type ConcernVerdict, type ExecFn, type JobDevices, type McpServer, type ImplementInput, type ReviewInput, type ReviseInput,
   type SecurityReview, type SecurityReviewInput, type SessionTools, type ShellToolFactory, type TriageInput, type VerifyInput,
 } from "./builder.js";
 import { MATCH_RULES, MATCH_SCHEMA, matchPrompt, parseMatches, type IssueMatch, type MatchInput } from "./issueHygiene.js";
 import type { RunnerConfig } from "./config.js";
 import { classifyModelFailure, TransientError } from "./errors.js";
-import { cleanNotes, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { cleanNotes, cleanTranslations, type ReleaseNotes, type ReleaseNotesInput, type WhatsNewTranslationInput } from "./launch.js";
 import { parseSecurityReview, PR_SECURITY_SCHEMA, prSecurityRules } from "./prSecurity.js";
 import { run, tail, workerEnv, type PauseClock, type RunResult } from "./proc.js";
 import type { Review, TriageResult } from "./builder.js";
@@ -311,6 +311,13 @@ export class CodexBuilder implements Builder {
       cwd, prompt: releaseNotesPrompt(input), rules: RELEASE_NOTES_RULES, access: "none", timeoutMs: 10 * 60_000, schema: RELEASE_NOTES_SCHEMA,
     }));
     return cleanNotes(structured(result, "release notes"));
+  }
+
+  async translateWhatsNew(input: WhatsNewTranslationInput): Promise<Record<string, string>> {
+    const result = await this.inEmptyDir(cwd => this.call({
+      cwd, prompt: whatsNewTranslationPrompt(input), rules: WHATS_NEW_TRANSLATION_RULES, access: "none", timeoutMs: 10 * 60_000, schema: WHATS_NEW_TRANSLATION_SCHEMA,
+    }));
+    return cleanTranslations(structured(result, "What's New translation"), input.locales);
   }
 
   /** Runs with no repository: data-only prompts get an empty folder (locally) or the Container's home. */
