@@ -186,7 +186,8 @@ their own Container and use next to nothing on the Mac, so they don't take its s
 Two limits remain: one content build and one issue build per repository at a time (two posts to one site would edit
 the same shared files, while a fix shouldn't wait out a post that can take two hours), and
 `maxCloudJobs` (default 8) across all repositories, as a cost backstop. Parity builds have their own, lower limit,
-[`parity.maxBuilds`](parity.md#settings).
+[`parity.maxBuilds`](parity.md#settings), and with [`parity.executor: "mac"`](parity.md#mac) they are local builds: they
+take a slot and follow the governor.
 
 ### Priority order
 
@@ -1881,7 +1882,10 @@ and a PR from a fork is refused. `isobot:stop` stops it like any job.
 Builders run with Claude Code's shell sandbox on. It allows writes to the
 workspace, the temp directory and common toolchain caches (DerivedData,
 CoreSimulator, SwiftPM, npm, Gradle…), and blocks reads of credential folders
-and runner state. If a build needs another location, add it under
+and runner state. The owner's own files are closed too (`personalPaths` in `runner/src/builder.ts`): documents,
+downloads, photos, mail, messages, browser profiles, Claude's transcripts, and every checkout beside isobot's own
+(`~/dev`). The same holds for the runner's checks and the commands a cloud build sends over the relay.
+`~/Library/Containers` stays readable, because Mac app tests need it. If a build needs another location, add it under
 `builder.settings.sandbox.filesystem.allowWrite` in `runner/config/isobot.json`.
 Builders don't get your global git config or `gh` login, so private package
 dependencies that need credentials won't resolve inside a build.

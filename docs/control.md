@@ -136,6 +136,9 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
    drops its copy once the new claim shows up.
 3. To go back, flip the two settings again.
 
+`ISOBOT_BUILDS=parity` is in between: that Mac builds only the parity audit's issues, which `parity.executor: "mac"`
+keeps off the cloud ([parity](parity.md#mac)), and still hands everything else to a runner that builds.
+
 ## Restarts and updates
 
 - The cron starts the runner if it isn't running. Five starts in 30 minutes count as a crash loop: then it starts

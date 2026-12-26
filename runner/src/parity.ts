@@ -208,7 +208,7 @@ export class ParityAudit {
   constructor(private deps: ParityDeps) {}
 
   private now(): Date { return this.deps.now?.() ?? new Date(); }
-  get limits(): Required<Omit<ParityLimits, "repos" | "maxBuilds">> & Pick<ParityLimits, "repos" | "maxBuilds"> {
+  get limits(): Required<Omit<ParityLimits, "repos" | "maxBuilds" | "executor">> & Pick<ParityLimits, "repos" | "maxBuilds" | "executor"> {
     return { autoApprove: false, issuesPerPass: 3, fileIssues: true, minConfidence: 0.75, weekday: 3, hours: [2, 8], ...this.deps.config.parity };
   }
 

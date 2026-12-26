@@ -82,6 +82,8 @@ export interface PursuitDeps {
   store: Store;
   /** config.parity.maxBuilds: parity jobs held by it don't count as pending work. */
   maxParityBuilds?: number;
+  /** config.parity.executor is "mac": parity jobs wait for a Mac's own slot, so none count as pending work. */
+  parityOnMacs?: boolean;
   github: {
     issue(owner: string, repo: string, number: number): Promise<Pick<Issue, "state" | "title" | "body" | "labels" | "url">>;
     note(owner: string, repo: string, number: number, body: string): Promise<string>;
@@ -242,7 +244,7 @@ export async function pursuePrs(deps: PursuitDeps, now = new Date()): Promise<Pu
   const result: PursuitResult = { continued: [], closed: [], owner: [], skipped: [] };
   if (!(deps.leading ?? true)) return result;
   // Only idle capacity: work queued on any runner that could start goes first (pendingWork).
-  if (pendingWork(store, deps.maxParityBuilds).length > 0) return result;
+  if (pendingWork(store, deps.maxParityBuilds, deps.parityOnMacs).length > 0) return result;
   const candidates: HistoryJob[] = store.historyInState("pr_open")
     .filter(job => job.prNumber !== null && job.kind === "issue" && deps.canMerge(job))
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
