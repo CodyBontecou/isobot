@@ -17,7 +17,7 @@ const key = (what: string) => `train:${REPO}:${what}`.toLowerCase();
 const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute);
 
 function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: Date; fastLane?: FastLaneConfig; listing?: (owner: string, repo: string) => Promise<string | null>;
-  gate?: GateConfig; extra?: Partial<ProductionDeps> } = {}) {
+  gate?: GateConfig; extra?: Partial<ProductionDeps>; reservedVersions?: string[] } = {}) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: {
@@ -26,6 +26,7 @@ function setup(opts: { production?: ProductionConfig; status?: AppStatus; now?: 
       production: opts.production ?? {},
       ...(opts.fastLane ? { fastLane: opts.fastLane } : {}),
       ...(opts.gate ? { gate: opts.gate } : {}),
+      ...(opts.reservedVersions ? { reservedVersions: opts.reservedVersions } : {}),
     } },
   };
   const store = new Store(":memory:");
@@ -128,6 +129,48 @@ test("the owner's ready label sends a weekly release before its hold ends: it st
   // Each change's reporters hear once 3.0.5 is live (reporters.ts).
   const release = JSON.parse(t.store.cursor(`reporters-release:appstore:${REPO.toLowerCase()}/86`)!);
   assert.deepEqual([release.version, release.appId, release.gradual], ["3.0.5", "6758967337", true]);
+});
+
+test("a TestFlight build on a reserved version line never goes to the App Store; its changes ride with the next build", async () => {
+  // Health.md, 2026-12-27: the train uploaded main as 4.90.1, the family beta's line, before reservedVersions existed.
+  const reservedVersions = ["^4\\.90\\."];
+  const t = setup({ reservedVersions });
+  t.betas([
+    entry("3.0.5", "202611201000", local(20, 10), [job(85, "One-tap recording")]),
+    entry("4.90.1", "202611211000", local(21, 10), [job(86, "Bedtime averages")]),
+    entry("3.0.5", "202611231000", local(23, 10), [job(87, "Too fresh")]),
+  ]);
+  for (const build of ["202611201000", "202611211000", "202611231000"]) t.beta.set(build, "IN_BETA_TESTING");
+  await t.run();
+  const issue = t.releaseIssue()!;
+  assert.equal(issue.title, "Release 3.0.5 to the App Store", "not 4.90.1, the newest soaked build");
+  assert.match(issue.body, /TestFlight build \*\*3\.0\.5 \(202611201000\)\*\*/);
+  assert.doesNotMatch(issue.body, /Bedtime averages/, "built after the pick: next week's");
+
+  // A build of the train's own line after the reserved one carries its changes.
+  const u = setup({ reservedVersions });
+  u.betas([
+    entry("4.90.1", "202611211000", local(21, 10), [job(86, "Bedtime averages")]),
+    entry("3.0.5", "202611220900", local(22, 9), [job(87, "Lock screen fix")]),
+  ]);
+  u.beta.set("202611211000", "IN_BETA_TESTING").set("202611220900", "IN_BETA_TESTING");
+  await u.run();
+  assert.equal(u.releaseIssue()!.title, "Release 3.0.5 to the App Store");
+  assert.match(u.releaseIssue()!.body, /#86 Bedtime averages[\s\S]*#87 Lock screen fix/);
+
+  // Once a release after it is on the App Store, the reserved build leaves the history; before that it stays.
+  const v = setup({ reservedVersions, status: { version: "3.0.6", state: "READY_FOR_DISTRIBUTION" } });
+  v.betas([
+    entry("3.0.6", "202611200900", local(20, 9), [job(84, "Released")]),
+    entry("4.90.1", "202611211000", local(21, 10), [job(86, "Bedtime averages")]),
+    entry("3.0.6", "202611220900", local(22, 9), [job(87, "Lock screen fix")]),
+    entry("4.90.2", "202611231000", local(23, 10), [job(88, "Later reserved")]),
+    entry("3.0.7", "202611240900", local(24, 9), [job(89, "Too fresh")]),
+  ]);
+  await v.run();
+  const left = JSON.parse(v.store.cursor(key("betas"))!) as BetaBuild[];
+  assert.deepEqual(left.map(e => e.version), ["4.90.2", "3.0.7"]);
+  assert.equal(v.releaseIssue(), undefined, "a reserved build is never picked, soaked or not");
 });
 
 test("every week, the first one included, goes on its own after the hold, and only once per week", async () => {

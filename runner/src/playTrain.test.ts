@@ -105,6 +105,36 @@ test("helpers: PR numbers, path prefixes, Play names", () => {
   assert.equal(highestName(["2.0.5", "41 (2.0.10)", "beta"]), "2.0.10");
 });
 
+test("a reserved version line (another process's beta) never becomes the next versionName; its code still counts", async () => {
+  assert.equal(highestName(["3.5.10", "57 (4.90.1)", "4.90.0"], v => /^4\.90\./.test(v)), "3.5.10");
+  assert.equal(highestName(["57 (4.90.1)"], v => /^4\.90\./.test(v)), null);
+  // Health.md, 2026-12-27: the family beta's 4.90.1 (57) on its closed track made the train pick 4.90.1 (58) for main.
+  const t = setup({ reservedVersions: ["^2\\.90\\."] });
+  t.play.tracks.push({ track: "Family beta", releases: [{ name: "2.90.1", versionCodes: ["57"], status: "completed" }] });
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.ship()[0].number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  const d = t.github.dispatches[0];
+  assert.deepEqual([d.inputs.version_code, d.inputs.version_name], ["58", "2.0.7"], "above the family beta's code, the train's own name line");
+});
+
+test("without reservedVersions every track's name still counts (unchanged default)", async () => {
+  const t = setup();
+  t.play.tracks.push({ track: "Family beta", releases: [{ name: "2.90.1", versionCodes: ["57"], status: "completed" }] });
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.ship()[0].number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches[0].inputs.version_name, "2.90.2");
+});
+
 test("a version code an earlier run sent is never reused, even when Play never committed it", async () => {
   const t = setup();
   await t.run();
@@ -345,6 +375,10 @@ test("Play train config is validated", async () => {
   assert.throws(() => validateConfig(config), /playTrain.workflow/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, production: { userFraction: 0 } } };
   assert.throws(() => validateConfig(config), /playTrain.production.userFraction/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, reservedVersions: ["^4\\.90\\.", "("] } };
+  assert.throws(() => validateConfig(config), /playTrain.reservedVersions: "\(" isn't a valid regular expression/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, reservedVersions: "^4\\.90\\." as unknown as string[] } };
+  assert.throws(() => validateConfig(config), /playTrain.reservedVersions must be a list/);
   config.repos[REPO] = { checks: ["x"], playTrain: base };
   assert.throws(() => validateConfig(config), /Play train only makes sense where isobot merges/);
 });
@@ -739,6 +773,19 @@ test("adopting: nothing happens while the train runs a build, for a build older 
   t.advance(61);
   await t.run();
   assert.equal(t.store.cursor(key("builds")) ?? "", "", "already on production: not adopted");
+});
+
+test("adopting: an internal build on a reserved version line is never the train's", async () => {
+  const t = setup({ production: {}, reservedVersions: ["^2\\.90\\."] });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.play.tracks.find(x => x.track === "internal")!.releases = [{ name: "2.90.1", versionCodes: ["42"], status: "completed" }];
+  t.github.tags.set("android/v2.90.1", built);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "not adopted");
+  assert.equal(t.github.issues.get(`${REPO}#50`)?.state, "open", "the train's own ship issue stays open");
+  assert.equal(t.posted.filter(p => /outside the Play train|couldn't find/.test(p)).length, 0);
 });
 
 test("a day of ticks opens few Play edits: Google caps the edits created per day, and releases need them too", async () => {

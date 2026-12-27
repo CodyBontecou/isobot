@@ -343,6 +343,7 @@
         "project": "apps/apple/HealthMd.xcodeproj",
         "scheme": "HealthMd",
         "changelog": "apps/apple/CHANGELOG.md",
+        "reservedVersions": ["^4\\.90\\."],
         "prepare": ["make -C apps/apple prepare-healthmd-core-rust"],
         "everyHours": 24,
         "holdMinutes": 60,
@@ -357,6 +358,7 @@
       "playTrain": {
         "packageName": "com.healthmd.android",
         "name": "Health.md",
+        "reservedVersions": ["^4\\.90\\."],
         "everyHours": 24,
         "holdMinutes": 60,
         "paths": ["apps/android/", "packages/healthmd-core-rust/", "packages/contracts/"],

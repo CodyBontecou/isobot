@@ -689,6 +689,12 @@ export interface TrainConfig {
    * build goes to App Review as soon as App Store Connect has processed it, with no beta soak and no weekly slot.
    */
   fastLane?: FastLaneConfig;
+  /**
+   * Version lines another release process owns, as regular expressions matched against a marketing version (Health.md's
+   * hand-shipped family beta is `^4\\.90\\.`). The train never takes its next version from them, never keeps one as
+   * its own, and never adopts a build that carries one (train.ts reservedVersion).
+   */
+  reservedVersions?: string[];
 }
 
 export interface ExpoConfig {
@@ -755,6 +761,12 @@ export interface PlayTrainConfig {
    * only ever comes from the workflow's inputs.
    */
   bump?: PlayBumpConfig;
+  /**
+   * Version lines another release process owns, as regular expressions matched against a marketing version (Health.md's
+   * hand-shipped family beta is `^4\\.90\\.`). The train never takes its next versionName from them and never adopts
+   * a build that carries one; version codes still count, since Play's are global (train.ts reservedVersion).
+   */
+  reservedVersions?: string[];
 }
 
 export interface TrainChecksConfig {
@@ -1333,6 +1345,14 @@ function validateAppleAds(config: RunnerConfig, fail: (message: string) => never
   if (a.maxChangesPerDay !== undefined && !(Number.isInteger(a.maxChangesPerDay) && a.maxChangesPerDay >= 0 && a.maxChangesPerDay <= 200)) fail("appleAds.maxChangesPerDay must be 0-200");
 }
 
+function validateReservedVersions(patterns: unknown, what: string, fail: (message: string) => never): void {
+  if (patterns === undefined) return;
+  if (!Array.isArray(patterns) || !patterns.every(x => typeof x === "string" && x.trim())) fail(`${what} must be a list of regular expressions`);
+  for (const pattern of patterns as string[]) {
+    try { new RegExp(pattern); } catch { fail(`${what}: "${pattern}" isn't a valid regular expression`); }
+  }
+}
+
 export function validateConfig(config: RunnerConfig): void {
   const fail = (message: string): never => { throw new Error(`Invalid runner config: ${message}`); };
   if (!(config.pollSeconds >= 15)) fail("pollSeconds must be at least 15");
@@ -1698,6 +1718,7 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (policy.train) {
       const t = policy.train;
+      validateReservedVersions(t.reservedVersions, `${name}: train.reservedVersions`, fail);
       if (!/^\d{6,12}$/.test(t.appId ?? "")) fail(`${name}: train.appId must be a numeric App Store id`);
       if (!t.scheme) fail(`${name}: train needs a scheme`);
       if (t.project && t.workspace) fail(`${name}: train needs exactly one of project or workspace`);
@@ -1776,6 +1797,7 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (policy.playTrain) {
       const p = policy.playTrain;
+      validateReservedVersions(p.reservedVersions, `${name}: playTrain.reservedVersions`, fail);
       if (!/^[a-zA-Z][\w]*(\.[a-zA-Z][\w]*)+$/.test(p.packageName ?? "")) fail(`${name}: playTrain.packageName must be a Play package name`);
       if (p.workflow !== undefined && !/^[\w.-]+\.ya?ml$/.test(p.workflow)) fail(`${name}: playTrain.workflow must be a workflow file name`);
       if (!(p.everyHours >= 1)) fail(`${name}: playTrain.everyHours must be at least 1`);

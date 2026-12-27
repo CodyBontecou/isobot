@@ -7,7 +7,7 @@ import type { Notifier } from "./notify.js";
 import { lastSlot, nextSlot } from "./production.js";
 import { playUrl, PLAY_REVIEW_HOURS, recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
-import { compareVersions, nextVersion } from "./train.js";
+import { compareVersions, nextVersion, reservedVersion } from "./train.js";
 import type { TrainGateApi } from "./trainGate.js";
 
 /**
@@ -141,12 +141,15 @@ export function touches(files: string[], paths: string[] | undefined): boolean {
   return files.some(file => paths.some(p => file === p || file.startsWith(p.endsWith("/") ? p : `${p}/`)));
 }
 
-/** The highest MAJOR.MINOR.PATCH in Play's release names ("3.5.8", "42 (3.5.8)"). */
-export function highestName(names: string[]): string | null {
+/**
+ * The highest MAJOR.MINOR.PATCH in Play's release names ("3.5.8", "42 (3.5.8)"), leaving out names on a reserved line
+ * (`reservedVersions`: Health.md's family beta 4.90.x on its closed track).
+ */
+export function highestName(names: string[], reserved: (version: string) => boolean = () => false): string | null {
   let best: string | null = null;
   for (const name of names) {
     const m = /(\d+)\.(\d+)\.(\d+)/.exec(name);
-    if (m && (!best || compareVersions(m[0], best) > 0)) best = m[0];
+    if (m && !reserved(m[0]) && (!best || compareVersions(m[0], best) > 0)) best = m[0];
   }
   return best;
 }
@@ -286,6 +289,8 @@ export class PlayTrain {
     this.set(owner, repo, "adopt-checked", this.now().toISOString());
     const internal = await this.internalBuild(train.packageName);
     if (!internal) return;
+    // Another release process's version line (`reservedVersions`) is never the train's to adopt.
+    if (internal.name && reservedVersion(train.reservedVersions)(internal.name)) return;
     const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
     if (internal.code <= Math.max(0, ...builds.map(b => b.versionCode))) return;
     if (internal.code <= await this.productionCode(train.packageName)) return;
@@ -578,8 +583,11 @@ export class PlayTrain {
     return next;
   }
 
-  /** Reads Play's highest version code and name across tracks, inside a throwaway edit. */
-  async playVersions(pkg: string): Promise<{ code: number; name: string | null }> {
+  /**
+   * Reads Play's highest version code and name across tracks, inside a throwaway edit. Codes count on every phone track
+   * (Play's are global); names on a reserved line (`reserved`) don't.
+   */
+  async playVersions(pkg: string, reserved: (version: string) => boolean = () => false): Promise<{ code: number; name: string | null }> {
     const g = this.deps.google;
     const edit = await this.openEdit(pkg);
     try {
@@ -587,7 +595,7 @@ export class PlayTrain {
       // Phone tracks only: form-factor tracks ("wear:internal") use their own code range (Vox.md's Wear codes are the phone's + 1,000,000).
       const releases = (r?.tracks ?? []).filter(t => !t.track?.includes(":")).flatMap(t => t.releases ?? []);
       const code = Math.max(0, ...releases.flatMap(rel => (rel.versionCodes ?? []).map(Number)).filter(Number.isFinite));
-      return { code, name: highestName(releases.map(rel => rel.name ?? "")) };
+      return { code, name: highestName(releases.map(rel => rel.name ?? ""), reserved) };
     } finally {
       await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}`, { method: "DELETE" }).catch(() => undefined);
     }
@@ -596,7 +604,7 @@ export class PlayTrain {
   private async start(owner: string, repo: string, train: PlayTrainConfig, pending: Pending): Promise<void> {
     const { github, store } = this.deps;
     const name = `${owner}/${repo}`;
-    const play = await this.playVersions(train.packageName);
+    const play = await this.playVersions(train.packageName, reservedVersion(train.reservedVersions));
     // Play only lists committed releases, but an upload whose commit failed (e.g. a missing permission) still uses up
     // its version code ("Version code 12 has already been used"). So never go below the last code this train sent.
     const versionCode = Math.max(play.code, Number(store.cursor(playKey(owner, repo, "code")) ?? 0) || 0) + 1;
