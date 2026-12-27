@@ -60,7 +60,10 @@ export interface AppStatus {
   version: string | null;
   /** Its App Store state (READY_FOR_DISTRIBUTION, IN_REVIEW, …). */
   state: string | null;
-  /** The marketing version of the newest uploaded build, which may be a beta ahead of the App Store. */
+  /**
+   * The marketing version of the newest uploaded build, which may be a beta ahead of the App Store. Asked with
+   * `skip`, the newest build whose version `skip` doesn't match (a reserved line's builds are passed over).
+   */
   latestBuild?: string | null;
 }
 
@@ -115,7 +118,8 @@ export interface TrainDeps {
    * the version is submitted only after its phased release is confirmed, and without `asc` it isn't submitted at all.
    */
   asc?: Asc;
-  appStatus(appId: string, platform: string): Promise<AppStatus>;
+  /** `skip`: marketing versions to pass over for `latestBuild` (the train's `reservedVersions`). */
+  appStatus(appId: string, platform: string, skip?: (version: string) => boolean): Promise<AppStatus>;
   /** A TestFlight build's external state (WAITING_FOR_BETA_REVIEW, IN_BETA_TESTING, …), or null if it can't be found. */
   betaState?(appId: string, platform: string, buildNumber: string): Promise<string | null>;
   now?: () => Date;
@@ -231,10 +235,40 @@ export function nextVersion(current: string | null): string {
  * The version a train ships. The App Store's with the patch bumped; on TestFlight, a beta version
  * already ahead of the App Store (an open 4.0.0 while 3.5.0 is live) is kept, so testers never get an older version.
  */
-export function trainVersion(train: Pick<TrainConfig, "testflight">, status: AppStatus): string {
-  const next = nextVersion(status.version);
-  if (!train.testflight || !status.latestBuild) return next;
+export function trainVersion(train: Pick<TrainConfig, "testflight" | "reservedVersions">, status: AppStatus): string {
+  const reserved = reservedVersion(train.reservedVersions);
+  const next = nextVersion(status.version && !reserved(status.version) ? status.version : null);
+  // A reserved line (another process's beta, e.g. Health.md's family beta 4.90.x) is never kept as the train's own.
+  if (!train.testflight || !status.latestBuild || reserved(status.latestBuild)) return next;
   return compareVersions(status.latestBuild, next) > 0 ? status.latestBuild : next;
+}
+
+/**
+ * The marketing version of the newest build in `asc builds list --include preReleaseVersion --sort -uploadedDate` JSON
+ * that `skip` passes, or null when every build is skipped.
+ */
+export function newestBuildVersion(json: string, skip: (version: string) => boolean): string | null {
+  const doc = JSON.parse(json) as {
+    data?: { attributes?: { uploadedDate?: string }; relationships?: { preReleaseVersion?: { data?: { id?: string } | null } } }[];
+    included?: { type?: string; id?: string; attributes?: { version?: string } }[];
+  };
+  const versions = new Map((doc.included ?? []).filter(i => i.type === "preReleaseVersions" && i.id).map(i => [i.id!, i.attributes?.version ?? null]));
+  const builds = [...(doc.data ?? [])].sort((a, b) => Date.parse(b.attributes?.uploadedDate ?? "") - Date.parse(a.attributes?.uploadedDate ?? ""));
+  for (const build of builds) {
+    const id = build.relationships?.preReleaseVersion?.data?.id;
+    const version = id ? versions.get(id) : null;
+    if (version && !skip(version)) return version;
+  }
+  return null;
+}
+
+/**
+ * Whether a marketing version is on a line another release process owns (`reservedVersions` of a train): the trains
+ * never base their next version on it and never adopt a build that carries it. Without patterns nothing is reserved.
+ */
+export function reservedVersion(patterns: string[] | undefined): (version: string) => boolean {
+  const res = (patterns ?? []).map(p => new RegExp(p));
+  return version => res.some(re => re.test(version));
 }
 
 export function timestampBuildNumber(at: Date): string {
@@ -599,7 +633,7 @@ export class ReleaseTrain {
       if (jobs.length === 0) return null;
       const hotfix = train.fastLane ? await this.hotfixes(owner, repo, jobs, train) : [];
       if (!due && !hotfix.length) return null;
-      const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS");
+      const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS", reservedVersion(train.reservedVersions));
       if (!uploadOnly(train, { hotfix }) && await this.busy(owner, repo, train, status)) return null;
       const version = trainVersion(train, status);
       const sha = await this.deps.repo(owner, repo).sync(await github.defaultBranch(owner, repo));
@@ -624,7 +658,14 @@ export class ReleaseTrain {
       await this.deps.notifier.discord(`🛑 ${owner}/${repo} ${pending.version} held; the next train tries again in ${train.everyHours}h.`);
       return null;
     }
+    // A train announced on a reserved version line (before `reservedVersions` was set) is brought up to date at once.
+    const reserved = reservedVersion(train.reservedVersions);
+    if (reserved(pending.version)) pending = { ...pending, refreshedAt: new Date(0).toISOString() };
     if (!this.shippingBy(owner, repo, now)) pending = await this.refreshPending(owner, repo, train, pending);
+    if (reserved(pending.version)) {
+      console.warn(`[train] ${owner}/${repo}: ${pending.version} is a reserved version line; not shipping it`);
+      return null;
+    }
     // No first-train approval: it ships after the hold, or at once when the owner adds the ready label.
     const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
       ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
@@ -699,10 +740,10 @@ export class ReleaseTrain {
         store.event(null, "train", `${owner}/${repo} ${pending.version} takes the fast lane for ${added.map(n => `#${n}`).join(", ")}`);
       }
     }
-    if (sha !== pending.sha || !sameJobs) {
+    if (sha !== pending.sha || !sameJobs || reservedVersion(train.reservedVersions)(pending.version)) {
       // Nothing left to ship (another runner's train carried it all): keep the announced train as it was.
       if (jobs.length) {
-        const version = trainVersion(train, await this.deps.appStatus(train.appId, train.platform ?? "IOS"));
+        const version = trainVersion(train, await this.deps.appStatus(train.appId, train.platform ?? "IOS", reservedVersion(train.reservedVersions)));
         const notes = await this.notesFor(owner, repo, train, version, jobs);
         next = { ...next, sha, version, jobs: ids, notes };
         const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);

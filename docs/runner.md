@@ -1208,6 +1208,22 @@ bumped, or the newest uploaded build's version if that is already ahead (an open
 3.5.0 is live), so builds pile up under it until you release one yourself. Each build gets a timestamp build
 number and a `testflight/<version>-<build>` tag. Testers get TestFlight's own update notification.
 
+#### Reserved version lines
+
+`reservedVersions` (on `train` and on `playTrain`) lists regular expressions for version lines another release
+process owns. Health.md's family beta ships 4.90.x by hand from its `cloud` branch to its own TestFlight group and
+Play closed track, so its trains have `"reservedVersions": ["^4\\.90\\."]`. On 2026-12-27, without it, both trains
+took 4.90.x as the newest version and released main as 4.90.1. With it:
+
+- The App Store/TestFlight train passes over a build on a reserved line when it looks for the newest uploaded build
+  (`asc builds list`, newest upload first), and never bases its version on a reserved App Store version. A train
+  announced on a reserved version is brought up to date before it ships, and is never shipped on it.
+- The weekly App Store release never picks a TestFlight build on a reserved line; that build's changes are listed
+  with the next build the train uploads after it, and it leaves the history once such a build is on the App Store.
+- The Play train leaves reserved names out of Play's highest version name, so main keeps its own line. Version codes
+  on every track still count (Play's are global, so the next code stays above the family beta's). It never adopts
+  an internal-track build with a reserved name.
+
 With `launch` set, the post goes out once the build reaches external testers (`IN_BETA_TESTING`),
 titled as a beta, with `joinUrl` (the group's public link) in place of the App Store link. Without
 `joinUrl` it tells existing testers to update. A rejected or expired build gets no post, and the
@@ -1416,7 +1432,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
    again until the version PR's 2-hour deadline. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
-   the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
+   the patch bumped (names on a [reserved line](#reserved-version-lines) left out), the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
    full interface. Signing keys stay in the repo's GitHub environment. The runner follows the run (state is in
    shared cursors, so a new leader carries on), then reports on the ship issue and the changes' issues. A run that
