@@ -1,3 +1,4 @@
+import type { CiFailure } from "./ciErrors.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
@@ -776,6 +777,90 @@ test("GitHub CI failure blocks an automatic merge", async () => {
   await cycle(pipeline);
   assert.equal(github.merged.length, 0);
   assert.match(github.commentsFor(OWNER, NAME, 16).at(-1)!, /GitHub CI is failure/);
+});
+
+const ciFailing = (error: string, over: Partial<CiFailure> = {}): CiFailure => ({
+  id: 5, name: "macos-build", conclusion: "failure", url: "", runId: 77, runner: "mini", notes: [], steps: [], log: error, ...over,
+});
+
+test("failing GitHub CI goes back to the builder with its errors, then merges when CI passes", async () => {
+  const { github, pipeline, builder, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  github.ci = "failure";
+  github.ciFailures = async (_o, _r, sha) => ({ sha, pending: 0, failures: github.ci === "failure" ? [ciFailing("Theme.swift:13:6: error: no member 'tile'")] : [] });
+  const feedback: string[] = [];
+  const revise = builder.revise.bind(builder);
+  builder.revise = async input => { feedback.push(input.feedback); github.ci = "success"; return revise(input); };
+  github.add(OWNER, NAME, 116, "Change", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(store.get(`${REPO}#116`)!.state, "queued");
+  await cycle(pipeline);
+  // A resumed session only gets the feedback, so the errors have to be in it.
+  assert.match(feedback[0], /## GitHub CI errors[\s\S]*no member 'tile'/);
+  assert.equal(github.merged.length, 1);
+});
+
+test("the same CI errors after a fix, or too many rounds, go to the gate", async () => {
+  for (const [n, message, rounds] of [[117, () => "a.ts:1:1: error: same", 1], [118, (i: number) => `a.ts:1:1: error: ${"x".repeat(i)}`, 3]] as const) {
+    const { github, pipeline, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+    github.ci = "failure";
+    const id = `${REPO}#${n}`;
+    const fixes = () => store.events(id, 500).filter(e => e.kind === "ci_fix").length;
+    github.ciFailures = async (_o, _r, sha) => ({ sha, pending: 0, failures: [ciFailing(message(fixes() + 1))] });
+    github.add(OWNER, NAME, n, "Change", ["isobot:ready"]);
+    for (let i = 0; i < 6; i++) await cycle(pipeline);
+    assert.equal(fixes(), rounds);
+    assert.equal(store.get(id)!.state, "pr_open");
+    assert.equal(github.merged.length, 0);
+    assert.match(github.commentsFor(OWNER, NAME, n).at(-1)!, /GitHub CI is failure/);
+  }
+});
+
+test("a CI machine's failure runs the jobs again instead of the builder", async () => {
+  const { github, pipeline, builder, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  github.ci = "failure";
+  github.ciFailures = async (_o, _r, sha) => ({ sha, pending: 0, failures: [ciFailing("##[error]Failed to CreateArtifact: ENOTFOUND")] });
+  const reruns: number[] = [];
+  github.rerunFailed = async (_o, _r, id) => { reruns.push(id); github.ci = "success"; };
+  let revised = 0;
+  builder.revise = async () => { revised++; throw new Error("not expected"); };
+  github.add(OWNER, NAME, 119, "Change", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual(reruns, [77]);
+  assert.equal(revised, 0);
+  assert.equal(store.get(`${REPO}#119`)!.state, "merged");
+});
+
+test("CI's other jobs finish before a fix round starts", async () => {
+  const { github, pipeline, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  github.ci = "failure";
+  let looks = 0;
+  github.ciFailures = async (_o, _r, sha, logs) => {
+    const settled = looks >= 3;
+    if (logs === false) looks++;
+    return { sha, pending: settled ? 0 : 1, failures: [ciFailing("a.ts:1:1: error: x"), ...(settled ? [ciFailing("b.ts:1:1: error: y", { id: 6, name: "ios-tests" })] : [])] };
+  };
+  github.add(OWNER, NAME, 120, "Change", ["isobot:ready"]);
+  await cycle(pipeline);
+  const fixes = store.events(`${REPO}#120`, 100).filter(e => e.kind === "ci_fix");
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].detail!, /macos-build[\s\S]*ios-tests/, "one round sees both failures");
+});
+
+test("a nightly issue's build gets the linked run's errors; a stranger's link is ignored", async () => {
+  for (const [n, commenter, reads] of [[121, "github-actions[bot]", [42]], [122, "stranger", []]] as const) {
+    const { github, pipeline, builder } = setup();
+    const read: number[] = [];
+    github.runFailures = async (_o, _r, id) => { read.push(id); return { sha: "abc", pending: 0, failures: [ciFailing("App.swift:3:1: error: nightly broke")] }; };
+    let task = "";
+    const implement = builder.implement.bind(builder);
+    builder.implement = async input => { task = input.task; return implement(input); };
+    github.add(OWNER, NAME, n, "Nightly CI is failing", ["isobot:ready"]);
+    const url = `https://github.com/${OWNER}/${NAME}/actions/runs/42`;
+    github.comments.push({ id: 9000 + n, key: `${OWNER}/${NAME}#${n}`, body: `failed: ${url}`, author: commenter, at: new Date().toISOString() });
+    await cycle(pipeline);
+    assert.deepEqual(read, reads);
+    assert.equal(/nightly broke/.test(task), reads.length > 0);
+  }
 });
 
 test("a refused merge (e.g. conflict) leaves the PR for a human instead of failing", async () => {
@@ -2445,6 +2530,39 @@ test("a runner that's around and a stopped issue are left alone", async () => {
   assert.deepEqual(result, { adopted: [], reconciled: [] });
   assert.equal(store.get("codybontecou/time.md#112"), null);
   assert.equal(store.get("codybontecou/time.md#113"), null);
+});
+
+test("the control container's PRs move within minutes, merged ones to be finished here; its CI waits stay", async () => {
+  const { github, pipeline, store, clock } = setup();
+  for (const [number, pr] of [[114, 314], [115, 315], [116, 316]] as const) {
+    github.add(OWNER, NAME, number, "Change", []);
+    github.addPull(OWNER, NAME, pr, "Change", `isobot/${number}-guide`);
+  }
+  await github.merge(OWNER, NAME, 315);
+  peerPrJob(store, clock, "control", 114, 314);
+  peerPrJob(store, clock, "control", 115, 315);
+  peerPrJob(store, clock, "control", 116, 316, "awaiting_ci");
+  assert.deepEqual(await pipeline.adoptAwayPrs({ control: clock.t - 10 * 60_000 }), { adopted: [], reconciled: [] }, "a deploy's restart");
+  const { adopted } = await pipeline.adoptAwayPrs({ control: clock.t - 16 * 60_000 });
+  assert.deepEqual(adopted.sort(), ["codybontecou/time.md#114", "codybontecou/time.md#115"]);
+  assert.match(github.commentsFor(OWNER, NAME, 114).at(-1)!, /`control` is on standby or offline, so `runner` follows PR #314 now/);
+  await pipeline.followUp();
+  assert.notEqual(store.get("codybontecou/time.md#115")!.state, "pr_open", "the merge is followed up here");
+  assert.equal(store.get("codybontecou/time.md#116"), null);
+});
+
+test("a runner that stops building hands its queue on: handedOff says when nothing is left to start", async () => {
+  const { github, pipeline } = setup();
+  github.add(OWNER, NAME, 117, "Work", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.equal(pipeline.handedOff(), false);
+  let builds: "on" | "off" = "on";
+  (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps.builds = () => builds;
+  assert.deepEqual(await pipeline.handOffQueued(), [], "it builds: it keeps its queue");
+  builds = "off";
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(), ["codybontecou/time.md#117"]);
+  assert.equal(pipeline.handedOff(), true);
 });
 
 test("back after being away, a runner drops the PR job the leader took over", async () => {

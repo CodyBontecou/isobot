@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { ciEvidence, infraOnly } from "./ciErrors.js";
 import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
@@ -48,7 +49,7 @@ import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Builds, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -85,6 +86,7 @@ import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
+import { AutoBuilds, Standby } from "./standby.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
 import { GateRunner } from "./gate.js";
 import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
@@ -112,6 +114,10 @@ function loadEnvFiles(): void {
 interface Runtime {
   config: RunnerConfig;
   env: Environment;
+  /** The control container as a backup (standby.ts); unset everywhere else. */
+  standby?: Standby;
+  /** What this runner builds right now (ISOBOT_BUILDS, or what "auto" and standby make of it). */
+  buildsNow: () => Builds;
   store: Store;
   github: GitHub;
   pipeline: Pipeline;
@@ -277,6 +283,10 @@ function runtime(): Runtime {
   const leadership = env.role === "auto" || env.role === "control"
     ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, lanes: leaderLanes(env) })
     : undefined;
+  const standby = env.standby ? new Standby(env.runnerId) : undefined;
+  const auto = env.builds === "auto" ? new AutoBuilds() : undefined;
+  /** What this runner builds right now: ISOBOT_BUILDS, unless it follows the control container or is that container leaving. */
+  const buildsNow = (): Builds => standby?.leaving ? "off" : auto ? auto.now(leadership?.holderOf("cloud") ?? null) : env.builds as Builds;
   const notifier = new Notifier({
     webhookUrl: env.discordWebhookUrl, bot: env.discordBot, store, jobUrl: env.jobUrl, handoff,
     handoffActive: leadership ? () => leadership.leading : undefined,
@@ -376,7 +386,7 @@ function runtime(): Runtime {
     download: (url, maxBytes) => downloadCapped(url, maxBytes),
     frames: ffmpegFrames,
   };
-  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence, builds: env.builds, mac: process.platform === "darwin",
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence, builds: buildsNow, mac: process.platform === "darwin",
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     budget: {
@@ -796,7 +806,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1346,7 +1356,7 @@ async function loop(rt: Runtime): Promise<void> {
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
       && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
-    leadership.standby = () => existsSync(pausedFile(rt.env));
+    leadership.standby = () => existsSync(pausedFile(rt.env)) || Boolean(rt.standby?.leaving);
     let renewing = false;
     const renew = async () => {
       if (renewing || stopping) return;
@@ -1364,7 +1374,7 @@ async function loop(rt: Runtime): Promise<void> {
             await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over${lane} from \`${change.from}\`: ${laneDuties(rt.config.cloudDuties, change.lane)} run here now`, [], { handoff: false }).catch(() => null);
           } else if (change.kind === "yielded") {
             await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed${lane || " the lead"} to \`${change.to}\``
-              : `⏸️ \`${rt.env.runnerId}\` is paused and handed${lane || " the lead"} on`, [], { handoff: false }).catch(() => null);
+              : `⏸️ \`${rt.env.runnerId}\` is ${rt.standby?.leaving ? "going on standby" : "paused"} and handed${lane || " the lead"} on`, [], { handoff: false }).catch(() => null);
           }
         }
       } catch (error) {
@@ -1413,6 +1423,28 @@ async function loop(rt: Runtime): Promise<void> {
         .finally(() => { treePolling = false; });
     }, (rt.config.tree?.pollSeconds ?? 15) * 1000).unref();
   }
+  // The control container as a backup (standby.ts): once a Mac has led for a while it finishes up here and exits; the
+  // control Worker starts it again when no Mac leads.
+  if (rt.standby && rt.env.heartbeatUrl) {
+    const standby = rt.standby;
+    const coordinator = httpCoordinator(rt.env.heartbeatUrl);
+    let looking = false;
+    setInterval(() => {
+      if (looking || stopping) return;
+      looking = true;
+      void (async () => {
+        const status = await coordinator.status().catch(() => null);
+        const open = rt.pipeline.activeJobs.length + rt.store.inState("building", "awaiting_ci").length;
+        const step = standby.tick(status, open === 0 && !leadership?.leadingAny && rt.pipeline.handedOff());
+        if (step === "leave") console.log("[standby] a Mac leads: taking no new work, finishing what runs here");
+        if (step === "stay") console.log("[standby] no Mac leads any more: carrying on");
+        if (step !== "exit") return;
+        await rt.pipeline.handBack();
+        await rt.notifier.discord(`😴 \`${rt.env.runnerId}\` is on standby: a Mac leads, and it starts again if none does`, [], { handoff: false }).catch(() => null);
+        shutdown("standby");
+      })().catch(error => console.warn(`[standby] ${(error as Error).message}`)).finally(() => { looking = false; });
+    }, 60_000).unref();
+  }
   let lastAdopt = 0;
   let wasOnBattery = false;
   // The load governor reads the Mac every 15 s: pauses running builds while it's overloaded, lowers their priority
@@ -1441,7 +1473,7 @@ async function loop(rt: Runtime): Promise<void> {
         wasOnBattery = battery;
         // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
         // "parity": only the Macs' parity builds (config.parity.executor).
-        const building = !battery && rt.env.builds !== "off";
+        const building = !battery && rt.buildsNow() !== "off";
         // Where the week's Claude limit stands (budget.ts), every probeMinutes; never throws.
         await rt.budget.refresh();
         if (building) await rt.pipeline.discover();
@@ -1761,7 +1793,7 @@ async function loop(rt: Runtime): Promise<void> {
  */
 export function leaderLanes(env: Pick<Environment, "role" | "leaderPreferred">): LaneOptions[] {
   if (env.role === "control") return [{ lane: "cloud", preferred: true }];
-  return [{ lane: "main", preferred: env.leaderPreferred }, { lane: "cloud", preferred: false }];
+  return [{ lane: "main", preferred: env.leaderPreferred }, { lane: "cloud", preferred: false, ...(env.leaderPreferred ? { backup: true } : {}) }];
 }
 
 /** "triage, chat, …": the duties a lane leads under this config, for Discord. */
@@ -1990,7 +2022,7 @@ async function doctor(rt: Runtime): Promise<boolean> {
   };
   report(true, `Runner \`${rt.env.runnerId}\``, rt.env.role === "builder"
     ? "builder: builds approved issues only (no triage, chat, board, handoff, trains or store reads)"
-    : rt.env.role === "auto" ? `auto: ${rt.env.builds === "on" ? "builds, and " : rt.env.builds === "parity" ? "builds parity work only, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
+    : rt.env.role === "auto" ? `auto: ${rt.env.builds === "on" ? "builds, and " : rt.env.builds === "parity" ? "builds parity work only, and " : rt.env.builds === "auto" ? "builds parity work only while the control container leads, everything while it's away, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
     : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds !== "off" ? " and builds" : ", no builds"}`
     : "primary: every duty");
   if (rt.env.role === "control") {
@@ -2647,6 +2679,25 @@ async function main(): Promise<void> {
         chatUsers: { ids, source: chatEnv ?? "The Discord bot's owner (ISOBOT_CHAT_USERS and ISOBOT_ALLOWED_USERS are unset)" },
         repo: ref ? `${ref.owner}/${ref.repo}` : target,
       }));
+      return;
+    }
+    case "ci": {
+      // What a builder would be told about a PR's failing CI, or an Actions run's (ciErrors.ts). Changes nothing.
+      const target = process.argv[3] ?? "";
+      const run = /github\.com\/([\w.-]+)\/([\w.-]+)\/actions\/runs\/(\d+)/.exec(target);
+      const ref = run ? null : resolveIssue(rt.config, target);
+      if (!run && !ref) {
+        console.error("Usage: ci <repo#pr | Actions run URL>");
+        process.exitCode = 2;
+        return;
+      }
+      const found = run ? await rt.github.runFailures(run[1], run[2], Number(run[3]))
+        : await rt.github.ciFailures(ref!.owner, ref!.repo, (await rt.github.pull(ref!.owner, ref!.repo, ref!.number)).headSha);
+      if (!found) return console.log("That run came from a fork: isobot doesn't show its logs to a builder.");
+      const evidence = ciEvidence([{ title: `Commit ${found.sha.slice(0, 12)}`, failures: found.failures }], false);
+      console.log(evidence?.text ?? "No failing CI jobs.");
+      if (found.pending) console.log(`\n${found.pending} checks still running.`);
+      if (infraOnly(found.failures)) console.log("\nOnly the CI machine failed: isobot would run these jobs again.");
       return;
     }
     case "release": {

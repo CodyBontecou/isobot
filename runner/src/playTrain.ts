@@ -35,6 +35,13 @@ const DEFAULT_WORKFLOW = "android-play-release.yml";
 const CHECK_EVERY_MS = 2 * 60_000;
 const FAST_CHECK_MS = 5 * 60_000;
 const REFRESH_EVERY_MS = 60 * 60_000;
+/**
+ * How often to look for builds uploaded outside the train. Reading a track opens a Play edit, and Google caps the
+ * edits created per day: a look every tick used the cap up, and then releases couldn't upload either (2026-12-27).
+ */
+const ADOPT_EVERY_MS = 60 * 60_000;
+/** After Google says an app's daily edits are used up, how long the train opens none for that app. */
+const QUOTA_PAUSE_MS = 60 * 60_000;
 const FAST_HOLD_MINUTES = 10;
 const FAST_RELEASE_HOLD_MINUTES = 30;
 /** A dispatched run that hasn't shown up by then never started. */
@@ -47,6 +54,13 @@ const BUMP_TIMEOUT_MS = 2 * 3_600_000;
 const RELEASE_ARTIFACT = "play-release";
 const VERSION_PR = /^Android \S+ \(\d+\): version for the Google Play release/;
 const PRODUCTION_DEFAULTS = { weekday: 2, hour: 10, minInternalHours: 48, holdHours: 4, userFraction: 0.2 };
+
+/** Google refused an app's Play edit for the day's quota, just now or within QUOTA_PAUSE_MS. */
+class PlayQuotaError extends Error {
+  constructor(message: string, readonly fresh: boolean) {
+    super(message);
+  }
+}
 
 export interface PlayTrainDeps {
   config: RunnerConfig;
@@ -235,16 +249,147 @@ export class PlayTrain {
       if (at - (this.lastCheck.get(name) ?? -Infinity) < CHECK_EVERY_MS) continue;
       this.lastCheck.set(name, at);
       try {
+        await this.adoptOutsideBuild(owner, repo, train);
+      } catch (error) {
+        this.warn(`${name} adopt`, error);
+      }
+      try {
         await this.buildStep(owner, repo, train);
       } catch (error) {
-        console.warn(`[play-train] ${name}: ${(error as Error).message}`);
+        this.warn(`${name}`, error);
       }
       if (!train.production) continue;
       try {
         await this.productionStep(owner, repo, train);
       } catch (error) {
-        console.warn(`[play-train] ${name} production: ${(error as Error).message}`);
+        this.warn(`${name} production`, error);
       }
+    }
+  }
+
+  // ---- Adopting builds uploaded outside the train ----
+
+  /**
+   * A build on the internal track the train didn't upload (its own run failed and someone dispatched the release
+   * workflow by hand, or released locally) is recorded like its own: promotable after the usual soak, and what it
+   * carries counts as shipped. Without this the weekly release has nothing to promote and the next train rebuilds
+   * the same changes.
+   */
+  private async adoptOutsideBuild(owner: string, repo: string, train: PlayTrainConfig): Promise<void> {
+    const { github, store } = this.deps;
+    if (this.cursor<Running>(owner, repo, "running")) return;
+    const shipped = this.cursor<Shipped>(owner, repo, "shipped");
+    if (!shipped || !github.compare) return;
+    // Kept in a cursor, so a restart or a new leader doesn't look again at once. Set first: a failed look waits too.
+    const looked = Date.parse(store.cursor(playKey(owner, repo, "adopt-checked")) ?? "");
+    if (this.now().getTime() - looked < ADOPT_EVERY_MS) return;
+    this.set(owner, repo, "adopt-checked", this.now().toISOString());
+    const internal = await this.internalBuild(train.packageName);
+    if (!internal) return;
+    const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
+    if (internal.code <= Math.max(0, ...builds.map(b => b.versionCode))) return;
+    if (internal.code <= await this.productionCode(train.packageName)) return;
+
+    const name = `${owner}/${repo}`;
+    const found = await this.findUpload(owner, repo, train, shipped, internal);
+    if (!found || (found.sha !== shipped.sha && !await github.contains(owner, repo, shipped.sha, found.sha).catch(() => false))) {
+      // Untraceable, or older than what the train already shipped (a build from before the train started).
+      if (found || store.cursor(playKey(owner, repo, "adopt-notice")) === String(internal.code)) return;
+      this.set(owner, repo, "adopt-notice", String(internal.code));
+      store.event(null, "play_train", `${name} Android ${internal.name ?? ""} (${internal.code}) is on internal but no release run or tag was found`);
+      await this.deps.notifier.discord(`⚠️ **${name}** Google Play internal has version code ${internal.code}${internal.name ? ` (${internal.name})` : ""} that the Play train didn't upload, and I couldn't find the release run or \`${RELEASE_TAG_PREFIX}<version>\` tag for it. ` +
+        `It isn't in the train's records, so the weekly production release won't promote it: someone should look.`);
+      return;
+    }
+    const diff = await github.compare(owner, repo, shipped.sha, found.sha);
+    const changes = found.sha === shipped.sha ? [] : await this.changes(owner, repo, shipped, diff.commits);
+    const versionName = internal.name ?? found.tagName?.slice(RELEASE_TAG_PREFIX.length) ?? String(internal.code);
+    const build: PlayBuild = { versionCode: internal.code, versionName, sha: found.sha, at: found.at, changes };
+    builds.push(build);
+    this.set(owner, repo, "builds", builds.slice(-MAX_BUILD_HISTORY));
+    this.set(owner, repo, "shipped", { sha: found.sha, at: found.at } satisfies Shipped);
+    this.set(owner, repo, "last", this.now().toISOString());
+    this.set(owner, repo, "confirmed", "1");
+    this.set(owner, repo, "code", String(Math.max(internal.code, Number(store.cursor(playKey(owner, repo, "code")) ?? 0) || 0)));
+    const via = found.url ? ` (${found.url})` : "";
+    // A waiting announcement listed work this build already carries: drop it, the next pass announces what's left.
+    const pending = this.cursor<Pending>(owner, repo, "pending");
+    if (pending) this.set(owner, repo, "pending", null);
+    const ship = (await github.openIssues(owner, repo)).filter(i => /^Ship Android\b/.test(i.title) && !i.pullRequest);
+    for (const issue of ship) {
+      await github.comment(owner, repo, issue.number, `✅ Android ${versionName} (${internal.code}) was uploaded to the internal track outside the train${via}, so the train adopted it: it carries this work.`).catch(() => undefined);
+      await github.closeIssue(owner, repo, issue.number).catch(() => undefined);
+    }
+    for (const change of changes) {
+      if (change.issue && !ship.some(i => i.number === change.issue)) await github.comment(owner, repo, change.issue, `🤖 On Google Play internal testing in Android ${versionName} (${internal.code}), uploaded outside the train${via}.`).catch(() => undefined);
+    }
+    store.event(null, "play_train", `${name} adopted ${versionName} (${internal.code}) uploaded outside the train`);
+    await this.deps.notifier.discord(`🤖 **${name}** Android ${versionName} (${internal.code}) was uploaded outside the Play train${via}; adopted with ${changes.length} change${changes.length === 1 ? "" : "s"}. It's promotable after the usual soak.`);
+  }
+
+  /** The release run (or at least the tagged commit) behind an internal build. */
+  private async findUpload(owner: string, repo: string, train: PlayTrainConfig, shipped: Shipped, internal: { code: number; name: string | null }):
+    Promise<{ sha: string; at: string; url?: string; tagName?: string } | null> {
+    const { github } = this.deps;
+    const tags = internal.name && github.tagCommits ? await github.tagCommits(owner, repo, RELEASE_TAG_PREFIX).catch(() => []) : [];
+    const tag = tags.find(t => t.name === `${RELEASE_TAG_PREFIX}${internal.name}`);
+    const workflow = train.workflow ?? DEFAULT_WORKFLOW;
+    const runs = github.workflowRuns ? await github.workflowRuns(owner, repo, workflow, new Date(Date.parse(shipped.at) - 86_400_000).toISOString()).catch(() => []) : [];
+    const finished = runs.filter(r => r.status === "completed");
+    const code = `(${internal.code})`;
+    const candidates = tag ? finished.filter(r => r.headSha === tag.sha) : finished.filter(r => r.name.includes(code));
+    // Newest first: the run that uploaded it, which wrote the contract's artifact (a later step may have failed).
+    for (const run of candidates) {
+      const uploaded = run.conclusion === "success" || (await github.runArtifacts?.(owner, repo, run.id).catch(() => []) ?? []).includes(RELEASE_ARTIFACT);
+      if (uploaded) return { sha: tag?.sha ?? run.headSha, at: run.updatedAt ?? run.createdAt, url: run.url, ...(tag ? { tagName: tag.name } : {}) };
+    }
+    // A tag without a findable run: the upload time is unknown, so the soak starts now.
+    return tag ? { sha: tag.sha, at: this.now().toISOString(), tagName: tag.name } : null;
+  }
+
+  /** Logs a failed step. A step that only found its app paused for the quota says nothing: the refusal was logged. */
+  private warn(step: string, error: unknown): void {
+    if (error instanceof PlayQuotaError && !error.fresh) return;
+    console.warn(`[play-train] ${step}: ${(error as Error).message}`);
+  }
+
+  /**
+   * Opens a Play edit. Once Google refuses one for the daily quota, that app opens none for QUOTA_PAUSE_MS: a waiting
+   * build asked again every tick (2026-12-27). The pause is a cursor, so a restart or a new leader keeps it.
+   */
+  private async openEdit(pkg: string): Promise<{ id: string }> {
+    const { google, store } = this.deps;
+    const pauseKey = `play-quota:${pkg}`;
+    const until = Date.parse(store.cursor(pauseKey) ?? "");
+    if (this.now().getTime() < until) throw new PlayQuotaError(`Play's daily edit quota is used up; next try ${new Date(until).toISOString()}`, false);
+    let edit: { id?: string };
+    try {
+      edit = await google.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
+    } catch (error) {
+      const message = (error as Error).message;
+      if (!/edit creation quota/i.test(message)) throw error;
+      const next = new Date(this.now().getTime() + QUOTA_PAUSE_MS).toISOString();
+      store.setCursor(pauseKey, next);
+      throw new PlayQuotaError(`${message} Next try ${next}.`, true);
+    }
+    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    return { id: edit.id };
+  }
+
+  /** The internal track's highest phone version code and its release's name. */
+  private async internalBuild(pkg: string): Promise<{ code: number; name: string | null } | null> {
+    const g = this.deps.google;
+    const edit = await this.openEdit(pkg);
+    try {
+      const t = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks/internal`) as { releases?: { name?: string; versionCodes?: string[] }[] } | null;
+      let best: { code: number; name: string | null } | null = null;
+      for (const rel of t?.releases ?? []) {
+        const code = Math.max(0, ...(rel.versionCodes ?? []).map(Number).filter(Number.isFinite));
+        if (code > (best?.code ?? 0)) best = { code, name: highestName([rel.name ?? ""]) };
+      }
+      return best;
+    } finally {
+      await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}`, { method: "DELETE" }).catch(() => undefined);
     }
   }
 
@@ -436,8 +581,7 @@ export class PlayTrain {
   /** Reads Play's highest version code and name across tracks, inside a throwaway edit. */
   async playVersions(pkg: string): Promise<{ code: number; name: string | null }> {
     const g = this.deps.google;
-    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    const edit = await this.openEdit(pkg);
     try {
       const r = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks`) as { tracks?: { track?: string; releases?: { name?: string; versionCodes?: string[] }[] }[] } | null;
       // Phone tracks only: form-factor tracks ("wear:internal") use their own code range (Vox.md's Wear codes are the phone's + 1,000,000).
@@ -715,6 +859,11 @@ export class PlayTrain {
 
     const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
     if (!builds.length) return;
+    // Nothing to decide before the weekly slot without an urgent build, so don't spend a Play edit on it.
+    const slot = lastSlot(now, s.weekday, s.hour);
+    const handled = store.cursor(playKey(owner, repo, "production-slot"));
+    const slotHandled = Boolean(handled) && Date.parse(handled!) >= slot.getTime();
+    if (slotHandled && !(train.fastLane && builds.some(b => b.hotfix?.length))) return;
     const production = await this.productionCode(train.packageName);
     const ahead = builds.filter(b => b.versionCode > production);
     if (ahead.length !== builds.length) this.set(owner, repo, "builds", ahead);
@@ -725,9 +874,7 @@ export class PlayTrain {
       if (pick) fast = [...new Set(ahead.filter(b => b.versionCode <= pick!.versionCode).flatMap(b => b.hotfix ?? []))];
     }
     if (!pick) {
-      const slot = lastSlot(now, s.weekday, s.hour);
-      const handled = store.cursor(playKey(owner, repo, "production-slot"));
-      if (handled && Date.parse(handled) >= slot.getTime()) return;
+      if (slotHandled) return;
       this.set(owner, repo, "production-slot", slot.toISOString());
       const cutoff = now.getTime() - s.minInternalHours * 3_600_000;
       pick = [...ahead].reverse().find(b => Date.parse(b.at) <= cutoff);
@@ -760,8 +907,7 @@ export class PlayTrain {
   /** The newest version code on the production track (0 without one). */
   private async productionCode(pkg: string): Promise<number> {
     const g = this.deps.google;
-    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    const edit = await this.openEdit(pkg);
     try {
       const t = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks/production`) as { releases?: { versionCodes?: string[] }[] } | null;
       return Math.max(0, ...(t?.releases ?? []).flatMap(r => (r.versionCodes ?? []).map(Number)).filter(Number.isFinite));
@@ -780,8 +926,7 @@ export class PlayTrain {
     const pct = `${Math.round(s.userFraction * 100)}%`;
     let saved = false;
     try {
-      const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-      if (!edit?.id) throw new Error("couldn't open a Play edit");
+      const edit = await this.openEdit(pkg);
       const url = `${PUBLISHER}/${pkg}/edits/${edit.id}`;
       let committed = false;
       try {
@@ -807,6 +952,8 @@ export class PlayTrain {
         if (!committed) await g.json(PUBLISHER_SCOPE, url, { method: "DELETE" }).catch(() => undefined);
       }
     } catch (error) {
+      // Google's daily quota, not this release: it stays announced and goes once Google takes edits again.
+      if (error instanceof PlayQuotaError) throw error;
       this.set(owner, repo, "production-pending", null);
       if (pending.fast) this.clearFast(owner, repo, pending.build.versionCode);
       const message = (error as Error).message.slice(0, 1500);

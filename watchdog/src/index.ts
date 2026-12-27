@@ -71,7 +71,7 @@ export default {
       if (!body || !runnerId) return new Response("bad request", { status: 400 });
       const lane: Lane | null = body.lane === undefined ? "main" : isLane(body.lane) ? body.lane : null;
       if (!lane) return new Response("bad lane", { status: 400 });
-      if (route === "POST lease") return Response.json(await watchdog.claim(runnerId, body.preferred === true, lane));
+      if (route === "POST lease") return Response.json(await watchdog.claim(runnerId, body.preferred === true, lane, body.backup === true));
       if (route === "POST history") {
         if (!validHistory(body.rows)) return new Response("bad rows", { status: 400 });
         return Response.json(await watchdog.pushHistory(runnerId, body.rows));
@@ -186,9 +186,9 @@ export class Watchdog extends DurableObject<Env> {
     };
   }
 
-  async claim(runnerId: string, preferred: boolean, lane: Lane = "main"): Promise<ClaimReply> {
+  async claim(runnerId: string, preferred: boolean, lane: Lane = "main", backup = false): Promise<ClaimReply> {
     const now = Date.now();
-    const { lease, leading } = claim(await this.lease(lane), { runnerId, preferred }, now, LEASE_MS);
+    const { lease, leading } = claim(await this.lease(lane), { runnerId, preferred, backup }, now, LEASE_MS);
     const runners = await this.runners();
     const seen = runners[runnerId];
     const lanes = new Set<Lane>(seen && now - seen.at < LEASE_MS ? seen.lanes ?? (seen.leading ? ["main"] : []) : []);

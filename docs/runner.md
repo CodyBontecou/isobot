@@ -84,6 +84,7 @@ doesn't propose your whole backlog.
 | `apple-ads [status \| run [--dry-run] \| report \| pause <id> \| enable <id>]` | [Apple Ads](apple-ads.md): campaigns and the cap; make or preview today's changes; the weekly report; pause or enable a campaign (cap-checked) |
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
+| `ci <repo#pr \| run URL>` | The errors behind a PR's failing GitHub CI, or an Actions run's, as a builder gets them. Changes nothing |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
 
 ### The queue in Rex
@@ -757,6 +758,19 @@ the hour resets and carries on by itself.
   their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
   commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
   (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **GitHub CI's errors reach the builder** (`runner/src/ciErrors.ts`). A build sandbox can't reach GitHub, so the runner
+  reads the failing jobs itself: the failed steps, their error lines and each job's log
+  (`.git/isobot-evidence/ci-*.log`). A build gets them for the PR's head commit, whatever started the round (CI, your
+  note, PR pursuit), and for up to two Actions runs its issue links to, so a nightly-failure issue comes with the errors.
+  Only links written by you, isobot or a workflow count, never a fork's run. Logs go in the prompt as data, with tokens
+  redacted.
+- **CI that fails on a PR is fixed, not parked.** Once the commit's other jobs finish (at most 15 minutes, so one round
+  sees every error), the job goes back to its builder, then through checks, review and CI again: up to three rounds per
+  claim (`MAX_CI_FIX_ROUNDS`). It stops early when the same errors come back after a fix. Then the gate and PR pursuit
+  decide as before, and pursuit's judge sees the errors too. When only the CI machine failed (lost network, a
+  rate-limited download, a missing device gate), the failed jobs run again instead, once per commit; that needs the
+  GitHub App's *Actions: write* permission, and without it the gate decides. The timeline shows `ci_fix` and `ci_errors`
+  events. `runner ci <repo#pr | run URL>` prints what a builder would be told.
 - **A builder that times out** returns no result, so the runner reads the session's Claude Code transcript
   (`~/.claude/projects/...`, in the Container for cloud builds) and adds where the time went to the failure: time in
   tools against time in the model, time per tool, the five longest steps and the step still running
@@ -1384,6 +1398,15 @@ as a staged rollout (`runner/src/playTrain.ts`).
    A build that reached Play outside the train (the release workflow dispatched by hand) is recognised by the
    `android/v<version>` tag the workflow pushes: when unshipped work contains a commit with such a tag, the train
    treats everything up to it as shipped and only proposes what came after.
+   **Adopting outside uploads.** Once an hour (when the train isn't running a build), the runner compares Play's internal
+   track with its records. Not every pass: each read opens a Play edit, and Google caps the edits created per day, so
+   frequent reads leave none for uploading a release. When Google refuses an edit for that quota, the train
+   opens none for that app for an hour; a waiting build or promotion stays queued and goes once Google accepts again. A version code above every recorded build and above production was uploaded outside the
+   train (its own run failed and someone dispatched the workflow by hand). The runner finds the run (by the
+   `android/v<version>` tag, else a run named with the code that wrote the `play-release` artifact) and records the
+   build with the run's sha and end time as `at` (the 48 h soak still applies) and the changes since `shipped`. It
+   moves `shipped` forward, comments on and closes the open **Ship Android** issues, and emits a `play_train` event.
+   If no run or tag can be found it records nothing and posts one notice per version code.
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes; an Expo app, whose Gradle
    files prebuild makes, leaves `gradle` out and bumps app.json: `"json": [{ "path": "apps/mobile/app.json", "name":
