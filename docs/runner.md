@@ -1388,8 +1388,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
    A build that reached Play outside the train (the release workflow dispatched by hand) is recognised by the
    `android/v<version>` tag the workflow pushes: when unshipped work contains a commit with such a tag, the train
    treats everything up to it as shipped and only proposes what came after.
-   **Adopting outside uploads.** Each pass (when the train isn't running a build), the runner compares Play's internal
-   track with its records. A version code above every recorded build and above production was uploaded outside the
+   **Adopting outside uploads.** Once an hour (when the train isn't running a build), the runner compares Play's internal
+   track with its records. Not every pass: each read opens a Play edit, and Google caps the edits created per day, so
+   frequent reads leave none for uploading a release. A version code above every recorded build and above production was uploaded outside the
    train (its own run failed and someone dispatched the workflow by hand). The runner finds the run (by the
    `android/v<version>` tag, else a run named with the code that wrote the `play-release` artifact) and records the
    build with the run's sha and end time as `at` (the 48 h soak still applies) and the changes since `shipped`. It

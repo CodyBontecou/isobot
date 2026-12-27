@@ -24,11 +24,14 @@ function fakePlay() {
   ];
   const puts: unknown[] = [];
   const commits: string[] = [];
-  const state = { failCommit: null as string | null };
+  const state = { failCommit: null as string | null, edits: 0 };
   const google = {
     json: async (_scope: string, url: string, init?: { method?: string; body?: unknown }) => {
       const method = init?.method ?? "GET";
-      if (method === "POST" && url.endsWith("/edits")) return { id: "e1" };
+      if (method === "POST" && url.endsWith("/edits")) {
+        state.edits++;
+        return { id: "e1" };
+      }
       if (method === "DELETE") return null;
       if (method === "GET" && url.endsWith("/edits/e1/tracks")) return { tracks };
       if (method === "GET" && url.endsWith("/edits/e1/tracks/production")) return tracks.find(t => t.track === "production");
@@ -672,7 +675,7 @@ test("an internal build with no traceable run records nothing and posts one noti
   await manualUpload(t);
   t.advance(3);
   await t.run();
-  t.advance(3);
+  t.advance(61); // the next look for outside builds
   await t.run();
   assert.equal(t.store.cursor(key("builds")) ?? "", "");
   assert.equal(t.posted.filter(p => /couldn't find the release run/.test(p)).length, 1);
@@ -698,7 +701,7 @@ test("adopting: a run found by its version code (no tag) counts even when a late
   await t.run();
   assert.equal(t.store.cursor(key("builds")) ?? "", "", "a failed run without the upload artifact isn't the upload");
   t.github.artifacts.set(9, ["play-release"]);
-  t.advance(3);
+  t.advance(61);
   await t.run();
   const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
   assert.deepEqual([builds[0].versionCode, builds[0].sha, builds[0].at], [42, built, "2026-11-16T11:30:00.000Z"]);
@@ -726,13 +729,27 @@ test("adopting: nothing happens while the train runs a build, for a build older 
   assert.equal(t.store.cursor(key("builds")) ?? "", "", "running: left to follow()");
   t.store.setCursor(key("running"), "");
   t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c9", at: "2026-11-16T12:00:00Z" })); // the train is already past the tag
-  t.advance(3);
+  t.advance(61);
   await t.run();
   assert.equal(t.store.cursor(key("builds")) ?? "", "", "older than shipped: not adopted");
   assert.equal(t.posted.filter(p => /couldn't find/.test(p)).length, 0, "and no notice either");
   t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: "2026-11-16T12:00:00Z" }));
   t.play.tracks.find(x => x.track === "production")!.releases = [{ name: "2.0.7", versionCodes: ["42"], status: "completed" }];
-  t.advance(3);
+  t.advance(61);
   await t.run();
   assert.equal(t.store.cursor(key("builds")) ?? "", "", "already on production: not adopted");
+});
+
+test("a day of ticks opens few Play edits: Google caps the edits created per day, and releases need them too", async () => {
+  // Tuesday 11:00, the weekly slot already handled, with a build waiting for next week.
+  const t = setup({ production: {}, fastLane: {} }, local(24, 11));
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(24, 9).toISOString() }));
+  t.store.setCursor(key("production-slot"), local(24, 10).toISOString());
+  t.store.setCursor(key("builds"), JSON.stringify([build(41, "2.0.6", local(24, 9))]));
+  for (let minutes = 0; minutes < 24 * 60; minutes += 2) {
+    await t.run();
+    t.advance(2);
+  }
+  assert.ok(t.play.state.edits > 0, "it still looks for outside builds");
+  assert.ok(t.play.state.edits <= 24, `${t.play.state.edits} edits in a day`);
 });
