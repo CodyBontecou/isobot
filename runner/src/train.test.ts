@@ -9,7 +9,7 @@ import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
 import { GateRunner, gateRecords } from "./gate.js";
-import { archiveTarget, compareVersions, isBusy, nextVersion, publishCommand, ReleaseTrain, shipSteps, stepDuration, testflightCommand, timestampBuildNumber, trainVersion, whatsNew, type AppStatus, type BetaBuild, type TrainDeps } from "./train.js";
+import { archiveTarget, compareVersions, isBusy, newestBuildVersion, nextVersion, publishCommand, ReleaseTrain, reservedVersion, shipSteps, stepDuration, testflightCommand, timestampBuildNumber, trainVersion, whatsNew, type AppStatus, type BetaBuild, type TrainDeps } from "./train.js";
 
 const REPO = "codybontecou/vox.md";
 const [OWNER, NAME] = REPO.split("/");
@@ -70,7 +70,7 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
       calls.push({ cwd, command, env });
       return failOn?.test(command) ? { ok: false, output: `${command}: failed` } : outcome;
     },
-    appStatus: async () => app.status,
+    appStatus: extra.appStatus ?? (async () => app.status),
     asc: fake,
   });
   const merged = (number: number, title: string) => {
@@ -109,6 +109,73 @@ test("versions, build numbers and release notes", () => {
   assert.match(command, /--project 'It'\\''s\.xcodeproj'/);
   assert.match(command, /--archive-xcodebuild-flag 'MARKETING_VERSION=1\.2\.3' --archive-xcodebuild-flag 'CURRENT_PROJECT_VERSION=202611160905'/);
   assert.doesNotMatch(command, /--submit/, "submitted only after the phased release is confirmed");
+});
+
+test("a reserved version line (Health.md's family beta 4.90.x) is never the train's version", () => {
+  const beta = { testflight: { group: "Liquid Glass Beta" }, reservedVersions: ["^4\\.90\\."] };
+  // Health.md, 2026-12-27: the family beta's 4.90.1 was the newest build, so the train kept it and uploaded main as 4.90.1.
+  assert.equal(trainVersion({ testflight: beta.testflight }, { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.90.1" }), "4.90.1", "without the setting: the bug");
+  assert.equal(trainVersion(beta, { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.90.1" }), "4.1.6", "a reserved newest build is passed over");
+  assert.equal(trainVersion(beta, { version: "4.1.6", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.90.1" }), "4.1.7");
+  assert.equal(trainVersion(beta, { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.2.0" }), "4.2.0", "an open beta of the train's own line is still kept");
+  assert.equal(trainVersion(beta, { version: "4.90.0", state: "READY_FOR_DISTRIBUTION", latestBuild: null }), "1.0.1", "a reserved App Store version isn't a base either");
+  const reserved = reservedVersion(beta.reservedVersions);
+  assert.equal(reserved("4.90.12"), true);
+  assert.equal(reserved("4.9.0"), false);
+  assert.equal(reserved("14.90.1"), false);
+  assert.equal(reservedVersion(undefined)("4.90.1"), false);
+  // `asc builds list --include preReleaseVersion --sort -uploadedDate --output json`, trimmed.
+  const list = JSON.stringify({
+    data: [
+      { attributes: { version: "202612271826", uploadedDate: "2026-12-27T10:36:19-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-490" } } } },
+      { attributes: { version: "202612261619", uploadedDate: "2026-12-26T16:55:12-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-490" } } } },
+      { attributes: { version: "202612251000", uploadedDate: "2026-12-25T10:00:00-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-415" } } } },
+      { attributes: { version: "202612261649", uploadedDate: "2026-12-26T09:17:44-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-416" } } } },
+    ],
+    included: [
+      { type: "preReleaseVersions", id: "pv-490", attributes: { version: "4.90.1" } },
+      { type: "preReleaseVersions", id: "pv-416", attributes: { version: "4.1.6" } },
+      { type: "preReleaseVersions", id: "pv-415", attributes: { version: "4.1.5" } },
+    ],
+  });
+  assert.equal(newestBuildVersion(list, reserved), "4.1.6", "the newest upload that isn't reserved, whatever the list's order");
+  assert.equal(newestBuildVersion(list, () => false), "4.90.1");
+  assert.equal(newestBuildVersion(list, () => true), null);
+});
+
+test("a TestFlight train with reservedVersions asks for the newest build off the reserved line, and re-versions a train announced on it", async () => {
+  const asked: boolean[] = [];
+  const t = setup({ version: "4.1.5", state: "READY_FOR_DISTRIBUTION" }, undefined, {
+    // What main.ts ascStatus returns: the family beta's 4.90.1 is the newest build; skipping it, 4.1.6.
+    appStatus: async (_app, _platform, skip) => {
+      asked.push(Boolean(skip));
+      return { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: skip?.("4.90.1") ? "4.1.6" : "4.90.1" };
+    },
+    betaState: async () => "IN_BETA_TESTING",
+  });
+  const train = t.config.repos[REPO].train!;
+  train.testflight = { group: "Liquid Glass Beta" };
+  train.reservedVersions = ["^4\\.90\\."];
+  t.store.setCursor(`train:${REPO}:confirmed`.toLowerCase(), "1");
+  // A train announced on 4.90.1 before the setting existed (health-md#1033).
+  t.merged(85, "Bedtime averages");
+  t.github.add(OWNER, NAME, 1033, "Ship 4.90.1", []);
+  t.store.setCursor(`train:${REPO}:pending`.toLowerCase(), JSON.stringify({
+    issue: 1033, sha: "abc123def4567890", version: "4.90.1", jobs: [`${REPO}#85`], announcedAt: "2026-11-16T10:00:00Z", refreshedAt: "2026-11-16T11:59:00Z",
+  }));
+  await t.run();
+  assert.ok(asked.some(Boolean), "the version lookup passes the reserved line");
+  assert.equal(t.commands.length, 1);
+  assert.match(t.commands[0], /--version '4\.1\.6'/);
+  assert.doesNotMatch(t.commands.join("\n"), /4\.90/);
+  assert.equal(t.github.get(OWNER, NAME, 1033).title, "Ship 4.1.6");
+  assert.match(t.tags[0], /^testflight\/4\.1\.6-/);
+
+  t.merged(86, "Lock screen fix");
+  t.advance(25 * 60);
+  await t.run();
+  const next = [...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).at(-1)!;
+  assert.equal(next.title, "Ship 4.1.6", "the next build stays on the train's own open version");
 });
 
 test("nothing merged, nothing announced", async () => {

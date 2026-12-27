@@ -3,7 +3,7 @@ import { ciEvidence, infraOnly } from "./ciErrors.js";
 import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
-import { ReleaseTrain } from "./train.js";
+import { newestBuildVersion, ReleaseTrain } from "./train.js";
 import { ContentTrain } from "./content.js";
 import { AsoTrain, TRANSIENT_ASC, type AsoClient, type OwnerDraft } from "./aso.js";
 import { AppAnalytics, failure } from "./analytics.js";
@@ -420,12 +420,20 @@ function runtime(): Runtime {
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
   if (config.appStore) sources.push(new AppStoreSource(config.appStore));
-  const ascStatus = async (appId: string, platform: string) => {
+  const ascStatus = async (appId: string, platform: string, skip?: (version: string) => boolean) => {
     // Without --platform, asc reports whichever platform's version is newest (a Mac app's, say).
     const result = await run("asc", ["status", "--app", appId, "--platform", platform, "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
     if (result.code !== 0) throw new Error(`asc status failed: ${(result.stderr || result.stdout).trim().slice(-300)}`);
     const status = JSON.parse(result.stdout) as { appstore?: { version?: string; state?: string }; builds?: { latest?: { version?: string } } };
-    return { version: status.appstore?.version ?? null, state: status.appstore?.state ?? null, latestBuild: status.builds?.latest?.version ?? null };
+    let latestBuild = status.builds?.latest?.version ?? null;
+    if (latestBuild && skip?.(latestBuild)) {
+      // The newest build is on a reserved line (Health.md's family beta): the newest build of any other version instead.
+      const list = await run("asc", ["builds", "list", "--app", appId, "--platform", platform, "--sort", "-uploadedDate", "--limit", "100",
+        "--include", "preReleaseVersion", "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+      if (list.code !== 0) throw new Error(`asc builds list failed: ${(list.stderr || list.stdout).trim().slice(-300)}`);
+      latestBuild = newestBuildVersion(list.stdout, skip);
+    }
+    return { version: status.appstore?.version ?? null, state: status.appstore?.state ?? null, latestBuild };
   };
   const ascBetaState = async (appId: string, platform: string, buildNumber: string) => {
     const result = await run("asc", ["builds", "build-beta-detail", "view", "--app", appId, "--build-number", buildNumber, "--platform", platform, "--output", "json"],
