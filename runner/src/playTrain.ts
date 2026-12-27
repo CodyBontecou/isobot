@@ -35,6 +35,11 @@ const DEFAULT_WORKFLOW = "android-play-release.yml";
 const CHECK_EVERY_MS = 2 * 60_000;
 const FAST_CHECK_MS = 5 * 60_000;
 const REFRESH_EVERY_MS = 60 * 60_000;
+/**
+ * How often to look for builds uploaded outside the train. Reading a track opens a Play edit, and Google caps the
+ * edits created per day: a look every tick used the cap up, and then releases couldn't upload either (2026-12-27).
+ */
+const ADOPT_EVERY_MS = 60 * 60_000;
 const FAST_HOLD_MINUTES = 10;
 const FAST_RELEASE_HOLD_MINUTES = 30;
 /** A dispatched run that hasn't shown up by then never started. */
@@ -266,6 +271,10 @@ export class PlayTrain {
     if (this.cursor<Running>(owner, repo, "running")) return;
     const shipped = this.cursor<Shipped>(owner, repo, "shipped");
     if (!shipped || !github.compare) return;
+    // Kept in a cursor, so a restart or a new leader doesn't look again at once. Set first: a failed look waits too.
+    const looked = Date.parse(store.cursor(playKey(owner, repo, "adopt-checked")) ?? "");
+    if (this.now().getTime() - looked < ADOPT_EVERY_MS) return;
+    this.set(owner, repo, "adopt-checked", this.now().toISOString());
     const internal = await this.internalBuild(train.packageName);
     if (!internal) return;
     const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
@@ -814,6 +823,11 @@ export class PlayTrain {
 
     const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
     if (!builds.length) return;
+    // Nothing to decide before the weekly slot without an urgent build, so don't spend a Play edit on it.
+    const slot = lastSlot(now, s.weekday, s.hour);
+    const handled = store.cursor(playKey(owner, repo, "production-slot"));
+    const slotHandled = Boolean(handled) && Date.parse(handled!) >= slot.getTime();
+    if (slotHandled && !(train.fastLane && builds.some(b => b.hotfix?.length))) return;
     const production = await this.productionCode(train.packageName);
     const ahead = builds.filter(b => b.versionCode > production);
     if (ahead.length !== builds.length) this.set(owner, repo, "builds", ahead);
@@ -824,9 +838,7 @@ export class PlayTrain {
       if (pick) fast = [...new Set(ahead.filter(b => b.versionCode <= pick!.versionCode).flatMap(b => b.hotfix ?? []))];
     }
     if (!pick) {
-      const slot = lastSlot(now, s.weekday, s.hour);
-      const handled = store.cursor(playKey(owner, repo, "production-slot"));
-      if (handled && Date.parse(handled) >= slot.getTime()) return;
+      if (slotHandled) return;
       this.set(owner, repo, "production-slot", slot.toISOString());
       const cutoff = now.getTime() - s.minInternalHours * 3_600_000;
       pick = [...ahead].reverse().find(b => Date.parse(b.at) <= cutoff);
