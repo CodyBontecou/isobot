@@ -277,7 +277,8 @@ export class GitHub implements GitHubApi {
    * Conditional requests: the last response to each GET, by URL and Accept header, with its ETag. Most of the runner's
    * polling (labels every minute, each open PR's state and comments) finds nothing new; sent with If-None-Match, GitHub
    * answers 304 and doesn't count it against the hourly rate limit, and the cached response stands in. Least recently
-   * used entries go first; very large responses aren't kept.
+   * used entries go first; very large responses aren't kept. The cache keeps and hands out copies: Octokit's paginate
+   * rewrites the response it gets in place, and on a cached one that cut a list of checks down to its first.
    */
   private etags = new Map<string, { etag: string; response: unknown }>();
   /** Requests since the last hourly log line: sent, and answered 304 from the cache. */
@@ -325,7 +326,7 @@ export class GitHub implements GitHubApi {
         learn(response);
         const etag = (response as { headers?: Record<string, string> }).headers?.etag;
         if (etag && JSON.stringify((response as { data?: unknown }).data ?? "").length <= MAX_CACHED_BYTES) {
-          this.etags.set(key, { etag, response });
+          this.etags.set(key, { etag, response: structuredClone(response) });
           while (this.etags.size > MAX_CACHED_RESPONSES) this.etags.delete(this.etags.keys().next().value!);
         }
         return response as never;
@@ -334,7 +335,7 @@ export class GitHub implements GitHubApi {
           this.counts.notModified++;
           this.uncount(route);
           learn(cached.response);
-          return cached.response as never;
+          return structuredClone(cached.response) as never;
         }
         throw error;
       }
@@ -672,10 +673,16 @@ export class GitHub implements GitHubApi {
       this.octokit.paginate(this.octokit.checks.listForRef, { owner, repo, ref: sha, per_page: 100 }),
       this.octokit.repos.getCombinedStatusForRef({ owner, repo, ref: sha }),
     ]);
-    return combineCi(
+    const state = combineCi(
       runs.map(run => ({ status: run.status, conclusion: run.conclusion })),
       statuses.data.statuses.map(status => status.state),
     );
+    if (state !== "success") return state;
+    // A workflow's later jobs (`needs:`) get their checks only once the jobs before them finish, so every check listed
+    // can have passed with more to come. The workflow's own suite says when it's done. Other apps' suites don't count:
+    // an app that never reports on a commit leaves its suite queued for good.
+    const suites = await this.octokit.paginate(this.octokit.checks.listSuitesForRef, { owner, repo, ref: sha, per_page: 100 });
+    return suites.some(suite => suite.app?.slug === "github-actions" && suite.status !== "completed") ? "pending" : "success";
   }
 
   async ciJobs(owner: string, repo: string, sha: string): Promise<{ name: string; conclusion: string }[]> {
