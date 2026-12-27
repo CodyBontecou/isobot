@@ -40,6 +40,8 @@ const REFRESH_EVERY_MS = 60 * 60_000;
  * edits created per day: a look every tick used the cap up, and then releases couldn't upload either (2026-12-27).
  */
 const ADOPT_EVERY_MS = 60 * 60_000;
+/** After Google says an app's daily edits are used up, how long the train opens none for that app. */
+const QUOTA_PAUSE_MS = 60 * 60_000;
 const FAST_HOLD_MINUTES = 10;
 const FAST_RELEASE_HOLD_MINUTES = 30;
 /** A dispatched run that hasn't shown up by then never started. */
@@ -52,6 +54,13 @@ const BUMP_TIMEOUT_MS = 2 * 3_600_000;
 const RELEASE_ARTIFACT = "play-release";
 const VERSION_PR = /^Android \S+ \(\d+\): version for the Google Play release/;
 const PRODUCTION_DEFAULTS = { weekday: 2, hour: 10, minInternalHours: 48, holdHours: 4, userFraction: 0.2 };
+
+/** Google refused an app's Play edit for the day's quota, just now or within QUOTA_PAUSE_MS. */
+class PlayQuotaError extends Error {
+  constructor(message: string, readonly fresh: boolean) {
+    super(message);
+  }
+}
 
 export interface PlayTrainDeps {
   config: RunnerConfig;
@@ -242,18 +251,18 @@ export class PlayTrain {
       try {
         await this.adoptOutsideBuild(owner, repo, train);
       } catch (error) {
-        console.warn(`[play-train] ${name} adopt: ${(error as Error).message}`);
+        this.warn(`${name} adopt`, error);
       }
       try {
         await this.buildStep(owner, repo, train);
       } catch (error) {
-        console.warn(`[play-train] ${name}: ${(error as Error).message}`);
+        this.warn(`${name}`, error);
       }
       if (!train.production) continue;
       try {
         await this.productionStep(owner, repo, train);
       } catch (error) {
-        console.warn(`[play-train] ${name} production: ${(error as Error).message}`);
+        this.warn(`${name} production`, error);
       }
     }
   }
@@ -338,11 +347,39 @@ export class PlayTrain {
     return tag ? { sha: tag.sha, at: this.now().toISOString(), tagName: tag.name } : null;
   }
 
+  /** Logs a failed step. A step that only found its app paused for the quota says nothing: the refusal was logged. */
+  private warn(step: string, error: unknown): void {
+    if (error instanceof PlayQuotaError && !error.fresh) return;
+    console.warn(`[play-train] ${step}: ${(error as Error).message}`);
+  }
+
+  /**
+   * Opens a Play edit. Once Google refuses one for the daily quota, that app opens none for QUOTA_PAUSE_MS: a waiting
+   * build asked again every tick (2026-12-27). The pause is a cursor, so a restart or a new leader keeps it.
+   */
+  private async openEdit(pkg: string): Promise<{ id: string }> {
+    const { google, store } = this.deps;
+    const pauseKey = `play-quota:${pkg}`;
+    const until = Date.parse(store.cursor(pauseKey) ?? "");
+    if (this.now().getTime() < until) throw new PlayQuotaError(`Play's daily edit quota is used up; next try ${new Date(until).toISOString()}`, false);
+    let edit: { id?: string };
+    try {
+      edit = await google.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
+    } catch (error) {
+      const message = (error as Error).message;
+      if (!/edit creation quota/i.test(message)) throw error;
+      const next = new Date(this.now().getTime() + QUOTA_PAUSE_MS).toISOString();
+      store.setCursor(pauseKey, next);
+      throw new PlayQuotaError(`${message} Next try ${next}.`, true);
+    }
+    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    return { id: edit.id };
+  }
+
   /** The internal track's highest phone version code and its release's name. */
   private async internalBuild(pkg: string): Promise<{ code: number; name: string | null } | null> {
     const g = this.deps.google;
-    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    const edit = await this.openEdit(pkg);
     try {
       const t = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks/internal`) as { releases?: { name?: string; versionCodes?: string[] }[] } | null;
       let best: { code: number; name: string | null } | null = null;
@@ -544,8 +581,7 @@ export class PlayTrain {
   /** Reads Play's highest version code and name across tracks, inside a throwaway edit. */
   async playVersions(pkg: string): Promise<{ code: number; name: string | null }> {
     const g = this.deps.google;
-    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    const edit = await this.openEdit(pkg);
     try {
       const r = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks`) as { tracks?: { track?: string; releases?: { name?: string; versionCodes?: string[] }[] }[] } | null;
       // Phone tracks only: form-factor tracks ("wear:internal") use their own code range (Vox.md's Wear codes are the phone's + 1,000,000).
@@ -871,8 +907,7 @@ export class PlayTrain {
   /** The newest version code on the production track (0 without one). */
   private async productionCode(pkg: string): Promise<number> {
     const g = this.deps.google;
-    const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-    if (!edit?.id) throw new Error(`couldn't open a Play edit for ${pkg}`);
+    const edit = await this.openEdit(pkg);
     try {
       const t = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks/production`) as { releases?: { versionCodes?: string[] }[] } | null;
       return Math.max(0, ...(t?.releases ?? []).flatMap(r => (r.versionCodes ?? []).map(Number)).filter(Number.isFinite));
@@ -891,8 +926,7 @@ export class PlayTrain {
     const pct = `${Math.round(s.userFraction * 100)}%`;
     let saved = false;
     try {
-      const edit = await g.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
-      if (!edit?.id) throw new Error("couldn't open a Play edit");
+      const edit = await this.openEdit(pkg);
       const url = `${PUBLISHER}/${pkg}/edits/${edit.id}`;
       let committed = false;
       try {
@@ -918,6 +952,8 @@ export class PlayTrain {
         if (!committed) await g.json(PUBLISHER_SCOPE, url, { method: "DELETE" }).catch(() => undefined);
       }
     } catch (error) {
+      // Google's daily quota, not this release: it stays announced and goes once Google takes edits again.
+      if (error instanceof PlayQuotaError) throw error;
       this.set(owner, repo, "production-pending", null);
       if (pending.fast) this.clearFast(owner, repo, pending.build.versionCode);
       const message = (error as Error).message.slice(0, 1500);
