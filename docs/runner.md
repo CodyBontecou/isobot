@@ -1390,7 +1390,8 @@ as a staged rollout (`runner/src/playTrain.ts`).
    treats everything up to it as shipped and only proposes what came after.
    **Adopting outside uploads.** Once an hour (when the train isn't running a build), the runner compares Play's internal
    track with its records. Not every pass: each read opens a Play edit, and Google caps the edits created per day, so
-   frequent reads leave none for uploading a release. A version code above every recorded build and above production was uploaded outside the
+   frequent reads leave none for uploading a release. When Google refuses an edit for that quota, the train
+   opens none for that app for an hour; a waiting build or promotion stays queued and goes once Google accepts again. A version code above every recorded build and above production was uploaded outside the
    train (its own run failed and someone dispatched the workflow by hand). The runner finds the run (by the
    `android/v<version>` tag, else a run named with the code that wrote the `play-release` artifact) and records the
    build with the run's sha and end time as `at` (the 48 h soak still applies) and the changes since `shipped`. It

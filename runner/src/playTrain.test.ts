@@ -24,12 +24,13 @@ function fakePlay() {
   ];
   const puts: unknown[] = [];
   const commits: string[] = [];
-  const state = { failCommit: null as string | null, edits: 0 };
+  const state = { failCommit: null as string | null, edits: 0, quotaOut: false };
   const google = {
     json: async (_scope: string, url: string, init?: { method?: string; body?: unknown }) => {
       const method = init?.method ?? "GET";
       if (method === "POST" && url.endsWith("/edits")) {
         state.edits++;
+        if (state.quotaOut) throw new Error("Daily edit creation quota exceeded.");
         return { id: "e1" };
       }
       if (method === "DELETE") return null;
@@ -752,4 +753,45 @@ test("a day of ticks opens few Play edits: Google caps the edits created per day
   }
   assert.ok(t.play.state.edits > 0, "it still looks for outside builds");
   assert.ok(t.play.state.edits <= 24, `${t.play.state.edits} edits in a day`);
+});
+
+test("a waiting build asks Google once an hour while the edit quota is used up, then starts", async () => {
+  const t = setup();
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.ship()[0].number, ["isobot:ready"]);
+  t.play.state.quotaOut = true;
+  t.play.state.edits = 0;
+  for (let minutes = 0; minutes < 5 * 60; minutes += 2) {
+    t.advance(2);
+    await t.run();
+  }
+  assert.ok(t.play.state.edits >= 4 && t.play.state.edits <= 6, `${t.play.state.edits} tries in 5 hours`);
+  assert.equal(t.github.dispatches.length, 0);
+  assert.ok(t.store.cursor(key("pending")), "the build keeps waiting");
+  t.play.state.quotaOut = false;
+  t.advance(61);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 1, "it starts by itself once Google takes edits again");
+});
+
+test("a promotion refused for the edit quota stays announced and goes once Google takes edits again", async () => {
+  const t = setup({ production: {} }, local(24, 10, 5));
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(20, 0).toISOString() }));
+  t.store.setCursor(key("builds"), JSON.stringify([build(41, "2.0.6", local(21, 9))]));
+  await t.run();
+  const issue = t.releaseIssue()!;
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
+  t.play.state.quotaOut = true;
+  t.advance(3);
+  await t.run();
+  assert.ok(t.store.cursor(key("production-pending")), "not dropped until next week");
+  assert.equal(t.github.commentsFor(OWNER, NAME, issue.number).filter(c => /Couldn't promote/.test(c)).length, 0);
+  t.play.state.quotaOut = false;
+  t.advance(61);
+  await t.run();
+  assert.equal(t.play.commits.length, 1);
+  assert.equal(t.github.get(OWNER, NAME, issue.number).state, "closed");
 });
