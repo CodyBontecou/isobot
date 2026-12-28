@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyLiveConfig, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
+import { exampleConfig } from "./testing.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
   const config = loadConfig();
@@ -27,7 +28,7 @@ test("the shipped config is valid and lets every app repo merge behind its check
 });
 
 test("repos not listed in the config are off", () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   assert.equal(policyFor(config, "someone/else").autonomy, "off");
   assert.equal(policyFor(config, "CODYBONTECOU/TIME.MD").autonomy, "merge");
 });
@@ -50,7 +51,7 @@ test("merge autonomy without checks is rejected", () => {
 });
 
 test("beta post settings are checked", () => {
-  const config: RunnerConfig = loadConfig();
+  const config: RunnerConfig = exampleConfig();
   config.betas = { everyMinutes: 1 };
   assert.throws(() => validateConfig(config), /betas\.everyMinutes/);
   config.betas = {};
@@ -226,4 +227,10 @@ test("the control role leads with the watchdog's lease and builds only when told
   assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "parity" }).builds, "parity");
   assert.throws(() => loadEnvironment({ ...base, ISOBOT_BUILDS: "sometimes" }), /ISOBOT_BUILDS/);
   assert.throws(() => loadEnvironment({ ISOBOT_GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "control" }), /needs ISOBOT_HEARTBEAT_URL/);
+});
+
+test("time.md is retired: its Discord tickets go to screentime.md, which replaced it", () => {
+  const config = loadConfig();
+  assert.equal(policyFor(config, "codybontecou/time.md").autonomy, "off");
+  assert.equal(config.discordCategories["time.md"], "codybontecou/screentime.md");
 });

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadConfig, type RunnerConfig } from "./config.js";
+import type { RunnerConfig } from "./config.js";
 import { triagePrompt, type TriageDecision, type TriageItem } from "./builder.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { simpleParser } from "mailparser";
 import { AppStoreSource, autoApproves, clearIssueCache, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
-import { FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
+import { exampleConfig, FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
 import { reportersOf } from "./reporters.js";
 
 const channels = [
@@ -107,7 +107,7 @@ test("a Discord report spread over a video and short follow-ups reaches triage a
 });
 
 test("triage marks every folded message seen, remembers the issue a thread produced, and lists who waits on a reply", async () => {
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
@@ -153,7 +153,7 @@ test("GitHub source returns untriaged issues once", async () => {
 });
 
 test("triage turns proposals into labelled issues that wait for approval", async () => {
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
@@ -198,7 +198,7 @@ test("triage turns proposals into labelled issues that wait for approval", async
 });
 
 test("a failed triage pass keeps cursors so the items come back next time", async () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   const store = new Store(":memory:");
   const builder = new FakeBuilder();
   builder.triage = async () => { throw new Error("model timeout"); };
@@ -211,7 +211,7 @@ test("a failed triage pass keeps cursors so the items come back next time", asyn
 });
 
 test("proposals in public repos omit who said it and never link email", async () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   github.publicRepos.add("codybontecou/time.md");
@@ -238,7 +238,7 @@ test("proposals in public repos omit who said it and never link email", async ()
 });
 
 test("triage can't move an item to a different repository", async () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
@@ -307,7 +307,7 @@ test("a Vox note that can't be read fails the source so its cursor stays put", a
 });
 
 function voxTriage(decisions: { id: string; repo: string; title: string; confidence: number; scope?: "small" | "major" }[], voxConfig?: object, autoApprove?: RunnerConfig["autoApprove"]) {
-  const config = { ...loadConfig(), vox: { conversation: "isobot", autoApprove: true, ...voxConfig }, autoApprove };
+  const config = { ...exampleConfig(), vox: { conversation: "isobot", autoApprove: true, ...voxConfig }, autoApprove };
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
   builder.triageResult = {
@@ -439,7 +439,7 @@ test("autoApprove respects its sources, kinds and confidence", () => {
 });
 
 function botTriage(titles: string[], digest = "") {
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
   builder.triageResult = {
@@ -477,7 +477,7 @@ test("several proposals each get a message of their own to react on", async () =
 });
 
 test("triage records who reported each issue, folds same-batch reports in, and adds repeat reports to the existing issue", async () => {
-  const config: RunnerConfig = { ...loadConfig(), autoApprove: undefined, reporters: {} };
+  const config: RunnerConfig = { ...exampleConfig(), autoApprove: undefined, reporters: {} };
   const store = new Store(":memory:");
   clearIssueCache();
   const github = new FakeGitHub();
@@ -507,7 +507,7 @@ test("triage records who reported each issue, folds same-batch reports in, and a
 });
 
 test("a report on a closed issue is recorded too, marked as coming after the close", async () => {
-  const config: RunnerConfig = { ...loadConfig(), autoApprove: undefined, reporters: {} };
+  const config: RunnerConfig = { ...exampleConfig(), autoApprove: undefined, reporters: {} };
   const store = new Store(":memory:");
   clearIssueCache();
   const github = new FakeGitHub();

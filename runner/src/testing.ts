@@ -20,8 +20,18 @@ import type { RepoOps } from "./pipeline.js";
 export const canSandbox = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")
   && spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/usr/bin/true"]).status === 0;
 
-export function testConfig(): RunnerConfig {
+/**
+ * The shipped config plus the repo the tests use as their example. time.md itself is retired and no longer in the
+ * live config, so tests don't depend on a real app staying there.
+ */
+export function exampleConfig(): RunnerConfig {
   const config = loadConfig();
+  config.repos["codybontecou/time.md"] = { checks: ["make test"] };
+  return config;
+}
+
+export function testConfig(): RunnerConfig {
+  const config = exampleConfig();
   config.defaults.autonomy = "pr";
   // Tests' confidence scenarios (0.82 "below the bar", 0.9 "above") are written against this bar, not the live one.
   config.defaults.minReviewConfidence = 0.85;
