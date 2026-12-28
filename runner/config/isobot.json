@@ -124,6 +124,7 @@
   "trustedAuthors": [],
   "trustedPrAuthors": ["dependabot[bot]"],
   "fastLand": true,
+  "prSweep": { "autoLand": 8 },
   "discordCategories": {
     "time.md": "codybontecou/time.md",
     "health.md": "codybontecou/health-md",

@@ -724,7 +724,9 @@ export class GitHub implements GitHubApi {
     const r = data.repository;
     return {
       pulls: r.open.nodes.map(pr => ({
-        number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName, author: pr.author?.login ?? "ghost",
+        number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName,
+        // GraphQL names an app `dependabot`; REST and the config say `dependabot[bot]`.
+        author: pr.author ? `${pr.author.login}${pr.author.__typename === "Bot" ? "[bot]" : ""}` : "ghost",
         draft: pr.isDraft, createdAt: pr.createdAt, updatedAt: pr.updatedAt, mergeable: pr.mergeable,
         ci: rollupState(pr.commits.nodes[0]?.commit.statusCheckRollup?.state),
         labels: pr.labels.nodes.map(l => l.name),
@@ -988,7 +990,7 @@ interface SweepQuery {
   repository: {
     open: { nodes: {
       number: number; title: string; url: string; isDraft: boolean; createdAt: string; updatedAt: string; headRefName: string;
-      author: { login: string } | null; mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+      author: { __typename: string; login: string } | null; mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
       labels: { nodes: { name: string }[] };
       closingIssuesReferences: { nodes: { number: number; state: "OPEN" | "CLOSED" }[] };
       commits: { nodes: { commit: { statusCheckRollup: { state: string } | null } }[] };
@@ -1004,7 +1006,7 @@ const SWEEP_QUERY = `query($owner: String!, $name: String!) {
     open: pullRequests(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
       nodes {
         number title url isDraft createdAt updatedAt headRefName mergeable
-        author { login }
+        author { __typename login }
         labels(first: 20) { nodes { name } }
         closingIssuesReferences(first: 10) { nodes { number state } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }

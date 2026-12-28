@@ -246,6 +246,8 @@ const FOLLOW_UP_MAX_ERRORS = 5;
  * (adoptLapsed()); a self-update restart is back well within it.
  */
 export const LEASE_MS = 15 * 60_000;
+/** Clock difference allowed between runners when telling a takeover from a lost claim race (stillOurs). */
+const LEASE_SKEW_MS = 60_000;
 /**
  * A runner unseen this long is away (its Mac is off, not just asleep for the night): the leader follows up the PRs it
  * left (adoptAwayPrs()). Its building jobs are taken over much sooner, by their lapsed claims (adoptLapsed()).
@@ -712,7 +714,12 @@ export class Pipeline {
       console.warn(`[lease] ${job.id}: couldn't check the claim: ${(error as Error).message}`);
       return true;
     }
-    const taker = allLeases(comments, await this.ownLogins()).find(l => l.id > lease.commentId && l.runner !== this.runnerId);
+    // Runners take a job over only once this lease has lapsed, so a real taker's lease runs at least LEASE_MS past it.
+    // An earlier end is the claim that lost the race when both answered one approval: its comment stays on the issue.
+    // Read as a taker, it made the winner drop jobs nobody else had (seven PRs, 2026-12-20 to 25).
+    const takenFrom = Date.parse(lease.until) + LEASE_MS - LEASE_SKEW_MS;
+    const taker = allLeases(comments, await this.ownLogins())
+      .find(l => l.id > lease.commentId && l.runner !== this.runnerId && Date.parse(l.until) >= takenFrom);
     if (!taker) return true;
     if (forget) {
       store.event(job.id, "claim", `taken over by ${taker.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "superseded", holder: taker.runner });

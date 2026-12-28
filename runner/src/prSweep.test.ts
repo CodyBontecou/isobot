@@ -92,13 +92,15 @@ class FakeSweepGitHub implements SweepGitHub {
   comments: string[] = [];
   closed: number[] = [];
   failRepo = "";
-  constructor(private repos: Record<string, SweepRepoData>) {}
+  constructor(public repos: Record<string, SweepRepoData>) {}
   async sweepRepo(owner: string, repo: string) {
     if (`${owner}/${repo}` === this.failRepo) throw new Error("GraphQL: rate limited");
     return this.repos[`${owner}/${repo}`];
   }
   async comment(_o: string, _r: string, n: number, body: string) { this.comments.push(`${n}: ${body}`); return 1; }
   async closePull(_o: string, _r: string, n: number) { this.closed.push(n); }
+  labeled: string[] = [];
+  async addLabels(o: string, r: string, n: number, labels: string[]) { this.labeled.push(`${o}/${r}#${n} ${labels.join(",")}`); }
 }
 
 test("a sweep closes release PRs a newer release replaced, keeps the rest for the check-in, and waits for its interval", async () => {
@@ -166,4 +168,38 @@ test("the board's open PRs carry the sweep's verdict; issues and closed PRs don'
   assert.equal(out[1].attention, undefined);
   assert.equal(out[2].attention, undefined);
   assert.deepEqual(withAttention([item(1, "pr")], null)[0].attention, undefined);
+});
+
+test("a PR GitHub hasn't checked for conflicts is asked about again, and never called ready while unknown", async () => {
+  const github = new FakeSweepGitHub({ "o/a": data([pull(1, { mergeable: "UNKNOWN" })]) });
+  let waits = 0;
+  const deps = { config: undefined, repos: () => ["o/a"], landLabel: LAND, github, store: new Store(":memory:"), now: () => NOW };
+  const known = await new PrSweep({ ...deps, sleep: async () => { waits++; github.repos["o/a"] = data([pull(1, { mergeable: "CONFLICTING" })]); } }).sweep();
+  assert.equal(waits, 1);
+  assert.equal(known.pulls[0].status, "conflicting");
+  github.repos["o/a"] = data([pull(1, { mergeable: "UNKNOWN" })]);
+  const unknown = await new PrSweep({ ...deps, sleep: async () => {} }).sweep();
+  assert.equal(unknown.pulls[0].status, "pending");
+  assert.equal(unknown.pulls[0].action, null);
+});
+
+test("autoLand hands trusted accounts' PRs to isobot once each, up to its limit, and skips paused repositories", async () => {
+  const bot = (n: number, over: Partial<OpenPull> = {}) => pull(n, { author: "dependabot[bot]", ...over });
+  const store = new Store(":memory:");
+  store.setCursor("breaker:o/paused", JSON.stringify({ until: new Date(NOW.getTime() + 86_400_000).toISOString(), reason: "x", pr: 1, at: NOW.toISOString() }));
+  const github = new FakeSweepGitHub({
+    "o/a": data([bot(5, { ci: "failure" }), bot(1), pull(2), bot(3, { labels: ["isobot:review"] }), bot(4, { ci: "pending" }), bot(6), bot(7, { draft: true })]),
+    "o/paused": data([bot(1)]),
+  });
+  const deps = { repos: () => ["o/a", "o/paused"], landLabel: LAND, handledLabels: ["isobot:review"], landAuthors: ["dependabot[bot]"], github, store, now: () => NOW };
+  const first = await new PrSweep({ ...deps, config: { autoLand: 2 } }).sweep();
+  assert.deepEqual(github.labeled, [`o/a#1 ${LAND}`, `o/a#5 ${LAND}`]);
+  assert.deepEqual(first.landed?.map(l => l.number), [1, 5]);
+  assert.equal(first.pulls.find(p => p.repo === "o/a" && p.number === 1)?.status, "runner");
+  await new PrSweep({ ...deps, config: { autoLand: 2 } }).sweep();
+  assert.deepEqual(github.labeled.slice(2), [`o/a#6 ${LAND}`], "1 and 5 aren't handed over twice");
+  github.labeled = [];
+  await new PrSweep({ ...deps, store: new Store(":memory:"), config: undefined }).sweep();
+  await new PrSweep({ ...deps, store: new Store(":memory:"), config: { autoLand: 5 } }).sweep(NOW, true);
+  assert.deepEqual(github.labeled, [], "off by default, and a preview changes nothing");
 });

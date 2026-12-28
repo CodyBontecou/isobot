@@ -526,6 +526,11 @@ export interface PrSweepConfig {
   staleDays?: number;
   /** Close release and ship PRs whose version (or a newer one) is already out. Default true. */
   closeSuperseded?: boolean;
+  /**
+   * How many `trustedPrAuthors` PRs (Dependabot's) one sweep may hand to isobot by adding `isobot:land` itself.
+   * Default 0: you add the label.
+   */
+  autoLand?: number;
 }
 
 /** One site whose Search Console isobot sets up (searchConsole.ts, docs/search-console.md). */
@@ -1632,6 +1637,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (s.everyHours !== undefined && !(s.everyHours >= 1 && s.everyHours <= 168)) fail("prSweep.everyHours must be 1-168");
     if (s.staleDays !== undefined && !(Number.isInteger(s.staleDays) && s.staleDays >= 1)) fail("prSweep.staleDays must be a whole number of at least 1");
     if (s.closeSuperseded !== undefined && typeof s.closeSuperseded !== "boolean") fail("prSweep.closeSuperseded must be true or false");
+    if (s.autoLand !== undefined && !(Number.isInteger(s.autoLand) && s.autoLand >= 0 && s.autoLand <= 50)) fail("prSweep.autoLand must be a whole number from 0 to 50");
   }
   if (config.playRollout) {
     const r = config.playRollout;
