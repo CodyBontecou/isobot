@@ -12,7 +12,8 @@
     "android": 1,
     "idleMinutes": 10
   },
-  "maxProposalsPerTriage": 5,
+  "maxProposalsPerTriage": 10,
+  "maxProposalsPerItem": 5,
   "builder": {
     "codex": {},
     "kind": "claude",

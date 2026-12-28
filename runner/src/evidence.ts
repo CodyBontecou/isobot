@@ -155,6 +155,7 @@ export function evidenceSection(evidence: Evidence, filesPlaced: boolean): strin
     "## Private evidence from the report (keep out of the repository, commits, PR and summary text)",
     "isobot read the sources this issue points at. Open every image listed with Read before deciding what's wrong: " +
       "they show what the reporter saw. Quote nothing personal from here anywhere public; describe the problem in your own words.",
+    "A report can raise several problems, and each gets its own issue: fix only what this issue asks for, and leave the rest of the report alone.",
     ...(evidence.files.length && !filesPlaced ? ["(The images couldn't be put in the workspace this time; work from the text.)"] : []),
     evidence.text,
   ].join("\n\n");

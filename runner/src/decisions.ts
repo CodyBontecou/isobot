@@ -233,7 +233,7 @@ export class Decisions {
   recordTriage(items: TriageItem[], decisions: TriageDecision[]): void {
     for (const item of items) {
       const mine = decisions.filter(d => d.id === item.id);
-      // A voice note may hold several proposals: the most confident one stands for the item.
+      // An item may hold several proposals: the most confident one stands for the item.
       const proposed = mine.filter(d => d.action === "propose").sort((a, b) => b.confidence - a.confidence);
       const main = proposed[0] ?? mine[0];
       const baseline = {

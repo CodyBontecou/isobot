@@ -5,7 +5,7 @@ import { triagePrompt, type TriageDecision, type TriageItem } from "./builder.js
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { simpleParser } from "mailparser";
-import { AppStoreSource, autoApproves, clearIssueCache, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
+import { chooseProposals, AppStoreSource, autoApproves, clearIssueCache, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
 import { exampleConfig, FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
 import { reportersOf } from "./reporters.js";
 
@@ -135,6 +135,67 @@ test("triage marks every folded message seen, remembers the issue a thread produ
   assert.match(posted[0], /🙋 \*\*Waiting on you\*\*/);
   assert.match(posted[0], /• codybontecou\/time\.md: UI unusable since the latest TestFlight, asked twice <https:\/\/discord\.com\/channels\/1\/6\/5> \(filed: <https:\/\/github\.com\/codybontecou\/time\.md\/issues\/1>\)/);
   assert.doesNotMatch(posted[0], /emails are answered elsewhere/);
+});
+
+function manyTriage(decisions: (Partial<TriageDecision> & { id: string; title: string })[], items: TriageItem[], over: Partial<RunnerConfig> = {}) {
+  clearIssueCache();
+  const config: RunnerConfig = { ...exampleConfig(), autoApprove: undefined, reporters: {}, ...over };
+  const store = new Store(":memory:");
+  const github = new FakeGitHub();
+  const builder = new FakeBuilder();
+  builder.triageResult = { digest: "", decisions: decisions.map(d => ({ action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", spec: "Spec", confidence: 0.8, reason: "r", sameAs: null, ...d })) };
+  const posted: string[] = [];
+  const notifier = new Notifier({ webhookUrl: "https://discord.test/webhook", fetcher: (async (_url: string, init: RequestInit) => {
+    posted.push(JSON.parse(String(init.body)).content);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch });
+  return { store, github, posted, run: () => triage({ config, store, github, builder, notifier, sources: [{ name: "fake", collect: async () => ({ cursors: {}, items }) }] }) };
+}
+const fromDiscord = (n: number, extra: Partial<TriageItem> = {}): TriageItem =>
+  ({ id: `discord:${n}`, source: "discord", repo: "codybontecou/time.md", author: "fan", url: `https://discord.com/channels/1/6/${n}`, text: "report", ...extra });
+
+test("one Discord message with several problems becomes one issue each, all remembered for its thread and reporter", async () => {
+  const { store, github, run } = manyTriage([
+    { id: "discord:5", title: "Show progress while resolving", scope: "small", confidence: 0.9 },
+    { id: "discord:5", title: "Merge loops after resolving", confidence: 0.85 },
+    { id: "discord:5", title: "Settings menus overlap", kind: "feature", confidence: 0.7 },
+    { id: "discord:8", title: "Widget is blank", confidence: 0.6 },
+  ], [fromDiscord(5, { thread: "6" }), fromDiscord(8)], { autoApprove: { sources: ["discord"], kinds: ["bug"], minConfidence: 0.8 } });
+  const report = await run();
+  assert.deepEqual(report.proposals.map(p => [p.title, p.approved]), [
+    ["Show progress while resolving", true], ["Widget is blank", false], ["Merge loops after resolving", false], ["Settings menus overlap", false],
+  ], "every item's best comes before anyone's second, and each has its own scope");
+  assert.equal(store.cursor("triage:discord-issue:6"), [1, 3, 4].map(n => `https://github.com/codybontecou/time.md/issues/${n}`).join(" "));
+  assert.equal(github.get("codybontecou", "time.md", 3).title, "Merge loops after resolving");
+  assert.equal(reportersOf(store, "codybontecou", "time.md", 3)!.reporters[0].about, "Merge loops after resolving");
+  assert.equal(reportersOf(store, "codybontecou", "time.md", 2)!.reporters[0].about, undefined, "a single report needs no naming");
+});
+
+test("proposals over the item's or the pass's limit are named in the digest, and don't crowd out other reports", async () => {
+  const items = [fromDiscord(5), fromDiscord(8)];
+  const { run, posted } = manyTriage([
+    ...[1, 2, 3, 4].map(n => ({ id: "discord:5", title: `Point ${n}`, confidence: 0.95 - n / 100 })),
+    { id: "discord:8", title: "Someone else", confidence: 0.5 },
+  ], items, { maxProposalsPerItem: 3, maxProposalsPerTriage: 3 });
+  const report = await run();
+  assert.deepEqual(report.proposals.map(p => p.title), ["Point 1", "Someone else", "Point 2"]);
+  assert.match(posted[0], /not filed/);
+  assert.match(posted[0], /Point 3 \(from <https:\/\/discord\.com\/channels\/1\/6\/5>\)/);
+  assert.match(posted[0], /Point 4/);
+});
+
+test("a GitHub issue stays one proposal, and two points on the same existing issue join it once", () => {
+  const decide = (id: string, title: string, sameAs: number | null = null): TriageDecision =>
+    ({ id, action: "propose", repo: "o/r", kind: "bug", scope: "small", title, spec: "s", confidence: 0.9, reason: "", sameAs });
+  const items = new Map<string, TriageItem>([
+    ["github:o/r#1", { id: "github:o/r#1", source: "github", repo: "o/r", author: "a", url: null, text: "" }],
+    ["discord:1", { id: "discord:1", source: "discord", repo: "o/r", author: "a", url: null, text: "" }],
+  ]);
+  const { chosen, over } = chooseProposals([
+    decide("github:o/r#1", "A"), decide("github:o/r#1", "B"), decide("discord:1", "C", 7), decide("discord:1", "D", 7), decide("discord:1", "E"),
+  ], items, {});
+  assert.deepEqual(chosen.map(d => d.title), ["A", "C", "E"]);
+  assert.deepEqual(over.map(d => d.title), ["B"]);
 });
 
 test("GitHub source returns untriaged issues once", async () => {
