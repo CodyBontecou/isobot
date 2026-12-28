@@ -11,7 +11,7 @@ import { createTicketIssue, type TicketIssueInput } from "./github.js";
 const eventId = String((BigInt(Date.UTC(2026, 9, 7)) - 1_420_070_400_000n) << 22n);
 const input: TicketIssueInput = {
   token: "secret-test-token",
-  repo: { owner: "CODYBONTECOU", repo: "gitSYNC.md" },
+  repo: { owner: "ISOLATED-TECH", repo: "gitSYNC.md" },
   eventId,
   parent: { content: "First line\n\nSecond line", jumpUrl: "https://discord.com/channels/123/456/789" },
   title: " Fix syncing ", body: "Fix the reported syncing failure.", labels: ["bug"],
@@ -29,7 +29,7 @@ test("creates only in mapped repo, appends deterministic source, quote and marke
     return init?.method === "POST" ? json({ number: 42 }, 201) : json([]);
   };
   const result = await createTicketIssue(input, fetcher);
-  assert.deepEqual(result, { number: 42, url: "https://github.com/codybontecou/GitSync.md/issues/42" });
+  assert.deepEqual(result, { number: 42, url: "https://github.com/isolated-tech/GitSync.md/issues/42" });
   assert.equal(calls.length, 2);
   const query = calls[0].url.searchParams;
   assert.equal(query.get("state"), "all");
@@ -204,7 +204,7 @@ test("native Workers fetch creates issues and refuses secret-bearing redirects",
     await t.test("native fetch performs the duplicate check and creation", async () => {
       const response = await runtime.dispatchFetch("https://test/?scenario=success");
       assert.equal(response.status, 200);
-      assert.deepEqual(await response.json(), { number: 42, url: "https://github.com/codybontecou/GitSync.md/issues/42" });
+      assert.deepEqual(await response.json(), { number: 42, url: "https://github.com/isolated-tech/GitSync.md/issues/42" });
     });
     for (const scenario of ["redirect-get", "redirect-post"]) {
       await t.test(`native fetch rejects ${scenario}`, async () => {
