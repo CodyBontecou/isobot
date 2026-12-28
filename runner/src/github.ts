@@ -208,34 +208,110 @@ export interface GitHubApi {
   commitFiles?(owner: string, repo: string, branch: string, base: string, message: string, files: { path: string; content: string }[]): Promise<string>;
 }
 
-/** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
+/** How an issue was closed, and what fixed it (release discovery, reporterDiscovery.ts). */
 export interface IssueFix {
   state: "open" | "completed" | "not_planned";
   closedAt: string | null;
   /** Merge commits of the merged PRs that closed it, or the commit that closed it. */
   commits: string[];
+  /** Closed as a duplicate (GitHub's reason, or a "Duplicate of #n" note), even where GitHub only took not_planned. */
+  duplicate?: boolean;
+  /** The issue in the same repo it duplicates: GitHub's duplicate mark, or a "Duplicate of #n" comment by the owner, a collaborator or a bot. */
+  duplicateOf?: number;
+  /**
+   * When nothing is linked: changes that mention the issue and were in before it closed (merged PRs of the same repo
+   * that refer to it, commits whose message does). A guess, so the staff channel is told where it came from.
+   */
+  mentioned?: { commits: string[]; from: string[] };
 }
 
 const ISSUE_FIX_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     issue(number: $number) {
       state stateReason closedAt
       closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { merged mergeCommit { oid } } }
-      timelineItems(last: 5, itemTypes: [CLOSED_EVENT]) {
-        nodes { ... on ClosedEvent { closer { __typename ... on PullRequest { merged mergeCommit { oid } } ... on Commit { oid } } } }
+      timelineItems(last: 60, itemTypes: [CLOSED_EVENT, MARKED_AS_DUPLICATE_EVENT, CROSS_REFERENCED_EVENT, REFERENCED_EVENT]) {
+        nodes {
+          __typename
+          ... on ClosedEvent { closer { __typename ... on PullRequest { merged mergeCommit { oid } } ... on Commit { oid } } }
+          ... on MarkedAsDuplicateEvent { isCrossRepository canonical { __typename ... on Issue { number } } }
+          ... on CrossReferencedEvent { isCrossRepository source { __typename ... on PullRequest { number merged mergedAt mergeCommit { oid } } } }
+          ... on ReferencedEvent { isCrossRepository commit { oid committedDate } }
+        }
       }
+      comments(last: 10) { nodes { body authorAssociation author { __typename } } }
     }
   }
 }`;
 
+type FixTimelineNode = {
+  __typename: string;
+  closer?: { __typename: string; merged?: boolean; mergeCommit?: { oid: string } | null; oid?: string } | null;
+  isCrossRepository?: boolean;
+  canonical?: { __typename: string; number?: number } | null;
+  source?: { __typename: string; number?: number; merged?: boolean; mergedAt?: string | null; mergeCommit?: { oid: string } | null } | null;
+  commit?: { oid: string; committedDate: string } | null;
+};
+
 interface IssueFixQuery {
-  repository: { issue: {
+  repository: { nameWithOwner: string; issue: {
     state: "OPEN" | "CLOSED"; stateReason: string | null; closedAt: string | null;
     closedByPullRequestsReferences: { nodes: ({ merged: boolean; mergeCommit: { oid: string } | null } | null)[] } | null;
-    timelineItems: { nodes: ({ closer?: { __typename: string; merged?: boolean; mergeCommit?: { oid: string } | null; oid?: string } | null } | null)[] } | null;
+    timelineItems: { nodes: (FixTimelineNode | null)[] } | null;
+    comments: { nodes: ({ body: string; authorAssociation: string; author: { __typename: string } | null } | null)[] } | null;
   } | null } | null;
 }
 
+/** A change counts as in before the close if it landed by then (an hour's slack: the close often follows the merge by seconds, in either order). */
+const MENTION_SLACK_MS = 60 * 60_000;
+
+/** Reads an IssueFix out of the GraphQL answer (exported for tests). */
+export function parseIssueFix(issue: NonNullable<NonNullable<IssueFixQuery["repository"]>["issue"]>): IssueFix {
+  if (issue.state === "OPEN") return { state: "open", closedAt: null, commits: [] };
+  const commits = new Set<string>();
+  for (const pr of issue.closedByPullRequestsReferences?.nodes ?? []) if (pr?.merged && pr.mergeCommit?.oid) commits.add(pr.mergeCommit.oid);
+  const nodes = (issue.timelineItems?.nodes ?? []).filter((n): n is FixTimelineNode => Boolean(n));
+  // The last close is the one that counts: a PR merged with "Fixes #n", or a commit pushed with it.
+  const closer = nodes.filter(n => n.__typename === "ClosedEvent").at(-1)?.closer;
+  if (closer?.__typename === "PullRequest" && closer.merged && closer.mergeCommit?.oid) commits.add(closer.mergeCommit.oid);
+  if (closer?.__typename === "Commit" && closer.oid) commits.add(closer.oid);
+
+  const marked = nodes.filter(n => n.__typename === "MarkedAsDuplicateEvent" && !n.isCrossRepository && n.canonical?.__typename === "Issue").at(-1)?.canonical?.number;
+  // isobot's builder (and people) close duplicates with a "Duplicate of #n" comment, which GitHub doesn't turn into a mark.
+  const trusted = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+  const noted = (issue.comments?.nodes ?? []).filter(c => c && (trusted.has(c.authorAssociation) || c.author?.__typename === "Bot"))
+    .map(c => /^\s*duplicate of #(\d+)\b/im.exec(c!.body)?.[1]).filter(Boolean).at(-1);
+  const duplicateOf = marked ?? (noted ? Number(noted) : undefined);
+  const duplicate = issue.stateReason === "DUPLICATE" || (duplicateOf !== undefined && !commits.size);
+
+  const fix: IssueFix = {
+    state: duplicate || issue.stateReason === "NOT_PLANNED" ? "not_planned" : "completed",
+    closedAt: issue.closedAt, commits: [...commits],
+    ...duplicate ? { duplicate: true } : {},
+    ...duplicateOf !== undefined ? { duplicateOf } : {},
+  };
+  if (fix.state === "completed" && !commits.size) {
+    const by = (Date.parse(issue.closedAt ?? "") || Date.now()) + MENTION_SLACK_MS;
+    const mentioned = { commits: [] as string[], from: [] as string[] };
+    for (const n of nodes) {
+      if (n.isCrossRepository) continue;
+      const pr = n.__typename === "CrossReferencedEvent" ? n.source : null;
+      if (pr?.__typename === "PullRequest" && pr.merged && pr.mergeCommit?.oid && Date.parse(pr.mergedAt ?? "") <= by && !mentioned.commits.includes(pr.mergeCommit.oid)) {
+        mentioned.commits.push(pr.mergeCommit.oid);
+        mentioned.from.push(`PR #${pr.number}`);
+      }
+      if (n.__typename === "ReferencedEvent" && n.commit && Date.parse(n.commit.committedDate) <= by && !mentioned.commits.includes(n.commit.oid)) {
+        mentioned.commits.push(n.commit.oid);
+        mentioned.from.push(`commit ${n.commit.oid.slice(0, 9)}`);
+      }
+    }
+    if (mentioned.commits.length) fix.mentioned = mentioned;
+  }
+  return fix;
+}
+
+/** How a site's production deploys show up on GitHub: a workflow's push runs, or a deployment environment. */
 export type DeploySignal = { workflow: string; environment?: never } | { environment: string; workflow?: never };
 
 type HookOptions = { method?: string; headers?: Record<string, string> } & Record<string, unknown>;
@@ -793,14 +869,7 @@ export class GitHub implements GitHubApi {
     const data = await this.octokit.graphql<IssueFixQuery>(ISSUE_FIX_QUERY, { owner, name: repo, number });
     const issue = data.repository?.issue;
     if (!issue) throw new Error(`${owner}/${repo}#${number} not found`);
-    if (issue.state === "OPEN") return { state: "open", closedAt: null, commits: [] };
-    const commits = new Set<string>();
-    for (const pr of issue.closedByPullRequestsReferences?.nodes ?? []) if (pr?.merged && pr.mergeCommit?.oid) commits.add(pr.mergeCommit.oid);
-    // The last close is the one that counts: a PR merged with "Fixes #n", or a commit pushed with it.
-    const closer = (issue.timelineItems?.nodes ?? []).filter(Boolean).at(-1)?.closer;
-    if (closer?.__typename === "PullRequest" && closer.merged && closer.mergeCommit?.oid) commits.add(closer.mergeCommit.oid);
-    if (closer?.__typename === "Commit" && closer.oid) commits.add(closer.oid);
-    return { state: issue.stateReason === "NOT_PLANNED" || issue.stateReason === "DUPLICATE" ? "not_planned" : "completed", closedAt: issue.closedAt, commits: [...commits] };
+    return parseIssueFix(issue);
   }
 
   async tagCommits(owner: string, repo: string, prefix: string): Promise<{ name: string; sha: string }[]> {

@@ -23,8 +23,10 @@ means automatic updates arrive over the next days.
 
 1. **Who reported it.** When triage files a proposal it records the item's reporter for that issue, plus any other
    items in the same batch the model folded into it (`alsoFrom`). Triage is also shown each repo's existing issues (issue hygiene): a report of the same problem is added to that
-   issue as a comment (`sameAs`), and its reporter is recorded on that issue when it is open (a closed one is already
-   out, so its reporters would never hear). Who reported what never goes into an issue (repos
+   issue as a comment (`sameAs`), and its reporter is recorded on that issue, open or closed: a closed issue's fix may
+   not be out yet. A report on a closed issue is marked as such, and if the fix was already live when isobot first
+   looked, that reporter isn't told it's fixed (they most likely have it and still see the problem; the triage digest
+   flags the report instead). Who reported what never goes into an issue (repos
    may be public): it's kept in the runner's shared state, with emails reduced to where the mail is (account, UIDVALIDITY,
    UID). The address and thread are read from the mailbox when the reply goes out.
 2. **Which version carries it.** The release steps record the issues they ship as isobot jobs: the weekly App Store
@@ -39,7 +41,11 @@ means automatic updates arrive over the next days.
    `holdMinutes` later (default 60) it sends them, unless someone reacted 🛑, which drops them all. Without a Discord
    bot nothing can be held, so nothing is sent.
 5. **Sending.** Each send is written down before it goes, so a crash mid-send never sends twice. A failed send is tried
-   on the next two passes, then reported in the staff channel.
+   on the next two passes, then reported in the staff channel. A GitHub reporter is answered on the issue they filed,
+   even when it was folded into another one.
+6. **Late reporters.** Someone added after the update went out (a duplicate folded in later) still hears, if they
+   reported before it went out: the store opens again and only they are drafted. Anyone who reported after it went out
+   is skipped, as they likely still see the problem.
 
 ## Finding the release (discovery)
 
@@ -47,7 +53,14 @@ The release steps only know isobot's own jobs. So before each pass, the duty als
 (`runner/src/reporterDiscovery.ts`), for every issue with reporters that has no release recorded:
 
 1. **The fix.** Once GitHub shows the issue closed as completed, the fix is the merge commit of each merged PR that
-   closed it (`Fixes #n`), or the commit that closed it. Closed as not planned or duplicate: settled, nobody hears.
+   closed it (`Fixes #n`), or the commit that closed it. If nothing is linked: the commits named with
+   `reporters fixed-by`, else (a guess) the merged PRs and commits of the same repo that mention the issue and landed
+   before it closed; the staff post then says where the guess came from, so a wrong one can be stopped with 🛑. An
+   unlinked issue is asked about again every hour, so a PR linked later (`Fixes #n` added to a merged PR's
+   description works) is picked up. Closed as not planned: settled, nobody hears.
+   **Duplicates.** An issue closed as a duplicate of another (GitHub's duplicate mark, or a `Duplicate of #n` comment
+   by the owner, a collaborator or a bot, which is how isobot's builder closes them) hands its reporters to that issue:
+   they hear when it ships. A duplicate that doesn't say of which issue is said once in the staff channel and waits.
 2. **Which app it touches.** Google Play only if the fix changed a path of the repo's `playTrain.paths`; the App Store
    unless every file it changed is under an `android/` folder. Otherwise that store is settled for the issue.
 3. **What's live, from which commit** (read at most every 20 minutes per app):
@@ -66,7 +79,9 @@ Where isobot can't tell, it says so **once** in the staff channel rather than gu
 - a live store build nothing traces to a commit (a build made and submitted by hand, without a tag). If you know the
   commit, `npm run runner -- reporters built-from <owner/repo> <appstore|play> <version> <commit>` and the next pass
   goes on; tagging the commit `appstore/<version>` works too;
-- an issue closed with no linked PR or commit: link the PR that fixed it, or tell the reporters by hand;
+- an issue closed with nothing linked and nothing mentioning it: add `Fixes #n` to the PR that fixed it, or
+  `npm run runner -- reporters fixed-by <owner/repo#n> <commit | #PR>...`, or tell the reporters by hand;
+- an issue closed as a duplicate of no named issue: comment `Duplicate of #n` on it;
 - an issue in a repo with nothing to watch (no app train, no website deploy signal): tell them by hand.
 
 An issue still not live 45 days after it closed is settled without updates.
@@ -79,7 +94,9 @@ State, in shared cursors (one writer per kind, so runners leading different duti
 | `reporters-release:<store>:<owner>/<repo>/<n>` | the release steps | the store version carrying it |
 | `reporters-sent:<store>:<owner>/<repo>/<n>` | the `reporters` duty | the held draft and what went out (or why nothing will) |
 | `reporters-built:<owner>/<repo>:<store>:<version>` | `reporters built-from` | the commit a hand-made build came from |
-| `reporters-note:…` | the `reporters` duty | which one-time staff notes were posted |
+| `reporters-note:…` | the `reporters` duty | which one-time staff notes were posted, and which duplicates were folded (`folded:`) |
+| `reporters-fix:<owner>/<repo>/<n>` | `reporters fixed-by` | the commits that fixed an issue nothing links |
+| `reporters-seen:<store>:<owner>/<repo>/<n>` | the `reporters` duty | when discovery last saw the fix not yet live there |
 
 ## Configuration
 

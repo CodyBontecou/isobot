@@ -543,8 +543,9 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
         if (item.thread) deps.store.setCursor(filedIssueKey(item.thread), proposal.url);
         // Adding to an issue isn't new work: it doesn't use up the pass's proposals.
         if (!existing) budget--;
-        // A closed issue is already out (or won't be): its reporters would never hear, so only an open one records them.
-        if (deps.config.reporters && (!existing || existing.state === "open")) record(deps, decision, existing?.number ?? proposal.number, [item, ...(decision.alsoFrom ?? []).map(id => byId.get(id)).filter((i): i is TriageItem => Boolean(i))]);
+        // A report on a closed issue is recorded too: its fix may not be out yet. If it already was, the reporters duty
+        // doesn't tell them it's fixed (marked afterClose); the digest flags the report instead.
+        if (deps.config.reporters) record(deps, decision, existing?.number ?? proposal.number, [item, ...(decision.alsoFrom ?? []).map(id => byId.get(id)).filter((i): i is TriageItem => Boolean(i))], existing?.state === "closed");
       } catch (error) {
         console.warn(`[triage] proposal for ${decision.id} failed: ${(error as Error).message}`);
       }
@@ -632,9 +633,10 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
 }
 
 /** Records who reported `number` (reporters.ts), so they hear back once it's out. Returns how many were new. */
-function record(deps: TriageDeps, decision: TriageDecision, number: number, items: TriageItem[]): number {
+function record(deps: TriageDeps, decision: TriageDecision, number: number, items: TriageItem[], afterClose = false): number {
   const [owner, repo] = decision.repo!.split("/");
-  const reporters = items.map(item => reporterFor(item, owner)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+  const reporters = items.map(item => reporterFor(item, owner)).filter((r): r is NonNullable<typeof r> => Boolean(r))
+    .map(r => afterClose ? { ...r, afterClose: true } : r);
   try {
     return addReporters(deps.store, owner, repo, number, { title: decision.title, kind: decision.kind }, reporters);
   } catch (error) {
