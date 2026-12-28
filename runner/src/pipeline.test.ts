@@ -2262,6 +2262,17 @@ test("back from sleep with nobody else on it, a lapsed job carries on and renews
   assert.equal(builder.implementCalls, 1);
 });
 
+test("the claim that lost the race isn't read as a takeover once this runner's own claim has lapsed", async () => {
+  const { github, pipeline, store, clock } = setup();
+  github.add(OWNER, NAME, 97, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  // Another runner answered the same approval seconds later and backed off; its comment stays (whereday#306, 2026-12-19).
+  github.addComment(OWNER, NAME, 97, leaseMarker("MacBook-Pro", new Date(clock.t + 15 * 60_000 + 3_000)));
+  clock.t += 60 * 60_000;
+  await pipeline.renewLeases();
+  assert.equal(store.get("codybontecou/time.md#97")?.state, "queued", "kept, and claimed again");
+});
+
 test("handBack gives up this runner's claims at once, keeping the local jobs", async () => {
   const { github, pipeline, store, clock } = setup();
   github.add(OWNER, NAME, 91, "Change", ["isobot:ready"]);

@@ -1,4 +1,5 @@
 import type { PrSweepConfig } from "./config.js";
+import { activeHold } from "./outcomes.js";
 import type { Job, Store } from "./store.js";
 
 /**
@@ -8,9 +9,15 @@ import type { Job, Store } from "./store.js";
  * release PRs a newer release already replaced, and keeps the result for the daily check-in and the board.
  *
  * It never merges and never pushes. Taking a PR over is the owner's call: `isobot:land` on it (Pipeline.discoverLand).
+ * The one exception is `prSweep.autoLand`: the sweep adds that label to `trustedPrAuthors` PRs (Dependabot's) itself.
  */
 
 export const SWEEP_KEY = "prsweep:last";
+/** Set once the sweep has handed a PR to isobot, so a PR that comes back to the owner isn't handed over again. */
+export const autoLandKey = (repo: string, number: number) => `prsweep:landed:${repo.toLowerCase()}#${number}`;
+/** GitHub works out whether a PR merges only when asked, and answers UNKNOWN meanwhile: how often and when to ask again. */
+const MERGEABLE_RETRIES = 2;
+const MERGEABLE_WAIT_MS = 4_000;
 const DAY_MS = 86_400_000;
 
 /** One open PR as GitHub reports it (GitHub.sweepRepo). */
@@ -41,6 +48,7 @@ export interface SweepGitHub {
   sweepRepo(owner: string, repo: string): Promise<SweepRepoData>;
   comment(owner: string, repo: string, number: number, body: string): Promise<number>;
   closePull(owner: string, repo: string, number: number): Promise<void>;
+  addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void>;
 }
 
 /**
@@ -50,7 +58,7 @@ export interface SweepGitHub {
  * - `failing`, `conflicting`: CI red or conflicts with main: `isobot:land` fixes those.
  * - `superseded`: a release PR whose version (or a newer one) is already out; closed by the sweep.
  * - `duplicate`: another open PR closes the same issue, or every issue it closes is already closed.
- * - `pending`: CI is still running.
+ * - `pending`: CI is still running, or GitHub hasn't said yet whether it merges.
  * - `draft`: a draft; only listed once stale.
  */
 export type PullStatus = "runner" | "review" | "ready" | "failing" | "conflicting" | "superseded" | "duplicate" | "pending" | "draft";
@@ -80,6 +88,8 @@ export interface SweepResult {
   /** PRs this sweep closed (superseded releases). */
   closed: { repo: string; number: number; title: string; reason: string }[];
   errors: string[];
+  /** PRs this sweep handed to isobot (prSweep.autoLand). */
+  landed?: { repo: string; number: number; title: string }[];
 }
 
 const RUNNER_BUSY = new Set(["queued", "building", "blocked", "awaiting_ci"]);
@@ -170,6 +180,7 @@ export function classify(repo: string, data: SweepRepoData, jobs: Job[], now: Da
     if (pull.mergeable === "CONFLICTING") return done("conflicting", `conflicts with the default branch${idle}`, `add \`${landLabel}\``);
     if (pull.ci === "failure") return done("failing", `CI is failing${idle}`, `add \`${landLabel}\``);
     if (pull.ci === "pending") return done("pending", `CI is running${idle}`, null);
+    if (pull.mergeable !== "MERGEABLE") return done("pending", `GitHub hasn't worked out yet whether it merges${idle}`, null);
     return done("ready", `${pull.ci === "success" ? "CI is green" : "no CI"} and it merges cleanly${idle}`, "merge it");
   });
 }
@@ -178,6 +189,11 @@ export interface PrSweepDeps {
   config: PrSweepConfig | undefined;
   repos: () => string[];
   landLabel: string;
+  /** Labels that mean isobot already had this PR, or was told to leave it: never handed over by the sweep. */
+  handledLabels?: string[];
+  /** Accounts whose PRs `autoLand` hands over (config.trustedPrAuthors). */
+  landAuthors?: string[];
+  sleep?: (ms: number) => Promise<void>;
   github: SweepGitHub;
   store: Store;
   now?: () => Date;
@@ -213,15 +229,17 @@ export class PrSweep {
     const { github, store } = this.deps;
     const result: SweepResult = { at: now.toISOString(), pulls: [], closed: [], errors: [] };
     const jobs = store.history(1000);
+    const labels = new Map<string, string[]>();
     for (const repo of this.deps.repos()) {
       const [owner, name] = repo.split("/");
       let data: SweepRepoData;
       try {
-        data = await github.sweepRepo(owner, name);
+        data = await this.read(owner, name);
       } catch (error) {
         result.errors.push(`${repo}: ${(error as Error).message.slice(0, 200)}`);
         continue;
       }
+      for (const pull of data.pulls) labels.set(`${repo}#${pull.number}`, pull.labels.map(l => l.toLowerCase()));
       for (const pull of classify(repo, data, jobs, now, this.deps.config?.staleDays ?? 14, this.deps.landLabel)) {
         if (pull.autoClose && this.deps.config?.closeSuperseded !== false && !dryRun) {
           try {
@@ -240,10 +258,56 @@ export class PrSweep {
       }
     }
     if (dryRun) return result;
+    await this.autoLand(result, labels, jobs, now);
     store.setCursor(SWEEP_KEY, JSON.stringify(result));
     const waiting = result.pulls.filter(p => p.action).length;
-    store.event(null, "pr_sweep", `${result.pulls.length} open PRs, ${waiting} need you, ${result.closed.length} closed${result.errors.length ? `, ${result.errors.length} errors` : ""}`);
+    store.event(null, "pr_sweep", `${result.pulls.length} open PRs, ${waiting} need you, ${result.closed.length} closed${result.landed?.length ? `, ${result.landed.length} handed to isobot` : ""}${result.errors.length ? `, ${result.errors.length} errors` : ""}`);
     return result;
+  }
+
+  /** One repo's PRs, asked again shortly while GitHub is still working out whether some of them merge. */
+  private async read(owner: string, name: string): Promise<SweepRepoData> {
+    const sleep = this.deps.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+    let data = await this.deps.github.sweepRepo(owner, name);
+    for (let i = 0; i < MERGEABLE_RETRIES && data.pulls.some(p => p.mergeable === "UNKNOWN"); i++) {
+      await sleep(MERGEABLE_WAIT_MS);
+      data = await this.deps.github.sweepRepo(owner, name);
+    }
+    return data;
+  }
+
+  /**
+   * Adds the land label to `landAuthors` PRs that need it, at most `autoLand` per sweep, oldest first. Each PR is
+   * handed over once: one isobot gives back to the owner stays with the owner. A repo whose merge breaker is on
+   * waits until it ends, since every PR there would come back unmerged. The merge gates are the same as always.
+   */
+  private async autoLand(result: SweepResult, labels: Map<string, string[]>, jobs: Job[], now: Date): Promise<void> {
+    const { config, github, store, landLabel } = this.deps;
+    const authors = (this.deps.landAuthors ?? []).map(a => a.toLowerCase());
+    let left = config?.autoLand ?? 0;
+    if (left <= 0 || !authors.length) return;
+    const handled = (this.deps.handledLabels ?? []).map(l => l.toLowerCase());
+    const had = new Set(jobs.filter(job => job.prNumber !== null).map(job => `${job.owner}/${job.repo}#${job.prNumber}`.toLowerCase()));
+    result.landed = [];
+    for (const pull of [...result.pulls].sort((a, b) => a.number - b.number)) {
+      if (left <= 0) break;
+      const id = `${pull.repo}#${pull.number}`;
+      const [owner, name] = pull.repo.split("/");
+      if (!authors.includes(pull.author.toLowerCase()) || !["ready", "failing", "conflicting"].includes(pull.status)) continue;
+      if (had.has(id.toLowerCase()) || store.cursor(autoLandKey(pull.repo, pull.number)) || labels.get(id)?.some(l => handled.includes(l))) continue;
+      if (activeHold(store, owner, name, now)) continue;
+      try {
+        await github.addLabels(owner, name, pull.number, [landLabel]);
+      } catch (error) {
+        result.errors.push(`${id}: couldn't add ${landLabel}: ${(error as Error).message.slice(0, 200)}`);
+        continue;
+      }
+      store.setCursor(autoLandKey(pull.repo, pull.number), now.toISOString());
+      store.event(null, "pr_sweep_land", `${id}: ${pull.title}`);
+      result.landed.push({ repo: pull.repo, number: pull.number, title: pull.title });
+      Object.assign(pull, { status: "runner", reason: "isobot will take it over", action: null } satisfies Partial<SweptPull>);
+      left--;
+    }
   }
 }
 

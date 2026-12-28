@@ -775,6 +775,7 @@ function runtime(): Runtime {
   });
   const prSweep = new PrSweep({
     config: config.prSweep, landLabel: config.labels.land, github, store,
+    landAuthors: config.trustedPrAuthors, handledLabels: [config.labels.stop, config.labels.cleanup, config.labels.review, config.labels.failed, config.labels.building],
     repos: () => configuredRepos(config).filter(r => policyFor(config, `${r.owner}/${r.repo}`).autonomy !== "off").map(r => `${r.owner}/${r.repo}`),
   });
   const artifacts = new ArtifactSync({
