@@ -3,7 +3,7 @@
   "gitsync.md":  { "owner": "isolated-tech", "repo": "GitSync.md", "formerOwner": "codybontecou" },
   "health.md":   { "owner": "codybontecou", "repo": "health-md" },
   "instarep.ly": { "owner": "codybontecou", "repo": "Instarep.ly" },
-  "time.md":     { "owner": "codybontecou", "repo": "time.md" },
+  "time.md":     { "owner": "isolated-tech", "repo": "screentime.md", "formerOwner": "codybontecou" },
   "iso.me":      { "owner": "isolated-tech", "repo": "whereday", "formerOwner": "codybontecou" },
   "whereday":    { "owner": "isolated-tech", "repo": "whereday", "formerOwner": "codybontecou" },
   "vox.md":      { "owner": "codybontecou", "repo": "vox.md" },

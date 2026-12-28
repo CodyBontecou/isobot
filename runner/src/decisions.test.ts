@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { autoRetry, ledger } from "./autoRetry.js";
-import { loadConfig, loadEnvironment } from "./config.js";
+import { loadEnvironment } from "./config.js";
 import { Decisions, decisionReport, formatDecisionReport, JEV_CONCURRENCY, lastBuildSummary, retryOutcome, SEVERITY_MIN_CONFIDENCE, severityFrom, severityRater } from "./decisions.js";
 import { decide, type Answer, type Decider, type Decision, type Question } from "./jev.js";
 import { Notifier } from "./notify.js";
@@ -12,7 +12,7 @@ import { OriginCache, type CachedIssue } from "./origin.js";
 import { workerEnv } from "./proc.js";
 import { Store } from "./store.js";
 import { triage } from "./triage.js";
-import { FakeBuilder, FakeGitHub } from "./testing.js";
+import { exampleConfig, FakeBuilder, FakeGitHub } from "./testing.js";
 
 const HOUR = 60 * 60_000;
 const quiet = () => undefined;
@@ -103,7 +103,7 @@ test("the queue keeps which rater decided", async () => {
 // ---- Triage (shadow) ---------------------------------------------------------------------------------------------
 
 function triageSetup(items: { id: string; repo: string | null; text: string; source?: "discord" | "email" | "vox" | "appstore" }[]) {
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const store = new Store(":memory:");
   const builder = new FakeBuilder();
   builder.triageResult = {

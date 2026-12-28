@@ -58,7 +58,7 @@
   "crashes": { "autoApprove": true },
   "i18n": {
     "languages": ["ar", "bn", "da", "de", "es", "fi", "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "nb", "nl", "pl", "pt-BR", "ru", "sv", "ta", "th", "tr", "uk", "ur", "vi", "zh-Hans", "zh-Hant"],
-    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/time.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
+    "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
   "siteAudit": { "autoApprove": true },
@@ -126,7 +126,7 @@
   "fastLand": true,
   "prSweep": { "autoLand": 8 },
   "discordCategories": {
-    "time.md": "codybontecou/time.md",
+    "time.md": "codybontecou/screentime.md",
     "health.md": "codybontecou/health-md",
     "gitsync.md": "codybontecou/GitSync.md",
     "sync.md": "codybontecou/GitSync.md",
@@ -143,7 +143,7 @@
     "autoApprove": true,
     "minAutoApproveConfidence": 0.7,
     "maxProposalsPerNote": 3,
-    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" = time.md; \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly; \"image host\" or \"img host\" = imghost (codybontecou/imghost); \"Elide\" or \"Rescript\" = Elide (codybontecou/pocketcut); \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
+    "hints": "\"Vox\", \"box\", \"boxing\" or \"Voxboard\" = Vox.md (codybontecou/vox.md); \"Health and D\" or \"health MD\" = Health.md (codybontecou/health-md); \"time MD\" or \"screen time\" = screentime.md, which replaced time.md (codybontecou/screentime.md); \"where day\", \"iso me\" = whereday; \"git sync\" or \"sync MD\" = GitSync.md; \"insta reply\" = Instarep.ly; \"image host\" or \"img host\" = imghost (codybontecou/imghost); \"Elide\" or \"Rescript\" = Elide (codybontecou/pocketcut); \"thumble\", \"thimble\" or \"tumble\" = Thumble (isolated-tech/Thumble)."
   },
   "autoApprove": {
     "sources": [
@@ -199,7 +199,7 @@
       { "project": "Health.md", "repo": "codybontecou/health-md", "match": ["Health.md"] },
       { "project": "Whereday", "repo": "codybontecou/whereday", "match": ["Whereday"] },
       { "project": "GitSync.md", "repo": "codybontecou/GitSync.md", "match": ["GitSync"] },
-      { "project": "time.md", "repo": "codybontecou/time.md", "match": ["time.md", "screentime"] },
+      { "project": "screentime.md", "repo": "codybontecou/screentime.md", "match": ["screentime", "time.md"] },
       { "project": "Instarep.ly", "repo": "codybontecou/Instarep.ly", "match": ["Instarep"] },
       { "project": "imghost", "repo": "codybontecou/imghost", "match": ["imghost"] },
       { "project": "Elide", "repo": "codybontecou/pocketcut", "match": ["Elide"] },
@@ -256,17 +256,6 @@
     "pollSeconds": 15
   },
   "repos": {
-    "codybontecou/time.md": {
-      "executor": "cloudflare",
-      "macRelay": true,
-      "checksOn": "mac",
-      "checks": [
-        "xcodebuild build -scheme time.md -destination 'platform=macOS' -configuration Debug -quiet CODE_SIGNING_ALLOWED=NO",
-        "npm ci --prefix mobile --no-audit --no-fund && npm run mobile:check",
-        "npm ci --prefix sync-worker --no-audit --no-fund && npm run sync-worker:check"
-      ],
-      "notes": "macOS app distributed outside the App Store (Developer ID, Sparkle), plus mobile/ (Expo) and sync-worker/. PR CI builds and tests macOS. CI uses Xcode 16.2; the regression tests don't compile under newer Xcode's stricter concurrency checking, so don't chase those errors unless the issue is about them."
-    },
     "codybontecou/health-md": {
       "executor": "cloudflare",
       "macRelay": true,

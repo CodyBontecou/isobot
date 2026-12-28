@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseTriage } from "./builder.js";
-import { loadConfig } from "./config.js";
 import { duplicateOf, IssueSweep, parseMatches, relatedIssues, relatedSection, TRIAGE_MARKER, type MatchInput } from "./issueHygiene.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { clearIssueCache, triage } from "./triage.js";
-import { FakeBuilder, FakeGitHub } from "./testing.js";
+import { exampleConfig, FakeBuilder, FakeGitHub } from "./testing.js";
 
 const OWNER = "codybontecou";
 const NAME = "time.md";
@@ -68,7 +67,7 @@ function notifier(posted: string[]) {
 
 test("triage adds a report of a known problem to its issue instead of filing another", async () => {
   clearIssueCache();
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
@@ -153,7 +152,7 @@ test("on a public repository the added report never names who sent it", async ()
   const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
     { id: "discord:9", source: "discord" as const, repo: `${OWNER}/${NAME}`, author: "Jane Fan", url: "https://discord.com/channels/1/2/9", text: "map gone" },
   ] }) }];
-  await triage({ config: { ...loadConfig(), autoApprove: undefined }, store: new Store(":memory:"), github, builder, notifier: notifier([]), sources });
+  await triage({ config: { ...exampleConfig(), autoApprove: undefined }, store: new Store(":memory:"), github, builder, notifier: notifier([]), sources });
   const comment = github.commentsFor(OWNER, NAME, 730).at(-1)!;
   assert.match(comment, /From a discord message: https:\/\/discord\.com/);
   assert.doesNotMatch(comment, /Jane Fan/);
