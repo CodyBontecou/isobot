@@ -1,6 +1,6 @@
 import type { RepoPolicy, RunnerConfig } from "./config.js";
 import type { DeploySignal, IssueFix } from "./github.js";
-import { closeOutStore, playUrl, recordRelease, releaseOf, trackedIssues, type Release } from "./reporters.js";
+import { addReporters, closeOutStore, playUrl, recordRelease, releaseOf, reportersOf, trackedIssues, type Release, type ReleaseStore, type ReporterList } from "./reporters.js";
 import type { Store } from "./store.js";
 import type { BetaBuild } from "./train.js";
 
@@ -17,8 +17,13 @@ import type { BetaBuild } from "./train.js";
  *   3. If that commit contains every fix commit, record the release; the reporters duty then holds the updates for a
  *      🛑 and sends them, as it does for releases the release steps record.
  *
+ * An issue closed as a duplicate hands its reporters to the issue it duplicates (they hear when that one ships; a
+ * GitHub reporter on their own issue). An issue closed with no linked change uses the change named with
+ * `reporters fixed-by`, else the merged PRs and commits that mention it (the staff post says it's a guess).
+ *
  * Where isobot can't tell, it says so once in the staff channel instead of guessing: a live build no tag or history
- * traces to a commit, an issue closed without a linked change, or a repo with nothing isobot can watch go live.
+ * traces to a commit, an issue closed without any change to go on, a duplicate that doesn't say of what, or a repo
+ * with nothing isobot can watch go live.
  */
 
 export type { IssueFix };
@@ -63,6 +68,12 @@ export const DISCOVERY_GIVE_UP_DAYS = 45;
 const LIVE_EVERY_MS = 20 * 60_000;
 const NOTE = "reporters-note:";
 const BUILT = "reporters-built:";
+/** `reporters fixed-by`: the commits that fixed an issue nothing on GitHub links. */
+const FIXED_BY = "reporters-fix:";
+/** Discovery looked at a store and the fix wasn't live there yet (so a release it records later wasn't a first look). */
+const SEEN = "reporters-seen:";
+/** How long an incomplete answer (closed with nothing linked, a duplicate of nothing named) is kept before GitHub is asked again. */
+const INCOMPLETE_FIX_MS = 60 * 60_000;
 
 /** Where a repo ships: App Store and Play for apps with a train; otherwise its website, if a deploy shows on GitHub. */
 export function targetsFor(name: string, policy: Partial<RepoPolicy> | undefined): Target[] {
@@ -88,6 +99,20 @@ export function recordBuiltFrom(store: Store, owner: string, repo: string, kind:
   store.setCursor(`${BUILT}${owner}/${repo}:${kind}:${version}`.toLowerCase(), sha);
 }
 
+/** Records the commits that fixed an issue when GitHub links none (`reporters fixed-by`). */
+export function recordFixedBy(store: Store, owner: string, repo: string, number: number, commits: string[]): void {
+  store.setCursor(`${FIXED_BY}${owner}/${repo}/${number}`.toLowerCase(), JSON.stringify(commits));
+}
+
+function fixedBy(store: Store, owner: string, repo: string, number: number): string[] | null {
+  try {
+    const commits = JSON.parse(store.cursor(`${FIXED_BY}${owner}/${repo}/${number}`.toLowerCase()) || "null") as string[] | null;
+    return commits?.length ? commits : null;
+  } catch {
+    return null;
+  }
+}
+
 function builtFrom(store: Store, owner: string, repo: string, kind: "appstore" | "play", version: string): string | null {
   return store.cursor(`${BUILT}${owner}/${repo}:${kind}:${version}`.toLowerCase()) || null;
 }
@@ -105,7 +130,7 @@ export function fixReaches(target: Target, files: string[] | null): boolean {
 }
 
 export class ReleaseDiscovery {
-  private fixes = new Map<string, IssueFix>();
+  private fixes = new Map<string, { at: number; fix: IssueFix }>();
   private files = new Map<string, string[] | null>();
   private contained = new Map<string, boolean>();
   private live = new Map<string, { at: number; build: LiveBuild | null }>();
@@ -148,8 +173,15 @@ export class ReleaseDiscovery {
       const found = this.repoPolicy(owner, repo);
       const targets = found ? targetsFor(found.name, found.policy) : [];
       const fix = await this.fixOf(owner, repo, number);
-      lines.push(`${name} (${list.reporters.length} reporter${list.reporters.length === 1 ? "" : "s"}): ${fix.state}` +
-        `${fix.commits.length ? `, fixed by ${fix.commits.map(c => c.slice(0, 9)).join(" ")}` : fix.state === "completed" ? ", no linked fix" : ""}`);
+      if (store.cursor(`${NOTE}folded:${owner}/${repo}/${number}`.toLowerCase())) {
+        lines.push(`${name} (${list.reporters.length} reporter${list.reporters.length === 1 ? "" : "s"}): duplicate of #${fix.duplicateOf ?? "?"}, reporters moved there`);
+        continue;
+      }
+      const used = this.fixCommits(owner, repo, number, fix);
+      lines.push(`${name} (${list.reporters.length} reporter${list.reporters.length === 1 ? "" : "s"}): ${fix.duplicate ? `duplicate${fix.duplicateOf ? ` of #${fix.duplicateOf}` : " (of no named issue)"}` : fix.state}` +
+        `${used.commits.length ? `, fixed by ${used.commits.map(c => c.slice(0, 9)).join(" ")}${used.inferred ? ` (guessed from ${used.inferred})` : ""}` : fix.state === "completed" ? ", no linked fix" : ""}`);
+      if (fix.duplicate) continue;
+      fix.commits = used.commits;
       if (!targets.length) lines.push("  nothing to watch for this repo");
       for (const target of targets) {
         const settled = releaseOf(store, target.store, owner, repo, number);
@@ -175,6 +207,7 @@ export class ReleaseDiscovery {
   private async step(owner: string, repo: string, number: number): Promise<string | null> {
     const { store } = this.deps;
     const name = `${owner}/${repo}#${number}`;
+    if (store.cursor(`${NOTE}folded:${owner}/${repo}/${number}`.toLowerCase())) return null;
     const found = this.repoPolicy(owner, repo);
     const targets = found ? targetsFor(found.name, found.policy) : [];
     // Stores still waiting: no release recorded and nothing settled.
@@ -184,9 +217,17 @@ export class ReleaseDiscovery {
 
     const fix = await this.fixOf(owner, repo, number);
     if (fix.state === "open") return null;
+    // A duplicate's reporters wait on the issue it duplicates, whatever happens to this one.
+    if (fix.duplicateOf && fix.duplicateOf !== number && (fix.duplicate || !fix.commits.length)) return this.fold(owner, repo, number, fix.duplicateOf, waiting);
+    if (fix.duplicate) {
+      await this.noteOnce(`dupe:${owner}/${repo}/${number}`,
+        `📨 **${name}** was closed as a duplicate without saying of which issue, so its reporters won't hear when the fix ships. ` +
+        `Comment \`Duplicate of #<n>\` on it and isobot moves them to that issue: <https://github.com/${owner}/${repo}/issues/${number}>`);
+      if (this.now().getTime() - (Date.parse(fix.closedAt ?? "") || this.now().getTime()) <= DISCOVERY_GIVE_UP_DAYS * 86_400_000) return null;
+    }
     if (fix.state === "not_planned") {
-      for (const t of waiting) closeOutStore(store, t.store, owner, repo, number, "closed as not planned");
-      return `${name}: closed as not planned; no updates`;
+      for (const t of waiting) closeOutStore(store, t.store, owner, repo, number, fix.duplicate ? "closed as a duplicate of no named issue" : "closed as not planned");
+      return `${name}: closed as ${fix.duplicate ? "a duplicate" : "not planned"}; no updates`;
     }
     if (!targets.length) {
       await this.noteOnce(`unwatched:${owner}/${repo}/${number}`,
@@ -198,48 +239,88 @@ export class ReleaseDiscovery {
       for (const t of waiting) closeOutStore(store, t.store, owner, repo, number, `no live release carried it within ${DISCOVERY_GIVE_UP_DAYS} days of closing`);
       return `${name}: not live ${DISCOVERY_GIVE_UP_DAYS} days after closing; no updates`;
     }
-    if (!fix.commits.length) {
+    const { commits, inferred } = this.fixCommits(owner, repo, number, fix);
+    if (!commits.length) {
       await this.noteOnce(`nofix:${owner}/${repo}/${number}`,
-        `📨 **${name}** is closed, but no merged PR or commit is linked to it, so isobot can't tell which release fixes it. ` +
-        `Link the PR that fixed it (\`Fixes #${number}\`), or tell its reporters by hand: <https://github.com/${owner}/${repo}/issues/${number}>`);
+        `📨 **${name}** is closed, but no merged PR or commit is linked to it or mentions it, so isobot can't tell which release fixes it. ` +
+        `Add \`Fixes #${number}\` to the PR that fixed it, or run \`npm run runner -- reporters fixed-by ${owner}/${repo}#${number} <commit or #PR>\`; ` +
+        `or tell its reporters by hand: <https://github.com/${owner}/${repo}/issues/${number}>`);
       return null;
     }
 
     const lines: string[] = [];
-    const files = await this.fixFiles(owner, repo, fix.commits);
+    const files = await this.fixFiles(owner, repo, commits);
     for (const target of waiting) {
       if (!fixReaches(target, files)) {
         closeOutStore(store, target.store, owner, repo, number, `the fix doesn't touch the ${target.store === "play" ? "Android" : "iOS"} app`);
         lines.push(`${target.store}: not in this app`);
         continue;
       }
+      const seen = `${SEEN}${target.store}:${owner}/${repo}/${number}`.toLowerCase();
       const live = await this.liveBuild(owner, repo, target);
-      if (!live) continue;
+      if (!live) {
+        store.setCursor(seen, this.now().toISOString());
+        continue;
+      }
       if (!live.sha) {
         await this.untraced(owner, repo, target, live);
         continue;
       }
-      if (!await this.containsAll(owner, repo, fix.commits, live.sha)) continue;
+      if (!await this.containsAll(owner, repo, commits, live.sha)) {
+        store.setCursor(seen, this.now().toISOString());
+        continue;
+      }
       const now = this.now();
       const release: Omit<Release, "at"> = {
         store: target.store, version: live.version, app: target.app, url: target.url,
         ...target.store === "appstore" ? { appId: target.appId, platform: target.platform } : { liveAt: now.toISOString() },
         ...live.gradual ? { gradual: true } : {},
+        ...inferred ? { inferred } : {},
+        ...store.cursor(seen) ? {} : { firstLook: true },
       };
       recordRelease(store, owner, repo, [number], release, now);
-      lines.push(`${target.store} ${live.version} carries it`);
+      store.deleteCursor(seen);
+      lines.push(`${target.store} ${live.version} carries it${inferred ? ` (fix guessed from ${inferred})` : ""}`);
     }
     return lines.length ? `${name}: ${lines.join(", ")}` : null;
+  }
+
+  /** The fix's commits: linked on GitHub, else named with `reporters fixed-by`, else (a guess) the changes that mention it. */
+  private fixCommits(owner: string, repo: string, number: number, fix: IssueFix): { commits: string[]; inferred?: string } {
+    if (fix.commits.length) return { commits: fix.commits };
+    const named = fixedBy(this.deps.store, owner, repo, number);
+    if (named) return { commits: named };
+    if (fix.mentioned?.commits.length) return { commits: fix.mentioned.commits, inferred: fix.mentioned.from.join(", ") };
+    return { commits: [] };
+  }
+
+  /**
+   * Moves a duplicate's reporters to the issue it duplicates and settles the duplicate. Someone who reported after
+   * that issue was closed is marked so, as triage marks a report on a closed issue.
+   */
+  private async fold(owner: string, repo: string, number: number, canonical: number, waiting: Target[]): Promise<string> {
+    const { store } = this.deps;
+    const list = reportersOf(store, owner, repo, number);
+    const into = await this.fixOf(owner, repo, canonical);
+    const closedAt = into.state === "open" ? null : into.closedAt;
+    const moved = (list?.reporters ?? []).map(r => ({ ...r, from: r.from ?? number, ...closedAt && r.at > closedAt ? { afterClose: true } : {} }));
+    const fallback: Pick<ReporterList, "title" | "kind"> = list ?? { title: `#${canonical}`, kind: "bug" };
+    const added = addReporters(store, owner, repo, canonical, reportersOf(store, owner, repo, canonical) ?? fallback, moved);
+    for (const t of waiting) closeOutStore(store, t.store as ReleaseStore, owner, repo, number, `duplicate of #${canonical}; its reporters follow #${canonical}`);
+    store.setCursor(`${NOTE}folded:${owner}/${repo}/${number}`.toLowerCase(), `${canonical}`);
+    return `${owner}/${repo}#${number}: duplicate of #${canonical}; ${added} reporter${added === 1 ? "" : "s"} moved there`;
   }
 
   private async fixOf(owner: string, repo: string, number: number): Promise<IssueFix> {
     const key = `${owner}/${repo}#${number}`.toLowerCase();
     const cached = this.fixes.get(key);
-    if (cached) return cached;
+    // A closed issue's fix doesn't change (a reopened one is read again after a restart, and waits until closed), except
+    // when it's incomplete: someone may still link the PR or say what it duplicates, so that is asked again hourly.
+    const incomplete = (fix: IssueFix) => fix.duplicate ? !fix.duplicateOf : fix.state === "completed" && !fix.commits.length;
+    if (cached && (!incomplete(cached.fix) || this.now().getTime() - cached.at < INCOMPLETE_FIX_MS)) return { ...cached.fix };
     const fix = await this.deps.github.issueFix(owner, repo, number);
-    // A closed issue's fix doesn't change (a reopened one is read again after a restart, and waits until closed).
-    if (fix.state !== "open") this.fixes.set(key, fix);
-    return fix;
+    if (fix.state !== "open") this.fixes.set(key, { at: this.now().getTime(), fix });
+    return { ...fix };
   }
 
   /** Every file the fix commits changed; null if any list is incomplete. Cached per fix, as fixes don't change. */

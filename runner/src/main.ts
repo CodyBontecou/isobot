@@ -28,7 +28,7 @@ import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
-import { recordBuiltFrom, ReleaseDiscovery } from "./reporterDiscovery.js";
+import { recordBuiltFrom, recordFixedBy, ReleaseDiscovery } from "./reporterDiscovery.js";
 import { ReporterUpdates } from "./reporters.js";
 import { appStoreReplier, discordReplier, emailReplier, stopChecker } from "./reporterSend.js";
 import type { CheckReport } from "./policy.js";
@@ -3051,6 +3051,30 @@ async function main(): Promise<void> {
         const full = await rt.github.commitSha?.(owner, repo, sha) ?? sha;
         recordBuiltFrom(rt.store, owner, repo, kind, version, full);
         console.log(`${owner}/${repo} ${kind} ${version} is built from ${full}; the next reporters pass checks which reported fixes it carries.`);
+        return;
+      }
+      if (process.argv[3] === "fixed-by") {
+        // An issue closed with no PR or commit linked to it: what fixed it, so its reporters hear when that ships.
+        const [ref, ...fixes] = process.argv.slice(4);
+        const match = /^([^/]+)\/([^#]+)#(\d+)$/.exec(ref ?? "");
+        if (!match || !fixes.length || !fixes.every(f => /^#?\d+$/.test(f) && f.startsWith("#") || /^[0-9a-f]{7,40}$/i.test(f))) {
+          console.error("usage: reporters fixed-by <owner/repo#n> <commit | #PR>...");
+          process.exitCode = 2;
+          return;
+        }
+        const [, owner, repo, n] = match;
+        const commits: string[] = [];
+        for (const fix of fixes) {
+          if (fix.startsWith("#")) {
+            const pull = await rt.github.pull(owner, repo, Number(fix.slice(1)));
+            if (!pull.mergeCommitSha) { console.error(`${owner}/${repo}${fix} isn't merged.`); process.exitCode = 2; return; }
+            commits.push(pull.mergeCommitSha);
+          } else {
+            commits.push(await rt.github.commitSha?.(owner, repo, fix) ?? fix);
+          }
+        }
+        recordFixedBy(rt.store, owner, repo, Number(n), commits);
+        console.log(`${owner}/${repo}#${n} is fixed by ${commits.map(c => c.slice(0, 9)).join(" ")}; the next reporters pass checks whether it's live.`);
         return;
       }
       if (process.argv[3] === "live") {
