@@ -918,8 +918,10 @@ written by someone outside `trustedAuthors` still never merge without you.
 
 Transferring a repo on GitHub (say `codybontecou/time.md` to `isolated-tech/time.md`) needs no change here: keep
 its key in `isobot.json` as it is. GitHub redirects the old path for REST, GraphQL and git, so the jobs, PRs,
-cursors and shared history isobot keeps under the old name stay valid. The two places a redirect doesn't cover
-are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
+cursors and shared history isobot keeps under the old name stay valid. The GitHub App must be installed on the new
+owner first: a redirected write needs that account's token, which `githubApp.ts` finds per repository (looked up
+again every 30 minutes, so writes can fail for that long after a transfer). The two other places a redirect doesn't
+cover are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
 matches nothing with the old one), and a PR whose branch is in the same repo (same repo id) is reported under the
 configured name instead of the new full name, so it isn't refused as a fork. Never create a new repo at the old
 name: that ends GitHub's redirect.
