@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createVerify, generateKeyPairSync } from "node:crypto";
 import { appJwt, GitHubAppAuth, type GitHubAuth } from "./githubApp.js";
 import { githubAuthFrom } from "./config.js";
-import { GitHub, requestOwner } from "./github.js";
+import { GitHub, requestOwner, requestRepo } from "./github.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
@@ -23,6 +23,9 @@ function fakeApi() {
   const calls: string[] = [];
   let minted = 0;
   let clock = Date.parse("2026-12-07T12:00:00Z");
+  /** Which installation covers each repository; `down` makes that lookup fail. */
+  const repos: Record<string, number> = { "CodyBontecou/app": 1 };
+  const state = { down: false };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input).replace("https://api.github.com", "");
     calls.push(`${init?.method ?? "GET"} ${url}`);
@@ -30,6 +33,10 @@ function fakeApi() {
     const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
     if (url === "/orgs/isolated-tech/installation") return json({ id: 2 });
     if (url === "/users/CodyBontecou/installation") return json({ id: 1 });
+    const repo = /^\/repos\/([^/]+\/[^/]+)\/installation$/.exec(url)?.[1];
+    if (repo && state.down) return json({ message: "Server Error" }, 502);
+    if (repo) return repos[repo] ? json({ id: repos[repo] }) : json({ message: "Not Found" }, 404);
+    if (url.startsWith("/app/installations?")) return json([{ id: 1, account: { login: "CodyBontecou" } }, { id: 2, account: { login: "isolated-tech" } }]);
     if (/^\/(orgs|users)\//.test(url)) return json({ message: "Not Found" }, 404);
     const mint = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(url);
     if (mint && init?.method === "POST") {
@@ -39,7 +46,7 @@ function fakeApi() {
     return json({ message: "unexpected" }, 500);
   }) as typeof fetch;
   const app = new GitHubAppAuth({ appId: "123", slug: "isolated-isobot", privateKey: PEM, ownerLogin: "CodyBontecou", fetchImpl, now: () => clock });
-  return { app, calls, minted: () => minted, advance: (ms: number) => { clock += ms; } };
+  return { app, calls, repos, state, minted: () => minted, advance: (ms: number) => { clock += ms; } };
 }
 
 test("an app token is per account (org or user installation), cached, and renewed before it expires", async () => {
@@ -54,6 +61,31 @@ test("an app token is per account (org or user installation), cached, and renewe
   advance(2 * 60_000);
   assert.equal(await app.token(), "ghs_1_3", "renewed ten minutes before expiry");
   assert.equal(minted(), 3);
+});
+
+test("a transferred repo gets its new account's token under its old name, without a restart", async () => {
+  // GitSync.md (2026-12-28): merges under the old name answered 403 "Resource not accessible by integration".
+  const { app, calls, repos, state, advance } = fakeApi();
+  assert.match(await app.token("CodyBontecou", "app"), /^ghs_1_/);
+  const lookups = () => calls.filter(c => c.startsWith("GET /repos/")).length;
+  assert.equal(lookups(), 1);
+  await app.token("codybontecou", "app");
+  assert.equal(lookups(), 1, "kept for half an hour");
+  delete repos["CodyBontecou/app"];
+  repos["isolated-tech/app"] = 2;
+  advance(31 * 60_000);
+  assert.match(await app.token("CodyBontecou", "app"), /^ghs_2_/);
+  assert.match(await app.token("CodyBontecou"), /^ghs_1_/, "the old owner's own token is unchanged");
+  advance(31 * 60_000);
+  state.down = true;
+  assert.match(await app.token("CodyBontecou", "app"), /^ghs_2_/, "an outage keeps the last answer");
+});
+
+test("a repo no installation covers, or an outage on the first lookup, falls back to the owner's token", async () => {
+  const { app, state } = fakeApi();
+  assert.match(await app.token("CodyBontecou", "elsewhere"), /^ghs_1_/);
+  state.down = true;
+  assert.match(await app.token("isolated-tech", "tether"), /^ghs_2_/);
 });
 
 test("concurrent requests share one token mint, and an account without the app says to install it", async () => {
@@ -76,10 +108,14 @@ test("requestOwner reads the owner from parameters or the URL", () => {
   assert.equal(requestOwner({ org: "isolated-tech" }), "isolated-tech");
   assert.equal(requestOwner({ url: "https://api.github.com/repos/b/c/pulls" }), "b");
   assert.equal(requestOwner({ url: "/graphql" }), undefined);
+  assert.equal(requestRepo({ owner: "a", repo: "r.md", url: "/repos/{owner}/{repo}" }), "r.md");
+  assert.equal(requestRepo({ url: "https://api.github.com/repos/b/c.md/pulls" }), "c.md");
+  assert.equal(requestRepo({ url: "/repos/{owner}/{repo}" }), undefined);
+  assert.equal(requestRepo({ org: "isolated-tech", url: "/orgs/{org}/repos" }), undefined);
 });
 
 test("the client sends each account's token, follows pagination to the same account, and knows its bot without GET /user", async () => {
-  const auth: GitHubAuth = { token: async owner => `tok-${owner ?? "default"}`, login: "isolated-isobot[bot]", ownerLogin: "CodyBontecou" };
+  const auth: GitHubAuth = { token: async (owner, repo) => `tok-${owner ?? "default"}/${repo ?? ""}`, login: "isolated-isobot[bot]", ownerLogin: "CodyBontecou" };
   const seen: { url: string; auth: string | null }[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
@@ -92,9 +128,9 @@ test("the client sends each account's token, follows pagination to the same acco
   const gh = new GitHub(auth, async () => {}, fetchImpl);
   await gh.issuesWithLabel("isolated-tech", "tether", "x");
   assert.equal(seen.length, 2, "two pages");
-  assert.equal(seen[0].auth, "token tok-isolated-tech");
+  assert.equal(seen[0].auth, "token tok-isolated-tech/tether");
   assert.match(seen[1].url, /\/repositories\/42\//);
-  assert.equal(seen[1].auth, "token tok-isolated-tech", "page 2 names no owner but keeps the first page's account");
+  assert.equal(seen[1].auth, "token tok-isolated-tech/tether", "page 2 names no owner but keeps the first page's account");
   assert.equal(await gh.viewer(), "isolated-isobot[bot]");
   assert.deepEqual(await gh.identities(), ["CodyBontecou", "isolated-isobot[bot]"]);
   assert.ok(!seen.some(s => s.url.endsWith("/user")));

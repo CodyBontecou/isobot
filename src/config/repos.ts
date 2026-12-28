@@ -3,6 +3,8 @@ import reposJson from "./repos.json" with { type: "json" };
 export interface RepoTarget {
   owner: string;
   repo: string;
+  /** Owner before a GitHub transfer: the runner keeps the old name in its config, so its links still carry it. */
+  formerOwner?: string;
 }
 
 type RepoMap = Record<string, RepoTarget>;
@@ -34,8 +36,9 @@ export function listMappedKeys(): string[] {
 
 export function repoToCategoryKey(target: RepoTarget): string | null {
   for (const [k, v] of Object.entries(repos)) {
+    const owner = target.owner.toLowerCase();
     if (
-      v.owner.toLowerCase() === target.owner.toLowerCase() &&
+      (v.owner.toLowerCase() === owner || v.formerOwner?.toLowerCase() === owner) &&
       v.repo.toLowerCase() === target.repo.toLowerCase()
     ) {
       return k;

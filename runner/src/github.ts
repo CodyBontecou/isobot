@@ -331,6 +331,13 @@ export function requestOwner(options: HookOptions): string | undefined {
   return match ? decodeURIComponent(match[1]) : undefined;
 }
 
+/** The repository a request is about, by parameter or URL: a transferred one needs its new account's token. */
+export function requestRepo(options: HookOptions): string | undefined {
+  if (typeof options.repo === "string" && options.repo) return options.repo;
+  const match = /\/repos\/[^/{?]+\/([^/{?]+)/.exec(String(options.url ?? ""));
+  return match ? decodeURIComponent(match[1]) : undefined;
+}
+
 /** Responses kept for conditional requests (polling touches a few hundred URLs). */
 const MAX_CACHED_RESPONSES = 1000;
 /** Larger responses (a big paginated page) are fetched in full each time rather than kept in memory. */
@@ -340,10 +347,10 @@ export class GitHub implements GitHubApi {
   private octokit: Octokit;
   private auth: GitHubAuth;
   /**
-   * Repository id → owner. GitHub links a list's later pages as /repositories/<id>/..., without the owner, so the
-   * owner of the first page's request is noted from its Link header and the next pages get the same account's token.
+   * Repository id → owner and name. GitHub links a list's later pages as /repositories/<id>/..., without them, so
+   * those of the first page's request are noted from its Link header and the next pages get the same account's token.
    */
-  private repositoryOwners = new Map<string, string>();
+  private repositoryOwners = new Map<string, { owner: string; repo?: string }>();
   private branches = new Map<string, string>();
   private visibility = new Map<string, boolean>();
   /** Current owner per configured repo, refreshed every 30 minutes so a transfer is noticed without a restart. */
@@ -378,12 +385,14 @@ export class GitHub implements GitHubApi {
       const request = send as unknown as Send;
       const options = raw as unknown as HookOptions;
       // Each request carries the token for the account it's about (a GitHub App has one installation per account).
-      const owner = requestOwner(options) ?? this.repositoryOwners.get(/\/repositories\/(\d+)\//.exec(String(options.url ?? ""))?.[1] ?? "");
-      options.headers = { ...options.headers, authorization: `token ${await this.auth.token(owner)}` };
+      const named = requestOwner(options);
+      const about = named ? { owner: named, repo: requestRepo(options) }
+        : this.repositoryOwners.get(/\/repositories\/(\d+)\//.exec(String(options.url ?? ""))?.[1] ?? "");
+      options.headers = { ...options.headers, authorization: `token ${await this.auth.token(about?.owner, about?.repo)}` };
       const learn = (response: unknown) => {
         const link = (response as { headers?: Record<string, string> }).headers?.link;
-        if (!owner || !link) return;
-        for (const match of link.matchAll(/\/repositories\/(\d+)\//g)) this.repositoryOwners.set(match[1], owner);
+        if (!about || !link) return;
+        for (const match of link.matchAll(/\/repositories\/(\d+)\//g)) this.repositoryOwners.set(match[1], about);
       };
       const method = String(options.method ?? "GET").toUpperCase();
       const route = `${method} ${String(options.url ?? "")}`;
@@ -655,7 +664,7 @@ export class GitHub implements GitHubApi {
   async fileAt(owner: string, repo: string, ref: string, file: string): Promise<Buffer> {
     const route = `https://api.github.com/repos/${owner}/${repo}/contents/${file.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
     const response = await fetch(route, {
-      headers: { Authorization: `Bearer ${await this.auth.token(owner)}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
+      headers: { Authorization: `Bearer ${await this.auth.token(owner, repo)}`, Accept: "application/vnd.github.raw", "User-Agent": "isobot-runner/0.1" },
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) {
