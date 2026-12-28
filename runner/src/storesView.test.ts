@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { BoardMetrics, MetricsApp } from "./metrics.js";
-import { addDays, applyKey, change, money, parseKeys, sparkline, storesLines, storesSnapshot, visibleWidth, windowOf } from "./storesView.js";
+import { addDays, applyKey, change, money, parseKeys, shortName, sparkline, storesLines, storesSnapshot, visibleWidth, windowOf } from "./storesView.js";
 
 const point = (total: number, downloads = 0) => ({
   downloads, lifetime: 0, subscriptions: 0, trials: 0, refunds: 0,
@@ -97,6 +97,22 @@ test("storesLines renders every section and stays plain without color", () => {
   assert.ok(lines.some(l => /^\s+Total\s+\$360\s+0%/.test(l)), lines.join("\n"));
   assert.ok(lines.some(l => l.includes("Yearly") && l.includes("4 paid, 2 trial") && l.includes("1 billing retry")));
   assert.equal(visibleWidth("\x1b[1mab\x1b[0m"), 2);
+});
+
+test("shortName drops a store title's tagline, whatever separates it", () => {
+  for (const title of ["Health.md", "Health.md: Export", "Health.md — Health Data Export", "Health.md – Export", "Health.md - Export", "Health.md | Export"]) {
+    assert.equal(shortName(title), "Health.md");
+  }
+  assert.equal(shortName("Check-in"), "Check-in");
+});
+
+test("a long app name is cut to its column, so its row lines up with the others", () => {
+  const snap = storesSnapshot(metrics([apple("1", "o/long", "A Very Long App Name", "2026-12-07", 60, 10), apple("2", "o/vox", "Vox.md", "2026-12-07", 60, 10)]));
+  const { lines } = storesLines(snap, { width: 120, period: 30, color: false, now: new Date("2026-12-08T12:00:00Z") });
+  const long = lines.filter(l => l.startsWith("  A Very Long…  iOS"));
+  const vox = lines.filter(l => /^  Vox\.md\s+iOS\s+\S*\d/.test(l));
+  assert.equal(long.length, 2, lines.join("\n"));
+  assert.deepEqual(long.map(l => l.slice(16)), vox.map(l => l.slice(16)));
 });
 
 test("keys scroll, jump to sections and cycle the period", () => {

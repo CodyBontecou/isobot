@@ -36,6 +36,29 @@ export interface ReleaseNotesInput {
   changes: ReleaseChange[];
 }
 
+/** What's New to translate for a version's other App Store locales (production.ts). */
+export interface WhatsNewTranslationInput {
+  app: string;
+  text: string;
+  /** App Store locale codes, such as zh-Hans or pt-BR. */
+  locales: string[];
+}
+
+/**
+ * The model's translations, cleaned like the notes themselves: only the locales asked for, no links or mentions,
+ * within Apple's 4000 characters. A locale with nothing usable is left out, and keeps the English text.
+ */
+export function cleanTranslations(value: unknown, locales: string[]): Record<string, string> {
+  const list = (value as { translations?: { locale?: unknown; text?: unknown }[] } | null)?.translations;
+  const out: Record<string, string> = {};
+  for (const item of Array.isArray(list) ? list : []) {
+    const locale = String(item?.locale ?? "");
+    const text = scrub(String(item?.text ?? "")).replace(/\r/g, "").replace(/\n{3,}/g, "\n\n").trim();
+    if (locales.includes(locale) && text && text.length <= 3900) out[locale] = text;
+  }
+  return out;
+}
+
 const KINDS: Record<ChangeKind, string> = { new: "✨ **New**", fixed: "🐛 **Fixed**", improved: "💅 **Improved**" };
 const GENERIC = "Bug fixes and improvements.";
 

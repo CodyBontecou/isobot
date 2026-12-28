@@ -1,4 +1,4 @@
-import { contentRepos, type ContentConfig, type ContentLimits, type RunnerConfig } from "./config.js";
+import { contentRepos, type ContentConfig, type ContentLimits, type ContentTurn, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import type { GitHubApi } from "./github.js";
 import type { Notifier } from "./notify.js";
@@ -7,7 +7,7 @@ import type { Job, Store } from "./store.js";
 /**
  * The content train: SEO research turns into website content, every day, for each repo with a `content` site.
  *
- *   1. research: `perDay` times a day, spread over `hours`, a Claude run with OpenSEO (Search Console, keyword,
+ *   1. research: `perDay` times a day or `perWeek` times a week, within `hours`, a Claude run with OpenSEO (Search Console, keyword,
  *      SERP and competitor tools), web search and a read-only checkout of the site picks the next best piece
  *      of work (a post, guide, tutorial, free tool, or a refresh of a page that already ranks) and writes a brief
  *   2. the brief becomes an issue with the content, ready and auto labels: the usual build, checks and review
@@ -305,6 +305,31 @@ export function researchDue(input: { now: Date; perDay: number; doneToday: numbe
   return input.now.getTime() - Date.parse(input.last) >= spacingMs;
 }
 
+/** A weekly site's failed run is tried again after this long, not a whole slot later. */
+const WEEKLY_RETRY_MS = 5 * 3_600_000;
+/** More open pieces than this and a weekly site waits: something is stuck. */
+const WEEKLY_MAX_BACKLOG = 3;
+
+/**
+ * The same for a site paced by the week: a slot every 7 / perWeek days since the last finished run (`slot`),
+ * and not right after a failed one (`last` is the last attempt, finished or not). 0 a week is never due.
+ */
+export function weeklyResearchDue(input: { now: Date; perWeek: number; slot: string | null; last: string | null; backlog: number; hours: [number, number] }): boolean {
+  if (input.perWeek <= 0) return false;
+  const hour = input.now.getHours();
+  const [from, to] = input.hours;
+  if (hour < from || hour >= to) return false;
+  if (input.backlog >= WEEKLY_MAX_BACKLOG) return false;
+  const now = input.now.getTime();
+  if (input.last && now - Date.parse(input.last) < WEEKLY_RETRY_MS) return false;
+  return !input.slot || now - Date.parse(input.slot) >= (7 / input.perWeek) * 24 * 3_600_000;
+}
+
+/** What the site's next piece must be under its `mix`; null when research may choose. */
+export function contentTurn(mix: ContentTurn[] | undefined, filed: number): ContentTurn | null {
+  return mix?.length ? mix[filed % mix.length] : null;
+}
+
 export interface ContentRepoOps {
   sync(defaultBranch: string): Promise<string>;
   checkoutAt(sha: string, name: string): Promise<string>;
@@ -400,7 +425,11 @@ export class ContentTrain {
     const dayKey = this.key(site, `day:${localDay(now)}`);
     const doneToday = Number(store.cursor(dayKey) ?? 0);
     const open = await github.issuesWithLabel(site.owner, site.repo, this.deps.config.labels.content);
-    const due = researchDue({ now, perDay: site.content.perDay, doneToday, last: store.cursor(this.key(site, "last")), backlog: open.length, hours: this.limits.hours });
+    const last = store.cursor(this.key(site, "last"));
+    const { perWeek, perDay } = site.content;
+    const due = perWeek !== undefined
+      ? weeklyResearchDue({ now, perWeek, slot: store.cursor(this.key(site, "slot")), last, backlog: open.length, hours: this.limits.hours })
+      : researchDue({ now, perDay: perDay ?? 1, doneToday, last, backlog: open.length, hours: this.limits.hours });
     if (!force && !due) return null;
     // Claude's usage limit pauses builds; research would only hit the same wall.
     if (store.pausedUntil()) return null;
@@ -432,10 +461,15 @@ export class ContentTrain {
       store.setCursor(dayKey, String(doneToday));
       throw error;
     }
+    store.setCursor(this.key(site, "slot"), now.toISOString());
     const spent = result.creditsStart !== null && result.creditsEnd !== null ? Math.max(0, result.creditsStart - result.creditsEnd) : 0;
     const spentKey = `content:credits:${localDay(now)}`;
     store.setCursor(spentKey, String(Number(store.cursor(spentKey) ?? 0) + spent));
     if (result.creditsEnd !== null) store.setCursor("content:credits:balance", String(result.creditsEnd));
+    const turn = this.turn(site);
+    if (result.action === "propose" && turn && (result.kind === "refresh") !== (turn === "refresh")) {
+      result = { ...result, action: "skip", reason: `it was ${turn === "refresh" ? "an update's" : "a new page's"} turn, and research proposed a ${result.kind}: ${result.title}` };
+    }
     if (result.action === "skip") {
       store.event(null, "content_skip", `${site.content.site}: ${result.reason}`);
       return result;
@@ -447,11 +481,15 @@ export class ContentTrain {
       `<sub>Researched by isobot's content train for ${site.content.site}. It builds and merges on its own; add \`${labels.stop}\` to stop it.</sub>`,
     ].filter(Boolean).join("\n");
     const issue = await github.createIssue(site.owner, site.repo, result.title, `${result.brief}\n\n---\n${footer}`, [labels.content, labels.ready, labels.auto]);
+    store.setCursor(this.key(site, "filed"), String(this.filed(site) + 1));
     if (result.privateEvidence) store.setCursor(contentEvidenceKey(site.owner, site.repo, issue.number), result.privateEvidence);
     store.event(null, "content_proposed", `${site.content.site} #${issue.number} ${result.kind}: ${result.title} (${spent} credits)`);
     await this.deps.notifier.discord(`📝 **${site.content.site}** ${result.kind}: ${result.title} <${issue.url}>${spent ? ` · ${spent} credits` : ""}`);
     return result;
   }
+
+  private filed(site: Site): number { return Number(this.deps.store.cursor(this.key(site, "filed")) ?? 0); }
+  private turn(site: Site): ContentTurn | null { return contentTurn(site.content.mix, this.filed(site)); }
 
   private async research(site: Site, open: string[], doneToday: number): Promise<ResearchResult> {
     const { store, github } = this.deps;
@@ -462,9 +500,13 @@ export class ContentTrain {
     try {
       const recent = store.history(400).filter(job => job.kind === "content" && job.owner === site.owner && job.repo === site.repo).slice(0, 60);
       const earlierToday = recent.filter(job => localDay(new Date(job.createdAt)) === localDay(this.now())).map(job => job.title);
+      const turn = this.turn(site);
       const prompt = [
         `Site: ${site.content.site}`, `OpenSEO project: ${site.content.openseoProjectId}`, `Today: ${localDay(this.now())}`,
-        `Run ${doneToday + 1} of ${site.content.perDay} today.${earlierToday.length ? ` Earlier today: ${earlierToday.join("; ")}.` : ""}`,
+        `${site.content.perWeek !== undefined ? `This site gets ${site.content.perWeek} piece${site.content.perWeek === 1 ? "" : "s"} a week, so make this one count.` : `Run ${doneToday + 1} of ${site.content.perDay} today.`}${earlierToday.length ? ` Earlier today: ${earlierToday.join("; ")}.` : ""}`,
+        turn === "refresh" ? "This run must be an update: choose an existing page to improve and return kind \"refresh\". Skip when no page is worth updating."
+          : turn === "new" ? "This run must be a new page: return any kind except \"refresh\". Skip when no new page is worth writing." : "",
+        site.content.focus ? `Topics for this site: ${site.content.focus}` : "",
         `Credit budget for this run: ${this.limits.maxCreditsPerRun} OpenSEO credits at most.`,
         `Open content issues (queued or building):\n${open.length ? open.map(t => `- ${t}`).join("\n") : "- none"}`,
         aiGaps(store.cursor(this.key(site, "ai:gaps"))),

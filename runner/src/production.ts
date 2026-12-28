@@ -1,12 +1,12 @@
 import { configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, type TrainConfig } from "./config.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
-import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput, type WhatsNewTranslationInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
 import { recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
 import type { GateRunner } from "./gate.js";
 import { ensurePhasedRelease, ownerSkipsPhased, StepError, type AscResult } from "./phasedRelease.js";
-import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild, type TrainRepo } from "./train.js";
+import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, reservedVersion, trainKey, type AppStatus, type BetaBuild, type TrainRepo } from "./train.js";
 
 /**
  * The weekly production release: the TestFlight train's builds go to the App Store once a week.
@@ -34,6 +34,8 @@ const DEFAULTS: Required<ProductionConfig> = { weekday: 2, hour: 10, minBetaHour
 const FAST_RELEASE_HOLD_MINUTES = 30;
 /** A fast-lane build App Store Connect still can't find this long after upload is given up on (it waits for the week). */
 const FAST_MISSING_HOURS = 6;
+/** Locales per What's New translation call: a 39-locale app takes three calls, side by side. */
+const LOCALES_PER_TRANSLATION = 13;
 const EXPEDITE_URL = "https://developer.apple.com/contact/app-store/?topic=expedite";
 
 export type { AscResult } from "./phasedRelease.js";
@@ -48,6 +50,8 @@ export interface ProductionDeps {
   /** Runs `asc` with these arguments (it changes App Store Connect). */
   asc(args: string[]): Promise<AscResult>;
   notes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
+  /** What's New for the version's other locales. Without it, or for a locale it leaves out, that locale gets English. */
+  translate?(input: WhatsNewTranslationInput): Promise<Record<string, string>>;
   pullBody?(owner: string, repo: string, number: number): Promise<string>;
   now?: () => Date;
   stopping?: () => boolean;
@@ -173,11 +177,14 @@ export class ProductionRelease {
         markHandled();
         return null;
       }
-      const history = this.history(owner, repo, status.version);
+      const reserved = reservedVersion(train.reservedVersions);
+      const history = this.history(owner, repo, status.version, reserved);
       const cutoff = now.getTime() - settings.minBetaHours * 3_600_000;
       let pick: BetaBuild | null = null;
       for (const entry of [...history].reverse()) {
-        if (Date.parse(entry.at) > cutoff) continue;
+        // A build on a reserved line (one the train took before `reservedVersions` was set) never goes to the App Store;
+        // its changes are in the later builds, so they're listed with the one picked after it.
+        if (Date.parse(entry.at) > cutoff || reserved(entry.version)) continue;
         const state = await this.deps.betaState(train.appId, platform, entry.build);
         if (state && BETA_LIVE_STATES.has(state)) { pick = entry; break; }
       }
@@ -264,8 +271,9 @@ export class ProductionRelease {
       this.busyNote(name, status);
       return true;
     }
-    const history = this.history(owner, repo, status.version);
-    const pick = [...history].reverse().find(entry => entry.hotfix?.length);
+    const reserved = reservedVersion(train.reservedVersions);
+    const history = this.history(owner, repo, status.version, reserved);
+    const pick = [...history].reverse().find(entry => entry.hotfix?.length && !reserved(entry.version));
     if (!pick) return false;
     const now = this.now();
     const state = await this.deps.betaState(train.appId, platform, pick.build);
@@ -320,11 +328,16 @@ export class ProductionRelease {
     })));
   }
 
-  /** TestFlight builds not yet on the App Store, oldest first. Builds at or below the App Store version are dropped. */
-  private history(owner: string, repo: string, appStoreVersion: string | null): BetaBuild[] {
+  /**
+   * TestFlight builds not yet on the App Store, oldest first. Builds at or below the App Store version are dropped, and
+   * so is a build on a reserved line uploaded before the newest of those (a release after it carried its changes).
+   */
+  private history(owner: string, repo: string, appStoreVersion: string | null, reserved: (version: string) => boolean = () => false): BetaBuild[] {
     const key = trainKey(owner, repo, "betas");
     const all = JSON.parse(this.deps.store.cursor(key) || "[]") as BetaBuild[];
-    const ahead = all.filter(entry => !appStoreVersion || compareVersions(entry.version, appStoreVersion) > 0);
+    const released = (entry: BetaBuild) => !reserved(entry.version) && Boolean(appStoreVersion) && compareVersions(entry.version, appStoreVersion!) <= 0;
+    const releasedUntil = Math.max(-Infinity, ...all.filter(released).map(entry => Date.parse(entry.at)));
+    const ahead = all.filter(entry => reserved(entry.version) ? Date.parse(entry.at) > releasedUntil : !released(entry));
     if (ahead.length !== all.length) this.deps.store.setCursor(key, JSON.stringify(ahead));
     return ahead.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
@@ -341,6 +354,33 @@ export class ProductionRelease {
       console.warn(`[production] ${owner}/${repo} ${version}: release notes fell back to job titles: ${(error as Error).message}`);
       return fallbackNotes(jobs);
     }
+  }
+
+  /**
+   * What's New for each locale that isn't English, a few locales per model call. It never holds a release: a batch
+   * that fails, or a locale the model skips, keeps the English text.
+   */
+  private async translations(name: string, train: TrainConfig, pending: PendingRelease, text: string, locales: string[], log: string[]): Promise<Record<string, string>> {
+    const translate = this.deps.translate;
+    const wanted = [...new Set(locales)].filter(locale => locale && !/^en(-|$)/.test(locale));
+    if (!translate || !wanted.length) return {};
+    const started = Date.now();
+    const batches: string[][] = [];
+    for (let i = 0; i < wanted.length; i += LOCALES_PER_TRANSLATION) batches.push(wanted.slice(i, i + LOCALES_PER_TRANSLATION));
+    const results = await Promise.all(batches.map(async batch => {
+      try {
+        return await translate({ app: train.launch?.name ?? train.scheme, text, locales: batch });
+      } catch (error) {
+        console.warn(`[production] ${name} ${pending.version}: What's New stays English for ${batch.join(", ")}: ${(error as Error).message}`);
+        return {};
+      }
+    }));
+    const out: Record<string, string> = Object.assign({}, ...results);
+    const missing = wanted.filter(locale => !out[locale]);
+    const line = `What's New translated for ${wanted.length - missing.length} of ${wanted.length} locales in ${Math.round((Date.now() - started) / 1000)} s${missing.length ? ` (English for ${missing.join(", ")})` : ""}`;
+    log.push(line);
+    this.deps.store.event(null, "production", `${name} ${pending.version}: ${line}`);
+    return out;
   }
 
   /** Stage, phased release, submit. Any failed step stops it; the work waits for next week. */
@@ -382,8 +422,12 @@ export class ProductionRelease {
         }
       }
       const locales = json(await call("read localizations", ["localizations", "list", "--version", versionId, "--output", "json"]));
-      for (const loc of (locales?.data ?? []) as { id: string }[]) {
-        await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
+      const rows = (locales?.data ?? []) as { id: string; attributes?: { locale?: string } }[];
+      const english = pending.notes.whatsNew.slice(0, 4000);
+      const translated = await this.translations(name, train, pending, english, rows.map(loc => loc.attributes?.locale ?? ""), log);
+      for (const loc of rows) {
+        const text = translated[loc.attributes?.locale ?? ""] ?? english;
+        await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", text, "--output", "json"]);
       }
       await call("release after approval", ["versions", "update", "--version-id", versionId, "--release-type", "AFTER_APPROVAL", "--output", "json"]);
       // Created and read back, or nothing is submitted (phasedRelease.ts).

@@ -11,8 +11,11 @@ import path from "node:path";
  * (5,000-12,500/h), and what isobot does shows on GitHub as the app's bot, not as the owner.
  */
 export interface GitHubAuth {
-  /** A token for requests about `owner`'s repositories (the default account when there's no owner). */
-  token(owner?: string): Promise<string>;
+  /**
+   * A token for requests about `owner`'s repositories (the default account when there's no owner). With `repo`, the
+   * token of the account that has that repository now, which differs from `owner` once it was transferred.
+   */
+  token(owner?: string, repo?: string): Promise<string>;
   /** The account requests are made as, when known without asking GitHub (an App's bot login). */
   readonly login?: string;
   /**
@@ -40,6 +43,8 @@ export interface GitHubAppOptions {
 const API = "https://api.github.com";
 /** An installation token is renewed this long before it expires (they last an hour). */
 const RENEW_BEFORE_MS = 10 * 60_000;
+/** How long a repository's installation is kept, so a transfer is noticed without a restart. */
+const REPO_INSTALLATION_MS = 30 * 60_000;
 
 function b64url(data: Buffer | string): string {
   return Buffer.from(data).toString("base64url");
@@ -59,6 +64,7 @@ export class GitHubAppAuth implements GitHubAuth {
   readonly login: string;
   readonly ownerLogin: string;
   private installations = new Map<string, number>();
+  private repoInstallations = new Map<string, { id: number; until: number }>();
   private tokens = new Map<number, { token: string; expiresAt: number }>();
   private pending = new Map<number, Promise<string>>();
   private fetchImpl: typeof fetch;
@@ -71,8 +77,8 @@ export class GitHubAppAuth implements GitHubAuth {
     this.now = options.now ?? Date.now;
   }
 
-  async token(owner = this.ownerLogin): Promise<string> {
-    const id = await this.installation(owner);
+  async token(owner = this.ownerLogin, repo?: string): Promise<string> {
+    const id = repo ? await this.repoInstallation(owner, repo) : await this.installation(owner);
     const cached = this.tokens.get(id);
     if (cached && cached.expiresAt - this.now() > RENEW_BEFORE_MS) return cached.token;
     // Concurrent requests for the same installation share one renewal.
@@ -88,6 +94,36 @@ export class GitHubAppAuth implements GitHubAuth {
     const data = await this.call("POST", `/app/installations/${id}/access_tokens`) as { token: string; expires_at: string };
     this.tokens.set(id, { token: data.token, expiresAt: Date.parse(data.expires_at) });
     return data.token;
+  }
+
+  /**
+   * The installation that covers `owner/repo`. A transferred repo keeps its old name in isobot.json, and GitHub
+   * redirects requests to it, but the old owner's token can't write there ("Resource not accessible by integration").
+   * This route isn't redirected (it answers 404), so a repo `owner` no longer has is looked for by name in the other
+   * accounts the app is installed on. When nothing covers it, or GitHub can't say, it's the owner's installation.
+   */
+  private async repoInstallation(owner: string, repo: string): Promise<number> {
+    const key = `${owner}/${repo}`.toLowerCase();
+    const known = this.repoInstallations.get(key);
+    if (known && known.until > this.now()) return known.id;
+    const lookup = async (account: string) =>
+      (await this.call("GET", `/repos/${encodeURIComponent(account)}/${encodeURIComponent(repo)}/installation`, true) as { id: number } | null)?.id;
+    try {
+      let id = await lookup(owner);
+      if (id === undefined) {
+        const all = await this.call("GET", "/app/installations?per_page=100") as { account: { login: string } | null }[];
+        for (const { account } of all) {
+          if (!account || account.login.toLowerCase() === owner.toLowerCase()) continue;
+          id = await lookup(account.login);
+          if (id !== undefined) break;
+        }
+      }
+      id ??= await this.installation(owner);
+      this.repoInstallations.set(key, { id, until: this.now() + REPO_INSTALLATION_MS });
+      return id;
+    } catch {
+      return known?.id ?? this.installation(owner);
+    }
   }
 
   /** The app's installation on `owner`: an organization's, else a user's. */

@@ -7,10 +7,11 @@
   // Files resolves Linux errno names through node:os; the API compares tokens with node:crypto.
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
-    // lite, standard-1 … standard-4. standard-4 (4 vCPU, 12 GiB): checks are CPU-bound, and on standard-2's single
-    // vCPU ugc.community's took ~8 min (tests 166 s, cf:build 208 s). CPU is billed by use, so the same work costs
-    // about the same on more vCPUs; memory and disk are billed by size while a Container runs.
-    "INSTANCE_TYPE": "standard-4",
+    // A preset name (lite, standard-1 … standard-4) or a custom size. standard-4's 4 vCPU and disk with half its memory:
+    // checks are CPU-bound, and on standard-2's single vCPU ugc.community's took ~8 min (tests 166 s, cf:build 208 s).
+    // CPU is billed by use, but memory by size for as long as the Container runs, busy or not. Of 969 sandboxes on
+    // Dec 1-25 2026, 2 used more than 6 GiB.
+    "INSTANCE_TYPE": { "vcpu": 4, "memoryMib": 6144, "diskMb": 20000 },
     // This Worker's host: sandboxes reach the Mac relay here, through Outbound (docs/cloud-builds.md).
     "RELAY_HOST": "isobot-sandbox.costream.workers.dev",
     // Model requests made with API keys go through this AI Gateway (create it once: docs/cloud-builds.md).

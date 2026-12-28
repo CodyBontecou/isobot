@@ -4,12 +4,14 @@
  * origin, so nothing outside this machine changes. Uses subscription usage.
  *
  *   npm --prefix runner run smoke
+ *   npm --prefix runner run smoke -- --swift --parity   # as a parity build a Mac takes from a cloud repository
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { ClaudeCodeBuilder } from "./builder.js";
+import { fileURLToPath } from "node:url";
+import { ClaudeCodeBuilder, personalPaths } from "./builder.js";
 import { loadConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { Notifier } from "./notify.js";
@@ -56,31 +58,36 @@ if (swift) {
     "",
   ].join("\n"));
 }
+// `--parity`: the repository builds in the cloud and this runner takes only the Macs' parity builds (parity.executor).
+const parity = process.argv.includes("--parity");
+// What the service keeps from builders and checks: the owner's files and the checkouts beside this one.
+const personal = personalPaths(homedir(), path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".."));
 git(seed, "add", "-A");
 git(seed, "commit", "-q", "-m", "init");
 git(seed, "push", "-q", "origin", "HEAD:main");
 
 setGitIdentity("isobot smoke", "smoke@example.com");
 const config = loadConfig();
-config.repos = { "local/demo": { autonomy: "merge", checks: [swift ? "swift test" : "npm test"], requireCi: false } };
+config.repos = { "local/demo": { autonomy: "merge", checks: [swift ? "swift test" : "npm test"], requireCi: false, ...(parity ? { executor: "cloudflare" as const } : {}) } };
+if (parity) config.parity = { executor: "mac", maxBuilds: 1 };
 config.trustedAuthors = ["owner"];
 config.builder.timeoutMinutes = 15;
 config.builder.maxTurns = 80;
 const github = new FakeGitHub();
-github.add("local", "demo", 1, "Add a multiply function", ["isobot:ready"], swift
+github.add("local", "demo", 1, parity ? "iOS parity: Add a multiply function" : "Add a multiply function", ["isobot:ready"], swift
   ? "Add `public func multiply(_ a: Int, _ b: Int) -> Int` next to `sum` in Sources/Demo/Math.swift, with an XCTest next to the existing one. Run `swift test` to verify."
   : "Add `multiply(a, b)` to math.js, exported like `add`, with a unit test next to the existing one.");
 const store = new Store(path.join(root, "runner.sqlite"));
 const shimDir = ensureShims(path.join(root, "home"));
 const pipeline = new Pipeline({
-  config, env: { home: root }, store, github,
-  builder: new ClaudeCodeBuilder(config.builder, { secrets: [path.join(root, "runner.sqlite")], noWrite: [path.join(root, "home", "repos")] }, process.env.ISOBOT_CLAUDE_BIN ?? "claude", shimDir),
+  config, env: { home: root }, store, github, builds: parity ? "parity" : "on", mac: process.platform === "darwin",
+  builder: new ClaudeCodeBuilder(config.builder, { secrets: [path.join(root, "runner.sqlite")], personal, noWrite: [path.join(root, "home", "repos")] }, process.env.ISOBOT_CLAUDE_BIN ?? "claude", shimDir),
   notifier: new Notifier(),
   repo: (owner, repo) => new Repo(path.join(root, "home"), owner, repo, "unused-token", origin),
   // The same confinement the service uses for checks.
   checks: (cwd, commands, options) => runChecks(cwd, commands, {
     timeoutMs: options.timeoutMs,
-    sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: [path.join(root, "runner.sqlite")] }) : undefined,
+    sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: [path.join(root, "runner.sqlite")], personal }) : undefined,
     shimDir,
   }),
 });
@@ -88,6 +95,7 @@ const pipeline = new Pipeline({
 const started = Date.now();
 console.log(`[smoke] workspace ${root}`);
 await pipeline.discover();
+await pipeline.placeParity();
 await Promise.all(pipeline.startQueued());
 const job = store.get("local/demo#1")!;
 const pr = job.prNumber ? github.pulls.get(job.prNumber) : undefined;

@@ -1,14 +1,19 @@
 # Apple Ads
 
-The runner manages Apple Ads (Search Ads) for the apps through the Campaign Management API v5
-(`runner/src/appleAds.ts`). Only Apple Ads for now. It runs on the leader, hourly.
+The runner manages Apple Ads (Search Ads) for the apps through the
+[Apple Ads Platform API](https://developer.apple.com/documentation/apple-ads-platform-api) v1
+(`runner/src/appleAds.ts`). Apple turns the older Campaign Management API v5 off on 2027-01-26, so nothing
+here uses it. Only Apple Ads for now. It runs on the leader, hourly.
 
 ## The cap
 
 **$100 a week across every app.** The owner set it (`appleAds.weeklyCap`); isobot never raises it.
 
-- A campaign's share is its daily budget × 7 (a campaign with only a lifetime budget counts the whole of it). The
-  enabled campaigns of the whole org must add up to no more than the cap, other apps' campaigns included.
+- A campaign's share is its daily budget × 7. The enabled campaigns of the ad account must add up to no more than the
+  cap, other apps' campaigns included. An API user sees one ad account at a time: `apple-ads` warns when there are
+  others, which the cap doesn't cover.
+- The cap is on budgets, not on a week's bill. Apple may spend more than the daily budget on a busy day and evens it out
+  over the month (at most 30.4 × the daily budget), so a single week can cost more than the cap.
 - Every pass (hourly) reads the campaigns and checks the cap. A **breach pauses every enabled campaign** and posts
   🚨 to the staff channel, whatever the autonomy. So does a budget that can't be checked: a campaign with no budget,
   or one in another currency than `appleAds.currency`.
@@ -24,12 +29,17 @@ Once a day, over the last `lookbackDays` (14) of data, within the cap:
 
 | Change | When |
 | --- | --- |
-| Pause a keyword | it spent `pauseAfterSpend` ($20) with no installs |
+| Pause a keyword | it spent `pauseAfterSpend` ($10) with no installs |
 | Pause an ad group | it spent 2 × that with no installs |
 | Pause a campaign | it spent 3 × that with no installs |
-| Cut a keyword's bid by a quarter (not below $0.10, at most once a week) | it spent $20 and its estimated cost per paying user is over `maxCostPerPayingUser` ($40); for an app with no paying users to estimate from, cost per install over `maxCostPerInstall` ($5) |
-| Add an exact-match negative keyword to the ad group | a search term spent `negativeAfterSpend` ($5) with no installs |
+| Cut a keyword's bid by a quarter (not below $0.10, at most once a week) | it spent $10 and its estimated cost per paying user is over the app's limit (below); for an app with no paying users to estimate from, cost per install over `maxCostPerInstall` ($2) |
+| Add an exact-match negative keyword to the ad group | a search term spent `negativeAfterSpend` ($4) with no installs |
 | Shift a fifth of a campaign's daily budget to another (at most once a week, the total unchanged) | the worse campaign pays at least 1.5 × as much per paying user (or per install) as the best |
+
+**The app's limit per paying user** is `maxCostShare` (0.7) of what a new paying user's first payment brings in, worked
+out from the app's own sales over 28 days, and never more than `maxCostPerPayingUser` ($20). Renewals are left out, so
+it's a floor on what a user is worth. An app with fewer than 5 new paying users in that time gets `maxCostPerPayingUser`.
+`apple-ads` shows each app's limit; the numbers stay out of this repository, which is public.
 
 At most `maxChangesPerDay` (20) changes a day. A shift cuts first and raises second, so the total never goes up in
 between; if the cut fails, the raise is skipped.
@@ -51,8 +61,9 @@ sets, and raising the cap (a config change).
 
 ## Success metric
 
-Cost per paying user: spend ÷ paying users. Paying users are new paid subscriptions (subscription charges less
-renewals) and lifetime unlocks from Apple's Sales reports ([analytics](analytics.md)). Apple Ads can't see purchases,
+Cost per paying user: spend ÷ paying users. Paying users are trials that converted, subscriptions started without a
+trial (both from Apple's Subscription Event reports; its Sales reports call the first payment after a trial a renewal)
+and lifetime unlocks from the Sales reports ([analytics](analytics.md)). Apple Ads can't see purchases,
 so they're estimates:
 
 - an app's paying users from ads = its paying users × the ads' share of its first downloads that week;
@@ -87,9 +98,13 @@ Keyword lists are strategy, so they only go to the private staff channel. Each c
 ISOBOT_APPLE_ADS_CLIENT_ID=SEARCHADS.…
 ISOBOT_APPLE_ADS_TEAM_ID=SEARCHADS.…
 ISOBOT_APPLE_ADS_KEY_ID=…
-ISOBOT_APPLE_ADS_ORG_ID=…            # the org id, top right in Apple Ads
+# ISOBOT_APPLE_ADS_AD_ACCOUNT_ID=…   # only when the API user sees several ad accounts; the error lists them
 # ISOBOT_APPLE_ADS_KEY=~/.config/isobot/apple-ads.pem
 ```
+
+They go on the Mac that leads the `main` lane: the `apple-ads` duty isn't in `cloudDuties`, because the ASO report,
+which needs a Mac, reads its numbers from the same store. Restart the runner, then check with
+`npm run runner -- apple-ads` (read-only).
 
 Without the credentials, Apple Ads is off.
 
@@ -108,16 +123,16 @@ Without the credentials, Apple Ads is off.
 | Field | Meaning |
 | --- | --- |
 | `weeklyCap` | Required. The weekly budgets of all enabled campaigns together may not exceed it |
-| `currency` | The org's currency (default `USD`) |
+| `currency` | The ad account's currency (default `USD`) |
 | `autonomy` | `off`, `report` (default: read, report, enforce the cap) or `auto` (also change things, after the report-only days) |
 | `reportOnlyDays` | Days of report-only before `auto` acts, from the first read (default 7) |
 | `apps` | App Store ids whose campaigns are managed, from `appStore.apps` (default all of them) |
-| `lookbackDays`, `pauseAfterSpend`, `negativeAfterSpend`, `maxCostPerPayingUser`, `maxCostPerInstall`, `maxChangesPerDay` | The thresholds above |
+| `lookbackDays`, `pauseAfterSpend`, `negativeAfterSpend`, `maxCostShare`, `maxCostPerPayingUser`, `maxCostPerInstall`, `maxChangesPerDay` | The thresholds above |
 
 ## Commands
 
 ```sh
-npm run runner -- apple-ads                  # mode, cap, every campaign and its budget, recent changes
+npm run runner -- apple-ads                  # mode, cap, each app's limit, every campaign and its budget, recent changes
 npm run runner -- apple-ads run --dry-run    # today's decisions, printed; nothing changed
 npm run runner -- apple-ads run              # check the cap and make today's changes now
 npm run runner -- apple-ads report           # each app's week as the report shows it

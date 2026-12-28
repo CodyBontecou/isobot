@@ -106,4 +106,6 @@ jobs:
           result=$(curl -fsS -X POST "$CONTROL_URL/restart/$CONTROL_API_TOKEN" --max-time 150)
           echo "$result"
           # The new image must be the one running: an old Durable Object would have started the old one.
+          # On standby and off, there's nothing to roll: its next start uses the new image.
+          if echo "$result" | jq -e '.standby == true' > /dev/null; then exit 0; fi
           echo "$result" | jq -e '.restarted and .image != null and .image == .deployedImage' > /dev/null

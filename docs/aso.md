@@ -30,6 +30,12 @@ app that measures App Store search. Code: `runner/src/aso.ts`.
    phrases worth measuring. The runner then measures the new phrases (`keywords_import`) and the draft itself
    (`audit.option.add`) through the tracker, and posts the exact diff with those measurements to the staff channel.
 
+   **Measuring window.** After a name, subtitle or keyword change goes live on the App Store, research waits
+   `measureDays` (default 18) before drafting again, so each change is judged on at least 14 full days of store
+   numbers (Apple's reports lag about two days) and stays up about three weeks between weekly releases. Promotional
+   text doesn't count, Google Play isn't covered, and an owner's draft (`aso <repo> set`) or
+   `research --dry-run` still works at any time.
+
 4. **Apply.** With `autonomy: "apply"` (Health.md, GitSync.md, Whereday, Vox.md), isobot applies its own proposals; with `propose` (Thumble, while it is new), an owner's ✅
    does. See [Applying a proposal](#applying-a-proposal).
 5. **Learn.** Each applied change is kept (`aso:<appId>:history`). Once its version is live, the next research run
@@ -84,6 +90,12 @@ proposal.
 }
 ```
 
+### What "demand" means
+
+ASO Tracker's demand (0-100) counts how many of the top 50 results use the phrase in their name or subtitle, plus a
+boost when its stored autocomplete hints have the phrase. Without hints it measures competition, not searches. The
+research prompt says so; judge a listing change by search impressions and installs, not by demand-weighted ranks.
+
 ### Stale ranks
 
 ASO Tracker empties a phrase's cell when its latest check fails (Apple's rate limit above all). Research then uses
@@ -101,7 +113,7 @@ reject that under guideline 2.3.7.
   "cli": "~/dev/aso-tool/bin/aso.mjs",            // or an installed app's Contents/Resources/aso
   "appBinary": "~/dev/aso-tool/release/mac-arm64/ASO Tracker.app/Contents/MacOS/ASO Tracker",
   "appPath": "~/dev/aso-tool/release/mac-arm64/ASO Tracker.app/Contents/Resources/app.asar",
-  "reportWeekday": 1, "researchEveryDays": 7, "hours": [8, 22]
+  "reportWeekday": 1, "researchEveryDays": 7, "measureDays": 18, "hours": [8, 22]
 },
 "repos": { "codybontecou/GitSync.md": { "aso": { "appId": "6758960270" } } }
 ```
@@ -111,6 +123,9 @@ Per app: `locale` (default `en-US`), `storefront` (default `us`), `notes` (brand
 (applied without asking), and `platform` (`IOS`, the default,
 or `MAC_OS`) for where an approved proposal is written. Proposals always keep the brand at
 the start of the name. A field over Apple's limit falls back to the current text.
+
+`researchFrom` (`YYYY-MM-DD`) holds the App Store listing research until that day, for when someone is judging the
+last change by hand. Owner drafts still apply, and Google Play isn't affected. A past date does nothing.
 
 `mustKeep` lists phrases the listing must keep, enforced in code rather than asked of the model: wherever the live
 text has one, a drafted field that drops it falls back to the live text (the staff message says which and why). It

@@ -12,7 +12,9 @@ import { compareVersions, type AppStatus } from "./train.js";
  *   1. Triage records who reported each issue it files (and each later report of the same problem) in a private
  *      list beside the runner's state: never in the issue, which may be public.
  *   2. The release steps record which store version carries each issue: the App Store submission (the weekly
- *      production release, or a train that goes straight to App Review) and the Play production promotion.
+ *      production release, or a train that goes straight to App Review) and the Play production promotion. Release
+ *      discovery (reporterDiscovery.ts) records the rest: any closed issue whose fix is in what's live now, however
+ *      it shipped (a hand-made fix, a hand-submitted hotfix, a website deploy).
  *   3. This duty waits until that version is live, posts the updates it would send in the staff channel with a 🛑,
  *      and sends them `holdMinutes` later unless someone reacted 🛑.
  *
@@ -23,9 +25,11 @@ import { compareVersions, type AppStatus } from "./train.js";
  *   reporters:<owner>/<repo>/<n>                 who reported it (triage)
  *   reporters-release:<store>:<owner>/<repo>/<n> the version that carries it (the release steps)
  *   reporters-sent:<store>:<owner>/<repo>/<n>    the draft and what went out (this duty)
+ *   reporters-note:… / reporters-built:…         discovery's one-time staff notes / hand-made builds' commits
  */
 
-export type ReleaseStore = "appstore" | "play";
+/** `web`: a website repo, live once a production deploy contains the fix. */
+export type ReleaseStore = "appstore" | "play" | "web";
 export type ReporterSource = "discord" | "email" | "appstore" | "github";
 
 export interface Reporter {
@@ -41,6 +45,13 @@ export interface Reporter {
   /** The public feed's review; App Store Connect's id differs, so it's found again by nickname and title. */
   appstore?: { appId: string; nickname: string; title: string };
   github?: { login: string };
+  /** The issue it was reported on, when it was folded in from a duplicate (discovery): a GitHub reporter is answered there. */
+  from?: number;
+  /**
+   * Reported after the issue was closed. If the fix was already live when isobot first looked, they most likely have it
+   * and it didn't help, so they aren't told it's fixed (the triage digest flags the report instead).
+   */
+  afterClose?: boolean;
 }
 
 export interface ReporterList {
@@ -59,10 +70,14 @@ export interface Release {
   /** App Store: the app to ask whether the version is live. */
   appId?: string;
   platform?: string;
-  /** Google Play: there's no "live" to read, so the update waits for Google's review this long after promotion. */
+  /** Google Play and web: when it counts as live (Play has no "live" to read, so it waits for Google's review after promotion). */
   liveAt?: string;
   /** Rolls out gradually (phased release, staged rollout). */
   gradual?: boolean;
+  /** Discovery guessed the fix from changes that mention the issue (nothing was linked): where the guess came from. */
+  inferred?: string;
+  /** Discovery found it already live the first time it looked, so it can't tell when it went out. */
+  firstLook?: boolean;
   at: string;
 }
 
@@ -85,6 +100,15 @@ export interface Outbox {
   tries?: Record<string, number>;
   /** A Discord DM issue: the owner answers by hand, told once it's live. */
   dm?: boolean;
+  /** Settled with no updates, and why (discovery: not planned, or never live). */
+  gaveUp?: string;
+  /**
+   * Who reported before this time is told; anyone later reported with it already out (likely still seeing the problem),
+   * and isn't. The first draft's time, or the release record's for one settled with nobody to tell.
+   */
+  cutoff?: string;
+  /** The release it settled with, so a reporter added later (a folded duplicate) can still hear about it. */
+  release?: Release;
 }
 
 export interface ReportersSettings {
@@ -162,11 +186,67 @@ export function addReporters(store: Store, owner: string, repo: string, number: 
   if (!fresh.length) return 0;
   list.reporters.push(...fresh);
   store.setCursor(key, JSON.stringify(list));
+  reopenFor(store, owner, repo, number, fresh);
   return fresh.length;
+}
+
+/** When the update went out for a settled outbox: its cutoff, or (older records) its first send. */
+function cutoffOf(outbox: Outbox): string | undefined {
+  if (outbox.cutoff) return outbox.cutoff;
+  const times = Object.values(outbox.sent).filter(s => s.status !== "skipped").map(s => s.at).sort();
+  return times[0];
+}
+
+/**
+ * A reporter added after a store settled (a duplicate folded in, a report on a closed issue) still hears about that
+ * release if they reported before it went out: the store is opened again, and the next pass drafts only for them.
+ */
+function reopenFor(store: Store, owner: string, repo: string, number: number, fresh: Reporter[]): void {
+  for (const kind of ["appstore", "play", "web"] as const) {
+    const key = `${kind}:${issueKey(owner, repo, number)}`;
+    const outbox = read<Outbox>(store, SENT + key);
+    if (!outbox?.done || outbox.gaveUp) continue;
+    const cutoff = cutoffOf(outbox);
+    if (!cutoff || !fresh.some(r => r.at <= cutoff)) continue;
+    if (outbox.release) store.setCursor(RELEASE + key, JSON.stringify(outbox.release));
+    // Without the release kept (records older than this), discovery finds it again.
+    store.setCursor(SENT + key, JSON.stringify({ ...outbox, done: false, draft: undefined, cutoff } satisfies Outbox));
+  }
 }
 
 export function reportersOf(store: Store, owner: string, repo: string, number: number): ReporterList | null {
   return read<ReporterList>(store, LIST + issueKey(owner, repo, number));
+}
+
+/** Every issue with recorded reporters (release discovery walks these). */
+export function trackedIssues(store: Store): { owner: string; repo: string; number: number; list: ReporterList }[] {
+  return store.cursorsWithPrefix(LIST).flatMap(({ key, value }) => {
+    const issue = parseKey(key.slice(LIST.length));
+    if (!issue) return [];
+    try {
+      return [{ ...issue, list: JSON.parse(value) as ReporterList }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** An issue's release record for one store, and whether that store is settled (sent, dropped, or given up). */
+export function releaseOf(store: Store, kind: ReleaseStore, owner: string, repo: string, number: number): { release: Release | null; done: boolean } {
+  const key = `${kind}:${issueKey(owner, repo, number)}`;
+  return { release: read<Release>(store, RELEASE + key), done: Boolean(read<Outbox>(store, SENT + key)?.done) };
+}
+
+/** Settles a store for an issue without any updates (discovery: closed as not planned, or never went live). */
+export function closeOutStore(store: Store, kind: ReleaseStore, owner: string, repo: string, number: number, detail: string): void {
+  const key = `${kind}:${issueKey(owner, repo, number)}`;
+  const outbox = read<Outbox>(store, SENT + key) ?? { sent: {} };
+  store.setCursor(SENT + key, JSON.stringify({ ...outbox, done: true, draft: undefined, gaveUp: detail } satisfies Outbox));
+  store.deleteCursor(RELEASE + key);
+}
+
+export function storeName(kind: ReleaseStore): string {
+  return kind === "appstore" ? "the App Store" : kind === "play" ? "Google Play" : "the website";
 }
 
 /**
@@ -190,7 +270,19 @@ export function playUrl(packageName: string): string {
 /** What one reporter is told. Plain and short; it's in the staff channel first. */
 export function updateText(reporter: Reporter, kind: ReporterList["kind"], release: Release, version: string): string {
   const what = kind === "bug" ? "The problem you reported is fixed in" : kind === "feature" ? "What you asked for is in" : "The change you suggested is in";
-  const where = release.store === "appstore" ? "the App Store" : "Google Play";
+  if (release.store === "web") {
+    // A site has no version to name: it's live at its address.
+    const fixed = kind === "bug" ? "The problem you reported is fixed" : kind === "feature" ? "What you asked for is live" : "The change you suggested is live";
+    switch (reporter.source) {
+      case "github":
+        return `@${reporter.github!.login} ${fixed.replace(/^The/, "the").replace(/^What/, "what")} on ${release.app}: ${release.url}\n\nThanks for reporting it!`;
+      case "email":
+        return `Hi,\n\n${fixed} on ${release.app}: ${release.url}\n\nThanks for taking the time to write in.\n\nCody`;
+      default:
+        return `${fixed} on ${release.app}: <${release.url}> Thanks for reporting it!`;
+    }
+  }
+  const where = storeName(release.store);
   const gradual = release.gradual
     ? release.store === "appstore"
       ? " Automatic updates reach everyone over the next week; updating by hand in the App Store gets it now."
@@ -223,6 +315,8 @@ export interface ReportersDeps {
   emailReply?(email: NonNullable<Reporter["email"]>, text: string): Promise<void>;
   /** A developer response to an App Store review: `answered` if it already has one (left alone). */
   appStoreReply?(review: NonNullable<Reporter["appstore"]>, text: string): Promise<"sent" | "answered" | "missing">;
+  /** Release discovery (reporterDiscovery.ts): records releases the release steps didn't, before each pass. */
+  discover?(): Promise<string[]>;
   now?: () => Date;
 }
 
@@ -273,6 +367,13 @@ export class ReporterUpdates {
   /** One pass: each followed release moves on as far as it can. Returns what happened, a line each. */
   async tick(): Promise<string[]> {
     const lines: string[] = [];
+    if (this.deps.discover) {
+      try {
+        lines.push(...await this.deps.discover());
+      } catch (error) {
+        lines.push(`discovery failed: ${(error as Error).message}`);
+      }
+    }
     for (const entry of this.pending()) {
       try {
         const line = await this.step(entry.key, entry.release, entry.outbox, entry.list);
@@ -288,8 +389,8 @@ export class ReporterUpdates {
     this.deps.store.setCursor(SENT + key, JSON.stringify(outbox));
   }
 
-  private finish(key: string, outbox: Outbox): void {
-    this.save(key, { ...outbox, done: true, draft: undefined });
+  private finish(key: string, outbox: Outbox, release?: Release): void {
+    this.save(key, { ...outbox, done: true, draft: undefined, ...release ? { release, cutoff: outbox.cutoff ?? release.at } : {} });
     this.deps.store.deleteCursor(RELEASE + key);
   }
 
@@ -303,7 +404,7 @@ export class ReporterUpdates {
       if (!outbox.dm) {
         const labels = (await this.deps.github.issue(issue.owner, issue.repo, issue.number)).labels.map(l => l.toLowerCase());
         if (!labels.includes(DM_LABEL)) {
-          this.finish(key, outbox);
+          this.finish(key, outbox, release);
           return null;
         }
         outbox.dm = true;
@@ -311,9 +412,9 @@ export class ReporterUpdates {
       }
       const live = await this.liveVersion(release, outbox, now);
       if (!live) return this.expire(key, release, outbox, now, name);
-      await this.deps.notify(`💬 **${name}** came from a Discord DM and is out now in ${release.app} ${live} (${release.store === "appstore" ? "App Store" : "Google Play"}). ` +
+      await this.deps.notify(`💬 **${name}** came from a Discord DM and is out now in ${release.app} ${live} (${where(release)}). ` +
         `Let them know by hand: <https://github.com/${issue.owner}/${issue.repo}/issues/${issue.number}>`);
-      this.finish(key, { ...outbox, live });
+      this.finish(key, { ...outbox, live }, release);
       return `${name}: DM reporter left to the owner`;
     }
 
@@ -321,28 +422,37 @@ export class ReporterUpdates {
     if (!live) return this.expire(key, release, outbox, now, name);
     outbox.live = live;
 
+    // Reported with the fix already out: telling them it's fixed would be wrong (they likely still see it).
+    for (const r of list.reporters) {
+      if (outbox.sent[r.item]) continue;
+      const late = outbox.cutoff && r.at > outbox.cutoff ? "reported after the update went out"
+        : r.afterClose && release.firstLook ? "reported after the issue was closed, with the fix already live"
+        : null;
+      if (late) outbox.sent[r.item] = { status: "skipped", at: now.toISOString(), detail: late };
+    }
     // App Store reviewers hear about App Store releases only; everyone else about each store once.
     const due = list.reporters.filter(r => !outbox.sent[r.item] && (r.source !== "appstore" || release.store === "appstore") && this.sourceOn(r.source));
     const draft = outbox.draft;
     if (!draft) {
       if (!due.length) {
-        this.finish(key, outbox);
+        this.finish(key, outbox, release);
         return null;
       }
       const hold = this.deps.config.reporters?.holdMinutes ?? DEFAULT_HOLD_MINUTES;
       const text = [
-        `📨 **${name}** is out in ${release.app} ${live} (${release.store === "appstore" ? "App Store" : "Google Play"}). ` +
+        `📨 **${name}** is out in ${release.app} ${live} (${where(release)}). ` +
         `In ${hold} min isobot tells the ${due.length === 1 ? "person who reported it" : `${due.length} people who reported it`}; react ${STOP} to send nothing.`,
-        ...due.map(r => `**${via(r)}** (${r.name}):\n${quote(updateText(r, list.kind, release, live))}`),
+        ...release.inferred ? [`⚠️ Nothing was linked to the issue as its fix; isobot took it from ${release.inferred}, which mention it. If that isn't the fix, react ${STOP}.`] : [],
+        ...due.map(r => `**${via(r)}** (${r.name}${r.from ? `, from #${r.from}` : ""}):\n${quote(updateText(r, list.kind, release, live))}`),
       ].join("\n\n");
       const posted = await this.deps.notify(text.slice(0, 1990), [STOP]);
       if (!posted) {
         // No bot to hold it with: nothing is sent unseen.
         for (const r of due) outbox.sent[r.item] = { status: "skipped", at: now.toISOString(), detail: "no Discord bot for the hold" };
-        this.finish(key, outbox);
+        this.finish(key, outbox, release);
         return `${name}: skipped, no staff channel`;
       }
-      this.save(key, { ...outbox, draft: { ...posted, at: now.toISOString(), items: due.map(r => r.item) } });
+      this.save(key, { ...outbox, cutoff: outbox.cutoff ?? now.toISOString(), draft: { ...posted, at: now.toISOString(), items: due.map(r => r.item) } });
       return `${name}: ${due.length} update${due.length === 1 ? "" : "s"} held for ${hold} min`;
     }
 
@@ -402,7 +512,8 @@ export class ReporterUpdates {
         return result;
       }
       case "github":
-        await this.deps.github.comment(issue.owner, issue.repo, issue.number, text);
+        // On the issue they filed: their own, when it was folded into this one as a duplicate.
+        await this.deps.github.comment(issue.owner, issue.repo, filedOn(reporter, issue), text);
         return "sent";
     }
   }
@@ -410,7 +521,7 @@ export class ReporterUpdates {
   /** The live version carrying the release, once there is one. */
   private async liveVersion(release: Release, outbox: Outbox, now: Date): Promise<string | null> {
     if (outbox.live) return outbox.live;
-    if (release.store === "play") return Date.parse(release.liveAt ?? release.at) <= now.getTime() ? release.version : null;
+    if (release.store !== "appstore") return Date.parse(release.liveAt ?? release.at) <= now.getTime() ? release.version : null;
     if (!release.appId) return null;
     const statusKey = `${release.appId}:${release.platform ?? "IOS"}`;
     let cached = this.statuses.get(statusKey);
@@ -425,9 +536,20 @@ export class ReporterUpdates {
 
   private expire(key: string, release: Release, outbox: Outbox, now: Date, name: string): string | null {
     if (now.getTime() - Date.parse(release.at) < GIVE_UP_DAYS * 86_400_000) return null;
-    this.finish(key, outbox);
+    this.finish(key, { ...outbox, gaveUp: "never went live" });
     return `${name}: ${release.app} ${release.version} never went live in ${GIVE_UP_DAYS} days; no updates`;
   }
+}
+
+/** The issue a GitHub reporter filed: the number in their item when it's this repo, else where they were folded from, else this one. */
+export function filedOn(reporter: Reporter, issue: { owner: string; repo: string; number: number }): number {
+  const match = /^github:([^/]+)\/([^#]+)#(\d+)$/.exec(reporter.item);
+  if (match && `${match[1]}/${match[2]}`.toLowerCase() === `${issue.owner}/${issue.repo}`.toLowerCase()) return Number(match[3]);
+  return reporter.from ?? issue.number;
+}
+
+function where(release: Release): string {
+  return release.store === "appstore" ? "App Store" : release.store === "play" ? "Google Play" : "website";
 }
 
 function via(r: Reporter): string {

@@ -60,7 +60,7 @@ export class Repo {
   }
 
   private async git(args: string[], cwd: string, auth = false, input?: string): Promise<RunResult> {
-    const token = auth ? (typeof this.auth === "string" ? this.auth : await this.auth.token(this.owner)) : "";
+    const token = auth ? (typeof this.auth === "string" ? this.auth : await this.auth.token(this.owner, this.repo)) : "";
     const result = await run("git", [...SAFE, ...(auth ? this.authArgs(token) : []), ...args], {
       cwd, env: workerEnv({ GIT_CONFIG_NOSYSTEM: "1" }), timeoutMs: 15 * 60_000, input,
     });

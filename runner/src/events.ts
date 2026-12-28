@@ -23,6 +23,9 @@ export type EventData =
   | { type: "bad_merge"; v: 1; repo: string; pr: number; kind: "reverted" | "labelled" | "security"; by: "isobot" | "owner"; evidence: string; held: boolean }
   | { type: "pr"; v: 1; number: number; files: number; lines: number }
   | { type: "ci"; v: 1; state: string; waitedMinutes: number }
+  // GitHub CI failed and isobot read its errors (ciErrors.ts): a builder round to fix them, or the failed jobs run again
+  // because only the CI machine failed. `key` is the same while the same errors keep coming back.
+  | { type: "ci_fix"; v: 1; action: "fix" | "rerun"; round: number; sha: string; jobs: string[]; key: string }
   | { type: "gate"; v: 1; merge: boolean; reasons: string[] }
   // The build went badly wrong and stopped spending rounds; the PR went to the owner (alarm.ts).
   // `retry` (added later): instead of going to the owner, the job was put back for retry `retry` on fresh devices.
@@ -70,6 +73,7 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
     case "bad_merge": return `bad merge: ${data.repo}#${data.pr} ${data.kind} (${data.evidence})${data.held ? "; automatic merges paused" : ""}`;
     case "pr": return `PR #${data.number} (${data.files} files, ${data.lines} lines)`;
     case "ci": return `CI ${data.state} after ${data.waitedMinutes} min`;
+    case "ci_fix": return data.action === "rerun" ? `CI machine failed, running again: ${data.jobs.join(", ")}` : `fixing CI, round ${data.round}: ${data.jobs.join(", ")}`;
     case "gate": return data.merge ? "gate: merge" : `gate: left to you (${data.reasons.join("; ")})`;
     case "alarm": return data.retry ? `🔁 environment retry ${data.retry} on fresh devices: ${firstLine(data.reason)}` : `🚨 stopped (${data.cause}): ${firstLine(data.reason)}`;
     case "blocked": return `waiting on ${data.on.join(", ")}`;

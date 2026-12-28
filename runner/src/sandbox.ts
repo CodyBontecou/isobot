@@ -13,6 +13,10 @@ export interface SandboxPaths {
   workspace: string;
   /** Extra files or folders that must not be read (runner.env, state…). */
   secrets: string[];
+  /** The owner's own files (builder.ts personalPaths), not readable either. */
+  personal?: string[];
+  /** Readable even inside `personal`: isobot's own checkout, for an agent that runs whole inside the sandbox (Codex). */
+  allowRead?: string[];
   /** Extra writable locations (from builder.settings.sandbox.filesystem.allowWrite). */
   allowWrite?: string[];
 }
@@ -45,6 +49,7 @@ export function androidUserPaths(home = homedir()): { writable: string; protecte
 
 export function sandboxProfile(paths: SandboxPaths, home = homedir()): string {
   const denyRead = [...defaultDenyPaths(home), ...paths.secrets];
+  const personal = paths.personal ?? [];
   const android = androidUserPaths(home);
   const writable = [
     paths.workspace, tmpdir(), "/private/tmp", "/private/var/folders", "/dev",
@@ -55,6 +60,9 @@ export function sandboxProfile(paths: SandboxPaths, home = homedir()): string {
     "(version 1)",
     "(allow default)",
     `(deny mach-lookup ${KEYCHAIN_SERVICES.map(name => `(global-name ${quote(name)})`).join(" ")})`,
+    // Later rules win: the secrets' rule comes last, so nothing allowed back here opens a secret.
+    ...(personal.length ? [`(deny file-read* ${subpaths(personal)})`] : []),
+    ...(paths.allowRead?.length ? [`(allow file-read* ${subpaths(paths.allowRead)})`] : []),
     `(deny file-read* ${denyRead.flatMap(p => [`(subpath ${quote(p)})`, `(subpath ${quote(real(p))})`]).join(" ")})`,
     "(deny file-write*)",
     `(allow file-write* ${subpaths(writable)})`,

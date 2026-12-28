@@ -1,8 +1,9 @@
 #!/usr/bin/env node
+import { ciEvidence, infraOnly } from "./ciErrors.js";
 import { downloadCapped, ffmpegFrames, type EvidenceDeps } from "./evidence.js";
 import { ImapFlow } from "imapflow";
 import { ProductionRelease, nextSlot, productionSettings } from "./production.js";
-import { ReleaseTrain } from "./train.js";
+import { newestBuildVersion, ReleaseTrain } from "./train.js";
 import { ContentTrain } from "./content.js";
 import { AsoTrain, TRANSIENT_ASC, type AsoClient, type OwnerDraft } from "./aso.js";
 import { AppAnalytics, failure } from "./analytics.js";
@@ -21,12 +22,13 @@ import { TrainGate } from "./trainGate.js";
 import { JobReview } from "./jobReview.js";
 import { MergeOutcomes } from "./outcomes.js";
 import { ReviewEval } from "./reviewEval.js";
-import { PlayRollout, planText } from "./playRollout.js";
+import { liveProductionRelease, PlayRollout, planText } from "./playRollout.js";
 import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
 import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
 import { PricingTrain } from "./pricing.js";
+import { recordBuiltFrom, recordFixedBy, ReleaseDiscovery } from "./reporterDiscovery.js";
 import { ReporterUpdates } from "./reporters.js";
 import { appStoreReplier, discordReplier, emailReplier, stopChecker } from "./reporterSend.js";
 import type { CheckReport } from "./policy.js";
@@ -37,17 +39,17 @@ import { homedir, tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { builderSettings, ClaudeCodeBuilder } from "./builder.js";
+import { builderSettings, ClaudeCodeBuilder, personalPaths } from "./builder.js";
 import { BoardChat } from "./boardChat.js";
 import { BOARD_RULES, chatAllowlist, claudeChatModel, StaffChat } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { DiscordApi } from "./discordApi.js";
-import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript } from "./cloud.js";
+import { CloudRepo, HttpSandboxApi, relayChecks, relayTools, remoteExec, remoteTranscript, sandboxName } from "./cloud.js";
 import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Builds, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -75,13 +77,16 @@ import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from 
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
-import { bestConversation, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
+import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, type SessionStoreClient, type StoredSession } from "./sessionStore.js";
+import { transcriptPath } from "./buildTimeline.js";
+import { bestConversation, type KeptCopy, choiceFor, claudeTab, conversations, openRexTab, sessionInfo, type Conversation, type SessionInfo } from "./claudeTab.js";
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
 import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
+import { AutoBuilds, Standby } from "./standby.js";
 import { Awake, heartbeatAge, onBattery, pingHeartbeat, readHeartbeat, rotateLog, shownHeartbeat, writeHeartbeat } from "./ops.js";
 import { GateRunner } from "./gate.js";
 import { backgroundChildren, killAllChildren, pauseChildren, run, runningChildren, setGitIdentity, sh, workerEnv } from "./proc.js";
@@ -109,6 +114,10 @@ function loadEnvFiles(): void {
 interface Runtime {
   config: RunnerConfig;
   env: Environment;
+  /** The control container as a backup (standby.ts); unset everywhere else. */
+  standby?: Standby;
+  /** What this runner builds right now (ISOBOT_BUILDS, or what "auto" and standby make of it). */
+  buildsNow: () => Builds;
   store: Store;
   github: GitHub;
   pipeline: Pipeline;
@@ -181,6 +190,8 @@ interface Runtime {
   pricing: PricingTrain;
   /** Updates to the people who reported a change, once it's live (reporters.ts); off without config.reporters. */
   reporters: ReporterUpdates;
+  /** Finds the releases carrying closed issues' fixes for `reporters` (reporterDiscovery.ts). */
+  reporterDiscovery: ReleaseDiscovery;
   /** Every open PR in the configured repos, sorted into what needs the owner (prSweep.ts); on unless prSweep.enabled is false. */
   prSweep: PrSweep;
   /** Open isobot-filed issues that duplicate one just fixed, closed (issueHygiene.ts); on unless issueSweep is false. */
@@ -250,18 +261,20 @@ function runtime(): Runtime {
   const secrets = runnerSecretPaths(env.home, process.env, process.cwd());
   // Builders and checks also stay out of the staff chat's files (the owner's uploads and checkouts).
   const builderSecrets = [...secrets, path.join(env.home, "chat")];
+  // Nor the owner's own files, and the other checkouts beside isobot's: a cloud sandbox never had those to read.
+  const personal = personalPaths(homedir(), path.dirname(ISOBOT_ROOT));
   const shimDir = ensureShims(env.home);
   const extraWrite = ((config.builder.settings?.sandbox as { filesystem?: { allowWrite?: string[] } } | undefined)?.filesystem?.allowWrite) ?? [];
   const mcpDir = path.join(env.home, "mcp");
   const shellTool = {
     configDir: mcpDir,
-    profileFor: (cwd: string) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }),
+    profileFor: (cwd: string) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite }),
     env: (extra: Record<string, string>) => workerEnv(extra) as Record<string, string>,
   };
   // The Claude token budget (budget.ts): what each call on the subscription costs, and which work may start.
   const budget = new Budget({ store, settings: config.budget, duties: config.budget?.duties, model: config.budget?.probeModel,
     token: config.budget?.enabled === false ? undefined : process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim() || undefined });
-  const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool,
+  const builder = new ClaudeCodeBuilder(config.builder, { secrets: builderSecrets, personal, noWrite: [path.join(env.home, "repos"), shimDir, mcpDir, ISOBOT_ROOT] }, env.claudeBin, shimDir, shellTool,
     { onUsage: (call, usage) => budget.record(call, usage) });
   const local = localDevices(path.join(env.home, "logs", "devices"), config.deviceBudget);
   const devices = local.devices;
@@ -270,6 +283,10 @@ function runtime(): Runtime {
   const leadership = env.role === "auto" || env.role === "control"
     ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, lanes: leaderLanes(env) })
     : undefined;
+  const standby = env.standby ? new Standby(env.runnerId) : undefined;
+  const auto = env.builds === "auto" ? new AutoBuilds() : undefined;
+  /** What this runner builds right now: ISOBOT_BUILDS, unless it follows the control container or is that container leaving. */
+  const buildsNow = (): Builds => standby?.leaving ? "off" : auto ? auto.now(leadership?.holderOf("cloud") ?? null) : env.builds as Builds;
   const notifier = new Notifier({
     webhookUrl: env.discordWebhookUrl, bot: env.discordBot, store, jobUrl: env.jobUrl, handoff,
     handoffActive: leadership ? () => leadership.leading : undefined,
@@ -277,7 +294,7 @@ function runtime(): Runtime {
   // Checks execute builder-written code, so they get the same confinement as the builder's shell.
   const checks = (cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }) => runChecks(cwd, commands, {
     timeoutMs: options.timeoutMs, env: options.env,
-    sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite }) : undefined,
+    sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
   const repoFor = (owner: string, repo: string) => new Repo(env.home, owner, repo, env.githubAuth);
@@ -298,7 +315,7 @@ function runtime(): Runtime {
       return Buffer.from(await response.arrayBuffer());
     },
     // Builder-written code, so the same confinement as checks and a local builder's shell tool.
-    run: (cwd, command, extra, timeoutMs) => run(...sandboxed(command, sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: extraWrite })), {
+    run: (cwd, command, extra, timeoutMs) => run(...sandboxed(command, sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite })), {
       cwd, timeoutMs, env: workerEnv({ PATH: `${shimDir}:${process.env.PATH ?? ""}`, ...extra }),
     }),
   }) : null;
@@ -314,7 +331,7 @@ function runtime(): Runtime {
     bin: env.codexBin, model: config.builder.codex.model, effort: config.builder.codex.effort,
     local: {
       codexHome: env.codexHome, shellTool: { ...shellTool, configDir: mcpDir }, shimDir,
-      profileFor: (cwd, codexHome) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, allowWrite: [...extraWrite, codexHome] }),
+      profileFor: (cwd, codexHome) => sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowRead: [ISOBOT_ROOT], allowWrite: [...extraWrite, codexHome] }),
     },
   }) : undefined;
   const cloud = cloudExecutor(config, env, repoFor);
@@ -369,7 +386,7 @@ function runtime(): Runtime {
     download: (url, maxBytes) => downloadCapped(url, maxBytes),
     frames: ffmpegFrames,
   };
-  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence,
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence, builds: buildsNow, mac: process.platform === "darwin",
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     budget: {
@@ -378,6 +395,10 @@ function runtime(): Runtime {
       extraContentSlot: () => budget.plan().extraContentSlot,
     },
     leading: leadership ? () => leadership.leading : undefined, cloud, builderFor, trees: treeReporter ?? undefined,
+    // Builder sessions that ran on this Mac are kept in the watchdog, so any Mac can fork them later (sessionStore.ts).
+    // Cloud ones are already kept in the sandbox Worker's R2 (cloud.ts keepSessions): nothing more is stored.
+    keepSession: env.heartbeatUrl ? async (job, cwd, sessionId, remote) => remote ? null
+      : keepSession(sessionStoreFor(env.heartbeatUrl!), async () => readFileSync(transcriptPath(homedir(), cwd, sessionId!), "utf8"), job.id, sessionId) : undefined,
     // Owner grants approved after their build moved on revise the job (docs/owner-helper.md).
     ...(env.sandbox ? (() => {
       const relay = new HttpSandboxApi(env.sandbox.url, env.sandbox.token);
@@ -399,12 +420,20 @@ function runtime(): Runtime {
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
   if (config.appStore) sources.push(new AppStoreSource(config.appStore));
-  const ascStatus = async (appId: string, platform: string) => {
+  const ascStatus = async (appId: string, platform: string, skip?: (version: string) => boolean) => {
     // Without --platform, asc reports whichever platform's version is newest (a Mac app's, say).
     const result = await run("asc", ["status", "--app", appId, "--platform", platform, "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
     if (result.code !== 0) throw new Error(`asc status failed: ${(result.stderr || result.stdout).trim().slice(-300)}`);
     const status = JSON.parse(result.stdout) as { appstore?: { version?: string; state?: string }; builds?: { latest?: { version?: string } } };
-    return { version: status.appstore?.version ?? null, state: status.appstore?.state ?? null, latestBuild: status.builds?.latest?.version ?? null };
+    let latestBuild = status.builds?.latest?.version ?? null;
+    if (latestBuild && skip?.(latestBuild)) {
+      // The newest build is on a reserved line (Health.md's family beta): the newest build of any other version instead.
+      const list = await run("asc", ["builds", "list", "--app", appId, "--platform", platform, "--sort", "-uploadedDate", "--limit", "100",
+        "--include", "preReleaseVersion", "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+      if (list.code !== 0) throw new Error(`asc builds list failed: ${(list.stderr || list.stdout).trim().slice(-300)}`);
+      latestBuild = newestBuildVersion(list.stdout, skip);
+    }
+    return { version: status.appstore?.version ?? null, state: status.appstore?.state ?? null, latestBuild };
   };
   const ascBetaState = async (appId: string, platform: string, buildNumber: string) => {
     const result = await run("asc", ["builds", "build-beta-detail", "view", "--app", appId, "--build-number", buildNumber, "--platform", platform, "--output", "json"],
@@ -445,6 +474,7 @@ function runtime(): Runtime {
     config, store, github, notifier, gate, repo: repoFor,
     stopping: () => shuttingDown,
     notes: input => builder.releaseNotes(input),
+    translate: input => builder.translateWhatsNew(input),
     pullBody: async (owner, repo, number) => (await github.pullDetails(owner, repo, number)).body,
     appStatus: ascStatus,
     betaState: ascBetaState,
@@ -657,12 +687,45 @@ function runtime(): Runtime {
     notify: text => notifier.discord(text),
   });
   const reporterDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
+  /** The version live on the App Store for a platform and its build (not the newest version, which may be in review). */
+  const ascLiveVersion = async (appId: string, platform: string) => {
+    const asc = async (args: string[]) => {
+      const result = await run("asc", [...args, "--output", "json"], { cwd: env.home, env: workerEnv(), timeoutMs: 120_000 });
+      if (result.code !== 0 || result.timedOut) throw new Error(`asc ${args.slice(0, 2).join(" ")} failed: ${(result.stderr || result.stdout).trim().slice(-300)}`);
+      return JSON.parse(result.stdout) as unknown;
+    };
+    const list = await asc(["versions", "list", "--app", appId, "--platform", platform, "--state", "READY_FOR_DISTRIBUTION"]) as { data?: { id: string }[] };
+    const id = list.data?.[0]?.id;
+    if (!id) return null;
+    const view = await asc(["versions", "view", "--version-id", id, "--include-build"]) as { versionString?: string; buildVersion?: string };
+    return view.versionString && view.buildVersion ? { version: view.versionString, build: view.buildVersion } : null;
+  };
+  // Finds the releases that carry closed issues' fixes, however they shipped (reporterDiscovery.ts).
+  const reporterDiscovery = new ReleaseDiscovery({
+    config, store,
+    github: {
+      issueFix: (owner, repo, number) => github.issueFix!(owner, repo, number),
+      contains: (owner, repo, base, head) => github.contains(owner, repo, base, head),
+      tagCommits: (owner, repo, prefix) => github.tagCommits!(owner, repo, prefix),
+      latestDeploy: (owner, repo, deploy) => github.latestDeploy(owner, repo, deploy),
+      changedFiles: (owner, repo, sha) => github.changedFiles!(owner, repo, sha),
+    },
+    liveAppStore: ascLiveVersion,
+    ...(googleAuth ? { livePlay: (pkg: string) => liveProductionRelease(googleAuth, pkg) } : {}),
+    notify: text => notifier.discord(text, undefined, { handoff: false }),
+  });
   const reporters = new ReporterUpdates({
     config, store, github,
     notify: (text, reactions) => notifier.discord(text, reactions, { handoff: false }),
     // Without a bot nothing can be held for a 🛑, so nothing is sent (the duty skips them).
     stopped: reporterDiscord ? stopChecker(reporterDiscord) : async () => true,
-    appStatus: ascStatus,
+    // The live version, not the newest: while a later version waits for review, `asc status` names that one, and the
+    // updates for the version already live would wait for it.
+    appStatus: async (appId, platform) => {
+      const live = await ascLiveVersion(appId, platform);
+      return live ? { version: live.version, state: "READY_FOR_DISTRIBUTION" } : { version: null, state: null };
+    },
+    discover: () => reporterDiscovery.tick(),
     ...(reporterDiscord ? { discordReply: discordReplier(reporterDiscord) } : {}),
     ...(env.imap.length ? { emailReply: emailReplier(env.imap) } : {}),
     appStoreReply: appStoreReplier(async args => {
@@ -751,7 +814,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -784,6 +847,41 @@ function asoClient(config: RunnerConfig, home: string): AsoClient {
   };
 }
 
+const sessionStores = new Map<string, SessionStoreClient>();
+function sessionStoreFor(heartbeatUrl: string): SessionStoreClient {
+  let client = sessionStores.get(heartbeatUrl);
+  if (!client) sessionStores.set(heartbeatUrl, client = httpSessionStore(heartbeatUrl));
+  return client;
+}
+
+/**
+ * Where a job's builder session is kept besides the Mac it ran on: a cloud job's in the sandbox Worker's R2 copy (not
+ * checked: there's no cheap way to ask), a MacBook job's in the watchdog (as the list last saw it, refreshed in the
+ * background).
+ */
+const keptSessions = new Map<string, { at: number; found: StoredSession | null }>();
+function keptSession(rt: Runtime, jobId: string, redraw?: () => void): (sessionId: string) => KeptCopy | null {
+  return sessionId => {
+    if (cloudJob(rt, jobId)) return { source: "cloud" };
+    const url = rt.env.heartbeatUrl;
+    if (!url) return null;
+    const hit = keptSessions.get(jobId);
+    if (!hit || Date.now() - hit.at > 60_000) {
+      keptSessions.set(jobId, { at: Date.now(), found: hit?.found ?? null });
+      sessionStoreFor(url).latest(jobId)
+        .then(found => { keptSessions.set(jobId, { at: Date.now(), found }); if (found?.sessionId !== hit?.found?.sessionId) redraw?.(); })
+        .catch(() => undefined);
+    }
+    return hit?.found?.sessionId === sessionId ? { source: "watchdog", bytes: hit.found.bytes, at: hit.found.at } : null;
+  };
+}
+
+/** Whether the job's repo builds in the cloud and this runner can reach the sandbox Worker's copy of its sessions. */
+function cloudJob(rt: Runtime, jobId: string): boolean {
+  const job = rt.store.historyJob(jobId);
+  return Boolean(rt.env.sandbox && job?.branch && cloudRepos(rt.config).includes(`${job.owner}/${job.repo}`));
+}
+
 /** Claude Code's projects directory, where every session on this Mac is kept. */
 function claudeProjects(): string {
   return path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude"), "projects");
@@ -793,7 +891,7 @@ function claudeProjects(): string {
 function jobConversations(rt: Runtime, jobId: string, find: (id: string) => SessionInfo | null = id => sessionInfo(id, claudeProjects())): Conversation[] {
   const job = rt.store.historyJob(jobId);
   // An issue isobot hasn't built has no builder, but conversations you opened on it still count.
-  return conversations(job ?? { sessionId: null, runner: null }, rt.store.historyEventRecords(jobId), find, new Date());
+  return conversations(job ?? { sessionId: null, runner: null }, rt.store.historyEventRecords(jobId), find, new Date(), keptSession(rt, jobId));
 }
 
 /**
@@ -822,7 +920,7 @@ async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: str
   const workspace = job.branch ? rt.repoFor(job.owner, job.repo).workspacePath(job.branch) : null;
   const dev = path.join(homedir(), "dev");
   const checkout = [job.repo, job.repo.toLowerCase()].map(r => path.join(dev, r)).find(dir => existsSync(path.join(dir, ".git"))) ?? null;
-  const tab = claudeTab({
+  const tabInputs = (sessionFile: string | null): Parameters<typeof claudeTab>[0] => ({
     job: { ...job, ref: `${job.owner}/${job.repo}#${job.number}` },
     issueUrl: `https://github.com/${job.owner}/${job.repo}/issues/${job.number}`,
     prUrl: job.prNumber ? `https://github.com/${job.owner}/${job.repo}/pull/${job.prNumber}` : null,
@@ -830,17 +928,41 @@ async function openJobInClaude(rt: Runtime, issueRef: { owner: string; repo: str
     followUps: followUpLines(rt.store.followUps(job.id)).map(line => line.replace(/^\S+\s+/, "")),
     describe: e => describeEvent(e.kind, e.detail, e.data),
     // A peer's builder session lives on that Mac.
-    sessionFile: job.runner ? null : sessionInfo(job.sessionId, claudeProjects())?.file ?? null,
+    sessionFile,
     workspace: workspace && existsSync(path.join(workspace, ".git")) ? workspace : null,
     checkout, fallbackCwd: existsSync(dev) ? dev : homedir(), now: new Date(),
-    choice, newSessionId: randomUUID(),
+    choice, newSessionId,
   });
+  const newSessionId = randomUUID();
+  let tab = claudeTab(tabInputs(job.runner ? null : sessionInfo(job.sessionId, claudeProjects())?.file ?? null));
+  // The builder's session isn't on this Mac: fetch a kept copy into the directory the tab opens in. A cloud job's is
+  // the sandbox Worker's R2 copy; a MacBook job's is in the watchdog.
+  let fetched = "";
+  if (choice.kind === "builder" && !tab.resumed && job.sessionId && !options.print) {
+    const sources: { from: string; get: () => Promise<string | null> }[] = [];
+    if (rt.env.sandbox && job.branch && cloudRepos(rt.config).includes(`${job.owner}/${job.repo}`)) {
+      const api = new HttpSandboxApi(rt.env.sandbox.url, rt.env.sandbox.token);
+      sources.push({ from: "the cloud copy", get: () => fetchCloudSession(api, sandboxName(job.owner, job.repo, job.branch!), job.sessionId!, tab.cwd, claudeProjects()) });
+    }
+    if (rt.env.heartbeatUrl) sources.push({ from: "the watchdog", get: () => fetchSession(sessionStoreFor(rt.env.heartbeatUrl!), jobId, job.sessionId!, tab.cwd, claudeProjects()) });
+    for (const source of sources) {
+      try {
+        const file = await source.get();
+        if (!file) continue;
+        tab = claudeTab(tabInputs(file));
+        fetched = `, fetched from ${source.from} first`;
+        break;
+      } catch (error) {
+        fetched = ` (couldn't fetch the kept session from ${source.from}: ${(error as Error).message.split("\n")[0].slice(0, 120)})`;
+      }
+    }
+  }
   if (options.print) return `cwd: ${tab.cwd}\nclaude ${tab.args.length > 1 && tab.args.at(-1)!.includes("\n") ? `${tab.args.slice(0, -1).join(" ")} <prompt>\n\n${tab.args.at(-1)}` : tab.args.join(" ")}`;
   await openRexTab(tab, { session: options.session, client: options.client, focus: options.focus });
   if (tab.sessionId) {
     rt.store.event(jobId, "opened_in_claude", options.via ? `from ${options.via}: ${tab.summary}` : tab.summary, { type: "claude_session", v: 1, sessionId: tab.sessionId, mode: tab.mode, cwd: tab.cwd });
   }
-  return tab.summary;
+  return `${tab.summary}${fetched}`;
 }
 
 /** `owner/repo#12`, or `repo#12` for a configured repository. */
@@ -1242,7 +1364,7 @@ async function loop(rt: Runtime): Promise<void> {
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
       && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
-    leadership.standby = () => existsSync(pausedFile(rt.env));
+    leadership.standby = () => existsSync(pausedFile(rt.env)) || Boolean(rt.standby?.leaving);
     let renewing = false;
     const renew = async () => {
       if (renewing || stopping) return;
@@ -1260,7 +1382,7 @@ async function loop(rt: Runtime): Promise<void> {
             await rt.notifier.discord(`👑 \`${rt.env.runnerId}\` took over${lane} from \`${change.from}\`: ${laneDuties(rt.config.cloudDuties, change.lane)} run here now`, [], { handoff: false }).catch(() => null);
           } else if (change.kind === "yielded") {
             await rt.notifier.discord(change.to ? `↪️ \`${rt.env.runnerId}\` handed${lane || " the lead"} to \`${change.to}\``
-              : `⏸️ \`${rt.env.runnerId}\` is paused and handed${lane || " the lead"} on`, [], { handoff: false }).catch(() => null);
+              : `⏸️ \`${rt.env.runnerId}\` is ${rt.standby?.leaving ? "going on standby" : "paused"} and handed${lane || " the lead"} on`, [], { handoff: false }).catch(() => null);
           }
         }
       } catch (error) {
@@ -1273,7 +1395,7 @@ async function loop(rt: Runtime): Promise<void> {
     setInterval(() => void renew(), RENEW_MS).unref();
   }
   const role = rt.env.role === "primary" ? "" : rt.env.role === "builder" ? " (builds only)"
-    : rt.env.role === "control" ? ` (control: ${leadership?.leads("cloud") ? "leads" : "waiting for"} the cloud lane${rt.env.builds ? ", builds" : ""})`
+    : rt.env.role === "control" ? ` (control: ${leadership?.leads("cloud") ? "leads" : "waiting for"} the cloud lane${rt.env.builds !== "off" ? ", builds" : ""})`
     : leadership?.leading ? " (leads)" : ` (builds; ${leadership?.leader ? `\`${leadership.leader}\` leads` : "no leader yet"})`;
   await rt.notifier.discord(rt.env.role === "primary" ? "🟢 isobot runner started" : `🟢 isobot runner \`${rt.env.runnerId}\` started${role}`, [], { handoff: false });
   // Cloud builds' Xcode and device commands, on any runner with a relay token (builders included).
@@ -1309,6 +1431,28 @@ async function loop(rt: Runtime): Promise<void> {
         .finally(() => { treePolling = false; });
     }, (rt.config.tree?.pollSeconds ?? 15) * 1000).unref();
   }
+  // The control container as a backup (standby.ts): once a Mac has led for a while it finishes up here and exits; the
+  // control Worker starts it again when no Mac leads.
+  if (rt.standby && rt.env.heartbeatUrl) {
+    const standby = rt.standby;
+    const coordinator = httpCoordinator(rt.env.heartbeatUrl);
+    let looking = false;
+    setInterval(() => {
+      if (looking || stopping) return;
+      looking = true;
+      void (async () => {
+        const status = await coordinator.status().catch(() => null);
+        const open = rt.pipeline.activeJobs.length + rt.store.inState("building", "awaiting_ci").length;
+        const step = standby.tick(status, open === 0 && !leadership?.leadingAny && rt.pipeline.handedOff());
+        if (step === "leave") console.log("[standby] a Mac leads: taking no new work, finishing what runs here");
+        if (step === "stay") console.log("[standby] no Mac leads any more: carrying on");
+        if (step !== "exit") return;
+        await rt.pipeline.handBack();
+        await rt.notifier.discord(`😴 \`${rt.env.runnerId}\` is on standby: a Mac leads, and it starts again if none does`, [], { handoff: false }).catch(() => null);
+        shutdown("standby");
+      })().catch(error => console.warn(`[standby] ${(error as Error).message}`)).finally(() => { looking = false; });
+    }, 60_000).unref();
+  }
   let lastAdopt = 0;
   let wasOnBattery = false;
   // The load governor reads the Mac every 15 s: pauses running builds while it's overloaded, lowers their priority
@@ -1336,13 +1480,15 @@ async function loop(rt: Runtime): Promise<void> {
         if (battery !== wasOnBattery) console.log(battery ? "[runner] on battery: taking no new work" : "[runner] on power again");
         wasOnBattery = battery;
         // ISOBOT_BUILDS=off: no new claims or builds; jobs this runner already has carry on below.
-        const building = !battery && rt.env.builds;
+        // "parity": only the Macs' parity builds (config.parity.executor).
+        const building = !battery && rt.buildsNow() !== "off";
         // Where the week's Claude limit stands (budget.ts), every probeMinutes; never throws.
         await rt.budget.refresh();
         if (building) await rt.pipeline.discover();
-        // A runner that doesn't build hands its jobs that need a build to the ones that do.
-        if (!rt.env.builds) {
-          const given = await rt.pipeline.handOffQueued().catch(error => { console.warn(`[lease] hand-off: ${(error as Error).message}`); return []; });
+        // A runner hands its queued jobs that it won't build to the ones that will.
+        await rt.pipeline.placeParity();
+        if (rt.pipeline.handsOff(battery)) {
+          const given = await rt.pipeline.handOffQueued(battery).catch(error => { console.warn(`[lease] hand-off: ${(error as Error).message}`); return []; });
           if (given.length) console.log(`[runner] handed off to a runner that builds: ${given.join(", ")}`);
         }
         // Another Mac's lapsed claims (it slept or was switched off mid-job): every runner with room takes them over.
@@ -1565,7 +1711,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastAutoRetry = Date.now();
           autoRetryRunning = true;
           // Failed jobs get rebuilt with their last error as a note, so an idle runner never waits for a hand-typed retry.
-          void autoRetry({ store: rt.store, github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
+          void autoRetry({ store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, parityOnMacs: rt.config.parity?.executor === "mac", github: rt.github, leading: leads("auto-retry"), rebuild: (o, r, n) => rt.pipeline.rebuild(o, r, n),
             // Shadow only (decisions.ts): Jev's guess at how the retry goes, kept for `runner decisions`.
             shadow: rt.decisions ? (job, attempt) => rt.decisions!.retryShadow(job, attempt, lastBuildSummary(rt.store, job.id)) : undefined }).then(result => {
             if (result.retried.length || result.closed.length) console.log(`[auto-retry] retried ${result.retried.join(", ") || "none"}; marked closed ${result.closed.join(", ") || "none"}`);
@@ -1588,7 +1734,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastPursuit = Date.now();
           pursuitRunning = true;
           void pursuePrs({
-            store: rt.store, github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
+            store: rt.store, maxParityBuilds: rt.config.parity?.maxBuilds, parityOnMacs: rt.config.parity?.executor === "mac", github: rt.github, agent: input => rt.builder.agentJson(input), cwd: homedir(),
             labels: { review: rt.config.labels.review, stop: rt.config.labels.stop },
             canMerge: job => canMergeAlone(rt.config, job),
           }).then(result => {
@@ -1655,7 +1801,7 @@ async function loop(rt: Runtime): Promise<void> {
  */
 export function leaderLanes(env: Pick<Environment, "role" | "leaderPreferred">): LaneOptions[] {
   if (env.role === "control") return [{ lane: "cloud", preferred: true }];
-  return [{ lane: "main", preferred: env.leaderPreferred }, { lane: "cloud", preferred: false }];
+  return [{ lane: "main", preferred: env.leaderPreferred }, { lane: "cloud", preferred: false, ...(env.leaderPreferred ? { backup: true } : {}) }];
 }
 
 /** "triage, chat, …": the duties a lane leads under this config, for Discord. */
@@ -1884,8 +2030,8 @@ async function doctor(rt: Runtime): Promise<boolean> {
   };
   report(true, `Runner \`${rt.env.runnerId}\``, rt.env.role === "builder"
     ? "builder: builds approved issues only (no triage, chat, board, handoff, trains or store reads)"
-    : rt.env.role === "auto" ? `auto: ${rt.env.builds ? "builds, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
-    : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds ? " and builds" : ", no builds"}`
+    : rt.env.role === "auto" ? `auto: ${rt.env.builds === "on" ? "builds, and " : rt.env.builds === "parity" ? "builds parity work only, and " : rt.env.builds === "auto" ? "builds parity work only while the control container leads, everything while it's away, and " : "no new builds (ISOBOT_BUILDS=off); "}every duty of a lane while it holds that lane's lease${rt.env.leaderPreferred ? " (preferred on main: takes it back when it's up)" : ""}`
+    : rt.env.role === "control" ? `control: leads the cloud lane (${laneDuties(rt.config.cloudDuties, "cloud")})${rt.env.builds !== "off" ? " and builds" : ", no builds"}`
     : "primary: every duty");
   if (rt.env.role === "control") {
     // Claude Code's sandbox (failIfUnavailable) needs bubblewrap with user namespaces on Linux; without it every
@@ -2543,6 +2689,25 @@ async function main(): Promise<void> {
       }));
       return;
     }
+    case "ci": {
+      // What a builder would be told about a PR's failing CI, or an Actions run's (ciErrors.ts). Changes nothing.
+      const target = process.argv[3] ?? "";
+      const run = /github\.com\/([\w.-]+)\/([\w.-]+)\/actions\/runs\/(\d+)/.exec(target);
+      const ref = run ? null : resolveIssue(rt.config, target);
+      if (!run && !ref) {
+        console.error("Usage: ci <repo#pr | Actions run URL>");
+        process.exitCode = 2;
+        return;
+      }
+      const found = run ? await rt.github.runFailures(run[1], run[2], Number(run[3]))
+        : await rt.github.ciFailures(ref!.owner, ref!.repo, (await rt.github.pull(ref!.owner, ref!.repo, ref!.number)).headSha);
+      if (!found) return console.log("That run came from a fork: isobot doesn't show its logs to a builder.");
+      const evidence = ciEvidence([{ title: `Commit ${found.sha.slice(0, 12)}`, failures: found.failures }], false);
+      console.log(evidence?.text ?? "No failing CI jobs.");
+      if (found.pending) console.log(`\n${found.pending} checks still running.`);
+      if (infraOnly(found.failures)) console.log("\nOnly the CI machine failed: isobot would run these jobs again.");
+      return;
+    }
     case "release": {
       const ref = process.argv[3] && resolveIssue(rt.config, process.argv[3]);
       if (!ref) {
@@ -2872,6 +3037,48 @@ async function main(): Promise<void> {
       }
       if (process.argv[3] === "run") {
         for (const line of await rt.reporters.tick()) console.log(line);
+        return;
+      }
+      if (process.argv[3] === "built-from") {
+        // A hand-made store build no tag or TestFlight history traces: which commit it came from.
+        const [repoName, kind, version, sha] = process.argv.slice(4);
+        const [owner, repo] = (repoName ?? "").split("/");
+        if (!owner || !repo || (kind !== "appstore" && kind !== "play") || !version || !/^[0-9a-f]{7,40}$/i.test(sha ?? "")) {
+          console.error("usage: reporters built-from <owner/repo> <appstore|play> <version> <commit>");
+          process.exitCode = 2;
+          return;
+        }
+        const full = await rt.github.commitSha?.(owner, repo, sha) ?? sha;
+        recordBuiltFrom(rt.store, owner, repo, kind, version, full);
+        console.log(`${owner}/${repo} ${kind} ${version} is built from ${full}; the next reporters pass checks which reported fixes it carries.`);
+        return;
+      }
+      if (process.argv[3] === "fixed-by") {
+        // An issue closed with no PR or commit linked to it: what fixed it, so its reporters hear when that ships.
+        const [ref, ...fixes] = process.argv.slice(4);
+        const match = /^([^/]+)\/([^#]+)#(\d+)$/.exec(ref ?? "");
+        if (!match || !fixes.length || !fixes.every(f => /^#?\d+$/.test(f) && f.startsWith("#") || /^[0-9a-f]{7,40}$/i.test(f))) {
+          console.error("usage: reporters fixed-by <owner/repo#n> <commit | #PR>...");
+          process.exitCode = 2;
+          return;
+        }
+        const [, owner, repo, n] = match;
+        const commits: string[] = [];
+        for (const fix of fixes) {
+          if (fix.startsWith("#")) {
+            const pull = await rt.github.pull(owner, repo, Number(fix.slice(1)));
+            if (!pull.mergeCommitSha) { console.error(`${owner}/${repo}${fix} isn't merged.`); process.exitCode = 2; return; }
+            commits.push(pull.mergeCommitSha);
+          } else {
+            commits.push(await rt.github.commitSha?.(owner, repo, fix) ?? fix);
+          }
+        }
+        recordFixedBy(rt.store, owner, repo, Number(n), commits);
+        console.log(`${owner}/${repo}#${n} is fixed by ${commits.map(c => c.slice(0, 9)).join(" ")}; the next reporters pass checks whether it's live.`);
+        return;
+      }
+      if (process.argv[3] === "live") {
+        for (const line of await rt.reporterDiscovery.describe()) console.log(line);
         return;
       }
       const pending = rt.reporters.pending();

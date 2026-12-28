@@ -84,6 +84,7 @@ doesn't propose your whole backlog.
 | `apple-ads [status \| run [--dry-run] \| report \| pause <id> \| enable <id>]` | [Apple Ads](apple-ads.md): campaigns and the cap; make or preview today's changes; the weekly report; pause or enable a campaign (cap-checked) |
 | `search-console [run]` | Each [Search Console](search-console.md) entry and whether it's done; `run` reconciles every entry now |
 | `prs [preview \| sweep]` | The last [PR sweep](#pull-request-sweep); `preview` sweeps now and changes nothing, `sweep` sweeps now |
+| `ci <repo#pr \| run URL>` | The errors behind a PR's failing GitHub CI, or an Actions run's, as a builder gets them. Changes nothing |
 | `release <repo#n>` | Run a merged job's `release.onMerge` again, e.g. one a restart interrupted. The running runner does it on its next pass |
 
 ### The queue in Rex
@@ -185,7 +186,9 @@ their own Container and use next to nothing on the Mac, so they don't take its s
 `content.maxConcurrentJobs`: a queued cloud job starts right away, even while you're gaming or the Mac is strained.
 Two limits remain: one content build and one issue build per repository at a time (two posts to one site would edit
 the same shared files, while a fix shouldn't wait out a post that can take two hours), and
-`maxCloudJobs` (default 8) across all repositories, as a cost backstop.
+`maxCloudJobs` (default 8) across all repositories, as a cost backstop. Parity builds have their own, lower limit,
+[`parity.maxBuilds`](parity.md#settings), and with [`parity.executor: "mac"`](parity.md#mac) they are local builds: they
+take a slot and follow the governor.
 
 ### Priority order
 
@@ -467,6 +470,16 @@ check, when) and checks the ones that are due on every cycle. So:
 `status` and `inspect` list what's pending and when it's next checked. 🧹 or the stop label ends
 a wait like it ends a build.
 
+<a id="kept-builder-sessions"></a>
+## Kept builder sessions
+
+A builder's Claude Code session lives where the build ran, so the queue could fork it only on that Mac. Two copies outlive it, both for 30 days; there is no second store for cloud builds.
+
+- **Cloud builds** already keep the Container's sessions in the sandbox Worker's R2 (`sessions.tgz`, [cloud-builds.md](cloud-builds.md)). Opening the builder on a Mac with `ISOBOT_SANDBOX_URL` and its token fetches that archive, takes the one session out of it and writes it to `~/.claude/projects/<cwd-slug>/<id>.jsonl`. It isn't redacted: it stays in the private R2 bucket behind the sandbox token.
+- **MacBook builds** (local builds, which nothing else keeps): when a builder or revise step ends, the runner redacts the session (`redactSession`: `redact()` from `chatTools.ts` plus bearer tokens, private keys, Slack/AWS/Anthropic/Google keys and `*TOKEN=`-style assignments), gzips it and sends it to the watchdog (`POST /session/<token>?job=…&session=…`). It needs `ISOBOT_HEARTBEAT_URL` and a deployed watchdog. One session per job is kept (the latest); a save also drops sessions older than 30 days. A session over about 6 MB compressed isn't kept; a failed save is a `session_kept` event and never fails the build.
+
+Opening a job's builder (`o` or its line in the queue, `runner claude`) with no local session file tries the cloud copy for a cloud repo, then the watchdog, then forks the fetched file as usual. The line says where it ran and where it's kept (cloud R2, or the watchdog with size and age) and that opening fetches it first. The cloud line isn't checked against R2 (no cheap way to ask), so after 30 days the fetch finds nothing and the builder opens as a new conversation seeded with the issue and timeline, as it does whenever no copy exists or a fetch fails. Codex builds (thread ids) aren't kept. The `o` order doesn't change.
+
 <a id="store-mirror"></a>
 ## Store mirror
 
@@ -745,6 +758,19 @@ the hour resets and carries on by itself.
   their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
   commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
   (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.
+- **GitHub CI's errors reach the builder** (`runner/src/ciErrors.ts`). A build sandbox can't reach GitHub, so the runner
+  reads the failing jobs itself: the failed steps, their error lines and each job's log
+  (`.git/isobot-evidence/ci-*.log`). A build gets them for the PR's head commit, whatever started the round (CI, your
+  note, PR pursuit), and for up to two Actions runs its issue links to, so a nightly-failure issue comes with the errors.
+  Only links written by you, isobot or a workflow count, never a fork's run. Logs go in the prompt as data, with tokens
+  redacted.
+- **CI that fails on a PR is fixed, not parked.** Once the commit's other jobs finish (at most 15 minutes, so one round
+  sees every error), the job goes back to its builder, then through checks, review and CI again: up to three rounds per
+  claim (`MAX_CI_FIX_ROUNDS`). It stops early when the same errors come back after a fix. Then the gate and PR pursuit
+  decide as before, and pursuit's judge sees the errors too. When only the CI machine failed (lost network, a
+  rate-limited download, a missing device gate), the failed jobs run again instead, once per commit; that needs the
+  GitHub App's *Actions: write* permission, and without it the gate decides. The timeline shows `ci_fix` and `ci_errors`
+  events. `runner ci <repo#pr | run URL>` prints what a builder would be told.
 - **A builder that times out** returns no result, so the runner reads the session's Claude Code transcript
   (`~/.claude/projects/...`, in the Container for cloud builds) and adds where the time went to the failure: time in
   tools against time in the model, time per tool, the five longest steps and the step still running
@@ -892,8 +918,10 @@ written by someone outside `trustedAuthors` still never merge without you.
 
 Transferring a repo on GitHub (say `codybontecou/time.md` to `isolated-tech/time.md`) needs no change here: keep
 its key in `isobot.json` as it is. GitHub redirects the old path for REST, GraphQL and git, so the jobs, PRs,
-cursors and shared history isobot keeps under the old name stay valid. The two places a redirect doesn't cover
-are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
+cursors and shared history isobot keeps under the old name stay valid. The GitHub App must be installed on the new
+owner first: a redirected write needs that account's token, which `githubApp.ts` finds per repository (looked up
+again every 30 minutes, so writes can fail for that long after a transfer). The two other places a redirect doesn't
+cover are handled in `github.ts`: the PR lookup by branch filters on the repo's current owner (`head=<owner>:<branch>`
 matches nothing with the old one), and a PR whose branch is in the same repo (same repo id) is reported under the
 configured name instead of the new full name, so it isn't refused as a fork. Never create a new repo at the old
 name: that ends GitHub's redirect.
@@ -1182,6 +1210,22 @@ bumped, or the newest uploaded build's version if that is already ahead (an open
 3.5.0 is live), so builds pile up under it until you release one yourself. Each build gets a timestamp build
 number and a `testflight/<version>-<build>` tag. Testers get TestFlight's own update notification.
 
+#### Reserved version lines
+
+`reservedVersions` (on `train` and on `playTrain`) lists regular expressions for version lines another release
+process owns. Health.md's family beta ships 4.90.x by hand from its `cloud` branch to its own TestFlight group and
+Play closed track, so its trains have `"reservedVersions": ["^4\\.90\\."]`. On 2026-12-27, without it, both trains
+took 4.90.x as the newest version and released main as 4.90.1. With it:
+
+- The App Store/TestFlight train passes over a build on a reserved line when it looks for the newest uploaded build
+  (`asc builds list`, newest upload first), and never bases its version on a reserved App Store version. A train
+  announced on a reserved version is brought up to date before it ships, and is never shipped on it.
+- The weekly App Store release never picks a TestFlight build on a reserved line; that build's changes are listed
+  with the next build the train uploads after it, and it leaves the history once such a build is on the App Store.
+- The Play train leaves reserved names out of Play's highest version name, so main keeps its own line. Version codes
+  on every track still count (Play's are global, so the next code stays above the family beta's). It never adopts
+  an internal-track build with a reserved name.
+
 With `launch` set, the post goes out once the build reaches external testers (`IN_BETA_TESTING`),
 titled as a beta, with `joinUrl` (the group's public link) in place of the App Store link. Without
 `joinUrl` it tells existing testers to update. A rejected or expired build gets no post, and the
@@ -1272,6 +1316,10 @@ into notes for users: a headline, what's ✨ new, 🐛 fixed and 💅 improved, 
 What's New. Internal-only changes are left out, and links and mentions are stripped. The ship issue
 shows both during the hold, so close it or add `isobot:stop` if the wording is wrong. If the model
 is unavailable, What's New falls back to the bullet list of issue titles.
+
+The weekly App Store release (and the fast lane) translates What's New for every locale of the version that isn't
+English, 13 locales per model call, just before it's set. A locale whose translation fails gets the English text;
+the release never waits for one. The runner's `production` event says how many were translated and how long it took.
 
 Add `launch` to a train to tell users when a version is out:
 
@@ -1368,6 +1416,15 @@ as a staged rollout (`runner/src/playTrain.ts`).
    A build that reached Play outside the train (the release workflow dispatched by hand) is recognised by the
    `android/v<version>` tag the workflow pushes: when unshipped work contains a commit with such a tag, the train
    treats everything up to it as shipped and only proposes what came after.
+   **Adopting outside uploads.** Once an hour (when the train isn't running a build), the runner compares Play's internal
+   track with its records. Not every pass: each read opens a Play edit, and Google caps the edits created per day, so
+   frequent reads leave none for uploading a release. When Google refuses an edit for that quota, the train
+   opens none for that app for an hour; a waiting build or promotion stays queued and goes once Google accepts again. A version code above every recorded build and above production was uploaded outside the
+   train (its own run failed and someone dispatched the workflow by hand). The runner finds the run (by the
+   `android/v<version>` tag, else a run named with the code that wrote the `play-release` artifact) and records the
+   build with the run's sha and end time as `at` (the 48 h soak still applies) and the changes since `shipped`. It
+   moves `shipped` forward, comments on and closes the open **Ship Android** issues, and emits a `play_train` event.
+   If no run or tag can be found it records nothing and posts one notice per version code.
    `holdMinutes` later, with `bump`, the runner first opens a PR that commits the version (Gradle's
    `versionCode`/`versionName`, any `json` files, and a changelog entry from the notes; an Expo app, whose Gradle
    files prebuild makes, leaves `gradle` out and bumps app.json: `"json": [{ "path": "apps/mobile/app.json", "name":
@@ -1377,7 +1434,7 @@ as a staged rollout (`runner/src/playTrain.ts`).
    required check hasn't reported or finished yet (a job behind a `needs:`, or queued on a self-hosted runner) is tried
    again until the version PR's 2-hour deadline. Then the runner dispatches the repo's release workflow (`workflow`, default
    `android-play-release.yml`). It passes Play's highest version code plus one, Play's highest version name with
-   the patch bumped, the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
+   the patch bumped (names on a [reserved line](#reserved-version-lines) left out), the notes, and an id it uses to find the run. The workflow qualifies, signs, uploads to the
    **internal** track and tags `android/v<version>`; [play-release-contract.md](play-release-contract.md) has the
    full interface. Signing keys stay in the repo's GitHub environment. The runner follows the run (state is in
    shared cursors, so a new leader carries on), then reports on the ship issue and the changes' issues. A run that
@@ -1404,11 +1461,12 @@ needs release rights for production (the same as Play rollouts).
 
 ## Content train
 
-A repo with `content` in its policy gets website content written for search, every day, by the
+A repo with `content` in its policy gets website content written for search, on its own pace, by the
 content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (gitsync.md), Whereday
-(whereday.com), Vox.md (vox.isolated.tech) and ugc.community run it at three pieces a day each.
+(whereday.com), Vox.md (vox.isolated.tech) and ugc.community run it. Each site's pace is its `perWeek`
+(0-7; 0 pauses new pieces and keeps the weekly report and AI audit) or `perDay` (1-12), and never both.
 
-1. **Research.** `perDay` times a day, spread evenly over `content.hours` (06:00–22:00 by default),
+1. **Research.** `perWeek` times a week, evenly spaced, or `perDay` times a day, within `content.hours` (06:00–22:00 by default),
    a Claude run reads the site in a fresh checkout of main and the site's OpenSEO project: its
    context and research log, 28 days of Search Console data, and keyword, SERP and competitor
    tools within `maxCreditsPerRun`, and the gaps from the latest AI visibility audit (step 6). It picks
@@ -1416,6 +1474,9 @@ content train (`runner/src/content.ts`). Health.md (healthmd.app), GitSync.md (g
    several apps (for "best X" and "X alternatives" questions), or a refresh of a page that already
    gets impressions. It skips when
    nothing is worth doing, and holds back while three or more content issues are still open.
+   `mix` fixes what each piece is, in turn: `["new", "refresh"]` alternates, `["refresh"]` only updates existing
+   pages. A turn passes when its piece is filed, and a proposal of the wrong sort is skipped. `focus` tells research
+   which topics to stick to or leave alone. On a weekly site a failed run is tried again after 5 hours; a skip waits for the next slot.
 2. **Issue.** The brief becomes an issue labelled `isobot:content`, `isobot:ready` and `isobot:auto`,
    and 📝 goes to the staff channel. The repos are public, so the brief has no Search Console numbers:
    those stay in the runner's store and reach the builder through the task.
@@ -1494,7 +1555,7 @@ settings deny `mcp__plugin_openseo_openseo`); only the research, publish, report
 a fixed list of tools. None of them can delete anything or change OpenSEO schedules and trackers.
 
 Run one now with `npm run runner -- content <repo> research` (files an issue; add `--dry-run` to print the brief and file nothing) or
-`npm run runner -- content <repo> report`. To stop a site, set its `content.autonomy` to `off`
+`npm run runner -- content <repo> report`. To pause new pieces, set `perWeek` to 0. To stop a site entirely, reports included, set its `content.autonomy` to `off`
 (or `pr` to review every post yourself; nothing is dropped then). To stop one post, add `isobot:stop`
 to its issue. To build a dropped piece again, reopen its issue and comment `retry`.
 
@@ -1502,7 +1563,8 @@ to its issue. To build a dropped piece again, reopen its issue and comment `retr
 "content": {
   "site": "healthmd.app",
   "openseoProjectId": "a62f2923-…",
-  "perDay": 3,
+  "perWeek": 2,
+  "mix": ["new", "refresh"],
   "allowedPaths": ["apps/website/**"],
   "checks": ["npm --prefix apps/website ci && npm --prefix apps/website run build"],
   "indexNow": "node apps/website/scripts/submit-indexnow.mjs",
@@ -1871,7 +1933,10 @@ and a PR from a fork is refused. `isobot:stop` stops it like any job.
 Builders run with Claude Code's shell sandbox on. It allows writes to the
 workspace, the temp directory and common toolchain caches (DerivedData,
 CoreSimulator, SwiftPM, npm, Gradle…), and blocks reads of credential folders
-and runner state. If a build needs another location, add it under
+and runner state. The owner's own files are closed too (`personalPaths` in `runner/src/builder.ts`): documents,
+downloads, photos, mail, messages, browser profiles, Claude's transcripts, and every checkout beside isobot's own
+(`~/dev`). The same holds for the runner's checks and the commands a cloud build sends over the relay.
+`~/Library/Containers` stays readable, because Mac app tests need it. If a build needs another location, add it under
 `builder.settings.sandbox.filesystem.allowWrite` in `runner/config/isobot.json`.
 Builders don't get your global git config or `gh` login, so private package
 dependencies that need credentials won't resolve inside a build.

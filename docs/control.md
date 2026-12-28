@@ -136,6 +136,36 @@ Once the duties you want are in the cloud lane and a few days have gone by witho
    drops its copy once the new claim shows up.
 3. To go back, flip the two settings again.
 
+`ISOBOT_BUILDS=parity` is in between: that Mac builds only the parity audit's issues, which `parity.executor: "mac"`
+keeps off the cloud ([parity](parity.md#mac)), and still hands everything else to a runner that builds.
+
+<a id="standby"></a>
+## Standby: the container as a backup
+
+A Container bills its memory for as long as it's up: always on, 6 GiB is about $39 a month (measured 2026-12-26,
+with the CPU at 2-7%). In **standby** the Macs do its work and it runs only when none of them leads.
+
+```sh
+gh workflow run control-mode.yml -f mode=standby   # a backup for the Macs
+gh workflow run control-mode.yml -f mode=always    # back to the cloud: always on (the default)
+gh workflow run control-mode.yml                   # only look: mode, running, why
+```
+
+The mode lives in the control Worker, so a deploy doesn't change it. Give the always-on Mac `ISOBOT_BUILDS=auto` first: it
+builds only parity work while the container leads the `cloud` lane and everything once it has been away for 3 minutes
+(builds still run in cloud sandboxes where the repository says so), so the one switch moves both.
+
+- **Going off.** The container restarts knowing it's a backup. Once a Mac has held the `main` lane for 10 minutes it
+  takes nothing new, hands on its queue and the `cloud` lane, waits for running builds and CI, and exits. The lane
+  goes to the Mac with `ISOBOT_LEADER_PREFERRED` before any other. PRs it left open are followed up by the leader
+  15-45 minutes later.
+- **Coming up.** The Worker's cron asks the watchdog every minute who leads. After 5 minutes without anyone (15 if the
+  watchdog doesn't answer) it starts the container, which restores its store from the mirror and takes over.
+  When a Mac leads again, it goes off as above.
+- **Switching back** to `always` starts it at once; it takes the `cloud` lane as soon as the Mac is between duties.
+- **What moves to the Mac** meanwhile: the cloud lane's agents (triage, chat, nightly audits, reviews), and with them
+  the outside text they read, in Claude Code's sandbox as before phase 3.
+
 ## Restarts and updates
 
 - The cron starts the runner if it isn't running. Five starts in 30 minutes count as a crash loop: then it starts

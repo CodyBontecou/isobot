@@ -198,6 +198,10 @@ export class FakeGitHub implements GitHubApi {
   async ciState(): Promise<CiState> { return this.ci; }
   /** The jobs ciJobs reports (the final review's evidence). */
   ciJobList: { name: string; conclusion: string }[] = [{ name: "E2E Tests", conclusion: "success" }];
+  /** Unset, as in a GitHub without them: failing CI then goes straight to the gate. */
+  ciFailures?: GitHubApi["ciFailures"];
+  runFailures?: GitHubApi["runFailures"];
+  rerunFailed?: GitHubApi["rerunFailed"];
   async ciJobs(): Promise<{ name: string; conclusion: string }[]> { return this.ciJobList; }
   async merge(_owner: string, _repo: string, number: number): Promise<string> {
     const pull = this.pulls.get(number)!;

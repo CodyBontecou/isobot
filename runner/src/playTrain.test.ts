@@ -24,14 +24,19 @@ function fakePlay() {
   ];
   const puts: unknown[] = [];
   const commits: string[] = [];
-  const state = { failCommit: null as string | null };
+  const state = { failCommit: null as string | null, edits: 0, quotaOut: false };
   const google = {
     json: async (_scope: string, url: string, init?: { method?: string; body?: unknown }) => {
       const method = init?.method ?? "GET";
-      if (method === "POST" && url.endsWith("/edits")) return { id: "e1" };
+      if (method === "POST" && url.endsWith("/edits")) {
+        state.edits++;
+        if (state.quotaOut) throw new Error("Daily edit creation quota exceeded.");
+        return { id: "e1" };
+      }
       if (method === "DELETE") return null;
       if (method === "GET" && url.endsWith("/edits/e1/tracks")) return { tracks };
       if (method === "GET" && url.endsWith("/edits/e1/tracks/production")) return tracks.find(t => t.track === "production");
+      if (method === "GET" && url.endsWith("/edits/e1/tracks/internal")) return tracks.find(t => t.track === "internal");
       if (method === "PUT" && url.endsWith("/tracks/production")) {
         puts.push(init!.body);
         return init!.body;
@@ -98,6 +103,36 @@ test("helpers: PR numbers, path prefixes, Play names", () => {
   assert.equal(touches(["androidx/x"], ["android"]), false);
   assert.equal(touches(["ios/x.swift"], undefined), true);
   assert.equal(highestName(["2.0.5", "41 (2.0.10)", "beta"]), "2.0.10");
+});
+
+test("a reserved version line (another process's beta) never becomes the next versionName; its code still counts", async () => {
+  assert.equal(highestName(["3.5.10", "57 (4.90.1)", "4.90.0"], v => /^4\.90\./.test(v)), "3.5.10");
+  assert.equal(highestName(["57 (4.90.1)"], v => /^4\.90\./.test(v)), null);
+  // Health.md, 2026-12-27: the family beta's 4.90.1 (57) on its closed track made the train pick 4.90.1 (58) for main.
+  const t = setup({ reservedVersions: ["^2\\.90\\."] });
+  t.play.tracks.push({ track: "Family beta", releases: [{ name: "2.90.1", versionCodes: ["57"], status: "completed" }] });
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.ship()[0].number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  const d = t.github.dispatches[0];
+  assert.deepEqual([d.inputs.version_code, d.inputs.version_name], ["58", "2.0.7"], "above the family beta's code, the train's own name line");
+});
+
+test("without reservedVersions every track's name still counts (unchanged default)", async () => {
+  const t = setup();
+  t.play.tracks.push({ track: "Family beta", releases: [{ name: "2.90.1", versionCodes: ["57"], status: "completed" }] });
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.ship()[0].number, ["isobot:ready"]);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.github.dispatches[0].inputs.version_name, "2.90.2");
 });
 
 test("a version code an earlier run sent is never reused, even when Play never committed it", async () => {
@@ -340,6 +375,10 @@ test("Play train config is validated", async () => {
   assert.throws(() => validateConfig(config), /playTrain.workflow/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, production: { userFraction: 0 } } };
   assert.throws(() => validateConfig(config), /playTrain.production.userFraction/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, reservedVersions: ["^4\\.90\\.", "("] } };
+  assert.throws(() => validateConfig(config), /playTrain.reservedVersions: "\(" isn't a valid regular expression/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, reservedVersions: "^4\\.90\\." as unknown as string[] } };
+  assert.throws(() => validateConfig(config), /playTrain.reservedVersions must be a list/);
   config.repos[REPO] = { checks: ["x"], playTrain: base };
   assert.throws(() => validateConfig(config), /Play train only makes sense where isobot merges/);
 });
@@ -626,4 +665,180 @@ test("with train checks, the version PR merges only once they pass; a failure cl
   assert.equal(t.github.dispatches.length, 0, "no release from a version PR that fails the app's tests");
   assert.match(t.github.commentsFor(OWNER, NAME, pr.number).at(-1)!, /train checks failed[\s\S]*ChangelogParserTest FAILED/);
   assert.match(t.github.commentsFor(OWNER, NAME, t.ship()[0].number).at(-1)!, /failed the train checks/);
+});
+
+/** A train that has shipped up to c0 and whose Play has 42 (2.0.7) on internal, uploaded by a hand-dispatched run. */
+async function manualUpload(t: ReturnType<typeof setup>) {
+  await t.run(); // starts from today's head
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.github.add(OWNER, NAME, 50, "Ship Android Whereday", []); // a failed train run's ship issue, still open
+  const built = t.github.history.at(-1)!.sha;
+  const internal = t.play.tracks.find(x => x.track === "internal")!;
+  internal.releases = [{ name: "2.0.7", versionCodes: ["42"], status: "completed" }];
+  return built;
+}
+
+test("a build uploaded to internal outside the train is adopted: promoted after the soak, not rebuilt", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.tags.set("android/v2.0.7", built);
+  const uploadedAt = "2026-11-16T11:00:00.000Z";
+  t.github.runs.push({ id: 9, name: "manual-fdroid-unblock", status: "completed", conclusion: "success", headSha: built,
+    url: `https://github.com/${REPO}/actions/runs/9`, createdAt: uploadedAt, updatedAt: uploadedAt });
+  t.advance(3);
+  await t.run();
+  const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
+  assert.equal(builds.length, 1);
+  assert.deepEqual([builds[0].versionCode, builds[0].versionName, builds[0].sha, builds[0].at], [42, "2.0.7", built, uploadedAt]);
+  assert.deepEqual(builds[0].changes.map(c => c.pr), [106]);
+  assert.equal(JSON.parse(t.store.cursor(key("shipped"))!).sha, built);
+  assert.equal(t.github.issues.get(`${REPO}#50`)?.state, "closed", "the open ship issue is closed");
+  assert.match(t.github.commentsFor(OWNER, NAME, 50).join("\n"), /outside the train/);
+  assert.equal(t.ship().filter(i => i.state === "open").length, 0, "the next train doesn't rebuild it");
+  t.advance(60);
+  await t.run();
+  assert.equal(t.ship().filter(i => i.state === "open").length, 0);
+  // Out for 48 h: the weekly release takes it.
+  t.advance(49 * 60);
+  await t.run();
+  assert.match(t.releaseIssue()?.title ?? "", /Release Android 2\.0\.7/);
+});
+
+test("an internal build with no traceable run records nothing and posts one notice", async () => {
+  const t = setup({ production: {} });
+  await manualUpload(t);
+  t.advance(3);
+  await t.run();
+  t.advance(61); // the next look for outside builds
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "");
+  assert.equal(t.posted.filter(p => /couldn't find the release run/.test(p)).length, 1);
+});
+
+test("the normal path is unchanged: a build the train records isn't adopted again", async () => {
+  const t = setup({ production: {} });
+  await t.run();
+  t.store.setCursor(key("builds"), JSON.stringify([{ versionCode: 41, versionName: "2.0.6", sha: "c0", at: "2026-11-10T00:00:00Z", changes: [] }]));
+  t.advance(3);
+  await t.run();
+  assert.equal(JSON.parse(t.store.cursor(key("builds"))!).length, 1);
+  assert.equal(t.posted.filter(p => /outside the Play train|couldn't find/.test(p)).length, 0);
+});
+
+test("adopting: a run found by its version code (no tag) counts even when a later step failed, with the artifact", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.runs.push({ id: 9, name: "manual Android Play release 2.0.7 (42)", status: "completed", conclusion: "failure", headSha: built,
+    url: `https://github.com/${REPO}/actions/runs/9`, createdAt: "2026-11-16T11:00:00.000Z", updatedAt: "2026-11-16T11:30:00.000Z" });
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "a failed run without the upload artifact isn't the upload");
+  t.github.artifacts.set(9, ["play-release"]);
+  t.advance(61);
+  await t.run();
+  const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
+  assert.deepEqual([builds[0].versionCode, builds[0].sha, builds[0].at], [42, built, "2026-11-16T11:30:00.000Z"]);
+});
+
+test("adopting: a tag with no findable run is adopted with the soak starting now", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.tags.set("android/v2.0.7", built);
+  t.advance(3);
+  await t.run();
+  const builds = JSON.parse(t.store.cursor(key("builds"))!) as PlayBuild[];
+  assert.equal(builds[0].at, new Date("2026-11-16T12:03:00Z").toISOString());
+});
+
+test("adopting: nothing happens while the train runs a build, for a build older than shipped, or one already on production", async () => {
+  const t = setup({ production: {} });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.github.tags.set("android/v2.0.7", built);
+  t.store.setCursor(key("running"), JSON.stringify({ issue: 50, versionCode: 42, versionName: "2.0.7", isobotId: "x", startedAt: "2026-11-16T12:00:00Z", runId: 1, sha: built, changes: [], notes: { headline: "", items: [], whatsNew: "" }, announcedAt: "2026-11-16T12:00:00Z" }));
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "running: left to follow()");
+  t.store.setCursor(key("running"), "");
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c9", at: "2026-11-16T12:00:00Z" })); // the train is already past the tag
+  t.advance(61);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "older than shipped: not adopted");
+  assert.equal(t.posted.filter(p => /couldn't find/.test(p)).length, 0, "and no notice either");
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: "2026-11-16T12:00:00Z" }));
+  t.play.tracks.find(x => x.track === "production")!.releases = [{ name: "2.0.7", versionCodes: ["42"], status: "completed" }];
+  t.advance(61);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "already on production: not adopted");
+});
+
+test("adopting: an internal build on a reserved version line is never the train's", async () => {
+  const t = setup({ production: {}, reservedVersions: ["^2\\.90\\."] });
+  const built = await manualUpload(t);
+  t.github.descendants.set("c0", [built]);
+  t.play.tracks.find(x => x.track === "internal")!.releases = [{ name: "2.90.1", versionCodes: ["42"], status: "completed" }];
+  t.github.tags.set("android/v2.90.1", built);
+  t.advance(3);
+  await t.run();
+  assert.equal(t.store.cursor(key("builds")) ?? "", "", "not adopted");
+  assert.equal(t.github.issues.get(`${REPO}#50`)?.state, "open", "the train's own ship issue stays open");
+  assert.equal(t.posted.filter(p => /outside the Play train|couldn't find/.test(p)).length, 0);
+});
+
+test("a day of ticks opens few Play edits: Google caps the edits created per day, and releases need them too", async () => {
+  // Tuesday 11:00, the weekly slot already handled, with a build waiting for next week.
+  const t = setup({ production: {}, fastLane: {} }, local(24, 11));
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(24, 9).toISOString() }));
+  t.store.setCursor(key("production-slot"), local(24, 10).toISOString());
+  t.store.setCursor(key("builds"), JSON.stringify([build(41, "2.0.6", local(24, 9))]));
+  for (let minutes = 0; minutes < 24 * 60; minutes += 2) {
+    await t.run();
+    t.advance(2);
+  }
+  assert.ok(t.play.state.edits > 0, "it still looks for outside builds");
+  assert.ok(t.play.state.edits <= 24, `${t.play.state.edits} edits in a day`);
+});
+
+test("a waiting build asks Google once an hour while the edit quota is used up, then starts", async () => {
+  const t = setup();
+  await t.run();
+  t.merge(6, "Fix Android sync", ["android/app/Sync.kt"]);
+  t.advance(3);
+  await t.run();
+  await t.github.addLabels(OWNER, NAME, t.ship()[0].number, ["isobot:ready"]);
+  t.play.state.quotaOut = true;
+  t.play.state.edits = 0;
+  for (let minutes = 0; minutes < 5 * 60; minutes += 2) {
+    t.advance(2);
+    await t.run();
+  }
+  assert.ok(t.play.state.edits >= 4 && t.play.state.edits <= 6, `${t.play.state.edits} tries in 5 hours`);
+  assert.equal(t.github.dispatches.length, 0);
+  assert.ok(t.store.cursor(key("pending")), "the build keeps waiting");
+  t.play.state.quotaOut = false;
+  t.advance(61);
+  await t.run();
+  assert.equal(t.github.dispatches.length, 1, "it starts by itself once Google takes edits again");
+});
+
+test("a promotion refused for the edit quota stays announced and goes once Google takes edits again", async () => {
+  const t = setup({ production: {} }, local(24, 10, 5));
+  t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(20, 0).toISOString() }));
+  t.store.setCursor(key("builds"), JSON.stringify([build(41, "2.0.6", local(21, 9))]));
+  await t.run();
+  const issue = t.releaseIssue()!;
+  await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
+  t.play.state.quotaOut = true;
+  t.advance(3);
+  await t.run();
+  assert.ok(t.store.cursor(key("production-pending")), "not dropped until next week");
+  assert.equal(t.github.commentsFor(OWNER, NAME, issue.number).filter(c => /Couldn't promote/.test(c)).length, 0);
+  t.play.state.quotaOut = false;
+  t.advance(61);
+  await t.run();
+  assert.equal(t.play.commits.length, 1);
+  assert.equal(t.github.get(OWNER, NAME, issue.number).state, "closed");
 });

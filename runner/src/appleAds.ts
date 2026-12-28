@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs";
 import type { AppleAdsConfig, RunnerConfig } from "./config.js";
 import { localDay } from "./content.js";
 import type { Fetch } from "./google.js";
-import { salesRecords } from "./sales.js";
+import { eventDays, perMonth, salesRecords, subsSnapshots } from "./sales.js";
 import type { Store } from "./store.js";
 
 /**
- * Apple Ads (Search Ads) for the apps (docs/apple-ads.md), through the Campaign Management API v5.
+ * Apple Ads (Search Ads) for the apps (docs/apple-ads.md), through the Apple Ads Platform API
+ * (v1, which replaces the Campaign Management API v5 that Apple turns off on 2027-01-26).
  *
- *   - The cap: the weekly budgets (daily budget × 7) of every enabled campaign in the org must add up to no more
+ *   - The cap: the weekly budgets (daily budget × 7) of every enabled campaign in the ad account must add up to no more
  *     than `weeklyCap`. Every hourly pass checks it, and every change that could raise spend is checked against
  *     a fresh read first. A breach pauses every enabled campaign and posts to Discord, whatever the autonomy.
  *   - Decisions, once a day: keywords, ad groups and campaigns that spend without installs are paused, keywords
@@ -22,13 +23,16 @@ import type { Store } from "./store.js";
  *   - Report: each app's week (spend, installs, paying users, cost per paying user, changes, proposals) goes out
  *     with its Monday ASO report, and a short org summary goes to the staff channel the same day.
  *
- * Paying users are new paid subscriptions and lifetime unlocks from Apple's Sales reports (sales.ts). Apple Ads
+ * Paying users are first paid periods (trials that converted, and subscriptions without a trial) and lifetime unlocks
+ * from Apple's Sales and Subscription Event reports (sales.ts). Apple Ads
  * can't see purchases, so an app's paying users are attributed to ads by the ads' share of its first downloads,
  * and a campaign's by its installs times the app's paid rate. They're estimates and labelled so.
  */
 
 const TOKEN_URL = "https://appleid.apple.com/auth/oauth2/token";
-const API = "https://api.searchads.apple.com/api/v5";
+const API = "https://api.ads.apple.com/v1";
+/** Rows per page of a query or report (Apple's maximum for queries). */
+const PAGE = 1000;
 /** How often the runner calls tick(); also how often the cap is checked. */
 export const APPLE_ADS_POLL_MS = 60 * 60_000;
 const DAY_MS = 86_400_000;
@@ -42,7 +46,9 @@ const SHIFT_SHARE = 0.2;
 /** Phrases with at least this demand (ASO Tracker's 0-100) can go into a proposed keyword set. */
 const MIN_DEMAND = 20;
 
-export interface AppleAdsCredentials { clientId: string; teamId: string; keyId: string; orgId: string; keyPath: string }
+export interface AppleAdsCredentials { clientId: string; teamId: string; keyId: string; keyPath: string;
+  /** The ad account to manage; without it, the only one the API user can see. */
+  adAccountId?: string }
 
 /** An Apple Ads API refusal, with its HTTP status and Apple's own message. */
 export class AppleAdsError extends Error {
@@ -59,8 +65,6 @@ export interface Campaign {
   status: string;
   deleted: boolean;
   dailyBudget: number | null;
-  /** The lifetime budget, if the campaign has one. */
-  budget: number | null;
   currency: string | null;
 }
 
@@ -70,10 +74,14 @@ export interface ReportRow { meta: Record<string, unknown>; m: Metrics }
 
 type Money = { amount: string; currency: string };
 
-/** The Campaign Management API, signed in with the org's API client (an ES256 client secret, OAuth client credentials). */
+/** An ad account the API user can see, and its roles there. */
+export interface AdAccount { id: string; name: string; roles: string[] }
+
+/** The Apple Ads Platform API, signed in with the org's API client (an ES256 client secret, OAuth client credentials). */
 export class AppleAdsApi {
   private cached: { token: string; until: number } | null = null;
   private key: KeyObject | null = null;
+  private account: string | null = null;
 
   constructor(private creds: AppleAdsCredentials, private fetchFn: Fetch = fetch as unknown as Fetch, private now: () => number = Date.now) {}
 
@@ -109,71 +117,100 @@ export class AppleAdsApi {
     return json.access_token;
   }
 
-  async call(method: string, path: string, body?: unknown): Promise<unknown> {
+  /** The ad accounts this API user can see. */
+  async accounts(): Promise<AdAccount[]> {
+    const res = await this.call("GET", "/acls", undefined, false) as { result?: { acls?: { adAccount?: { id?: unknown; name?: unknown }; roles?: unknown[] }[] } } | null;
+    return (res?.result?.acls ?? []).flatMap(a => a.adAccount?.id === undefined ? []
+      : [{ id: String(a.adAccount.id), name: String(a.adAccount.name ?? a.adAccount.id), roles: (a.roles ?? []).map(String) }]);
+  }
+
+  /** The ad account every other call is scoped to: the configured one, or the only one there is. */
+  async adAccount(): Promise<string> {
+    if (this.creds.adAccountId) return this.creds.adAccountId;
+    if (this.account) return this.account;
+    const all = await this.accounts();
+    if (all.length !== 1) throw new Error(all.length
+      ? `the Apple Ads API user sees ${all.length} ad accounts (${all.map(a => `${a.id} ${a.name}`).join(", ")}): set ISOBOT_APPLE_ADS_AD_ACCOUNT_ID`
+      : "the Apple Ads API user sees no ad account");
+    return this.account = all[0].id;
+  }
+
+  async call(method: string, path: string, body?: unknown, scoped = true): Promise<unknown> {
+    const context: Record<string, string> = scoped ? { "x-ap-context": `adAccountId=${await this.adAccount()}` } : {};
     const res = await this.fetchFn(`${API}${path}`, {
       method,
-      headers: { authorization: `Bearer ${await this.token()}`, "x-ap-context": `orgId=${this.creds.orgId}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+      headers: { authorization: `Bearer ${await this.token()}`, ...context, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     const text = await res.text();
-    if (!res.ok) {
-      let message = `HTTP ${res.status}`;
-      try {
-        const errors = (JSON.parse(text) as { error?: { errors?: { message?: string; field?: string }[] } }).error?.errors ?? [];
-        if (errors.length) message += `: ${errors.map(e => `${e.message ?? "error"}${e.field ? ` (${e.field})` : ""}`).join("; ")}`;
-      } catch {
-        if (text.trim()) message += `: ${text.trim().slice(0, 200)}`;
-      }
-      throw new AppleAdsError(res.status, `Apple Ads ${method} ${path}: ${message}`);
-    }
-    return text.trim() ? JSON.parse(text) : null;
+    let json: unknown = null;
+    try { json = text.trim() ? JSON.parse(text) : null; } catch { /* not JSON: reported below */ }
+    const error = (json as { error?: ApiError | null } | null)?.error;
+    if (!res.ok || error) throw new AppleAdsError(res.status, `Apple Ads ${method} ${path}: HTTP ${res.status}${errorText(error, text)}`);
+    if (text.trim() && json === null) throw new AppleAdsError(res.status, `Apple Ads ${method} ${path}: the answer isn't JSON`);
+    return json;
   }
 
-  /** Every campaign in the org, deleted ones included (they're skipped later). */
+  /** Every campaign in the ad account (Apple leaves deleted ones out). */
   async campaigns(): Promise<Campaign[]> {
     const out: Campaign[] = [];
-    for (let offset = 0; ; offset += 1000) {
-      const page = await this.call("GET", `/campaigns?limit=1000&offset=${offset}`) as { data?: unknown[]; pagination?: { totalResults?: number } } | null;
-      const data = page?.data ?? [];
-      out.push(...data.map(parseCampaign));
-      if (!data.length || offset + data.length >= (page?.pagination?.totalResults ?? 0)) return out;
+    for (;;) {
+      const page = await this.call("POST", "/campaigns/query", { pagination: { offset: out.length, pageSize: PAGE, fetchTotalCount: true } }) as { result?: unknown[]; pagination?: { totalCount?: number } } | null;
+      // The cap is checked on this list, so an answer without one is an error, never "no campaigns".
+      if (!Array.isArray(page?.result)) throw new Error("Apple Ads POST /campaigns/query: no campaign list in the answer");
+      out.push(...page.result.map(parseCampaign));
+      if (!page.result.length || out.length >= (page.pagination?.totalCount ?? Infinity)) return out;
     }
   }
 
-  async updateCampaign(id: number, campaign: { status?: "ENABLED" | "PAUSED"; dailyBudgetAmount?: Money }): Promise<void> {
-    await this.call("PUT", `/campaigns/${id}`, { campaign });
+  async updateCampaign(id: number, update: { status?: "ENABLED" | "PAUSED"; dailyBudget?: { value: Money } }): Promise<void> {
+    await this.call("PUT", `/campaigns/${id}`, update);
   }
 
-  async updateAdGroup(campaignId: number, adGroupId: number, update: { status: "PAUSED" }): Promise<void> {
-    await this.call("PUT", `/campaigns/${campaignId}/adgroups/${adGroupId}`, update);
+  async updateAdGroup(id: number, update: { status: "PAUSED" }): Promise<void> {
+    await this.call("PUT", `/adgroups/${id}`, update);
   }
 
-  async updateKeywords(campaignId: number, adGroupId: number, updates: { id: number; status?: "PAUSED"; bidAmount?: Money }[]): Promise<void> {
-    await this.call("PUT", `/campaigns/${campaignId}/adgroups/${adGroupId}/targetingkeywords/bulk`, updates);
+  async updateKeyword(id: number, update: { status?: "PAUSED"; bid?: Money }): Promise<void> {
+    await this.call("PUT", `/keywords/${id}`, update);
   }
 
-  async addNegativeKeywords(campaignId: number, adGroupId: number, texts: string[]): Promise<void> {
-    await this.call("POST", `/campaigns/${campaignId}/adgroups/${adGroupId}/negativekeywords/bulk`, texts.map(text => ({ text, matchType: "EXACT" })));
+  /** An exact negative keyword for one ad group. */
+  async addNegativeKeyword(adGroupId: number, text: string): Promise<void> {
+    await this.call("POST", "/negative-keywords", { adGroupId, text, matchType: "EXACT", status: "ENABLED" });
   }
 
   /**
-   * A report's rows with their totals over [start, end] (UTC days): `campaigns`, or for one campaign `adgroups`,
-   * `keywords` or `searchterms`.
+   * A report's rows with their totals over [start, end]: `campaigns`, or for one campaign `adgroups`, `keywords` or
+   * `searchterms`. Days are UTC, except for search terms, which Apple only reports in the ad account's time zone; it
+   * also leaves out terms with fewer than 10 impressions a day.
    */
   async report(level: "campaigns" | "adgroups" | "keywords" | "searchterms", start: string, end: string, campaignId?: number): Promise<ReportRow[]> {
-    const path = level === "campaigns" ? "/reports/campaigns" : `/reports/campaigns/${campaignId}/${level}`;
     const rows: ReportRow[] = [];
-    for (let offset = 0; ; offset += 1000) {
-      const res = await this.call("POST", path, {
-        startTime: start, endTime: end, timeZone: "UTC", returnRowTotals: true, returnGrandTotals: false,
-        returnRecordsWithNoMetrics: level === "keywords" || level === "campaigns",
-        selector: { orderBy: [{ field: "localSpend", sortOrder: "DESCENDING" }], pagination: { offset, limit: 1000 } },
-      }) as { data?: { reportingDataResponse?: { row?: { metadata?: Record<string, unknown>; total?: Record<string, unknown> }[] } }; pagination?: { totalResults?: number } } | null;
-      const page = res?.data?.reportingDataResponse?.row ?? [];
-      rows.push(...page.map(r => ({ meta: r.metadata ?? {}, m: parseMetrics(r.total ?? {}) })));
-      if (!page.length || offset + page.length >= (res?.pagination?.totalResults ?? 0)) return rows;
+    for (;;) {
+      const res = await this.call("POST", `/reports/apps/${level}/query`, {
+        timeRange: { start, end, timeZone: level === "searchterms" ? "ORTZ" : "UTC" },
+        ...(campaignId !== undefined ? { filters: [{ field: "campaignId", operator: "EQUALS", value: campaignId }] } : {}),
+        ...(level === "keywords" || level === "campaigns" ? { options: { includeRows: ["EMPTY_METRICS"] } } : {}),
+        sorting: [{ field: "localSpend", order: "DESC" }], pagination: { offset: rows.length, pageSize: PAGE },
+      }) as { result?: { rows?: { metadata?: Record<string, unknown>; totalMetrics?: Record<string, unknown> }[] }; pagination?: { totalCount?: number } } | null;
+      const page = res?.result?.rows ?? [];
+      rows.push(...page.map(r => ({ meta: r.metadata ?? {}, m: parseMetrics(r.totalMetrics ?? {}) })));
+      if (!page.length || rows.length >= (res?.pagination?.totalCount ?? Infinity)) return rows;
     }
   }
+}
+
+interface ApiError { code?: string; message?: string | null; details?: { code?: string; message?: string | null; info?: { field?: string } | null }[] | null;
+  /** The shape Apple's gateway still uses (a 401, say), from the older API. */
+  errors?: { message?: string; messageCode?: string; field?: string }[] }
+
+function errorText(error: ApiError | null | undefined, body: string): string {
+  if (!error || typeof error !== "object") return body.trim() ? `: ${body.trim().slice(0, 200)}` : "";
+  const details = (error.details ?? []).map(d => `${d.message ?? d.code ?? "error"}${d.info?.field ? ` (${d.info.field})` : ""}`);
+  const older = (error.errors ?? []).map(e => `${e.message ?? e.messageCode ?? "error"}${e.field ? ` (${e.field})` : ""}`);
+  const top = error.message ?? error.code;
+  return `: ${[...(top ? [top] : []), ...details, ...older].join("; ") || "error"}`;
 }
 
 const money = (v: unknown): number | null => {
@@ -184,10 +221,10 @@ const money = (v: unknown): number | null => {
 
 export function parseCampaign(raw: unknown): Campaign {
   const x = (raw ?? {}) as Record<string, unknown>;
-  const currency = (x.dailyBudgetAmount as { currency?: string } | undefined)?.currency ?? (x.budgetAmount as { currency?: string } | undefined)?.currency ?? null;
+  const daily = (x.dailyBudget as { value?: { currency?: string } } | null | undefined)?.value;
   return {
-    id: Number(x.id), name: String(x.name ?? x.id), adamId: String(x.adamId ?? ""), status: String(x.status ?? ""),
-    deleted: x.deleted === true || x.displayStatus === "DELETED", dailyBudget: money(x.dailyBudgetAmount), budget: money(x.budgetAmount), currency,
+    id: Number(x.id), name: String(x.name ?? x.id), adamId: String(x.promotedObjectId ?? ""), status: String(x.status ?? ""),
+    deleted: x.deleted === true || x.displayStatus === "DELETED", dailyBudget: money(daily), currency: daily?.currency ?? null,
   };
 }
 
@@ -199,16 +236,15 @@ export function parseMetrics(t: Record<string, unknown>): Metrics {
     }
     return 0;
   };
-  const installs = n("totalInstalls", "tapInstalls", "installs");
+  const installs = n("totalInstalls", "tapInstalls");
   return { spend: money(t.localSpend) ?? 0, installs, newDownloads: t.totalNewDownloads !== undefined ? n("totalNewDownloads") : installs, taps: n("taps"), impressions: n("impressions") };
 }
 
 const enabled = (c: Campaign) => c.status === "ENABLED" && !c.deleted;
 
-/** A campaign's share of the cap: its daily budget × 7; with only a lifetime budget, all of it; with neither, no limit. */
+/** A campaign's share of the cap: its daily budget × 7; without one, no limit. */
 export function weeklyBudget(c: Campaign): number {
-  if (c.dailyBudget !== null) return c.dailyBudget * 7;
-  return c.budget ?? Infinity;
+  return c.dailyBudget !== null ? c.dailyBudget * 7 : Infinity;
 }
 
 export interface CapState {
@@ -275,6 +311,8 @@ export interface Rules {
   negativeAfterSpend: number;
   maxCostPerPayingUser: number;
   maxCostPerInstall: number;
+  /** Each app's own limit per paying user, when its sales say what one brings in; never above maxCostPerPayingUser. */
+  payingLimits?: Map<string, number>;
 }
 
 export interface Memory {
@@ -300,7 +338,7 @@ export function decide(data: CampaignData[], rates: Map<string, number | null>, 
   const cost = (adamId: string, m: Metrics): { value: number; per: "paying user" | "install"; limit: number } | null => {
     if (m.installs <= 0) return null;
     const rate = rates.get(adamId) ?? null;
-    return rate ? { value: m.spend / (m.installs * rate), per: "paying user", limit: rules.maxCostPerPayingUser } : { value: m.spend / m.installs, per: "install", limit: rules.maxCostPerInstall };
+    return rate ? { value: m.spend / (m.installs * rate), per: "paying user", limit: Math.min(rules.maxCostPerPayingUser, rules.payingLimits?.get(adamId) ?? Infinity) } : { value: m.spend / m.installs, per: "install", limit: rules.maxCostPerInstall };
   };
   const live: CampaignData[] = [];
   for (const d of data) {
@@ -319,7 +357,7 @@ export function decide(data: CampaignData[], rates: Map<string, number | null>, 
     }
     const groupStatus = new Map(d.adGroups.map(g => [g.id, g.status]));
     for (const k of d.keywords) {
-      if (k.status !== "ACTIVE" || pausedGroups.has(k.adGroupId) || (groupStatus.get(k.adGroupId) ?? "ENABLED") !== "ENABLED") continue;
+      if (k.status !== "ENABLED" || pausedGroups.has(k.adGroupId) || (groupStatus.get(k.adGroupId) ?? "ENABLED") !== "ENABLED") continue;
       if (no(k.m) && k.m.spend >= p) {
         actions.push({ kind: "pause-keyword", adamId: c.adamId, campaignId: c.id, adGroupId: k.adGroupId, keywordId: k.id, text: k.text, reason: `${usd(k.m.spend)} spent, no installs` });
         continue;
@@ -388,7 +426,7 @@ export interface AppleAdsDeps {
   config: RunnerConfig;
   store: Store;
   /** Null without the ISOBOT_APPLE_ADS_* credentials. */
-  api: Pick<AppleAdsApi, "campaigns" | "updateCampaign" | "updateAdGroup" | "updateKeywords" | "addNegativeKeywords" | "report"> | null;
+  api: Pick<AppleAdsApi, "accounts" | "adAccount" | "campaigns" | "updateCampaign" | "updateAdGroup" | "updateKeyword" | "addNegativeKeyword" | "report"> | null;
   /** Posts to the staff channel. */
   notify(text: string): Promise<unknown>;
   now?(): Date;
@@ -406,7 +444,7 @@ export interface PassResult {
   errors: string[];
 }
 
-const DEFAULTS = { currency: "USD", autonomy: "report", reportOnlyDays: 7, lookbackDays: 14, pauseAfterSpend: 20, negativeAfterSpend: 5, maxCostPerPayingUser: 40, maxCostPerInstall: 5, maxChangesPerDay: 20 } as const;
+const DEFAULTS = { currency: "USD", autonomy: "report", reportOnlyDays: 7, lookbackDays: 14, pauseAfterSpend: 10, negativeAfterSpend: 4, maxCostShare: 0.7, maxCostPerPayingUser: 20, maxCostPerInstall: 2, maxChangesPerDay: 20 } as const;
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
@@ -540,7 +578,7 @@ export class AppleAds {
     const yesterday = addDays(isoDay(this.now()), -1);
     const start = addDays(yesterday, -(this.limits.lookbackDays - 1));
 
-    const totals = new Map((await api.report("campaigns", start, yesterday)).map(r => [Number(r.meta.campaignId), r.m]));
+    const totals = new Map((await api.report("campaigns", start, yesterday)).map(r => [Number(r.meta.id), r.m]));
     const data: CampaignData[] = [];
     for (const c of mine) {
       if (!enabled(c)) continue;
@@ -550,10 +588,10 @@ export class AppleAds {
       ]);
       data.push({
         campaign: c, m: totals.get(c.id) ?? zero(),
-        adGroups: groups.map(r => ({ id: Number(r.meta.adGroupId), name: String(r.meta.adGroupName ?? r.meta.adGroupId), status: String(r.meta.adGroupStatus ?? "ENABLED"), m: r.m })),
+        adGroups: groups.map(r => ({ id: Number(r.meta.id), name: String(r.meta.name ?? r.meta.id), status: String(r.meta.status ?? "ENABLED"), m: r.m })),
         keywords: keywords.filter(r => r.meta.deleted !== true).map(r => ({
-          id: Number(r.meta.keywordId), adGroupId: Number(r.meta.adGroupId), text: String(r.meta.keyword ?? ""), status: String(r.meta.keywordStatus ?? "ACTIVE"),
-          bid: money(r.meta.bidAmount), m: r.m,
+          id: Number(r.meta.id), adGroupId: Number(r.meta.adGroupId), text: String(r.meta.text ?? ""), status: String(r.meta.status ?? "ENABLED"),
+          bid: money(r.meta.bid), m: r.m,
         })),
         terms: terms.filter(r => typeof r.meta.searchTermText === "string").map(r => ({ text: String(r.meta.searchTermText), adGroupId: Number(r.meta.adGroupId), m: r.m })),
       });
@@ -565,7 +603,7 @@ export class AppleAds {
       shiftedRecently: this.within("appleAds:shift", COOLDOWN_MS),
       negated: (adGroupId, text) => Boolean(store.cursor(`appleAds:neg:${adGroupId}:${text.toLowerCase()}`)),
     };
-    const actions = decide(data, rates, this.limits, memory).slice(0, this.limits.maxChangesPerDay);
+    const actions = decide(data, rates, { ...this.limits, payingLimits: this.payingLimits() }, memory).slice(0, this.limits.maxChangesPerDay);
     if (this.acting() && !dryRun) {
       await this.apply(actions, campaigns, result);
       for (const a of apps) store.deleteCursor(`appleAds:would:${a.adamId}`);
@@ -578,15 +616,14 @@ export class AppleAds {
     const weekStart = addDays(yesterday, -6);
     const week = new Map<string, Metrics>();
     for (const r of await api.report("campaigns", weekStart, yesterday)) {
-      // v5 puts the app under metadata.app; the campaign list knows it too.
-      const adamId = String(r.meta.adamId ?? (r.meta.app as { adamId?: unknown } | undefined)?.adamId ?? mine.find(c => c.id === Number(r.meta.campaignId))?.adamId ?? "");
+      const adamId = String(r.meta.promotedObjectId ?? mine.find(c => c.id === Number(r.meta.id))?.adamId ?? "");
       week.set(adamId, add(week.get(adamId) ?? zero(), r.m));
     }
     const fresh = this.acting() && !dryRun && result.changes.length ? await api.campaigns().catch(() => campaigns) : campaigns;
     for (const a of apps) {
       const m = week.get(a.adamId) ?? zero();
       const sales = salesRecords(store, a.adamId, "day", weekStart, yesterday);
-      const paying = sales.length ? sales.reduce((s, d) => s + Math.max(0, d.r.subscriptions - d.r.renewals) + d.r.lifetime, 0) : null;
+      const paying = sales.length ? this.newCustomers(a.adamId, weekStart, yesterday).paying : null;
       const downloads = sales.length ? sales.reduce((s, d) => s + d.r.downloads, 0) : null;
       const share = downloads ? Math.min(1, m.newDownloads / downloads) : null;
       const appCampaigns = fresh.filter(c => c.adamId === a.adamId && enabled(c));
@@ -644,11 +681,11 @@ export class AppleAds {
     switch (a.kind) {
       case "pause-campaign": return api.updateCampaign(a.campaignId, { status: "PAUSED" });
       case "enable-campaign": return api.updateCampaign(a.campaignId, { status: "ENABLED" });
-      case "budget": return api.updateCampaign(a.campaignId, { dailyBudgetAmount: { amount: a.to.toFixed(2), currency: a.currency } });
-      case "pause-adgroup": return api.updateAdGroup(a.campaignId, a.adGroupId, { status: "PAUSED" });
-      case "pause-keyword": return api.updateKeywords(a.campaignId, a.adGroupId, [{ id: a.keywordId, status: "PAUSED" }]);
-      case "cut-bid": return api.updateKeywords(a.campaignId, a.adGroupId, [{ id: a.keywordId, bidAmount: { amount: a.to.toFixed(2), currency: a.currency } }]);
-      case "negative": return api.addNegativeKeywords(a.campaignId, a.adGroupId, [a.text]);
+      case "budget": return api.updateCampaign(a.campaignId, { dailyBudget: { value: { amount: a.to.toFixed(2), currency: a.currency } } });
+      case "pause-adgroup": return api.updateAdGroup(a.adGroupId, { status: "PAUSED" });
+      case "pause-keyword": return api.updateKeyword(a.keywordId, { status: "PAUSED" });
+      case "cut-bid": return api.updateKeyword(a.keywordId, { bid: { amount: a.to.toFixed(2), currency: a.currency } });
+      case "negative": return api.addNegativeKeyword(a.adGroupId, a.text);
     }
   }
 
@@ -681,13 +718,52 @@ export class AppleAds {
     return `paused "${c.name}"`;
   }
 
-  /** New paid subscriptions and lifetime unlocks per first download over 28 days, or null with too little to go on. */
-  paidRate(adamId: string): number | null {
+  /**
+   * The app's new paying users over [from, to] and what their first payments brought in (USD after commission): trials
+   * that converted, subscriptions without a trial, and lifetime unlocks. Counted from Apple's subscription events: its
+   * Sales reports call the first payment after a trial a renewal. Later renewals are left out, so the value is a floor.
+   */
+  newCustomers(adamId: string, from: string, to: string): { paying: number; value: number } {
+    const { store } = this.deps;
+    // What one period of each plan brings in, from the newest day someone paid for it.
+    const charge = new Map<string, number>();
+    for (const { s } of subsSnapshots(store, adamId)) for (const p of s.plans) if (p.paid > 0 && perMonth(p.period)) charge.set(`${p.name}|${p.period}`, p.monthly / p.paid / perMonth(p.period));
+    let paying = 0, value = 0;
+    for (const { r } of salesRecords(store, adamId, "day", from, to)) {
+      paying += r.lifetime;
+      value += r.proceeds.lifetime;
+    }
+    for (const { day, e } of eventDays(store, adamId, from)) {
+      if (day > to) continue;
+      for (const p of e.plans) {
+        paying += p.converted + p.newPaid;
+        value += (p.converted + p.newPaid) * (charge.get(`${p.name}|${p.period}`) ?? 0);
+      }
+    }
+    return { paying, value };
+  }
+
+  /** The 28 days the paid rate and the value of a paying user are read from (the newest days' reports may be missing). */
+  private rateDays(): [string, string] {
     const to = addDays(isoDay(this.now()), -2);
-    const days = salesRecords(this.deps.store, adamId, "day", addDays(to, -27), to);
-    const downloads = days.reduce((s, d) => s + d.r.downloads, 0);
-    const paying = days.reduce((s, d) => s + Math.max(0, d.r.subscriptions - d.r.renewals) + d.r.lifetime, 0);
+    return [addDays(to, -27), to];
+  }
+
+  /** New paying users per first download over 28 days, or null with too little to go on. */
+  paidRate(adamId: string): number | null {
+    const [from, to] = this.rateDays();
+    const downloads = salesRecords(this.deps.store, adamId, "day", from, to).reduce((s, d) => s + d.r.downloads, 0);
+    const { paying } = this.newCustomers(adamId, from, to);
     return downloads >= 20 && paying > 0 ? paying / downloads : null;
+  }
+
+  /** Each app's limit per paying user: `maxCostShare` of what one's first payment brings in. Apps with under 5 are left out. */
+  payingLimits(): Map<string, number> {
+    const [from, to] = this.rateDays();
+    return new Map(this.apps().flatMap(a => {
+      const { paying, value } = this.newCustomers(a.adamId, from, to);
+      return paying >= 5 && value > 0 ? [[a.adamId, round2((value / paying) * this.limits.maxCostShare)] as const] : [];
+    }));
   }
 
   /** What needs the owner's OK: keyword sets from the ASO train, custom product pages, a first campaign. Never made by isobot. */
@@ -807,11 +883,20 @@ export class AppleAds {
   async status(): Promise<string[]> {
     const lines = [`Mode: ${this.modeText()}. Cap ${usd(this.limits.weeklyCap)} a week (${this.limits.currency}).`];
     if (!this.deps.api) return [...lines, "No credentials: set the ISOBOT_APPLE_ADS_* variables in runner.env."];
+    const own = this.payingLimits();
+    for (const a of this.apps()) {
+      const rate = this.paidRate(a.adamId);
+      const limit = Math.min(own.get(a.adamId) ?? Infinity, this.limits.maxCostPerPayingUser);
+      lines.push(`${this.name(a.adamId)} limit: ${rate ? `${usd(limit)} per paying user, about ${usd(limit * rate)} per install` : `${usd(this.limits.maxCostPerInstall)} per install`}`);
+    }
+    const id = await this.deps.api.adAccount();
+    const others = (await this.deps.api.accounts()).filter(a => a.id !== id);
+    lines.push(`Ad account ${id}.${others.length ? ` ⚠️ The cap doesn't cover the other ad accounts: ${others.map(a => `${a.id} ${a.name}`).join(", ")}.` : ""}`);
     const campaigns = await this.deps.api.campaigns();
     const cap = capState(campaigns, this.limits.weeklyCap, this.limits.currency);
     lines.push(`Weekly budgets of enabled campaigns: ${usd(cap.total)}${cap.ok ? "" : ` (breach: ${cap.reason})`}`);
     for (const c of campaigns.filter(x => !x.deleted)) {
-      lines.push(`${c.id} ${c.name} (${this.name(c.adamId)}): ${c.status}, ${c.dailyBudget !== null ? `${usd(c.dailyBudget)} a day` : c.budget !== null ? `${usd(c.budget)} total` : "no budget"}`);
+      lines.push(`${c.id} ${c.name} (${this.name(c.adamId)}): ${c.status}, ${c.dailyBudget !== null ? `${usd(c.dailyBudget)} a day` : "no budget"}`);
     }
     const recent = this.changes().slice(-10);
     if (recent.length) lines.push("Recent changes:", ...recent.map(c => `${c.at.slice(0, 16)} ${c.adamId ? `${this.name(c.adamId)}: ` : ""}${c.text}`));

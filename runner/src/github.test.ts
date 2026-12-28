@@ -70,3 +70,65 @@ test("a repo transferred to another owner keeps finding and landing its own PRs 
   assert.equal(found?.headRepo, "codybontecou/app", "a branch in the same repo (same id) is not taken for a fork");
   assert.equal((await gh.pull("codybontecou", "app", 8)).headRepo, "someone/app", "a real fork keeps its own name");
 });
+
+/** GitHub's checks API for one commit: check runs and check suites, each list with an ETag that follows its content. */
+function fakeChecks(state: { runs: object[]; suites: object[] }) {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const body = url.pathname.endsWith("/check-runs") ? { total_count: state.runs.length, check_runs: state.runs }
+      : url.pathname.endsWith("/check-suites") ? { total_count: state.suites.length, check_suites: state.suites }
+      : url.pathname.endsWith("/status") ? { state: "pending", statuses: [] } : null;
+    if (!body) return new Response("{}", { status: 404, headers: { "content-type": "application/json" } });
+    const text = JSON.stringify(body);
+    const etag = `"${text}"`;
+    if (new Headers(init?.headers).get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag } });
+    return new Response(text, { status: 200, headers: { "content-type": "application/json", etag } });
+  }) as typeof fetch;
+}
+const checkRun = (id: number, name: string, conclusion: string | null) =>
+  ({ id, name, status: conclusion ? "completed" : "in_progress", conclusion, url: `https://api.github.com/check-runs/${id}`, html_url: "u", output: {} });
+const actions = { app: { slug: "github-actions" } };
+
+test("an unchanged list of checks reads the same every time: running checks don't drop out of the cached answer", async () => {
+  // Thumble#74 (2026-12-27) merged with three checks running: Octokit's paginate rewrites a response in place, so the
+  // cached one shrank to its first check, which had passed.
+  const { GitHub } = await import("./github.js");
+  const state = {
+    runs: [checkRun(1, "pick-runner", "success"), checkRun(2, "windows", null), checkRun(3, "ubuntu", null)],
+    suites: [{ id: 1, status: "in_progress", ...actions }],
+  };
+  const gh = new GitHub("t", async () => {}, fakeChecks(state));
+  for (let look = 1; look <= 4; look++) {
+    assert.equal(await gh.ciState("o", "r", "sha"), "pending", `look ${look}`);
+    assert.deepEqual((await gh.ciJobs("o", "r", "sha")).map(job => job.name), ["pick-runner", "windows", "ubuntu"], `look ${look}`);
+  }
+  assert.ok(gh.requestStats().notModified > 0, "the later looks were answered from the cache");
+});
+
+test("a caller that changes a response doesn't change what the cache answers next", async () => {
+  const { GitHub } = await import("./github.js");
+  const gh = new GitHub("t", async () => {}, fakeChecks({ runs: [checkRun(1, "a", "success")], suites: [] }));
+  const read = () => gh["octokit"].checks.listForRef({ owner: "o", repo: "r", ref: "sha" });
+  for (let look = 1; look <= 3; look++) {
+    const { data } = await read();
+    assert.equal(data.check_runs.length, 1, `look ${look}`);
+    data.check_runs.length = 0;
+  }
+});
+
+test("CI isn't done while a workflow still has jobs to start", async () => {
+  // A job with `needs:` gets its check only once the jobs before it finish, so for a moment every listed check has passed.
+  const { GitHub } = await import("./github.js");
+  const state = { runs: [checkRun(1, "source", "success")], suites: [
+    { id: 1, status: "in_progress", ...actions },
+    // Apps that never report on a commit leave their suite queued forever; those don't count.
+    { id: 2, status: "queued", app: { slug: "vercel" } },
+  ] };
+  const gh = new GitHub("t", async () => {}, fakeChecks(state));
+  assert.equal(await gh.ciState("o", "r", "sha"), "pending");
+  assert.equal(await gh.ciState("o", "r", "sha"), "pending");
+  state.suites[0].status = "completed";
+  assert.equal(await gh.ciState("o", "r", "sha"), "success");
+  state.runs.push(checkRun(2, "launch", "failure"));
+  assert.equal(await gh.ciState("o", "r", "sha"), "failure");
+});

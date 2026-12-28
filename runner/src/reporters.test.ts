@@ -69,7 +69,7 @@ class Harness {
   }
 
   report(number: number, items: TriageItem[], kind: "bug" | "feature" = "bug"): void {
-    addReporters(this.store, "codybontecou", "vox.md", number, { title: "Fix it", kind }, items.map(i => reporterFor(i, "codybontecou")!));
+    addReporters(this.store, "codybontecou", "vox.md", number, { title: "Fix it", kind }, items.map(i => reporterFor(i, "codybontecou", new Date(this.now))!));
   }
 
   appStoreRelease(numbers: number[], version = "3.0.4"): void {

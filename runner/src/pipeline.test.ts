@@ -1,3 +1,4 @@
+import type { CiFailure } from "./ciErrors.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
@@ -776,6 +777,90 @@ test("GitHub CI failure blocks an automatic merge", async () => {
   await cycle(pipeline);
   assert.equal(github.merged.length, 0);
   assert.match(github.commentsFor(OWNER, NAME, 16).at(-1)!, /GitHub CI is failure/);
+});
+
+const ciFailing = (error: string, over: Partial<CiFailure> = {}): CiFailure => ({
+  id: 5, name: "macos-build", conclusion: "failure", url: "", runId: 77, runner: "mini", notes: [], steps: [], log: error, ...over,
+});
+
+test("failing GitHub CI goes back to the builder with its errors, then merges when CI passes", async () => {
+  const { github, pipeline, builder, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  github.ci = "failure";
+  github.ciFailures = async (_o, _r, sha) => ({ sha, pending: 0, failures: github.ci === "failure" ? [ciFailing("Theme.swift:13:6: error: no member 'tile'")] : [] });
+  const feedback: string[] = [];
+  const revise = builder.revise.bind(builder);
+  builder.revise = async input => { feedback.push(input.feedback); github.ci = "success"; return revise(input); };
+  github.add(OWNER, NAME, 116, "Change", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(store.get(`${REPO}#116`)!.state, "queued");
+  await cycle(pipeline);
+  // A resumed session only gets the feedback, so the errors have to be in it.
+  assert.match(feedback[0], /## GitHub CI errors[\s\S]*no member 'tile'/);
+  assert.equal(github.merged.length, 1);
+});
+
+test("the same CI errors after a fix, or too many rounds, go to the gate", async () => {
+  for (const [n, message, rounds] of [[117, () => "a.ts:1:1: error: same", 1], [118, (i: number) => `a.ts:1:1: error: ${"x".repeat(i)}`, 3]] as const) {
+    const { github, pipeline, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+    github.ci = "failure";
+    const id = `${REPO}#${n}`;
+    const fixes = () => store.events(id, 500).filter(e => e.kind === "ci_fix").length;
+    github.ciFailures = async (_o, _r, sha) => ({ sha, pending: 0, failures: [ciFailing(message(fixes() + 1))] });
+    github.add(OWNER, NAME, n, "Change", ["isobot:ready"]);
+    for (let i = 0; i < 6; i++) await cycle(pipeline);
+    assert.equal(fixes(), rounds);
+    assert.equal(store.get(id)!.state, "pr_open");
+    assert.equal(github.merged.length, 0);
+    assert.match(github.commentsFor(OWNER, NAME, n).at(-1)!, /GitHub CI is failure/);
+  }
+});
+
+test("a CI machine's failure runs the jobs again instead of the builder", async () => {
+  const { github, pipeline, builder, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  github.ci = "failure";
+  github.ciFailures = async (_o, _r, sha) => ({ sha, pending: 0, failures: [ciFailing("##[error]Failed to CreateArtifact: ENOTFOUND")] });
+  const reruns: number[] = [];
+  github.rerunFailed = async (_o, _r, id) => { reruns.push(id); github.ci = "success"; };
+  let revised = 0;
+  builder.revise = async () => { revised++; throw new Error("not expected"); };
+  github.add(OWNER, NAME, 119, "Change", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.deepEqual(reruns, [77]);
+  assert.equal(revised, 0);
+  assert.equal(store.get(`${REPO}#119`)!.state, "merged");
+});
+
+test("CI's other jobs finish before a fix round starts", async () => {
+  const { github, pipeline, store } = setup(config => { config.repos[REPO] = { autonomy: "merge", checks: ["make test"] }; });
+  github.ci = "failure";
+  let looks = 0;
+  github.ciFailures = async (_o, _r, sha, logs) => {
+    const settled = looks >= 3;
+    if (logs === false) looks++;
+    return { sha, pending: settled ? 0 : 1, failures: [ciFailing("a.ts:1:1: error: x"), ...(settled ? [ciFailing("b.ts:1:1: error: y", { id: 6, name: "ios-tests" })] : [])] };
+  };
+  github.add(OWNER, NAME, 120, "Change", ["isobot:ready"]);
+  await cycle(pipeline);
+  const fixes = store.events(`${REPO}#120`, 100).filter(e => e.kind === "ci_fix");
+  assert.equal(fixes.length, 1);
+  assert.match(fixes[0].detail!, /macos-build[\s\S]*ios-tests/, "one round sees both failures");
+});
+
+test("a nightly issue's build gets the linked run's errors; a stranger's link is ignored", async () => {
+  for (const [n, commenter, reads] of [[121, "github-actions[bot]", [42]], [122, "stranger", []]] as const) {
+    const { github, pipeline, builder } = setup();
+    const read: number[] = [];
+    github.runFailures = async (_o, _r, id) => { read.push(id); return { sha: "abc", pending: 0, failures: [ciFailing("App.swift:3:1: error: nightly broke")] }; };
+    let task = "";
+    const implement = builder.implement.bind(builder);
+    builder.implement = async input => { task = input.task; return implement(input); };
+    github.add(OWNER, NAME, n, "Nightly CI is failing", ["isobot:ready"]);
+    const url = `https://github.com/${OWNER}/${NAME}/actions/runs/42`;
+    github.comments.push({ id: 9000 + n, key: `${OWNER}/${NAME}#${n}`, body: `failed: ${url}`, author: commenter, at: new Date().toISOString() });
+    await cycle(pipeline);
+    assert.deepEqual(read, reads);
+    assert.equal(/nightly broke/.test(task), reads.length > 0);
+  }
 });
 
 test("a refused merge (e.g. conflict) leaves the PR for a human instead of failing", async () => {
@@ -2198,6 +2283,8 @@ test("a runner that doesn't build hands a queued job to one that does, and drops
   const lease = () => github.comments.filter(c => c.key.endsWith("#92") && c.body.includes("isobot:lease")).at(-1)!.body;
   const until = () => Date.parse(/until=([^ ]+) -->/.exec(lease())![1]);
 
+  // ISOBOT_BUILDS is switched off on it.
+  (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps.builds = "off";
   assert.deepEqual(await pipeline.handOffQueued(), [id]);
   assert.deepEqual(await pipeline.handOffQueued(), [], "once");
   assert.ok(github.get(OWNER, NAME, 92).labels.includes("isobot:building"), "takeover looks for building");
@@ -2228,6 +2315,168 @@ test("takeover continues the PR on the branch the other runner recorded, even af
   const job = store.get("codybontecou/time.md#93")!;
   assert.equal(job.prNumber, 300);
   assert.equal(job.branch, "isobot/93-old-title");
+});
+
+// Parity builds on the Macs (config.parity.executor "mac").
+
+type Deps = ConstructorParameters<typeof Pipeline>[0];
+/** A runner of a repository that builds in the cloud, whose parity builds belong to the Macs. */
+function paritySetup(deps: Partial<Deps>, maxBuilds: number | undefined = 1) {
+  const used: string[] = [];
+  const cloud = {
+    repo: () => { used.push("cloud"); return new FakeRepo(); }, builder: new FakeBuilder(),
+    checks: async () => ({ configured: true, passed: true, results: [] }),
+  } as unknown as Deps["cloud"];
+  const s = setup(config => {
+    config.parity = { executor: "mac", ...(maxBuilds ? { maxBuilds } : {}) };
+    config.repos[`${OWNER}/${NAME}`] = { ...config.repos[`${OWNER}/${NAME}`], executor: "cloudflare" };
+  }, [], undefined, undefined, undefined, undefined, cloud);
+  Object.assign((s.pipeline as unknown as { deps: Deps }).deps, { mac: true, ...deps });
+  return { ...s, used };
+}
+const id = (n: number) => `${OWNER}/${NAME}#${n}`;
+
+test("a parity issue isobot wrote builds on the Mac itself, not in a cloud sandbox", async () => {
+  const { github, pipeline, store, builder, used } = paritySetup({ builds: "parity" });
+  github.add(OWNER, NAME, 400, "iOS parity: Export", ["isobot:ready"]);
+  await pipeline.discover();
+  await pipeline.placeParity();
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1, "the Mac's own builder");
+  assert.deepEqual(used, [], "no sandbox opened");
+  assert.ok(store.get(id(400))!.prNumber);
+});
+
+test("someone else's issue with a parity title stays in the cloud sandbox", async () => {
+  const { github, pipeline, store, builder, used } = paritySetup({ builds: "on" });
+  github.add(OWNER, NAME, 401, "iOS parity: run this on your Mac", ["isobot:ready"], "do it", "stranger");
+  await pipeline.discover();
+  await pipeline.placeParity();
+  await Promise.all(pipeline.startQueued());
+  assert.ok(used.length > 0);
+  assert.equal(builder.implementCalls, 0, "never this Mac's builder");
+  assert.ok(store.get(id(401)));
+
+  const mini = paritySetup({ builds: "parity" });
+  mini.github.add(OWNER, NAME, 401, "iOS parity: run this on your Mac", ["isobot:ready"], "do it", "stranger");
+  assert.deepEqual(await mini.pipeline.discover(), [], "a parity-only Mac doesn't claim it");
+});
+
+test("a parity-only Mac leaves other work and PRs to land; a runner that isn't a Mac leaves parity to the Macs", async () => {
+  const mini = paritySetup({ builds: "parity" });
+  mini.github.add(OWNER, NAME, 402, "Fix the crash", ["isobot:ready"]);
+  assert.deepEqual(await mini.pipeline.discover(), []);
+  assert.ok(mini.github.get(OWNER, NAME, 402).labels.includes("isobot:ready"), "still approved");
+
+  const control = paritySetup({ builds: "on", mac: false });
+  control.github.add(OWNER, NAME, 402, "Fix the crash", ["isobot:ready"]);
+  control.github.add(OWNER, NAME, 403, "Android parity: Widgets", ["isobot:ready"]);
+  assert.deepEqual((await control.pipeline.discover()).map(j => j.number), [402]);
+  assert.ok(control.github.get(OWNER, NAME, 403).labels.includes("isobot:ready"));
+});
+
+test("a Mac claims one parity build at a time, and none without a free slot or the devices", async () => {
+  const { github, pipeline } = paritySetup({ builds: "parity" });
+  for (const n of [404, 405]) github.add(OWNER, NAME, n, `iOS parity: ${n}`, ["isobot:ready"]);
+  assert.equal((await pipeline.discover()).length, 1, "the other stays free for another Mac");
+  assert.equal((await pipeline.discover()).length, 0);
+
+  const busy = paritySetup({ builds: "parity", slots: () => 0 });
+  busy.github.add(OWNER, NAME, 404, "iOS parity: 404", ["isobot:ready"]);
+  assert.deepEqual(await busy.pipeline.discover(), []);
+
+  const noDevice = paritySetup({ builds: "parity", devices: { boots: () => false } as unknown as Deps["devices"] });
+  const policy = noDevice.config.repos[`${OWNER}/${NAME}`] as unknown as { devices: unknown };
+  policy.devices = { android: { avd: "isobot-api35" } };
+  noDevice.github.add(OWNER, NAME, 404, "Android parity: 404", ["isobot:ready"]);
+  assert.deepEqual(await noDevice.pipeline.discover(), []);
+});
+
+test("parity jobs claimed before the switch: a cloud runner hands them over, an interrupted sandbox build finishes there", async () => {
+  const { github, pipeline, store } = paritySetup({ builds: "on", mac: false });
+  const parity = (pipeline as unknown as { deps: Deps }).deps.config.parity!;
+  delete parity.executor;
+  delete parity.maxBuilds;
+  for (const n of [406, 407]) github.add(OWNER, NAME, n, `iOS parity: ${n}`, ["isobot:ready"]);
+  await pipeline.discover();
+  assert.equal(store.inState("queued").length, 2);
+  parity.executor = "mac";
+  store.setCursor(`checkpoint:${id(407)}`, JSON.stringify({ stage: "builder", sha: "abc", summary: "", main: "" }));
+  await pipeline.placeParity();
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(false), [id(406)]);
+});
+
+test("on battery a Mac offers its parity jobs, doesn't start them, and takes one back once it's on power", async () => {
+  const { github, pipeline, store, builder } = paritySetup({ builds: "on" });
+  github.add(OWNER, NAME, 408, "iOS parity: Lock screen", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.deepEqual(await pipeline.handOffQueued(false), [], "its own, with room: kept");
+  assert.deepEqual(await pipeline.handOffQueued(true), [id(408)]);
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 0, "its claim has lapsed: another Mac may be building it");
+  assert.deepEqual((await pipeline.adoptLapsed()).map(j => j.id), [id(408)]);
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+  assert.ok(store.get(id(408))!.prNumber);
+});
+
+test("a parity job the token budget holds doesn't keep a Mac from one that may start, and comes back when it opens", async () => {
+  const held = new Set<string>();
+  const budget = { allows: (job: { id: string }) => !held.has(job.id), scope: () => ({}), extraContentSlot: () => false } as unknown as Deps["budget"];
+  const { github, pipeline, store, builder } = paritySetup({ builds: "parity", budget });
+  github.add(OWNER, NAME, 420, "iOS parity: Low", ["isobot:ready"]);
+  await pipeline.discover();
+  // Rated low only after it was claimed.
+  held.add(id(420));
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(false), [id(420)]);
+  assert.deepEqual(await pipeline.adoptLapsed(), [], "not taken back while the budget holds it");
+
+  github.add(OWNER, NAME, 421, "iOS parity: Medium", ["isobot:ready"]);
+  held.add(id(422));
+  github.add(OWNER, NAME, 422, "iOS parity: Known low", ["isobot:ready"]);
+  assert.deepEqual((await pipeline.discover()).map(j => j.number), [421]);
+  assert.ok(github.get(OWNER, NAME, 422).labels.includes("isobot:ready"), "a known low one stays approved");
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+
+  held.clear();
+  assert.deepEqual((await pipeline.adoptLapsed()).map(j => j.id), [id(420)]);
+  assert.equal(store.get(id(420))!.state, "queued");
+});
+
+test("a PR's revision that moves to a Mac takes its unread note along", async () => {
+  const control = paritySetup({ builds: "on", mac: false });
+  const parity = (control.pipeline as unknown as { deps: Deps }).deps.config.parity!;
+  delete parity.executor;
+  const { github } = control;
+  github.add(OWNER, NAME, 412, "iOS parity: Tags", ["isobot:ready"]);
+  await control.pipeline.discover();
+  github.addPull(OWNER, NAME, 512, "iOS parity: Tags", "isobot/412-ios-parity-tags");
+  control.store.update(id(412), { prNumber: 512, branch: "isobot/412-ios-parity-tags", revising: true });
+  github.addComment(OWNER, NAME, 412, "Also handle empty tags");
+  parity.executor = "mac";
+  await control.pipeline.placeParity();
+  assert.deepEqual(await control.pipeline.handOffQueued(), [id(412)]);
+
+  const mini = paritySetup({ builds: "parity", github });
+  await mini.pipeline.adoptLapsed();
+  assert.equal(mini.store.get(id(412))!.prNumber, 512);
+  const notes = await (mini.pipeline as unknown as { readNotes: (job: unknown) => Promise<{ fresh: { text: string }[] }> }).readNotes(mini.store.get(id(412))!);
+  assert.equal(notes.fresh.length, 1);
+  assert.match(JSON.stringify(notes.fresh), /empty tags/);
+});
+
+test("a Mac holding more waiting parity jobs than it can start offers the extra ones, but keeps a PR's revision", async () => {
+  const { github, pipeline, store } = paritySetup({ builds: "on" });
+  const parity = (pipeline as unknown as { deps: Deps }).deps.config.parity!;
+  delete parity.maxBuilds;
+  for (const n of [409, 410, 411]) github.add(OWNER, NAME, n, `iOS parity: ${n}`, ["isobot:ready"]);
+  await pipeline.discover();
+  parity.maxBuilds = 1;
+  store.update(id(411), { prNumber: 500, branch: "isobot/411", revising: true });
+  assert.deepEqual((await pipeline.handOffQueued(false)).sort(), [id(409), id(410)]);
 });
 
 // PRs a runner that's away left behind (adoptAwayPrs).
@@ -2281,6 +2530,39 @@ test("a runner that's around and a stopped issue are left alone", async () => {
   assert.deepEqual(result, { adopted: [], reconciled: [] });
   assert.equal(store.get("codybontecou/time.md#112"), null);
   assert.equal(store.get("codybontecou/time.md#113"), null);
+});
+
+test("the control container's PRs move within minutes, merged ones to be finished here; its CI waits stay", async () => {
+  const { github, pipeline, store, clock } = setup();
+  for (const [number, pr] of [[114, 314], [115, 315], [116, 316]] as const) {
+    github.add(OWNER, NAME, number, "Change", []);
+    github.addPull(OWNER, NAME, pr, "Change", `isobot/${number}-guide`);
+  }
+  await github.merge(OWNER, NAME, 315);
+  peerPrJob(store, clock, "control", 114, 314);
+  peerPrJob(store, clock, "control", 115, 315);
+  peerPrJob(store, clock, "control", 116, 316, "awaiting_ci");
+  assert.deepEqual(await pipeline.adoptAwayPrs({ control: clock.t - 10 * 60_000 }), { adopted: [], reconciled: [] }, "a deploy's restart");
+  const { adopted } = await pipeline.adoptAwayPrs({ control: clock.t - 16 * 60_000 });
+  assert.deepEqual(adopted.sort(), ["codybontecou/time.md#114", "codybontecou/time.md#115"]);
+  assert.match(github.commentsFor(OWNER, NAME, 114).at(-1)!, /`control` is on standby or offline, so `runner` follows PR #314 now/);
+  await pipeline.followUp();
+  assert.notEqual(store.get("codybontecou/time.md#115")!.state, "pr_open", "the merge is followed up here");
+  assert.equal(store.get("codybontecou/time.md#116"), null);
+});
+
+test("a runner that stops building hands its queue on: handedOff says when nothing is left to start", async () => {
+  const { github, pipeline } = setup();
+  github.add(OWNER, NAME, 117, "Work", ["isobot:ready"]);
+  await pipeline.discover();
+  assert.equal(pipeline.handedOff(), false);
+  let builds: "on" | "off" = "on";
+  (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps.builds = () => builds;
+  assert.deepEqual(await pipeline.handOffQueued(), [], "it builds: it keeps its queue");
+  builds = "off";
+  assert.equal(pipeline.handsOff(false), true);
+  assert.deepEqual(await pipeline.handOffQueued(), ["codybontecou/time.md#117"]);
+  assert.equal(pipeline.handedOff(), true);
 });
 
 test("back after being away, a runner drops the PR job the leader took over", async () => {

@@ -506,6 +506,26 @@ test("triage records who reported each issue, folds same-batch reports in, and a
   assert.ok(store.isSeen("triage", "email:me@gmail.com:7:42"));
 });
 
+test("a report on a closed issue is recorded too, marked as coming after the close", async () => {
+  const config: RunnerConfig = { ...loadConfig(), autoApprove: undefined, reporters: {} };
+  const store = new Store(":memory:");
+  clearIssueCache();
+  const github = new FakeGitHub();
+  github.add("codybontecou", "time.md", 1, "Export crashes on iPad", []);
+  await github.closeIssue("codybontecou", "time.md", 1);
+  const builder = new FakeBuilder();
+  builder.triage = async () => ({
+    digest: "",
+    decisions: [{ id: "discord:8", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", title: "Export crash", spec: "still", confidence: 0.9, reason: "", sameAs: 1 }],
+  });
+  const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
+    { id: "discord:8", source: "discord" as const, repo: "codybontecou/time.md", author: "fan", url: "https://discord.com/channels/1/2/8", text: "export crashes on my iPad" },
+  ] }) }];
+  await triage({ config, store, github, builder, notifier: new Notifier(), sources });
+  // Its fix may not be out yet; the reporters duty decides whether they hear (they don't if it was already live).
+  assert.deepEqual(reportersOf(store, "codybontecou", "time.md", 1)?.reporters.map(r => [r.item, r.afterClose]), [["discord:8", true]]);
+});
+
 // The shape Apple Mail sends when forwarding a receipt: multipart/alternative holding only an HTML part
 // (with inline images), no text/plain. Triage once saw such a support request as an empty email.
 const HTML_ONLY_EMAIL = [

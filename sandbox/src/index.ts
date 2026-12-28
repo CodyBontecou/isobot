@@ -30,8 +30,8 @@ export interface Env {
   AI_GATEWAY_TOKEN?: string;
   /** Read access to the repositories the runner builds; added to git fetches of the job's own repo only. */
   GITHUB_TOKEN?: string;
-  /** Container size: lite, standard-1 … standard-4. */
-  INSTANCE_TYPE?: string;
+  /** Container size: lite, standard-1 … standard-4, or a custom size. */
+  INSTANCE_TYPE?: string | ContainerStartResources;
   /** The Mac relay (relay.ts): Macs connect with RELAY_AGENT_TOKEN; workspace snapshots wait in RELAY_BUNDLES. */
   RELAY: DurableObjectNamespace<RelayHub>;
   RELAY_BUNDLES: R2Bucket;
