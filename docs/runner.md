@@ -1901,6 +1901,12 @@ every open PR, a **Needs you** tab on Pull requests, and **Pull requests to act 
 `npm run runner -- prs` prints the last sweep, `prs preview` sweeps now and changes nothing, `prs sweep` sweeps now.
 The sweep never merges and never pushes.
 
+**Dependabot PRs** (`prSweep.autoLand`, 8 in `runner/config/isobot.json`). Each sweep adds `isobot:land` itself to up to
+that many open PRs by `trustedPrAuthors`, lowest number first. Every merge gate still applies. A PR is handed over once:
+one isobot gives back to you stays with you. PRs with `isobot:stop`, or that isobot already had, are left alone, and a
+repository whose merge breaker is on waits until the pause ends. 0 (the default) leaves the label to you. The events
+are `pr_sweep_land`. The trade-off is more builds: a major update takes the builder and the reviewer.
+
 ### Landing someone else's PR
 
 Add `isobot:land` to a PR (yours, an agent session's, Dependabot's) and isobot takes it over. The job is keyed by the
