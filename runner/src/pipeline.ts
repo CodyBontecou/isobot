@@ -21,7 +21,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { MERGE_RACE } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
-import { asksToRetry, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
+import { asksToRetry, COMMUNITY_MARKER, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { CI_RERUN_GRACE_MS, CI_SETTLE_MS, ciEvidence, ciSummary, failureKey, infraOnly, linkedRuns, MAX_CI_FIX_ROUNDS, type CiFailure, type CiFailures } from "./ciErrors.js";
 import { evidenceSection, gatherEvidence, type Evidence, type EvidenceDeps, type EvidenceFile } from "./evidence.js";
@@ -1271,7 +1271,17 @@ export class Pipeline {
     if (!this.deps.evidence) return null;
     try {
       const comments = await this.deps.github.issueComments(issue.owner, issue.repo, issue.number);
-      const evidence = await gatherEvidence(this.deps.evidence, [issue.body, ...comments.map(c => c.body)]);
+      // Only isobot's own and trusted accounts' text may point at a source; relayed outsider text never does, and
+      // crash markers count only from isobot itself.
+      const own = await this.ownLogins();
+      const linkTexts: string[] = [];
+      const crashTexts: string[] = [];
+      for (const { author, body } of [{ author: issue.author, body: issue.body }, ...comments]) {
+        if (body.includes(COMMUNITY_MARKER)) continue;
+        if (isOneOf(author, own)) crashTexts.push(body);
+        if (await this.isTrustedAuthor(author)) linkTexts.push(body);
+      }
+      const evidence = await gatherEvidence(this.deps.evidence, { repo: `${issue.owner}/${issue.repo}`, linkTexts, crashTexts });
       if (evidence) this.deps.store.event(job.id, "evidence", `read the report's sources: ${evidence.text.length} characters, ${evidence.files.length} image${evidence.files.length === 1 ? "" : "s"}`);
       return evidence;
     } catch (error) {

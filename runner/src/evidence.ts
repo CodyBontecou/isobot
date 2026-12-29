@@ -32,12 +32,55 @@ export interface Evidence {
 
 export interface EvidenceDeps {
   store: Pick<Store, "cursor">;
+  /** The configured Discord guild's id (null when unknown: then no channel is read). */
+  guildId?: () => Promise<string | null>;
+  /** Discord category name (any case) → owner/repo (`discordCategories`): only channels under one mapped to the build's repo are read. */
+  categories?: Record<string, string>;
+  /** Channels never read: the staff, runner and job channels. */
+  blocked?: string[];
   /** Discord REST (discordApi.ts); without it Discord links are left as they are. */
   discord?: { request<T = unknown>(method: string, route: string): Promise<T> } | null;
   /** Downloads an attachment; null when it fails or is over `maxBytes`. */
   download?(url: string, maxBytes: number): Promise<Buffer | null>;
   /** A contact sheet of a video's frames (PNG), or null without ffmpeg. */
   frames?(video: Buffer, name: string): Promise<Buffer | null>;
+}
+
+interface Place { id: string; type: number; name?: string; guild_id?: string; parent_id?: string | null; permission_overwrites?: { id: string; deny: string }[] }
+const VIEW_CHANNEL = 1024n;
+const THREADS = new Set([10, 11, 12]);
+
+/**
+ * Whether a linked channel may be read for this repository: in the configured guild, under a category mapped to the
+ * repo (a thread through its parent), not one of isobot's own channels, and visible to @everyone.
+ */
+export async function readable(deps: EvidenceDeps, channelId: string, repo: string): Promise<boolean> {
+  try {
+    const guild = await deps.guildId?.();
+    if (!guild || !deps.discord) return false;
+    const blocked = new Set(deps.blocked ?? []);
+    const chain: Place[] = [];
+    let id: string | null | undefined = channelId;
+    for (let depth = 0; id && depth < 3; depth++) {
+      if (blocked.has(id)) return false;
+      const place: Place = await deps.discord.request<Place>("GET", `/channels/${id}`);
+      if (place.guild_id !== guild) return false;
+      chain.push(place);
+      id = place.parent_id;
+    }
+    // chain: the channel, [its thread parent,] its category.
+    const category = chain[chain.length - 1];
+    if (chain.length < 2 || category.type !== 4 || chain.slice(0, -1).some(c => c.type === 4)) return false;
+    if (chain.length === 3 && !THREADS.has(chain[0].type)) return false;
+    const mapped = (deps.categories ?? {})[category.name?.toLowerCase() ?? ""];
+    if (!mapped || mapped.toLowerCase() !== repo.toLowerCase()) return false;
+    return !chain.some(c => {
+      const everyone = c.permission_overwrites?.find(o => o.id === guild);
+      return everyone ? (BigInt(everyone.deny) & VIEW_CHANNEL) !== 0n : false;
+    });
+  } catch {
+    return false;
+  }
 }
 
 /** Where the files go in a workspace: inside `.git`, so the builder can read them and nothing commits them. */
@@ -56,7 +99,7 @@ export interface DiscordLink {
   message: string | null;
 }
 
-/** Discord channel, thread and message links in the issue and its comments, each once, at most a few. */
+/** Discord channel, thread and message links in the given texts (callers pass only trusted ones), each once, at most a few. */
 export function discordLinks(texts: string[]): DiscordLink[] {
   const seen = new Map<string, DiscordLink>();
   for (const text of texts) {
@@ -80,10 +123,11 @@ export function crashSubmissions(texts: string[]): string[] {
 const safeName = (name: string) => name.replace(/[^\w.-]+/g, "_").slice(-80);
 
 /** Reads everything the issue points at. Null when there's nothing; a source that can't be read is noted, not thrown. */
-export async function gatherEvidence(deps: EvidenceDeps, texts: string[]): Promise<Evidence | null> {
+export async function gatherEvidence(deps: EvidenceDeps, source: { repo: string; linkTexts: string[]; crashTexts: string[] }): Promise<Evidence | null> {
+  const { linkTexts: texts } = source;
   const sections: string[] = [];
   const files: EvidenceFile[] = [];
-  for (const id of crashSubmissions(texts)) {
+  for (const id of crashSubmissions(source.crashTexts)) {
     const note = deps.store.cursor(crashNoteKey(id));
     if (note) sections.push(`### TestFlight tester's note (crash submission ${id})\n> ${note.replace(/\n/g, "\n> ")}`);
     const context = deps.store.cursor(crashContextKey(id));
@@ -98,6 +142,7 @@ export async function gatherEvidence(deps: EvidenceDeps, texts: string[]): Promi
   if (deps.discord) {
     let n = 0;
     for (const link of discordLinks(texts)) {
+      if (!(await readable(deps, link.channel, source.repo))) continue;
       let messages: DiscordMessage[];
       try {
         const query = link.message ? `around=${link.message}&limit=15` : "limit=30";

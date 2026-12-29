@@ -383,6 +383,15 @@ function runtime(): Runtime {
   const evidence: EvidenceDeps = {
     store,
     discord: env.discordBot ? new DiscordApi(env.discordBot.token) : null,
+    // Only channels in the staff channel's guild, under a category mapped to the build's repo.
+    guildId: (() => {
+      let guild: Promise<string | null> | null = null;
+      return () => guild ??= (env.discordBot
+        ? new DiscordApi(env.discordBot.token).request<{ guild_id?: string }>("GET", `/channels/${env.discordBot.channelId}`).then(c => c.guild_id ?? null).catch(() => { guild = null; return null; })
+        : Promise.resolve(null));
+    })(),
+    categories: lowerKeys(config.discordCategories),
+    blocked: [env.discordBot?.channelId, env.chatChannelId].filter((id): id is string => Boolean(id)),
     download: (url, maxBytes) => downloadCapped(url, maxBytes),
     frames: ffmpegFrames,
   };
