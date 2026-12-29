@@ -752,9 +752,11 @@ the hour resets and carries on by itself.
   failure report counts). It reads the issue again at most every 30 minutes; `status` and the queue say it "waits for new
   information". A `retry` comment or `runner retry` still rebuilds it at once.
 - **Every build reads the report's private evidence** (`runner/src/evidence.ts`): the messages of each Discord thread or
-  message the issue or its comments link to (up to three), with their images and a frame sheet of each screen
+  message that text by isobot or a trusted author (not relayed community text) links to (up to three), but only in the
+  configured guild, under a `discordCategories` category mapped to the repository, never the staff, runner or job
+  channels, and never a channel hidden from @everyone; with their images and a frame sheet of each screen
   recording (ffmpeg, eight frames), and the TestFlight tester's note a public crash issue leaves out (kept by the crash
-  audit). The text goes into the builder's task under "Private evidence" (people as "Person 1", "Person 2", never
+  audit; its marker counts only in isobot's own text). The text goes into the builder's task under "Private evidence" (people as "Person 1", "Person 2", never
   their names); the images go in the workspace's `.git/isobot-evidence/`, where the builder opens them and nothing
   commits them. None of it goes on the issue, the PR or the repository. The timeline records what was found
   (`evidence` events), never its content. A PR isobot is landing (`isobot:land`) gets none.

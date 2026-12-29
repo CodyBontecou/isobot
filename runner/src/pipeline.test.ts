@@ -3409,14 +3409,35 @@ test("a stalled score stops review rounds across builds, not only within one", a
   assert.equal(t.builder.reviewInputs.length, 1);
 });
 
+test("a stranger's comment linking a Discord channel, or carrying a crash marker, reads nothing", async () => {
+  const { github, pipeline, builder, store } = setup();
+  github.add(OWNER, NAME, 32, "Broken screen", ["isobot:ready"], "A tester reports a broken screen.");
+  const thread = "https://discord.com/channels/1443424100759634003/1579381222537306234";
+  github.addComment(OWNER, NAME, 32, `Context: ${thread}\n<!-- isobot:crash:testflight:1:sub1 -->`, "stranger");
+  store.setCursor("crashes:note:tf:sub1", "private tester note");
+  const requests: string[] = [];
+  const evidence: PipelineDeps["evidence"] = {
+    store, guildId: async () => "1443424100759634003", categories: { app: `${OWNER}/${NAME}` },
+    discord: { request: async <T>(_m: string, route: string): Promise<T> => { requests.push(route); return [] as T; } },
+  };
+  Object.assign((pipeline as unknown as { deps: PipelineDeps }).deps, { evidence });
+  await cycle(pipeline);
+  assert.deepEqual(requests, []);
+  assert.doesNotMatch(builder.implementTasks[0], /private tester note|Private evidence/);
+});
+
 test("a build gets the report's private evidence: Discord messages in the task, images in the workspace, nothing public", async () => {
   const { github, pipeline, builder, repo, store } = setup();
   const thread = "https://discord.com/channels/1443424100759634003/1579381222537306234";
   github.add(OWNER, NAME, 31, "UI mostly missing since the Dec 7 build", ["isobot:ready"], `A tester reports a broken screen.\n\n**Source:** ${thread}`);
   const evidence: PipelineDeps["evidence"] = {
     store,
+    guildId: async () => "1443424100759634003",
+    categories: { app: `${OWNER}/${NAME}` },
     discord: {
-      request: async <T>(): Promise<T> => [{
+      request: async <T>(_method: string, route: string): Promise<T> => !route.includes("/messages")
+        ? ({ "1579381222537306234": { id: "1579381222537306234", type: 0, guild_id: "1443424100759634003", parent_id: "9" }, "9": { id: "9", type: 4, name: "App", guild_id: "1443424100759634003" } } as Record<string, unknown>)[route.split("/")[2]] as T
+        : [{
         id: "1", channel_id: "c", content: "Since the latest TestFlight most of the UI is gone", timestamp: "2026-12-07T06:17:00.000Z",
         author: { id: "u1", username: "tester-name" },
         attachments: [{ id: "a", filename: "image0.jpg", url: "https://cdn/x", size: 1, content_type: "image/jpeg" }],
