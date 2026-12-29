@@ -1851,6 +1851,17 @@ With `"pricing": {}` and a repo's `pricing`, isobot sets the app's App Store and
 bounds, measures each change by value per first download against the period before it, and undoes one that clearly
 lost money. An owner's 🛑 on a change's post undoes it too. See [Pricing train](pricing.md).
 
+## Several problems in one message
+
+One message can report several separate problems. Triage files one issue for each that is concrete on its own, up to
+`maxProposalsPerItem` (default 5; voice notes use `vox.maxProposalsPerNote`), each with its own scope, so a small fix
+can build while a major one waits for you. A problem that already has an issue is added there instead. A GitHub issue
+always stays one issue.
+
+A pass files at most `maxProposalsPerTriage` new issues, and takes every item's best proposal before anyone's second.
+Whatever is over a limit is listed in the digest as **not filed** (✂️), so nothing is dropped silently. When one of
+several problems ships, the reporter is told which one ([Reporter updates](reporters.md)).
+
 ## One problem, one issue
 
 The same bug often reaches isobot more than once: an email and a Discord thread, two threads, a review and a message.

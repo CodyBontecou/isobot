@@ -251,6 +251,7 @@ test("an earlier version never replaces a later one in the release record", () =
 test("update texts name the version and where to get it; GitHub mentions the reporter", () => {
   const release = { store: "appstore" as const, version: "3.0.4", app: "Vox.md", url: "https://apps.apple.com/app/id1", at: "", gradual: false };
   const github: Reporter = { item: "github:a/b#1", source: "github", name: "someone", at: "", github: { login: "someone" } };
+  assert.match(updateText({ ...github, about: "Merge loops" }, "bug", release, "3.0.4"), /^@someone one of the things you brought up \("Merge loops"\) is fixed in Vox\.md 3\.0\.4/);
   assert.equal(updateText(github, "bug", release, "3.0.4"), "@someone the problem you reported is fixed in Vox.md 3.0.4, out now on the App Store: https://apps.apple.com/app/id1\n\nThanks for reporting it!");
 });
 

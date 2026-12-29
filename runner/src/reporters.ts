@@ -52,6 +52,8 @@ export interface Reporter {
    * and it didn't help, so they aren't told it's fixed (the triage digest flags the report instead).
    */
   afterClose?: boolean;
+  /** Their report raised several things, each its own issue: this issue's part of it, so the update says which one is out. */
+  about?: string;
 }
 
 export interface ReporterList {
@@ -269,13 +271,16 @@ export function playUrl(packageName: string): string {
 
 /** What one reporter is told. Plain and short; it's in the staff channel first. */
 export function updateText(reporter: Reporter, kind: ReporterList["kind"], release: Release, version: string): string {
-  const what = kind === "bug" ? "The problem you reported is fixed in" : kind === "feature" ? "What you asked for is in" : "The change you suggested is in";
+  // The first words of a sentence, up to "is": one thing, or which of the several they brought up.
+  const one = (single: string) => reporter.about ? `One of the things you brought up ("${reporter.about}")` : single;
+  const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
+  const what = kind === "bug" ? `${one("The problem you reported")} is fixed in` : kind === "feature" ? `${one("What you asked for")} is in` : `${one("The change you suggested")} is in`;
   if (release.store === "web") {
     // A site has no version to name: it's live at its address.
-    const fixed = kind === "bug" ? "The problem you reported is fixed" : kind === "feature" ? "What you asked for is live" : "The change you suggested is live";
+    const fixed = kind === "bug" ? `${one("The problem you reported")} is fixed` : kind === "feature" ? `${one("What you asked for")} is live` : `${one("The change you suggested")} is live`;
     switch (reporter.source) {
       case "github":
-        return `@${reporter.github!.login} ${fixed.replace(/^The/, "the").replace(/^What/, "what")} on ${release.app}: ${release.url}\n\nThanks for reporting it!`;
+        return `@${reporter.github!.login} ${lowerFirst(fixed)} on ${release.app}: ${release.url}\n\nThanks for reporting it!`;
       case "email":
         return `Hi,\n\n${fixed} on ${release.app}: ${release.url}\n\nThanks for taking the time to write in.\n\nCody`;
       default:
@@ -292,7 +297,7 @@ export function updateText(reporter: Reporter, kind: ReporterList["kind"], relea
     case "appstore":
       return `Thanks for the review! ${what} ${release.app} ${version}, out now.${gradual}`;
     case "github":
-      return `@${reporter.github!.login} ${what.replace(/^The/, "the").replace(/^What/, "what")} ${release.app} ${version}, out now on ${where}: ${release.url}${gradual}\n\nThanks for reporting it!`;
+      return `@${reporter.github!.login} ${lowerFirst(what)} ${release.app} ${version}, out now on ${where}: ${release.url}${gradual}\n\nThanks for reporting it!`;
     case "email":
       return `Hi,\n\n${what} ${release.app} ${version}, which is out now on ${where}: ${release.url}\n${gradual ? `\n${gradual.trim()}\n` : ""}\nThanks for taking the time to write in.\n\nCody`;
     default:

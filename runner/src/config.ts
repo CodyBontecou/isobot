@@ -950,6 +950,8 @@ export interface RunnerConfig {
   deviceBudget?: DeviceBudgetConfig;
   /** How many inbound items one triage pass may turn into proposals. */
   maxProposalsPerTriage: number;
+  /** How many issues one inbound item (a Discord message, email or review) may become. Default 5; voice notes use vox.maxProposalsPerNote. */
+  maxProposalsPerItem?: number;
   builder: {
     /** The default build engine (legacy name; `engine` wins). */
     kind: EngineName;
@@ -1456,6 +1458,8 @@ export function validateConfig(config: RunnerConfig): void {
   for (const [category, repo] of Object.entries(config.discordCategories ?? {})) {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) fail(`discordCategories.${category} must be owner/repo`);
   }
+  const perItem = config.maxProposalsPerItem;
+  if (perItem !== undefined && !(Number.isInteger(perItem) && perItem >= 1 && perItem <= 10)) fail("maxProposalsPerItem must be 1-10");
   if (config.vox) {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(config.vox.conversation ?? "")) fail("vox.conversation must be 1-100 letters, digits, underscores or hyphens");
     if (typeof config.vox.autoApprove !== "boolean") fail("vox.autoApprove must be true or false");

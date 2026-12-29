@@ -36,7 +36,13 @@ interface DiscordMessage {
 const CONTEXT_MESSAGES = 8;
 const CONTEXT_HOURS = { channel: 24, thread: 7 * 24 };
 const CONTEXT_CHARS = 300;
-/** The thread an issue was filed from → that issue, so later follow-ups in the thread aren't filed again. */
+/** How much of one person's run of messages triage reads. One Discord message is up to 4,000 characters. */
+const REPORT_CHARS = 6000;
+/** How many issues one item may become (config `maxProposalsPerItem`); voice notes have their own limit. */
+const PROPOSALS_PER_ITEM = 5;
+/** How many of a thread's issues are remembered. */
+const THREAD_ISSUES = 10;
+/** The thread issues were filed from → their URLs, space-separated, so later follow-ups in the thread aren't filed again. */
 export const filedIssueKey = (thread: string) => `triage:discord-issue:${thread}`;
 
 /** A Discord message as triage reads it: its text, mentions made readable, and what was attached. */
@@ -159,7 +165,7 @@ export class DiscordSource implements Source {
         items.push({
           id: `discord:${first.id}`, source: "discord", repo, url: first.jumpUrl,
           author: first.author.displayName ?? first.author.username ?? "unknown",
-          text: `[${where}] ${run.map(m => renderDiscordMessage(m, staff!)).join("\n").slice(0, 2000)}`,
+          text: `[${where}] ${run.map(m => renderDiscordMessage(m, staff!)).join("\n").slice(0, REPORT_CHARS)}`,
           ...(context ? { context } : {}),
           ...(filedIssue ? { filedIssue } : {}),
           ...(run.length > 1 ? { seenIds: run.slice(1).map(m => `discord:${m.id}`) } : {}),
@@ -512,6 +518,8 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
   const waiting: { item: TriageItem; note: string }[] = [];
   const labels = deps.config.labels;
   let budget = deps.config.maxProposalsPerTriage;
+  // Proposals over a limit: their items are marked seen, so the digest names them or nobody would know.
+  const leftOut: TriageDecision[] = [];
 
   // If a chunk fails, cursors stay put and the next pass retries; `seen` marks keep finished items from repeating.
   for (let start = 0; start < items.length; start += TRIAGE_CHUNK) {
@@ -523,29 +531,30 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     } catch (error) {
       console.warn(`[triage] jev shadow: ${(error as Error).message}`);
     }
-    const ranked = result.decisions.filter(d => d.action === "propose").sort((a, b) => b.confidence - a.confidence);
-    const perItem = new Map<string, number>();
-    for (const decision of ranked) {
-      if (budget <= 0) break;
+    const { chosen, over } = chooseProposals(result.decisions, byId, deps.config);
+    leftOut.push(...over);
+    // Someone who reported several problems is told which one is out, not that "the problem" is fixed.
+    const issuesOf = new Map<string, number>();
+    for (const d of chosen) for (const id of new Set([d.id, ...(d.alsoFrom ?? [])])) issuesOf.set(id, (issuesOf.get(id) ?? 0) + 1);
+    const several = new Set([...issuesOf].filter(([, count]) => count > 1).map(([id]) => id));
+    for (const decision of chosen) {
       const item = byId.get(decision.id)!;
-      // A voice note may hold several changes; anything else becomes at most one issue or comment.
-      const allowed = item.source === "vox" ? deps.config.vox?.maxProposalsPerNote ?? 3 : 1;
-      if ((perItem.get(item.id) ?? 0) >= allowed) continue;
-      perItem.set(item.id, (perItem.get(item.id) ?? 0) + 1);
-      // An item from a known repository stays there, whatever the (untrusted) text persuaded the model.
-      if (item.repo && item.repo.toLowerCase() !== decision.repo?.toLowerCase()) decision.repo = item.repo;
       try {
         const isPublic = publicRepos.some(r => r.toLowerCase() === decision.repo!.toLowerCase());
         const existing = decision.sameAs ? issues[Object.keys(issues).find(r => r.toLowerCase() === decision.repo!.toLowerCase()) ?? ""]?.find(i => i.number === decision.sameAs) : undefined;
+        // Adding to an issue isn't new work: it doesn't use up the pass's proposals.
+        if (!existing && budget <= 0) {
+          leftOut.push(decision);
+          continue;
+        }
         const proposal = existing ? await addToIssue(deps, decision, item, isPublic, existing) : await propose(deps, decision, item, isPublic);
         proposals.push(proposal);
         if (existing) deps.store.event(null, "triage_joined", `${decision.repo}#${existing.number}: another report (${item.source}) added instead of a new issue`);
-        if (item.thread) deps.store.setCursor(filedIssueKey(item.thread), proposal.url);
-        // Adding to an issue isn't new work: it doesn't use up the pass's proposals.
+        if (item.thread) rememberThreadIssue(deps.store, item.thread, proposal.url);
         if (!existing) budget--;
         // A report on a closed issue is recorded too: its fix may not be out yet. If it already was, the reporters duty
         // doesn't tell them it's fixed (marked afterClose); the digest flags the report instead.
-        if (deps.config.reporters) record(deps, decision, existing?.number ?? proposal.number, [item, ...(decision.alsoFrom ?? []).map(id => byId.get(id)).filter((i): i is TriageItem => Boolean(i))], existing?.state === "closed");
+        if (deps.config.reporters) record(deps, decision, existing?.number ?? proposal.number, [item, ...(decision.alsoFrom ?? []).map(id => byId.get(id)).filter((i): i is TriageItem => Boolean(i))], existing?.state === "closed", several);
       } catch (error) {
         console.warn(`[triage] proposal for ${decision.id} failed: ${(error as Error).message}`);
       }
@@ -574,7 +583,10 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     ...(lowReviews.length ? [`⚠️ ${lowReviews.length} App Store review${lowReviews.length === 1 ? "" : "s"} at 2 stars or fewer:`] : []),
     ...lowReviews.map(r => `• ${"★".repeat(r.rating ?? 0)} ${r.repo}: ${r.text.split("\n\n")[1]?.slice(0, 80) || "(no title)"} <${r.url}>`),
     ...(waiting.length ? [`🙋 **Waiting on you** (no reply yet):`] : []),
-    ...waiting.map(w => `• ${w.item.repo ?? w.item.source}: ${w.note || "asked something"} <${w.item.url ?? ""}>${filed(w.item) ? ` (filed: <${filed(w.item)}>)` : ""}`),
+    ...waiting.map(w => `• ${w.item.repo ?? w.item.source}: ${w.note || "asked something"} <${w.item.url ?? ""}>${filed(w.item) ? ` (filed: ${filed(w.item)!.split(" ").map(url => `<${url}>`).join(", ")})` : ""}`),
+    ...(leftOut.length ? [`✂️ Over the limit, so **not filed** (file by hand if wanted):`] : []),
+    ...leftOut.slice(0, 10).map(d => `• ${d.repo}: ${d.title}${byId.get(d.id)?.url && byId.get(d.id)?.source !== "email" ? ` (from <${byId.get(d.id)!.url}>)` : ""}`),
+    ...(leftOut.length > 10 ? [`• and ${leftOut.length - 10} more`] : []),
     ...(proposals.some(p => p.approved) ? [`🏗 = rated small and queued to build, merge and ship; add \`${labels.stop}\` to cancel one.`] : []),
     ...(unapproved.length ? [controls
       ? `${proposals.some(p => p.approved) ? "The rest are" : "This is"} major or less certain: react ${CONTROLS.start} to have isobot build it, or ${CONTROLS.cleanup} to dismiss it (or add \`${labels.ready}\` on GitHub).`
@@ -588,6 +600,48 @@ export async function triage(deps: TriageDeps): Promise<TriageReport> {
     for (const p of unapproved) await deps.notifier.discord(`🗳 **${p.title}** <${p.url}>`, PROPOSAL_CONTROLS);
   }
   return { items: items.length, proposals, digest: result.digest };
+}
+
+/**
+ * The decisions to act on, and those over an item's limit. One message can report several unrelated problems, and each
+ * becomes its own issue (or a comment on the issue it repeats); a GitHub issue stays one, since the proposal goes on
+ * that issue itself. Every item's best proposal comes before anyone's second, so one long message can't use up the
+ * pass's budget ahead of other people's reports.
+ */
+export function chooseProposals(decisions: TriageDecision[], items: Map<string, TriageItem>, config: Pick<RunnerConfig, "vox" | "maxProposalsPerItem">): { chosen: TriageDecision[]; over: TriageDecision[] } {
+  const perItem = new Map<string, number>();
+  const joined = new Set<string>();
+  const ranked: { decision: TriageDecision; turn: number }[] = [];
+  const over: TriageDecision[] = [];
+  for (const decision of decisions.filter(d => d.action === "propose").sort((a, b) => b.confidence - a.confidence)) {
+    const item = items.get(decision.id)!;
+    // An item from a known repository stays there, whatever the (untrusted) text persuaded the model.
+    if (item.repo && item.repo.toLowerCase() !== decision.repo?.toLowerCase()) decision.repo = item.repo;
+    if (decision.sameAs) {
+      // Two points of one message on the same existing issue: one comment.
+      const key = `${item.id} ${decision.repo!.toLowerCase()}#${decision.sameAs}`;
+      if (joined.has(key)) continue;
+      joined.add(key);
+    }
+    const allowed = item.source === "vox" ? config.vox?.maxProposalsPerNote ?? 3
+      : item.source === "github" ? 1
+      : config.maxProposalsPerItem ?? PROPOSALS_PER_ITEM;
+    const turn = perItem.get(item.id) ?? 0;
+    if (turn >= allowed) {
+      over.push(decision);
+      continue;
+    }
+    perItem.set(item.id, turn + 1);
+    ranked.push({ decision, turn });
+  }
+  // A stable sort: within a turn, the most confident still comes first.
+  return { chosen: ranked.sort((a, b) => a.turn - b.turn).map(r => r.decision), over };
+}
+
+/** Adds an issue to those filed from a thread. */
+function rememberThreadIssue(store: Store, thread: string, url: string): void {
+  const known = (store.cursor(filedIssueKey(thread)) ?? "").split(" ").filter(u => u && u !== url);
+  store.setCursor(filedIssueKey(thread), [...known, url].slice(-THREAD_ISSUES).join(" "));
 }
 
 /**
@@ -633,10 +687,10 @@ async function propose(deps: TriageDeps, decision: TriageDecision, item: TriageI
 }
 
 /** Records who reported `number` (reporters.ts), so they hear back once it's out. Returns how many were new. */
-function record(deps: TriageDeps, decision: TriageDecision, number: number, items: TriageItem[], afterClose = false): number {
+function record(deps: TriageDeps, decision: TriageDecision, number: number, items: TriageItem[], afterClose = false, several: Set<string> = new Set()): number {
   const [owner, repo] = decision.repo!.split("/");
   const reporters = items.map(item => reporterFor(item, owner)).filter((r): r is NonNullable<typeof r> => Boolean(r))
-    .map(r => afterClose ? { ...r, afterClose: true } : r);
+    .map(r => ({ ...r, ...afterClose ? { afterClose: true } : {}, ...several.has(r.item) ? { about: decision.title } : {} }));
   try {
     return addReporters(deps.store, owner, repo, number, { title: decision.title, kind: decision.kind }, reporters);
   } catch (error) {
