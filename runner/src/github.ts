@@ -51,6 +51,8 @@ export interface PullRequest {
   /** The head branch, and the repository it lives in (`owner/repo`; another one for a fork). */
   headRef?: string;
   headRepo?: string | null;
+  /** The branch it merges into: usually the default branch, but a PR can target another one (screentime.md's `cloud`). */
+  baseRef?: string;
 }
 
 export type CiState = "success" | "pending" | "failure" | "none";
@@ -652,6 +654,7 @@ export class GitHub implements GitHubApi {
       // A branch in this same repo is reported under the name isobot uses for it, so a repo that moved to
       // another owner (same id) doesn't read as a fork.
       headRef: data.head.ref, headRepo: data.head.repo && data.head.repo.id === data.base.repo.id ? `${owner}/${repo}` : data.head.repo?.full_name ?? null,
+      baseRef: data.base.ref,
     };
   }
 

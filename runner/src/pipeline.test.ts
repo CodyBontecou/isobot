@@ -470,6 +470,20 @@ test("isobot:land takes over someone else's PR: its own branch, its description 
   assert.ok(!github.get(OWNER, NAME, 50).labels.includes("isobot:land"));
 });
 
+test("isobot:land judges a PR against the branch it merges into, and releases nothing for it (screentime.md#143)", async () => {
+  const merged: string[] = [];
+  const { github, pipeline, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+  }, [], undefined, undefined, undefined, (_owner, name) => { merged.push(name); });
+  github.addPull(OWNER, NAME, 57, "Open as sheets", "sheets", ["isobot:land"]);
+  github.pulls.get(57)!.baseRef = "cloud";
+  await cycle(pipeline);
+  assert.ok(repo.calls.includes("merge-main pr-head-cloud"), "brings its own base in, not main");
+  assert.ok(repo.diffs.length && repo.diffs.every(d => d.startsWith("pr-head-cloud..")), repo.diffs.join(" "));
+  assert.deepEqual(github.merged, [57]);
+  assert.deepEqual(merged, [], "cloud isn't the default branch");
+});
+
 test("isobot:land added by someone the runner doesn't trust is refused", async () => {
   const { github, pipeline, store } = setup();
   github.addPull(OWNER, NAME, 51, "Bump deps", "dependabot/npm/x", ["isobot:land"]);

@@ -2032,6 +2032,21 @@ use that:
   "ios": { "deviceType": "iPhone 17", "install": "xcodebuild build -project App.xcodeproj -scheme App -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/isobot -quiet CODE_SIGNING_ALLOWED=NO && xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/isobot/Build/Products/Debug-iphonesimulator/App.app" }
   ```
 
+  `builds` covers tests that need another build of the app, such as other bundle-time flags. Each entry
+  has `tests` (names without `.yaml`) and its own `install`, which runs before those tests:
+
+  ```json
+  "builds": [{ "tests": ["demo-mode-no-data"], "install": "EXPO_PUBLIC_DEV_PRO=1 …" }]
+  ```
+
+  An install may take 30 minutes and a test 10. In a repository with no `install`, a test that can't open the app is
+  reported as not run, naming the missing setting, rather than as a failure. `config.test.ts` lists
+  the repositories still without one; a new one fails CI.
+- **PRs into another branch.** A PR isobot takes over is brought up to date with, and compared to, the
+  branch it merges into (screentime.md's `cloud`, say), not the default branch. Otherwise everything
+  already on that branch counts as the PR's own change: its e2e tests, its protected files, its size.
+  Merging one releases nothing.
+
 ### On demand, slim and budgeted
 
 A stock job simulator measured 11-13 GB on the mini and an emulator about 5 GB, so three jobs with

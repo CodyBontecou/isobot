@@ -20,6 +20,13 @@ import { run, type RunResult } from "./proc.js";
 export type Platform = "ios" | "android";
 export const PLATFORMS: Platform[] = ["ios", "android"];
 
+/** Another build of the app for e2e tests the platform's `install` build can't satisfy (other bundle-time flags). */
+export interface TestBuild {
+  /** Test names, without folder or `.yaml`. */
+  tests: string[];
+  install: string;
+}
+
 export interface DeviceSpec {
   /**
    * A fresh simulator of this type, e.g. "iPhone 17". `runtime` defaults to the newest installed iOS.
@@ -27,8 +34,9 @@ export interface DeviceSpec {
    * `checks`: whether the runner's checks need it booted. Default: a check mentions $ISOBOT_IOS_SIMULATOR.
    * `install`: a command that builds the change and installs it on $ISOBOT_IOS_SIMULATOR; the runner runs it
    * before the change's e2e tests (deviceChecks.ts), so they never depend on the builder having left the app there.
+   * `builds`: tests that need another build of the app, each with its own install command.
    */
-  ios?: { deviceType: string; runtime?: string; slimExcept?: string; checks?: boolean; install?: string };
+  ios?: { deviceType: string; runtime?: string; slimExcept?: string; checks?: boolean; install?: string; builds?: TestBuild[] };
   /**
    * An existing AVD used as a template: each job gets its own copy of its configuration (same
    * system image and hardware, fresh data), deleted when the job ends. The template is never
@@ -36,7 +44,7 @@ export interface DeviceSpec {
    * `checks`: whether the runner's checks need it booted. Default: a check mentions $ANDROID_SERIAL.
    * `install`: like iOS's, on $ANDROID_SERIAL.
    */
-  android?: { avd: string; checks?: boolean; install?: string };
+  android?: { avd: string; checks?: boolean; install?: string; builds?: TestBuild[] };
 }
 
 export interface EnsureOptions {
@@ -143,6 +151,11 @@ export function platformsOf(spec: DeviceSpec | undefined): Platform[] {
 /** Each platform's `install` command, for the runner's own e2e run (deviceChecks.ts runDeviceTests). */
 export function deviceInstalls(spec: DeviceSpec | undefined): Partial<Record<Platform, string>> {
   return Object.fromEntries(PLATFORMS.flatMap(p => spec?.[p]?.install?.trim() ? [[p, spec[p]!.install!.trim()]] : []));
+}
+
+/** Each platform's `builds`: e2e tests that need another build of the app than `install` makes. */
+export function deviceBuilds(spec: DeviceSpec | undefined): Partial<Record<Platform, TestBuild[]>> {
+  return Object.fromEntries(PLATFORMS.flatMap(p => spec?.[p]?.builds?.length ? [[p, spec[p]!.builds!]] : []));
 }
 
 /** Which of the spec's devices the runner's checks need booted (see DeviceSpec `checks`). */

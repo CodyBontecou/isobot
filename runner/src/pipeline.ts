@@ -6,8 +6,8 @@ import path from "node:path";
 import { withUsage, type UsageScope } from "./budget.js";
 import type { AgentRun, Builder, FollowUpVerdict, JobDevices, PreviousReview, Review, SecurityReview, VerifyInput } from "./builder.js";
 import { isReleaseIssue, itemSource } from "./dashboard.js";
-import { changedTests, deviceFeedback, deviceSection, DEVICE_TEST_TIMEOUT_MS, failureSummary, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
-import { checkPlatforms, CHECKS_WAIT_MS, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform } from "./devices.js";
+import { changedTests, deviceFeedback, deviceSection, failureSummary, MAX_DEVICE_TESTS, RELAY_DEVICE_OUT, runDeviceTests, runnableChecks, type DeviceRun } from "./deviceChecks.js";
+import { checkPlatforms, CHECKS_WAIT_MS, deviceBuilds, deviceInstalls, hasDevices, platformsOf, type DeviceLease, type Devices, type Platform, type TestBuild } from "./devices.js";
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
@@ -1369,9 +1369,13 @@ export class Pipeline {
       // The PR may have merged already: isobot merged it just before a restart, or you merged it while a
       // revision waited. Building again would open a second PR; carry on from the merge instead.
       let prSha: string | null = null;
+      // The branch the PR merges into. Judged against the default branch instead, a PR into another branch would carry
+      // everything that branch has: its tests, its protected files, its size (screentime.md#143 into `cloud`).
+      let prBase: string | undefined;
       if (job.prNumber !== null) {
         const pr = await github.pull(job.owner, job.repo, job.prNumber);
         prSha = pr.headSha;
+        if (pr.state === "open") prBase = pr.baseRef;
         if (pr.merged && pr.mergeCommitSha) return this.adoptMerge(job, pr, policy);
       }
       if (issue.state === "closed") return this.stop(job, issue);
@@ -1382,13 +1386,13 @@ export class Pipeline {
       if (tree && !resume && !revising && branch !== tree.branch) job = store.update(job.id, { branch: branch = tree.branch });
       const source = await this.taskFor(issue);
       const defaultBranch = await github.defaultBranch(job.owner, job.repo);
-      const base = tree?.base ?? defaultBranch;
+      const base = tree?.base ?? prBase ?? defaultBranch;
       let mainSha = await repo.sync(defaultBranch);
       if (base !== defaultBranch) {
         try {
           mainSha = await repo.fetchBranch(base);
         } catch (error) {
-          throw new Error(`the base branch \`${base}\` isn't on GitHub (was the parent turn's PR merged and its branch deleted?): ${(error as Error).message.slice(0, 300)}`);
+          throw new Error(`the base branch \`${base}\` isn't on GitHub (was it merged and deleted?): ${(error as Error).message.slice(0, 300)}`);
         }
       }
       // Cloud builds run on Linux: no simulators or emulators (content falls back to tracing the source).
@@ -1662,7 +1666,7 @@ export class Pipeline {
         if (devicePlatforms.length && deviceRunSha !== sha) {
           deviceRunSha = sha;
           const tests = changedTests((await repo.diffStat(baseSha, sha)).files);
-          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms, install: deviceInstalls(policy.devices) }, tests, deviceOut) : [];
+          deviceRuns = tests.length ? await this.runDeviceTests(job, ex, lease, repo, { workspace: workspace!, sha, platforms: devicePlatforms, install: deviceInstalls(policy.devices), builds: deviceBuilds(policy.devices) }, tests, deviceOut) : [];
         }
         // The reviewer sees exactly the commit the runner captured, diffed in the runner's own clone.
         await this.feed(job, { phase: "reviewing" });
@@ -1918,7 +1922,8 @@ export class Pipeline {
       store.event(job.id, "fast_land_update", `brought up to date with the default branch: ${pull.headSha.slice(0, 12)}`);
     }
     const defaultBranch = await github.defaultBranch(job.owner, job.repo);
-    const mainSha = await repo.sync(defaultBranch);
+    let mainSha = await repo.sync(defaultBranch);
+    if (pull.baseRef && pull.baseRef !== defaultBranch) mainSha = await repo.fetchBranch(pull.baseRef);
     const sha = pull.headSha;
     // The diff the gates read (protected paths, test skips, tripwires), from the PR's own branch.
     await repo.fetchBranch(pull.headRef ?? job.branch!);
@@ -1949,11 +1954,11 @@ export class Pipeline {
    * sandbox with only that platform's device held. Failures are evidence for the reviewer, not a failed build.
    */
   private async runDeviceTests(job: Job, ex: Executor, lease: DeviceLease | null, repo: RepoOps,
-    at: { workspace: string; sha: string; platforms: Platform[]; install?: Partial<Record<Platform, string>> }, tests: string[], out: string): Promise<DeviceRun[]> {
+    at: { workspace: string; sha: string; platforms: Platform[]; install?: Partial<Record<Platform, string>>; builds?: Partial<Record<Platform, TestBuild[]>> }, tests: string[], out: string): Promise<DeviceRun[]> {
     await this.feed(job, { phase: "checking" }, `📱 Running the change's device tests: ${tests.slice(0, MAX_DEVICE_TESTS).map(t => `\`${path.basename(t, ".yaml")}\``).join(", ")}`);
-    const { workspace, sha, platforms, install } = at;
+    const { workspace, sha, platforms, install, builds } = at;
     const runs = await runDeviceTests(tests, {
-      workspace, platforms, out, install,
+      workspace, platforms, out, install, builds,
       // A cloud build's workspace is in its sandbox: the test comes from the commit, and runs on a Mac through the
       // relay (its check sandbox, the job's relay devices: the ones the builder installed the app on).
       ...(ex.remote ? {
@@ -1962,10 +1967,10 @@ export class Pipeline {
           if (text == null) throw new Error(`${file} isn't in ${sha}`);
           return text;
         },
-        run: (command: string, platform: Platform) => ex.checks(workspace, [command], { checksOn: "mac", timeoutMs: DEVICE_TEST_TIMEOUT_MS, platforms: [platform] }),
+        run: (command: string, platform: Platform, timeoutMs: number) => ex.checks(workspace, [command], { checksOn: "mac", timeoutMs, platforms: [platform] }),
       } : {
-        run: (command: string, platform: Platform) => lease!.use([platform],
-          () => ex.checks(workspace, [command], { env: lease!.env, timeoutMs: DEVICE_TEST_TIMEOUT_MS }), { maxWaitMs: CHECKS_WAIT_MS }),
+        run: (command: string, platform: Platform, timeoutMs: number) => lease!.use([platform],
+          () => ex.checks(workspace, [command], { env: lease!.env, timeoutMs }), { maxWaitMs: CHECKS_WAIT_MS }),
       }),
     });
     const passed = runs.filter(r => r.ok).length;
@@ -2973,7 +2978,16 @@ export class Pipeline {
     const { github, store } = this.deps;
     // A Prompt Tree PR merged into its parent turn's branch isn't on the default branch: nothing to release.
     const tree = this.treeRef(job.id);
-    if (tree && tree.base !== await github.defaultBranch(job.owner, job.repo)) return;
+    const defaultBranch = await github.defaultBranch(job.owner, job.repo);
+    if (tree && tree.base !== defaultBranch) return;
+    // Nor is any other PR into another branch (screentime.md's `cloud`). A failed read releases as before.
+    if (!tree && job.prNumber !== null) {
+      const into = (await github.pull(job.owner, job.repo, job.prNumber).catch(() => null))?.baseRef;
+      if (into && into !== defaultBranch) {
+        store.event(job.id, "not_released", `merged into ${into}, not ${defaultBranch}: nothing to release yet`);
+        return;
+      }
+    }
     try { this.deps.onMerged?.(job.owner, job.repo); } catch (error) { console.warn(`[pipeline] after-merge hook: ${(error as Error).message}`); }
     if (policy.release.onMerge.length) {
       const key = releaseKey(job.id, "merge", mergeSha);
@@ -3170,9 +3184,9 @@ export function buildTask(issue: Pick<Issue, "title" | "url" | "body">, policy: 
 
 /** For a PR isobot takes over (`isobot:land`): the reviewer judges the PR's whole change, not only isobot's fixes. */
 const LAND_TASK = "You are landing an existing pull request someone else wrote: the task below is its title and description. " +
-  "Judge and finish the PR's whole change as it stands against the default branch, not only what isobot adds.";
+  "Judge and finish the PR's whole change as it stands against the branch it merges into, not only what isobot adds.";
 
-const LAND_FEEDBACK = "This branch is an existing pull request you were asked to land, written by someone else. The default branch " +
+const LAND_FEEDBACK = "This branch is an existing pull request you were asked to land, written by someone else. The branch it merges into " +
   "was just merged in. Keep the PR's scope and intent: resolve any conflicts, make the repository's checks pass, and fix what " +
   "they show is broken. Don't add features, rename things or refactor beyond what landing it needs. If the PR can't land as " +
   "written (it needs a decision only its author can make), make no changes and say why.";

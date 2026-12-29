@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { changedTests, deviceFeedback, deviceSection, failureSummary, formatDeviceRuns, parseDeviceChecks, physicalOnlyTest, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
+import { changedTests, DEVICE_INSTALL_TIMEOUT_MS, DEVICE_TEST_TIMEOUT_MS, deviceFeedback, deviceSection, failureSummary, formatDeviceRuns, parseDeviceChecks, physicalOnlyTest, runDeviceTests, runnableChecks, testCommand, testPlatform, unsafeTest } from "./deviceChecks.js";
 
 const TEST = `# Export: All Time previews
 version: 2
@@ -150,6 +150,36 @@ test("runDeviceTests installs the app once per platform before its tests, and sk
   assert.deepEqual(runs.map(r => [r.test, r.ok]), [[".argent/e2e/a.yaml", true], [".argent/e2e/b.yaml", true], [".argent/e2e/droid.yaml", false]]);
   assert.match(runs[2].output, /couldn't build and install the app on the android job device[\s\S]*device offline/);
   assert.equal(runs[2].refused, undefined, "a failed install counts as a failure, so the builder hears about it");
+});
+
+test("runDeviceTests installs a test's own build, and the default one again for the tests after it", async () => {
+  const ran: [string, number][] = [];
+  const runs = await runDeviceTests([".argent/e2e/a.yaml", ".argent/e2e/no-data.yaml", ".argent/e2e/b.yaml"], {
+    workspace: "/w", platforms: ["ios"], out: "/tmp/o",
+    install: { ios: "make sample" }, builds: { ios: [{ tests: ["no-data"], install: "make real" }] },
+    read: () => TEST,
+    run: async (command, _platform, timeoutMs) => {
+      ran.push([command.split(" ").slice(0, 4).join(" "), timeoutMs]);
+      return { configured: true, passed: true, results: [{ command, ok: true, output: "passed" }] };
+    },
+  });
+  assert.deepEqual(ran, [
+    ["make sample", DEVICE_INSTALL_TIMEOUT_MS], ["argent e2e run '.argent/e2e/a.yaml'", DEVICE_TEST_TIMEOUT_MS],
+    ["make real", DEVICE_INSTALL_TIMEOUT_MS], ["argent e2e run '.argent/e2e/no-data.yaml'", DEVICE_TEST_TIMEOUT_MS],
+    ["make sample", DEVICE_INSTALL_TIMEOUT_MS], ["argent e2e run '.argent/e2e/b.yaml'", DEVICE_TEST_TIMEOUT_MS],
+  ]);
+  assert.ok(runs.every(r => r.ok));
+});
+
+test("runDeviceTests names a missing install command instead of failing the change (screentime.md#143)", async () => {
+  const run = (output: string, install?: { ios: string }) => runDeviceTests([".argent/e2e/a.yaml"], {
+    workspace: "/w", platforms: ["ios"], out: "/tmp/o", install, read: () => TEST,
+    run: async command => ({ configured: true, passed: command === "make ios", results: [{ command, ok: command === "make ios", output }] }),
+  });
+  const launch = "✗ step 1 launch | restart-app failed: [Tool:restart-app] Failed to restart iOS app com.example.app";
+  assert.match((await run(launch))[0].refused ?? "", /devices\.ios\.install/);
+  assert.equal((await run("step 3 failed: export_preview not visible"))[0].refused, undefined, "a real failure stays a failure");
+  assert.equal((await run(launch, { ios: "make ios" }))[0].refused, undefined, "an installed app that won't open is a failure");
 });
 
 test("deviceFeedback asks for self-contained tests and passes on what failed", () => {
