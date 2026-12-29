@@ -9,6 +9,7 @@ export const COMMUNITY_MARKER = "<!-- isobot:from-discord -->";
 /** `runner say` from the terminal. */
 export const TERMINAL_MARKER = "<!-- isobot:terminal-note -->";
 const PROPOSAL_MARKER = "<!-- isobot:triage:";
+const REPORT_MARKER = "<!-- isobot:report:";
 /** On issues the staff chat opens for the owner, so the board can show where they came from. */
 export const CHAT_MARKER = "<!-- isobot:chat -->";
 
@@ -34,7 +35,7 @@ export function ownerNotes(comments: IssueComment[], trusted: string[], afterId:
   for (const comment of comments) {
     if (comment.id <= afterId) continue;
     const body = comment.body;
-    if (body.includes(RUNNER_MARKER) || body.includes(PROPOSAL_MARKER) || body.includes(COMMUNITY_MARKER)) continue;
+    if (body.includes(RUNNER_MARKER) || body.includes(PROPOSAL_MARKER) || body.includes(REPORT_MARKER) || body.includes(COMMUNITY_MARKER)) continue;
     if (!trust.has(comment.author.toLowerCase())) {
       if (body.includes(DISCORD_REPLY_MARKER)) relayedByUntrusted.push(comment.author);
       continue;

@@ -707,7 +707,7 @@ function record(deps: TriageDeps, decision: TriageDecision, number: number, item
  */
 async function addToIssue(deps: TriageDeps, decision: TriageDecision, item: TriageItem, isPublic: boolean, existing: RelatedIssue): Promise<Proposal> {
   const [owner, repo] = decision.repo!.split("/");
-  const marker = `<!-- isobot:triage:${item.id} -->`;
+  const marker = `<!-- isobot:report:${item.id} -->`;
   const url = `https://github.com/${owner}/${repo}/issues/${existing.number}`;
   if (item.source === "github") {
     const number = Number(item.id.split("#")[1]);
