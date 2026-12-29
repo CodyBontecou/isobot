@@ -5,6 +5,7 @@ import type { EventData } from "./events.js";
 import type { Issue } from "./github.js";
 import { run } from "./proc.js";
 import { ACTIVE_STATES, type JobState } from "./store.js";
+import { stripHtmlComments } from "./htmlComments.js";
 
 /**
  * "Open in Claude Code" from the queue view (`c`), `runner claude <job>` and the Rex palette: a new Rex tab running
@@ -298,7 +299,7 @@ function contextPrompt(i: ClaudeTabInputs, where: string, chosen = false): strin
   const issue = "error" in i.issue
     ? `(couldn't read the issue: ${i.issue.error})`
     : [`title:  ${i.issue.title}`, `state:  ${i.issue.state}`, `author: ${i.issue.author}`, `labels: ${i.issue.labels.join(", ") || "none"}`, "",
-      i.issue.body.replace(/<!--[\s\S]*?-->/g, "").trim().slice(0, 12_000) || "(no description)"].join("\n");
+      stripHtmlComments(i.issue.body).trim().slice(0, 12_000) || "(no description)"].join("\n");
   return [
     `I'm the owner. I opened this session from isobot (its queue or board) to talk about ${job.ref} ("${job.title}"), ` +
     `${job.state === null ? "an issue on isobot's task board" : "a job isobot's runner has worked on"}. ${why} You're in ${where}.`,

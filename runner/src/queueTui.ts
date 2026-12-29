@@ -3,6 +3,7 @@ import type { RequestView } from "./owner.js";
 import { changedJobs, changeText, dropSeen, markSeen, newestFirst, SEEN_KEEP_MS, trackChanges, type QueueChange } from "./queueChanges.js";
 import { hyperlink, inline, markdownLines, sanitize, shortUrl } from "./queueMarkdown.js";
 import { cut, NARROW, programStatus, queueLines, visibleWidth, type QueueJob, type QueueLine, type QueueSnapshot } from "./queue.js";
+import { stripHtmlComments } from "./htmlComments.js";
 
 /**
  * `runner queue --watch`: the queue as an interactive full-screen view. ↑/↓ (j/k) move a selection, Enter, Space or a
@@ -818,8 +819,7 @@ const ISSUE_LINE_WRAP = 8;
  * footers, images, rules or blank lines. A table's rule line doesn't count toward `max`.
  */
 export function issueSummary(body: string | null, max = 14): string[] {
-  const text = (body ?? "")
-    .replace(/<!--[\s\S]*?-->/g, "")
+  const text = stripHtmlComments(body ?? "")
     .replace(/<sub>[\s\S]*?<\/sub>/g, "")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/<img[^>]*>/g, "");

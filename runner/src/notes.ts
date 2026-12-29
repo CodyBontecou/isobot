@@ -1,4 +1,5 @@
 import type { IssueComment } from "./github.js";
+import { stripHtmlComments } from "./htmlComments.js";
 
 /** Appended to every comment the runner writes, so its own words never read as owner notes. */
 export const RUNNER_MARKER = "<!-- isobot:runner -->";
@@ -49,8 +50,7 @@ export function ownerNotes(comments: IssueComment[], trusted: string[], afterId:
 
 /** Strips the bridge's "_Sent from Discord…_" header line and every HTML comment. */
 export function cleanNote(body: string): string {
-  return body
-    .replace(/<!--[\s\S]*?-->/g, "")
+  return stripHtmlComments(body)
     .replace(/^_Sent from Discord by [^\n]*_[^\n]*\n?/m, "")
     .trim()
     .slice(0, 8000);

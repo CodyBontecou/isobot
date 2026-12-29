@@ -123,7 +123,7 @@ async function fetchThread(client: Client, threadId: string): Promise<AnyThreadC
     if (!ch || !ch.isThread()) return null;
     return ch as AnyThreadChannel;
   } catch (err) {
-    console.error(`[isobot] fetchThread(${threadId}) failed:`, err);
+    console.error("[isobot] fetchThread(%s) failed:", threadId, err);
     return null;
   }
 }

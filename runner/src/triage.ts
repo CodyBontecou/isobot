@@ -9,6 +9,7 @@ import type { Decisions } from "./decisions.js";
 import { relatedIssues, type RelatedIssue } from "./issueHygiene.js";
 import type { Store } from "./store.js";
 import { addReporters, reporterFor } from "./reporters.js";
+import { stripHtmlComments } from "./htmlComments.js";
 
 /** New inbound items since the last pass, plus the cursor moves to apply once triage succeeds. */
 export interface Collected {
@@ -206,7 +207,7 @@ export class GitHubSource implements Source {
           if (store.isSeen("triage", id)) continue;
           items.push({
             id, source: "github", repo: `${owner}/${repo}`, url: issue.url, author: issue.author,
-            text: `${issue.title}\n\n${issue.body.replace(/<!--[\s\S]*?-->/g, "").slice(0, 3000)}`,
+            text: `${issue.title}\n\n${stripHtmlComments(issue.body).slice(0, 3000)}`,
           });
         }
       } catch (error) {

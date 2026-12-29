@@ -36,6 +36,7 @@ import { parseTreeMarker, type TreeJobObserver, type TreeRef } from "./tree.js";
 import { fastLandVerdict } from "./fastLand.js";
 import { playKey } from "./playTrain.js";
 import { trainKey } from "./train.js";
+import { stripHtmlComments } from "./htmlComments.js";
 
 /** The git operations the pipeline needs; `Repo` implements it, tests fake it. */
 export interface RepoOps {
@@ -3187,8 +3188,7 @@ export function alreadyDone(summary: string): boolean {
 }
 
 export function buildTask(issue: Pick<Issue, "title" | "url" | "body">, policy: RepoPolicy): string {
-  const body = issue.body
-    .replace(/<!--[\s\S]*?-->/g, "")
+  const body = stripHtmlComments(issue.body)
     .replace(/^@codex implement this\s*$/gim, "")
     .replace(/^<sub>Proposed by isobot triage[\s\S]*?<\/sub>\s*$/gim, "")
     .trim();
@@ -3374,7 +3374,7 @@ export function liveLeases(comments: IssueComment[], viewer: string | string[], 
  */
 export function parseBlockers(body: string, owner: string, repo: string): { owner: string; repo: string; number: number }[] {
   const found = new Map<string, { owner: string; repo: string; number: number }>();
-  const text = body.replace(/<!--[\s\S]*?-->/g, "");
+  const text = stripHtmlComments(body);
   for (const line of text.split("\n")) {
     const match = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:blocked by|depends on|waits on)(?:\*\*)?\s*:?\s*(.+)$/i.exec(line);
     if (!match) continue;
