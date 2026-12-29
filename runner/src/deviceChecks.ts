@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { Platform } from "./devices.js";
+import type { Platform, TestBuild } from "./devices.js";
 import type { CheckReport } from "./policy.js";
 
 /**
@@ -35,6 +35,8 @@ export const MAX_DEVICE_CHECKS = 8;
 export const MAX_DEVICE_TESTS = 6;
 /** Per test: a launch can take half a minute on a cold simulator, and tests wait for UI. */
 export const DEVICE_TEST_TIMEOUT_MS = 10 * 60_000;
+/** Building and installing the app: a clean React Native build takes far longer than one test. */
+export const DEVICE_INSTALL_TIMEOUT_MS = 30 * 60_000;
 
 export function parseDeviceChecks(value: unknown): DeviceCheck[] {
   if (!Array.isArray(value)) return [];
@@ -113,7 +115,7 @@ export interface DeviceTestDeps {
   /** Platforms the job's lease has. */
   platforms: Platform[];
   /** Runs one command under the check sandbox with the job's device ids (Executor.checks via the lease). */
-  run(command: string, platform: Platform): Promise<CheckReport>;
+  run(command: string, platform: Platform, timeoutMs: number): Promise<CheckReport>;
   out: string;
   /** A test's text (default: from the workspace on disk). */
   read?(file: string): string | Promise<string>;
@@ -124,24 +126,28 @@ export interface DeviceTestDeps {
    * builder had nothing to change and built nothing.
    */
   install?: Partial<Record<Platform, string>>;
+  /** Tests that need another build of the app (`devices.<platform>.builds`): each installs before its own tests. */
+  builds?: Partial<Record<Platform, TestBuild[]>>;
 }
+
+/** argent's words when a test's first launch finds no app on the device. */
+const NOT_LAUNCHED = /restart-app failed|is not installed|isn't installed/i;
 
 /** Runs the change's e2e tests, each on its platform's job device, and reports every one (a failure doesn't stop the rest). */
 export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Promise<DeviceRun[]> {
   const read = (file: string) => readFileSync(file, "utf8");
   const runs: DeviceRun[] = [];
-  // Per platform: null once installed (or nothing to install), else why the install failed.
-  const installed = new Map<Platform, string | null>();
-  const install = async (platform: Platform): Promise<string | null> => {
-    if (!installed.has(platform)) {
-      const command = deps.install?.[platform]?.trim();
-      if (!command) installed.set(platform, null);
-      else {
-        const report = await deps.run(command, platform);
-        installed.set(platform, report.passed ? null : (report.results[0]?.output ?? "").trim().slice(-2500) || "it failed with no output");
-      }
+  const installFor = (test: string, platform: Platform): string | undefined =>
+    (deps.builds?.[platform]?.find(b => b.tests.includes(path.basename(test, ".yaml")))?.install ?? deps.install?.[platform])?.trim() || undefined;
+  // Per platform, what is on the device now: the command that put it there, and why it failed (null: it worked).
+  const installed = new Map<Platform, { command: string; error: string | null }>();
+  const install = async (platform: Platform, command: string | undefined): Promise<string | null> => {
+    if (!command) return null;
+    if (installed.get(platform)?.command !== command) {
+      const report = await deps.run(command, platform, DEVICE_INSTALL_TIMEOUT_MS);
+      installed.set(platform, { command, error: report.passed ? null : (report.results[0]?.output ?? "").trim().slice(-2500) || "it failed with no output" });
     }
-    return installed.get(platform)!;
+    return installed.get(platform)!.error;
   };
   for (const test of tests.slice(0, MAX_DEVICE_TESTS)) {
     let text: string;
@@ -153,13 +159,20 @@ export async function runDeviceTests(tests: string[], deps: DeviceTestDeps): Pro
     if (physicalOnlyTest(test)) { runs.push(refuse("it's for a physical phone (its name starts with ios-device-), and job devices are simulators")); continue; }
     const unsafe = unsafeTest(text);
     if (unsafe) { runs.push(refuse(unsafe)); continue; }
-    const notInstalled = await install(platform);
+    const command = installFor(test, platform);
+    const notInstalled = await install(platform, command);
     if (notInstalled) {
       runs.push({ test, platform, ok: false, output: `Not run: the runner couldn't build and install the app on the ${platform} job device (devices.${platform}.install):\n${notInstalled}` });
       continue;
     }
-    const report = await deps.run(testCommand(test, platform, deps.out), platform);
+    const report = await deps.run(testCommand(test, platform, deps.out), platform, DEVICE_TEST_TIMEOUT_MS);
     const result = report.results[0];
+    // With no install command the app is only there if the builder left it. When it isn't, that's isobot's setup, not
+    // the change: say what is missing instead of failing the test, which would retry on fresh devices to no end.
+    if (!command && !report.passed && NOT_LAUNCHED.test(result?.output ?? "")) {
+      runs.push(refuse(`the app couldn't be opened, and isobot has no command to install it on ${platform} (set devices.${platform}.install for this repository in isobot's config)`));
+      continue;
+    }
     runs.push({ test, platform, ok: report.passed, output: (result?.output ?? "").slice(-3000) });
   }
   return runs;

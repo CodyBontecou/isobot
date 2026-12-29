@@ -234,3 +234,28 @@ test("time.md is retired: its Discord tickets go to screentime.md, which replace
   assert.equal(policyFor(config, "codybontecou/time.md").autonomy, "off");
   assert.equal(config.discordCategories["time.md"], "codybontecou/screentime.md");
 });
+
+/**
+ * Repositories whose job devices have no install command yet: their e2e tests run only if the builder left the app
+ * installed, and are otherwise reported as not run. Give a repository its `install` and take it off; add none.
+ */
+const WITHOUT_INSTALL = ["codybontecou/imghost ios", "isolated-tech/thumble android", "isolated-tech/thumble ios"];
+
+test("every job device has a command that installs the app (screentime.md had none for iOS, so its tests failed at launch)", () => {
+  const missing = Object.entries(loadConfig().repos).flatMap(([name, policy]) =>
+    (["ios", "android"] as const).filter(p => policy.devices?.[p] && !policy.devices[p]!.install).map(p => `${name.toLowerCase()} ${p}`));
+  assert.deepEqual(missing.sort(), WITHOUT_INSTALL);
+});
+
+test("devices.<platform>.builds is checked", () => {
+  const withBuilds = (builds: unknown) => {
+    const config = loadConfig();
+    config.repos["codybontecou/screentime.md"].devices!.ios!.builds = builds as never;
+    return () => validateConfig(config);
+  };
+  assert.doesNotThrow(withBuilds([{ tests: ["a"], install: "make a" }]));
+  assert.throws(withBuilds([{ tests: [], install: "make a" }]), /builds needs tests/);
+  assert.throws(withBuilds([{ tests: ["a.yaml"], install: "make a" }]), /builds needs tests/);
+  assert.throws(withBuilds([{ tests: ["a"], install: " " }]), /builds needs install/);
+  assert.throws(withBuilds([{ tests: ["a"], install: "x" }, { tests: ["a"], install: "y" }]), /names a twice/);
+});

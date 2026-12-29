@@ -19,7 +19,7 @@ test("polling GETs are sent as conditional requests, and a 304 is answered from 
     if ((init?.method ?? "GET") !== "GET") return new Response(JSON.stringify({ id: 1 }), { status: 201, headers: { "content-type": "application/json" } });
     const etag = `"v${version}"`;
     if (headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag } });
-    return new Response(JSON.stringify({ number: 5, state: version === 1 ? "open" : "closed", merged: false, head: { sha: "h", ref: "b" }, html_url: "u", merge_commit_sha: null }),
+    return new Response(JSON.stringify({ number: 5, state: version === 1 ? "open" : "closed", merged: false, head: { sha: "h", ref: "b" }, base: { ref: "main" }, html_url: "u", merge_commit_sha: null }),
       { status: 200, headers: { "content-type": "application/json", etag } });
   }) as typeof fetch;
   const gh = new GitHub("t", async () => {}, fetchImpl);
