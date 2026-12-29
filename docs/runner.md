@@ -1877,6 +1877,8 @@ that (`runner/src/issueHygiene.ts`):
    issue, and doesn't count against `maxProposalsPerTriage`. A report on a closed issue isn't reopened: a report
    after a fix most often predates its release. The digest flags it ("reported again after it was closed") so you
    can reopen it if the fix is out. A GitHub issue someone filed gets a pointer to the existing one and stays open.
+   These comments carry an `<!-- isobot:report:… -->` marker, not the proposal marker: the build task is only ever
+   the issue body or a real `## isobot proposal` comment, never a joined report or pointer.
 2. **The builder** gets the same list and may stop with `Duplicate of #n:` (see
    [When things go wrong](#when-things-go-wrong)).
 3. **The issue sweep** (duty `issue-sweep`, every 30 minutes, `issueSweep: false` turns it off): for each issue

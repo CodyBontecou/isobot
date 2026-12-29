@@ -563,6 +563,8 @@ test("triage records who reported each issue, folds same-batch reports in, and a
   assert.deepEqual(reportersOf(store, "codybontecou", "time.md", 1)?.reporters.map(r => r.item), ["email:me@gmail.com:7:42"]);
   const comments = github.commentsFor("codybontecou", "time.md", 1).join("\n");
   assert.match(comments, /Another report of this problem/);
+  assert.match(comments, /<!-- isobot:report:email:/);
+  assert.doesNotMatch(comments, /<!-- isobot:triage:email:/, "a joined report is never marked as a proposal");
   assert.doesNotMatch(comments, /isobot:reporter|uidvalidity/i, "the reporter record itself never goes in the issue");
   assert.ok(store.isSeen("triage", "email:me@gmail.com:7:42"));
 });

@@ -262,6 +262,14 @@ const LEASE_RENEW_MS = 10 * 60_000;
 /** Job states in which this runner holds the issue's claim. */
 const HELD_STATES = ["queued", "blocked", "building", "awaiting_ci"];
 export const PROPOSAL_MARKER = "<!-- isobot:triage:";
+/** Marks triage's "another report" and "same problem as #n" comments: outsider-derived text, never a proposal. */
+export const REPORT_MARKER = "<!-- isobot:report:";
+export const PROPOSAL_HEADING = "## isobot proposal";
+
+/** Whether a comment is a real proposal written by triage's propose(), not a joined report or pointer. */
+export function isProposalComment(body: string): boolean {
+  return body.startsWith(PROPOSAL_HEADING) && body.includes(PROPOSAL_MARKER) && !body.includes(REPORT_MARKER);
+}
 
 /** What the builder is asked to do, where it came from, and a fingerprint to detect edits. */
 export interface TaskSource {
@@ -1227,7 +1235,7 @@ export class Pipeline {
   async taskFor(issue: Issue): Promise<TaskSource> {
     const viewer = await this.ownLogins();
     const comments: IssueComment[] = await this.deps.github.issueComments(issue.owner, issue.repo, issue.number);
-    const proposal = comments.filter(c => isOneOf(c.author, viewer) && c.body.includes(PROPOSAL_MARKER)).at(-1);
+    const proposal = comments.filter(c => isOneOf(c.author, viewer) && isProposalComment(c.body)).at(-1);
     const kind = this.kindOf(issue.owner, issue.repo, issue);
     const policy = this.policyOf(issue.owner, issue.repo, kind);
     let task = buildTask(proposal ? { ...issue, body: proposal.body } : issue, policy);
