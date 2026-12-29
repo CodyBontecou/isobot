@@ -64,7 +64,7 @@ test("only the allowlist can approve, and bots and other emoji are ignored", asy
 });
 
 test("a repo that moved to another owner is recognised by its links under either name", async () => {
-  for (const repo of ["GitSync.md", "whereday", "vox.md"]) for (const owner_ of ["codybontecou", "isolated-tech"]) {
+  for (const repo of ["GitSync.md", "whereday", "vox.md", "health-md"]) for (const owner_ of ["codybontecou", "isolated-tech"]) {
     const w = world();
     await handleApproveReaction(client, reaction(w, { content: `https://github.com/${owner_}/${repo}/issues/7` }), owner, true, w.deps);
     assert.deepEqual(w.calls, [`get ${repo}#7`, `add ${repo}#7 isobot:ready`], `${owner_}/${repo}`);
