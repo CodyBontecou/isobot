@@ -815,7 +815,7 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "deploy.yml" },
         "openseoProjectId": "628a4296-f7f0-45fb-9652-73c134e3275a",
-        "perWeek": 0,
+        "perWeek": 1,
         "allowedPaths": [
           "content/tutorials/*.mdx",
           "content/tutorials.generated.json",
