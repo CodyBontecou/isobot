@@ -15,6 +15,9 @@
 --   isobot_stores   isobot: Store Numbers    Opens the "app stores" tab (`runner stores --watch`): App Store + Google Play
 --                                            money, downloads and subscriptions from what the runner already keeps,
 --                                            or shows it if it's open
+--   isobot_managed  isobot: Managed Apps     Opens the "managed" tab (`runner managed --watch`): every app and site isobot
+--                                            manages, by area (SEO, AEO, websites, ASO, security, releases…), and what
+--                                            needs you, or shows it if it's open
 --
 -- Every change goes through the runner's own CLI (`runner job`, `say`, `pause`, `resume`), so it is the same label
 -- change the board and Discord make, and it lands on the job's timeline.
@@ -309,6 +312,39 @@ rex.action{
       } },
     })
     if not res then error("isobot: couldn't open the store numbers: " .. tostring(err), 0) end
+    show(ctx, sid, res.window_id)
+    return { session_id = sid, window_id = res.window_id }
+  end,
+}
+
+-- ── Managed apps ─────────────────────────────────────────────────────────────
+
+local MANAGED_TAB = "managed"
+
+rex.action{
+  name = "isobot_managed",
+  title = "isobot: Managed Apps",
+  description = "Every app and site isobot manages, by area: builds, releases, SEO, AEO, websites, ASO, pricing, security",
+  category = "isobot",
+  keywords = "managing apps sites websites seo aeo aso security pricing parity growth ads translations areas dashboard overview",
+  run = function(ctx)
+    local sid, wid = find_tab(MANAGED_TAB)
+    if sid then
+      show(ctx, sid, wid)
+      return { session_id = sid, window_id = wid }
+    end
+    sid = session_named("isobot") or ctx.session_id
+    if not sid then error("isobot: no session to open the managed apps in", 0) end
+    local res, err = rex.call("session.new_window", {
+      session_id = sid,
+      window_label = MANAGED_TAB,
+      layout = { block = {
+        flavor = "com.superlogical.terminal.shell",
+        label = MANAGED_TAB,
+        options = { cwd = ROOT, command = { NODE, MAIN, "managed", "--watch" } },
+      } },
+    })
+    if not res then error("isobot: couldn't open the managed apps: " .. tostring(err), 0) end
     show(ctx, sid, res.window_id)
     return { session_id = sid, window_id = res.window_id }
   end,

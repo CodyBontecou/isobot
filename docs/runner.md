@@ -64,6 +64,7 @@ doesn't propose your whole backlog.
 | --- | --- |
 | `status` | Whether the runner is alive (heartbeat), what it's building, pauses, recent jobs |
 | `queue [--json \| --watch [seconds]]` | What's building, queued (in start order), waiting on CI or review, and failed in the last 48 h, on every runner. `--watch` redraws it and reports to the terminal tab ([in Rex](#the-queue-in-rex)) |
+| `managed [--json \| --watch [seconds]]` | Every app and site isobot manages, by area, with what needs you ([Managed apps](#managed-apps)) |
 | `job <approve \| stop \| retry \| dismiss> <repo#n>` | The board's task buttons from the terminal: the same label change, on the job's timeline |
 | `pause` / `resume` | Stop or restart claiming new work |
 | `drain [minutes]` | Pause, then wait for running builds to finish (default 15 min); exits 3 if some still run |
@@ -96,7 +97,7 @@ doesn't propose your whole backlog.
 dofile(os.getenv("HOME") .. "/dev/isobot/runner/rex/isobot.lua")
 ```
 
-It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds four
+It runs from the live checkout, so changes arrive with the runner's [self-update](#self-update). It adds five
 command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 | Action | Does |
@@ -105,6 +106,31 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 | `isobot_manage`, **isobot: Manage a Job…** | Pick a building, queued, failed or waiting job, then open its issue or PR (in the app you ran it from, via `client.url.open`), open it in Claude Code, follow its timeline in a tab, send isobot a note (`say`), build it again, stop it, or dismiss it (asks first). It loops so you can work through several; Esc ends it. `rex do isobot_manage job=owner/repo#n action=stop` skips the menus |
 | `isobot_pause`, **isobot: Pause or Resume** | `runner pause` / `resume` on this Mac |
 | `isobot_stores`, **isobot: Store Numbers** | Opens the "app stores" tab (`runner stores --watch 300`, runner/src/storesView.ts), or shows it if it's open: every app's App Store and Google Play numbers in one view, read from what the runner already keeps in runner.sqlite (the board's Growth series, `buildMetrics`), so it makes no store calls and reads in well under a second. **Money**: the newest day, 7/30/90 days against the period before, the month so far against the same days last month, the year, Apple MRR with paid and trial counts, Play active subscriptions, and a daily proceeds sparkline. **By app**: proceeds, downloads, subscriptions, trials and MRR per app and store. **Downloads**: page views/visitors, downloads, conversion, installs, removals, sessions, active devices, 30-day trend. **Subscriptions**: active plans and the last 28 days of Apple trial events (conversion, cancels, renewals, refunds). **Months**: both stores per month. Money is USD proceeds after the stores' cut; each store's windows end on its own newest report day, and a comparison is left out when the kept days (120) don't cover it. ↑/↓, wheel, Tab or 1–5 jump to a section, `p` cycles 7/30/90 days, `r` re-reads, `o` opens the board's Growth view. `runner stores --json` prints the same snapshot |
+| `isobot_managed`, **isobot: Managed Apps** | Opens the "managed" tab (`runner managed --watch`), or shows it if it's open: which apps and sites isobot manages, and in which areas ([below](#managed-apps)) |
+
+#### Managed apps
+
+`runner managed --watch` (`runner/src/managedView.ts`) answers "what does isobot look after, and is it going well?".
+The grid has a row per configured repository and a column per area: builds, App Store and Play releases, SEO, AEO (AI
+answers), websites, ASO, pricing, growth, Apple Ads, security, crashes, parity, nightly e2e, translations, experiments
+and the job board. Tab turns it round: each area with the apps under it. The selected cell is spelled out at the bottom:
+what isobot may do there, its last and next run, what it found, and what to do when it's stuck.
+
+| Mark | Means |
+| --- | --- |
+| ● on | It acts, and it ran when it should |
+| ◐ running now | A build or release is under way |
+| ◌ watches only | It measures and reports but changes nothing (Apple Ads in `report`, a site with `perWeek: 0`) |
+| ! needs you | A proposal waits for your ✅, a bet or a security step only you can do, merges paused after a bad one |
+| ✕ stopped | It gave up (translation PRs failing CI), its last run failed, or it's overdue |
+| … no run yet | Set up, nothing recorded |
+| · | Not managed: the repository's config has no block for it |
+
+Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
+the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
+runner.sqlite, which every runner shares, so it makes no API calls and changes nothing. A new duty that works per
+repository needs an entry in `AREAS` and its cell in `managedSnapshot`. `managed` alone prints both views; `--json` the
+snapshot.
 
 #### Claude Code conversations about a job
 

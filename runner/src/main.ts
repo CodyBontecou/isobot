@@ -76,6 +76,7 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
+import { managedSnapshot, managedText, runManagedTui } from "./managedView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
 import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, type SessionStoreClient, type StoredSession } from "./sessionStore.js";
@@ -2218,6 +2219,11 @@ const HELP = `isobot runner
                       App Store and Google Play money, downloads and subscriptions from the numbers the runner already
                       keeps (no store calls). --watch is a full-screen view that re-reads every 300 s by default
                       (Rex: "isobot: Store Numbers", runner/rex/isobot.lua)
+  managed [--json | --watch [seconds]]
+                      Every app and site isobot manages, by area (builds, releases, SEO, AI answers, websites, ASO,
+                      pricing, security…): what it may do there, when it last ran, and what needs you. Reads what the
+                      runner already keeps. --watch is a full-screen view that re-reads every 30 s by default
+                      (Rex: "isobot: Managed Apps", runner/rex/isobot.lua)
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
                       lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
@@ -2331,6 +2337,12 @@ const HELP = `isobot runner
                       Review the job board queue now (sync; the first board, or the one named), or print each
                       board's last review (checkin, the default)`;
 
+/** Opens a link from a terminal view: in Rex, on the device whose app shows the tab; elsewhere, on this Mac. */
+function openLink(url: string): void {
+  const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", url], { timeout: 15_000 }).status === 0 : false;
+  if (!viaRex) spawnSync("/usr/bin/open", [url], { timeout: 15_000 });
+}
+
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "help";
   if (command === "help" || command === "--help") return console.log(HELP);
@@ -2409,14 +2421,17 @@ async function main(): Promise<void> {
       const seconds = Number(args[watch + 1] ?? 300);
       if (!(seconds >= 5 && seconds <= 3600)) throw new Error("Usage: stores --watch [seconds, 5-3600]");
       const board = `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/?view=growth`;
-      return runStoresTui({
-        read, seconds,
-        // In Rex, `rex open` opens it on the device whose app shows the tab; elsewhere, on this Mac.
-        open: async () => {
-          const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", board], { timeout: 15_000 }).status === 0 : false;
-          if (!viaRex) spawnSync("/usr/bin/open", [board], { timeout: 15_000 });
-        },
-      });
+      return runStoresTui({ read, seconds, open: async () => openLink(board) });
+    }
+    case "managed": {
+      const args = process.argv.slice(3);
+      const read = () => managedSnapshot(rt.config, rt.store);
+      if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));
+      const watch = args.indexOf("--watch");
+      if (watch === -1) return console.log(managedText(read(), { width: process.stdout.columns ?? 160, color: Boolean(process.stdout.isTTY) }));
+      const seconds = Number(args[watch + 1] ?? 30);
+      if (!(seconds >= 5 && seconds <= 3600)) throw new Error("Usage: managed --watch [seconds, 5-3600]");
+      return runManagedTui({ read, seconds, open: openLink, board: `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/` });
     }
     case "queue": {
       const args = process.argv.slice(3);
