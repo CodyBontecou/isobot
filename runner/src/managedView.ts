@@ -7,7 +7,7 @@ import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
 import type { JobReviewSnapshot } from "./jobReview.js";
-import { canSwitchOn, describeEdit, isSwitchable, NEEDS, REPO, type EditProgress, type ManagedEdit, type SavedEdit } from "./managedEdit.js";
+import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
 import type { NightlyReport } from "./nightlyE2e.js";
 import { activeHold } from "./outcomes.js";
 import type { ParitySnapshot } from "./parity.js";
@@ -37,7 +37,9 @@ export type CellState = "on" | "running" | "watch" | "you" | "stopped" | "new" |
 
 export interface Cell {
   /** A change made in this view and not saved yet. */
-  staged?: "on" | "off";
+  staged?: AreaMode | "add";
+  /** isobot is writing its setup: the open issue is `url`. */
+  settingUp?: boolean;
   state: CellState;
   /** What it covers: a host, the stores, the apps. */
   target: string;
@@ -91,6 +93,8 @@ export interface ManagedThing {
   cells: Partial<Record<AreaId, Cell>>;
   /** Areas not managed here that only need switching on. */
   canAdd: SwitchArea[];
+  /** For each switchable cell: its mode, and those Space goes through. */
+  modes: Partial<Record<AreaId, { now: AreaMode; can: AreaMode[] }>>;
 }
 
 export interface ManagedSnapshot {
@@ -424,7 +428,9 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       const was = cells[area];
       if (was) cells[area] = { ...was, state: "off", mode: "switched off; its setup is kept", next: null, problem: null };
     }
-    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo) };
+    const modes: ManagedThing["modes"] = {};
+    for (const area of Object.keys(cells)) if (isSwitchable(area)) modes[area] = areaModes(live, repo, area);
+    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo), modes };
   });
 
   // The most managed first, so the apps that matter most are at the top.
@@ -529,7 +535,7 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
       const cells = areas.map((a, i) => {
         row.push({ from: 2 + nameWidth + i * col, pick: { repo: t.repo, area: a.id } });
         const cell = t.cells[a.id as AreaId];
-        const text = !cell ? "·" : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
+        const text = !cell ? "·" : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
         if (here && a.id === state.area) return `${c("7", pad(text, col - 1))} `;
         if (cell?.staged) return pad(c("1;35", text), col);
         return pad(cell ? `${c(STATES[cell.state].color, text.slice(0, 1))}${c("2", text.slice(1))}` : c("2", text), col);
@@ -569,7 +575,7 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   const cell = thing.cells[area.id as AreaId];
   const head = `${c("1", thing.name)} ${c("2", "·")} ${c("1", area.name)}  ${c("2", thing.is.join(" · "))}`;
   if (!cell) {
-    const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `To switch it on it needs ${NEEDS[area.id]}; ask isobot or Claude to add it.`) : "";
+    const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `Space has isobot set it up: it needs ${NEEDS[area.id]}.`) : "";
     return [head, ...wrap(`Not managed here. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
   }
   const s = STATES[cell.state];
@@ -583,7 +589,7 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   };
   return [
     head,
-    ...(cell.staged ? [c("1;35", `→ ${cell.staged} once you save (s); Space takes it back`)] : []),
+    ...(cell.staged ? [c("1;35", cell.staged === "add" ? "→ isobot sets it up once you save (s); Space takes it back" : `→ ${cell.staged} once you save (s); Space goes on to the next, u takes everything back`)] : []),
     `${c(s.color, `${s.icon} ${s.text}`)}  ${cell.target}: ${cell.mode}${facts ? c("2", `  ${facts}`) : ""}`,
     ...(cell.problem ? long(cell.problem, 2).map(l => c(s.color, l)) : []),
     ...(cell.note ? long(cell.note, 3).map(l => c("2", l)) : []),
@@ -671,23 +677,34 @@ export function applyManagedKey(snap: ManagedSnapshot, before: ManagedState, key
 }
 
 /** The snapshot with staged edits marked, and apps being added as rows of their own. */
-export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[]): ManagedSnapshot {
-  if (!edits.length) return snap;
+export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], setups: readonly OpenSetup[] = []): ManagedSnapshot {
+  if (!edits.length && !setups.length) return snap;
   const things = snap.things.map(t => ({ ...t, cells: { ...t.cells } }));
   const blank = (mode: string): Cell => ({ state: "new", target: "", mode, last: null, next: null, note: null, problem: null, url: null });
+  for (const s of setups) {
+    const thing = things.find(t => t.repo.toLowerCase() === s.repo.toLowerCase());
+    if (thing && !thing.cells[s.area]) thing.cells[s.area] = { ...blank("isobot is writing its setup; you merge the PR"), target: "its setup", settingUp: true, url: s.url };
+  }
   for (const e of edits) {
     if (e.kind === "add") {
-      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
+      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
       continue;
     }
     const thing = things.find(t => t.repo === e.repo);
-    if (thing) thing.cells[e.area] = { ...(thing.cells[e.area] ?? blank("starts at its next scheduled run")), staged: e.on ? "on" : "off" };
+    if (!thing) continue;
+    if (e.kind === "setup") thing.cells[e.area] = { ...blank(`isobot works out ${NEEDS[e.area]}`), target: "its setup", note: e.details ? `you said: ${e.details}` : null, staged: "add" };
+    else thing.cells[e.area] = { ...(thing.cells[e.area] ?? blank("starts at its next scheduled run")), staged: e.mode };
   }
   return { ...snap, things };
 }
 
-/** Space on the selected square: stages the switch, or takes a staged one back. */
-export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot): { edits: ManagedEdit[]; message: string } {
+const MODE_TEXT: Record<AreaMode, string> = { on: "on", watch: "watch only: numbers and reports, no changes", off: "off" };
+
+/**
+ * Space on the selected square: on to its next mode (on, watch, off, as the area allows), back at the saved one after the
+ * last. An area that was never set up answers `ask`: what to ask the owner for before staging its setup.
+ */
+export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot, setups: readonly OpenSetup[] = []): { edits: ManagedEdit[]; message: string; ask?: { repo: string; area: SwitchArea; label: string } } {
   const { repo, area } = spot;
   const keep = (message: string) => ({ edits: [...edits], message });
   const thing = snap.things.find(t => t.repo === repo);
@@ -698,12 +715,19 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
     return area === "builds" ? { edits: edits.filter(e => e !== adding), message: `${repo} won't be added` } : keep("save this app first; its areas can be switched after that");
   }
   if (!isSwitchable(area)) return keep("Builds is what makes an app managed, so it can't be switched off here");
-  const staged = edits.find(e => e.kind === "toggle" && e.repo === repo && e.area === area);
-  if (staged) return { edits: edits.filter(e => e !== staged), message: `took back ${describeEdit(staged)}` };
-  const cell = thing.cells[area];
-  if (!cell && !thing.canAdd.includes(area)) return keep(`${name} can't just be switched on for ${thing.name}: it needs ${NEEDS[area]}`);
-  const edit: ManagedEdit = { kind: "toggle", repo, area, on: !cell || cell.state === "off" };
-  return { edits: [...edits, edit], message: `${describeEdit(edit)}: s saves, Space takes it back` };
+  const staged = edits.find(e => e.kind !== "add" && e.repo === repo && e.area === area);
+  const rest = edits.filter(e => e !== staged);
+  const modes = thing.modes[area];
+  if (!modes) {
+    if (staged) return { edits: rest, message: `took back ${describeEdit(staged)}` };
+    if (thing.canAdd.includes(area)) return { edits: [...rest, { kind: "set", repo, area, mode: "on" }], message: `${thing.name} ${name}: on; s saves` };
+    if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return keep(`isobot is already setting up ${name} for ${thing.name}; Enter opens the task`);
+    return { ...keep(""), ask: { repo, area, label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
+  }
+  const at = staged?.kind === "set" ? staged.mode : modes.now;
+  const mode = modes.can[(modes.can.indexOf(at) + 1) % modes.can.length];
+  if (mode === modes.now) return { edits: rest, message: `${thing.name} ${name}: stays ${MODE_TEXT[mode]}` };
+  return { edits: [...rest, { kind: "set", repo, area, mode }], message: `${thing.name} ${name}: ${MODE_TEXT[mode]}; s saves, Space goes on` };
 }
 
 /** Typing into the prompt line; "enter" and "cancel" end it. */
@@ -730,7 +754,10 @@ export function repoFrom(text: string): string | null {
 /** Saving changes: absent, the view is read-only. */
 export interface ManagedEditor {
   lookUp: (repo: string) => Promise<{ checks: string[] }>;
-  save: (edits: ManagedEdit[]) => Promise<SavedEdit & { warning?: string }>;
+  /** `text` says what happened; `unsaved` edits stay staged. */
+  save: (edits: ManagedEdit[]) => Promise<{ saved?: SavedEdit; unsaved: ManagedEdit[]; text: string }>;
+  /** Areas isobot is setting up. */
+  setups: () => Promise<OpenSetup[]>;
   /** A change saved earlier that's still merging. */
   pending: () => Promise<SavedEdit | null>;
   follow: (saved: SavedEdit) => Promise<EditProgress>;
@@ -756,6 +783,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   let base: ManagedSnapshot | null = null;
   let snap: ManagedSnapshot | null = null;
   let edits: ManagedEdit[] = [];
+  let setups: OpenSetup[] = [];
   let prompt: { label: string; text: string; enter: (text: string) => void } | null = null;
   let busy = false;
   let quitting = false;
@@ -786,17 +814,17 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     const more = view.lines.length - top - page;
     const foot = prompt ? `\x1b[1m${prompt.label}\x1b[0m ${cut(prompt.text, Number.MAX_SAFE_INTEGER).slice(-Math.max(10, width - prompt.label.length - 3))}\x1b[7m \x1b[0m`
       : error ? `\x1b[31mread failed, showing the last read: ${line(error)}\x1b[0m` : message ? `\x1b[36m${message}\x1b[0m`
-      : edits.length ? `\x1b[1;35m${plural(edits.length, "change")} not saved\x1b[0m\x1b[2m · s save · u undo all · Space on/off · a add app · q quit\x1b[0m`
+      : edits.length ? `\x1b[1;35m${plural(edits.length, "change")} not saved\x1b[0m\x1b[2m · s save · u undo all · Space on/watch/off · a add app · q quit\x1b[0m`
       : progress ? `\x1b[36m${progress}\x1b[0m`
-      : `\x1b[2m↑↓←→ select · Space on/off · a add app · tab ${state.mode === "apps" ? "by area" : "by app"} · n next to look at · ⏎ open · b board · r refresh · q quit${more > 0 ? ` · ↓ ${more} more` : ""}\x1b[0m`;
+      : `\x1b[2m↑↓←→ select · Space on/watch/off · a add app · tab ${state.mode === "apps" ? "by area" : "by app"} · n next to look at · ⏎ open · b board · r refresh · q quit${more > 0 ? ` · ↓ ${more} more` : ""}\x1b[0m`;
     out.write(`\x1b[?2026h\x1b[H${[managedHeader(snap, true), "", ...body, ...detail, legend(true), foot].slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
   };
   const refresh = () => {
-    try { base = options.read(); snap = withEdits(base, edits); error = null; } catch (e) { error = (e as Error).message; }
+    try { base = options.read(); snap = withEdits(base, edits, setups); error = null; } catch (e) { error = (e as Error).message; }
     draw();
   };
 
-  const stage = (next: ManagedEdit[]) => { edits = next; if (base) snap = withEdits(base, edits); };
+  const stage = (next: ManagedEdit[]) => { edits = next; if (base) snap = withEdits(base, edits, setups); };
   /** One slow step at a time (GitHub), with the view still drawn. */
   const work = (what: string, step: () => Promise<string>) => {
     if (busy) { message = "still working on the last one"; return; }
@@ -812,7 +840,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     try {
       const now = await options.edit.follow(saved);
       progress = line(now.text);
-      if (now.state !== "waiting") saved = null;
+      // The "opened…" line would hide how it ended.
+      if (now.state !== "waiting") { saved = null; if (!busy) message = ""; }
     } catch (e) { progress = `couldn't check #${number}: ${line((e as Error).message, 120)}`; }
     following = false;
     draw();
@@ -839,11 +868,14 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     const sending = edits;
     const result = await edit.save(sending);
     // Only what was sent: a switch flipped while saving stays staged.
-    stage(edits.filter(e => !sending.includes(e)));
-    saved = result;
-    progress = `#${result.number} merges when CI passes (about 3 min)`;
-    return result.warning ? `opened ${result.url}, but ${result.warning}` : `opened ${result.url}; it merges when CI passes, then the runners pick it up`;
+    stage(edits.filter(e => !sending.includes(e) || result.unsaved.includes(e)));
+    if (result.saved) { saved = result.saved; progress = `#${saved.number} merges when CI passes (about 3 min)`; }
+    if (sending.some(e => e.kind === "setup")) void readSetups();
+    return result.text;
   });
+  const readSetups = async () => {
+    try { setups = await options.edit!.setups(); stage(edits); draw(); } catch { /* the next read tries again */ }
+  };
 
   out.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h");
   let timer: NodeJS.Timeout | undefined;
@@ -886,7 +918,19 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
           if (!snap || !base) continue;
           if (key === "toggle" || key === "add" || key === "save" || key === "undo") {
             if (!options.edit) { message = "this view is read-only"; continue; }
-            if (key === "toggle") { state = settle(snap, state); const next = toggleEdit(base, edits, state); stage(next.edits); message = next.message; }
+            if (key === "toggle") { state = settle(snap, state); 
+              const next = toggleEdit(base, edits, state, setups);
+              stage(next.edits);
+              message = next.message;
+              if (next.ask) {
+                const { repo, area, label } = next.ask;
+                prompt = { label, text: "", enter: details => {
+                  stage([...edits, { kind: "setup", repo, area, details: details.trim() }]);
+                  message = `s saves it: a public task for isobot, in your name; you merge its PR`;
+                } };
+                break;
+              }
+            }
             else if (key === "undo") { message = edits.length ? `took back ${plural(edits.length, "change")}` : "nothing to take back"; stage([]); }
             else if (key === "save") { if (edits.length) save(options.edit); else message = "nothing to save"; }
             else if (busy) message = "still working on the last one";
@@ -913,7 +957,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     refresh();
     timer = setInterval(refresh, options.seconds * 1000);
     void options.edit?.pending().then(open => { if (open) { saved = open; void follow(); } }, () => undefined);
+    if (options.edit) void readSetups();
     // Once a minute: gh's hourly limit is shared with everything else on this Mac.
-    followTimer = setInterval(() => void follow(), 60_000);
+    followTimer = setInterval(() => { void follow(); if (setups.length) void readSetups(); }, 60_000);
   });
 }

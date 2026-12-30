@@ -76,7 +76,7 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
-import { followEdit, lookUp, openEdit, saveEdits } from "./managedEdit.js";
+import { fileSetups, followEdit, lookUp, openEdit, openSetups, saveEdits, type ManagedEdit, type SetupEdit } from "./managedEdit.js";
 import { managedSnapshot, managedText, runManagedTui, type ManagedEditor } from "./managedView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
@@ -2356,15 +2356,28 @@ function managedEditor(rt: Runtime): ManagedEditor | undefined {
     lookUp: repo => lookUp(github, repo),
     pending: () => openEdit(deps),
     follow: saved => followEdit(deps, saved),
+    setups: () => openSetups(deps),
     save: async edits => {
-      const saved = await saveEdits(deps, edits);
+      const setups = edits.filter((e): e is SetupEdit => e.kind === "setup");
+      const changes = edits.filter(e => e.kind !== "setup");
+      const saved = changes.length ? await saveEdits(deps, changes) : undefined;
+      const text: string[] = saved ? [`opened ${saved.url}; it merges when CI passes${saved.warning ? `, but ${saved.warning}` : ""}`] : [];
       const failed: string[] = [];
-      for (const e of edits) {
+      for (const e of changes) {
         if (e.kind !== "add") continue;
         const [owner, repo] = e.repo.split("/");
         await github.ensureLabels(owner, repo, rt.config.labels).catch(() => failed.push(e.repo));
       }
-      return failed.length ? { ...saved, warning: [saved.warning, `couldn't create isobot's labels in ${failed.join(", ")} (runner setup does it)`].filter(Boolean).join("; ") } : saved;
+      if (failed.length) text.push(`couldn't create isobot's labels in ${failed.join(", ")} (runner setup does it)`);
+      // The config change is already open, so a setup that can't be filed must not lose it.
+      let unsaved: ManagedEdit[] = [];
+      if (setups.length) {
+        const r = await fileSetups(deps, setups, rt.config.labels.ready).catch((e: Error) => ({ filed: [], failed: setups, error: e.message }));
+        unsaved = r.failed;
+        if (r.filed.length) text.push(`isobot is setting up ${r.filed.length}: ${r.filed.map(f => f.url).join(" ")}`);
+        if (r.failed.length) text.push(`${r.failed.length} not filed, still staged: ${r.error}`);
+      }
+      return { saved, unsaved, text: text.join("; ") };
     },
   };
 }

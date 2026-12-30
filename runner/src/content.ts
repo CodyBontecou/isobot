@@ -618,6 +618,7 @@ export class ContentTrain {
   /** The weekly Search Console report, on `reportWeekday` once research hours start. */
   async report(site: Site, force = false): Promise<string | null> {
     const { store } = this.deps;
+    if (!force && !areaOn(this.deps.config, `${site.owner}/${site.repo}`, "seo")) return null;
     const now = this.now();
     const weekday = this.limits.reportWeekday;
     const key = this.key(site, "report");

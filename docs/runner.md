@@ -133,19 +133,24 @@ runner.sqlite, which every runner shares, so reading it makes no API calls. A ne
 repository needs an entry in `AREAS` and its cell in `managedSnapshot`. `managed` alone prints both views; `--json` the
 snapshot.
 
-**Changing it from the tab** ([managedEdit.ts](../runner/src/managedEdit.ts)). Space switches the selected area on or
-off for that app and `a` adds an app; both are only staged (`→ off`) until `s` saves them, and `u` or a second Space
-takes them back. A save is one pull request to `runner/config/isobot.json`, opened from `main` and merged by GitHub once
+**Changing it from the tab** ([managedEdit.ts](../runner/src/managedEdit.ts)). Space takes the selected area
+to its next mode for that app (on, watch, off) and `a` adds an app; both are only staged (`→ off`) until `s` saves them,
+and `u` takes them back. A save is one pull request to `runner/config/isobot.json`, opened from `main` and merged by GitHub once
 CI passes; the runners then pick it up like any config change. The tab follows it (one check a minute, bringing the
 branch up to date if `main` moved) and one save has to merge before the next.
 
 - **Off** is `"off": ["seo", "pricing"]` in the app's block, and its setup stays, so back on is one key. `policyFor`
   takes the switched-off blocks out, and duties that list repositories themselves ask `areaOn`: a new duty needs one or
-  the other. SEO, ASO and pricing keep reading their numbers and sending their weekly reports, because AEO, crashes and
-  growth use them, but write nothing (SEO: no new pieces). A Play rollout already under way still finishes, or halts on
+  the other. ASO and pricing still read their numbers, because crashes and growth use them, but post and change nothing.
+  A Play rollout already under way still finishes, or halts on
   crashes. Builds can't be switched off here.
-- **On** for an area that was never set up works when it needs nothing else (growth for an app with pricing,
-  translations). For the others the tab says which block is missing.
+- **Watch** is `"watch": ["seo", "aso"]`, for SEO, ASO and pricing: numbers and weekly reports, no changes. Apple Ads
+  watch or act for the whole account (`appleAds.autonomy`), so per app they only switch off. SEO for a site whose
+  `perWeek` is 0 already watches; switched on, it gets 1 piece a week.
+- **An area that was never set up** goes on at once when it needs nothing else (growth for an app with pricing,
+  translations). For the others Space asks for what you know (a site, a store id), and the save files an
+  `isobot:ready` issue in this repository from your account: isobot writes the block and opens a PR **you** merge. The
+  square shows `… add` meanwhile. The issue is public.
 - **Adding an app** takes `owner/repo` or a GitHub link, checks isobot can read it (its GitHub App has to be installed
   there), and suggests a test command from what's in its root. It starts at `"autonomy": "pr"`: isobot opens PRs and you
   merge them. This repository is public, so a private app's name becomes public with it.

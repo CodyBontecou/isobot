@@ -1,19 +1,26 @@
 import { isDeepStrictEqual } from "node:util";
-import { SWITCHABLE, validateConfig, type RepoPolicy, type RunnerConfig, type SwitchArea } from "./config.js";
+import { SWITCHABLE, validateConfig, WATCHABLE, type RepoPolicy, type RunnerConfig, type SwitchArea, type WatchArea } from "./config.js";
 import type { GitHubApi } from "./github.js";
 
 /**
- * Changing what isobot manages from `runner managed`: areas switched on or off per app, and new apps.
+ * Changing what isobot manages from `runner managed`: areas switched on, to watching or off per app, areas an app
+ * doesn't have yet, and new apps.
  *
  * The config is the one place that says what's managed, so a save is a pull request to runner/config/isobot.json that
  * merges itself once CI passes. Every runner then picks it up as it does any config change (selfUpdate.ts on the Macs,
  * deploy-cloud.yml for the control container). The live checkout is never written.
  *
+ * An area that was never set up needs facts a switch can't hold (a site, store ids, where code lives). Switching one on
+ * files an issue in isobot's own repository, from the owner's account, for isobot to write the block; the owner merges it.
+ *
  * Edits are made to the file's text, so its hand formatting stays; editConfig checks the result against the same edit
  * made to the parsed config, and refuses anything else.
  */
+export type AreaMode = "on" | "watch" | "off";
+export type SetupEdit = { kind: "setup"; repo: string; area: SwitchArea; details: string };
 export type ManagedEdit =
-  | { kind: "toggle"; repo: string; area: SwitchArea; on: boolean }
+  | { kind: "set"; repo: string; area: SwitchArea; mode: AreaMode }
+  | SetupEdit
   | { kind: "add"; repo: string; checks: string[] };
 
 export const CONFIG_PATH = "runner/config/isobot.json";
@@ -22,7 +29,7 @@ export const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.{1,2}$)[\w.-]+$/;
 export const isSwitchable = (area: string): area is SwitchArea => (SWITCHABLE as readonly string[]).includes(area);
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
-/** What an app has to have before an area can be switched on, for areas that need more than a switch. */
+/** What an area needs in the config before it can run, for areas that need more than a switch. */
 export const NEEDS: Record<SwitchArea, string> = {
   ios: "a train block (its App Store id and how to build it)",
   play: "a playTrain block (its package name and how to build it)",
@@ -41,6 +48,38 @@ export const NEEDS: Record<SwitchArea, string> = {
   tests: "an experiments block (its site and how to read results)",
   jobs: "a jobReview block (its site and queue)",
 };
+
+/** What to ask the owner for when an area is set up; isobot looks for the rest itself. */
+export const ASKS: Record<SwitchArea, string> = {
+  ios: "App Store id", play: "Play package name", seo: "site, e.g. example.com", aeo: "site, e.g. example.com", site: "site, e.g. example.com",
+  aso: "App Store id or Play package", pricing: "App Store id or Play package", growth: "App Store id or Play package", ads: "App Store id",
+  security: "anything to know", crashes: "App Store id or Play package", parity: "anything to know", e2e: "anything to know",
+  i18n: "anything to know", tests: "site, e.g. example.com", jobs: "site, e.g. example.com",
+};
+
+/** The mode a set-up area is in, and those it can be switched between, in Space's order. */
+export function areaModes(config: RunnerConfig, repo: string, area: SwitchArea): { now: AreaMode; can: AreaMode[] } {
+  const policy = Object.entries(config.repos).find(([name]) => same(name, repo))?.[1] ?? {};
+  // What the setup itself does, before `off` and `watch`.
+  let on = true;
+  let can: AreaMode[] = ["on", "off"];
+  if (area === "seo") {
+    const c = policy.content;
+    on = Boolean(c && c.autonomy !== "off" && (c.perDay || c.perWeek));
+    // Without a content block only Search Console is watched, and there is nothing to write pages with.
+    can = c && c.autonomy !== "off" ? ["on", "watch", "off"] : ["watch", "off"];
+  } else if (area === "aso" || area === "pricing") {
+    const modes = area === "pricing" ? [policy.pricing?.autonomy] : [policy.aso?.autonomy, policy.aso?.play?.autonomy ?? policy.aso?.autonomy];
+    on = modes.some(m => (m ?? "propose") !== "report" && m !== "off");
+    can = on ? ["on", "watch", "off"] : ["watch", "off"];
+  } else if (area === "ads") {
+    // Whether ads act is one setting for the whole account (appleAds.autonomy).
+    on = config.appleAds?.autonomy === "auto";
+    can = [on ? "on" : "watch", "off"];
+  }
+  const now = policy.off?.includes(area) ? "off" : !on || (policy.watch as string[] | undefined)?.includes(area) ? "watch" : "on";
+  return { now, can };
+}
 
 /** Areas that aren't set up for `repo` but need nothing more than switching on. */
 export function canSwitchOn(config: RunnerConfig, repo: string): SwitchArea[] {
@@ -67,15 +106,31 @@ function editParsed(config: RunnerConfig, edit: ManagedEdit): void {
     return;
   }
   if (!name) throw new Error(`${edit.repo} isn't managed`);
+  if (edit.kind === "setup") throw new Error("a setup is a task, not a config change");
   const policy = config.repos[name];
   const off = new Set(policy.off ?? []);
-  if (!edit.on) off.add(edit.area);
-  else if (!off.delete(edit.area) && canSwitchOn(config, name).includes(edit.area)) {
+  const watch = new Set<string>(policy.watch ?? []);
+  const wasOff = off.delete(edit.area);
+  watch.delete(edit.area);
+  const write = () => {
+    if (off.size) policy.off = SWITCHABLE.filter(a => off.has(a));
+    else delete policy.off;
+    if (watch.size) policy.watch = WATCHABLE.filter(a => watch.has(a)) as WatchArea[];
+    else delete policy.watch;
+  };
+  if (edit.mode === "off") { off.add(edit.area); return write(); }
+  if (edit.mode === "on" && !wasOff && canSwitchOn(config, name).includes(edit.area)) {
     if (edit.area === "growth") policy.growth = {};
     else config.i18n!.repos = [name, ...config.i18n!.repos!];
+    return write();
   }
-  if (off.size) policy.off = SWITCHABLE.filter(a => off.has(a));
-  else delete policy.off;
+  write();
+  const { now, can } = areaModes(config, name, edit.area);
+  if (!can.includes(edit.mode)) throw new Error(`${edit.area} can't be set to ${edit.mode} for ${name}`);
+  if (now === edit.mode) return;
+  if (edit.mode === "watch") { watch.add(edit.area); return write(); }
+  // The setup itself only watches: its site writes no pieces. One a week is the slowest pace.
+  if (edit.area === "seo") policy.content!.perWeek = 1;
 }
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -101,9 +156,11 @@ export function editConfig(text: string, edits: readonly ManagedEdit[]): string 
       if (from === -1) throw new Error(`can't find ${name} in the config`);
       const start = from + open.length;
       const end = out.indexOf("\n    }", start);
-      // `off` always sits first in the block, where a reader sees it before the setup it switches off.
-      let block = out.slice(start, end).replace(/\n      "off": \[[^\]]*\],?/, "");
+      // `off` and `watch` always sit first in the block, where a reader sees it before the setup it switches off.
+      let block = out.slice(start, end).replace(/\n      "off": \[[^\]]*\],?/, "").replace(/\n      "watch": \[[^\]]*\],?/, "");
+      if (policy.content?.perWeek !== before.repos[name].content?.perWeek) block = block.replace(/("content": \{[\s\S]*?"perWeek": )0\b/, `$1${policy.content!.perWeek}`);
       if (policy.growth && !before.repos[name].growth) block = `\n      "growth": {},${block}`;
+      if (policy.watch) block = `\n      "watch": [${policy.watch.map(a => JSON.stringify(a)).join(", ")}]${block.trim() ? "," : ""}${block}`;
       if (policy.off) block = `\n      "off": [${policy.off.map(a => JSON.stringify(a)).join(", ")}]${block.trim() ? "," : ""}${block}`;
       out = out.slice(0, start) + block + out.slice(end);
       if ((want.i18n?.repos?.length ?? 0) > (before.i18n?.repos?.length ?? 0)) {
@@ -118,7 +175,8 @@ export function editConfig(text: string, edits: readonly ManagedEdit[]): string 
 
 export function describeEdit(edit: ManagedEdit): string {
   if (edit.kind === "add") return `Manage ${edit.repo} (isobot opens PRs, you merge)`;
-  return `${edit.repo}: ${edit.area} ${edit.on ? "on" : "off"}`;
+  if (edit.kind === "setup") return `${edit.repo}: set up ${edit.area}`;
+  return `${edit.repo}: ${edit.area} ${edit.mode === "watch" ? "only watches" : edit.mode}`;
 }
 
 /** Test commands guessed from what's in the repository's root; the owner confirms or edits them. */
@@ -170,6 +228,51 @@ export interface SaveDeps {
 }
 
 const BRANCH = "managed/";
+
+/** An area isobot is setting up: the open issue that asks for it. */
+export interface OpenSetup { repo: string; area: SwitchArea; url: string }
+const SETUP_TITLE = /^Managed apps: set up (\w+) for ([\w.-]+\/[\w.-]+)$/;
+
+/** Setups asked for and not finished. Only the owner's own issues count: anyone can open one with that title. */
+export async function openSetups(deps: Pick<SaveDeps, "gh" | "self">): Promise<OpenSetup[]> {
+  const issues = JSON.parse(await deps.gh(["issue", "list", "-R", deps.self, "--state", "open", "--author", "@me", "--limit", "200", "--json", "title,url"])) as { title: string; url: string }[];
+  return issues.flatMap(i => {
+    const m = SETUP_TITLE.exec(i.title);
+    return m && isSwitchable(m[1]) ? [{ repo: m[2], area: m[1], url: i.url }] : [];
+  });
+}
+
+export function setupIssue(edit: SetupEdit): { title: string; body: string } {
+  return {
+    title: `Managed apps: set up ${edit.area} for ${edit.repo}`,
+    body: `Switched on by the owner in \`runner managed\`: isobot should manage **${edit.area}** for \`${edit.repo}\`.
+
+It needs ${NEEDS[edit.area]}. From the owner: ${edit.details.trim() || "nothing more; find what it needs"}
+
+- Add it to \`${CONFIG_PATH}\`. Follow the fields in \`runner/src/config.ts\`, that area's page in \`docs/\`, and how the other apps are set up. Read the app's repository for what isn't given here (paths, ids, commands).
+- Start careful: for seo, aso and pricing add the area to the app's \`watch\` list, so it only reports until the owner switches it on.
+- Never guess an id, a site, a price or a credential. If one is missing and can't be found, change nothing and say exactly what the owner has to provide.
+- Change nothing else about this app or any other. \`npm test\` has to pass.`,
+  };
+}
+
+/** Files the setups as tasks for isobot, from the owner's account: its label is the approval. Returns those that failed. */
+export async function fileSetups(deps: Pick<SaveDeps, "gh" | "self">, setups: readonly SetupEdit[], readyLabel: string): Promise<{ filed: OpenSetup[]; failed: SetupEdit[]; error?: string }> {
+  const open = await openSetups(deps);
+  const filed: OpenSetup[] = [];
+  const failed: SetupEdit[] = [];
+  let error: string | undefined;
+  for (const s of setups) {
+    const there = open.find(o => same(o.repo, s.repo) && o.area === s.area);
+    if (there) { filed.push(there); continue; }
+    const { title, body } = setupIssue(s);
+    try {
+      const url = (await deps.gh(["issue", "create", "-R", deps.self, "--title", title, "--body", body, "--label", readyLabel])).trim().split("\n").at(-1)!;
+      filed.push({ repo: s.repo, area: s.area, url });
+    } catch (e) { failed.push(s); error = (e as Error).message; }
+  }
+  return { filed, failed, ...(error ? { error } : {}) };
+}
 
 /** Opens the pull request for the staged edits, set to merge when CI passes. */
 export async function saveEdits(deps: SaveDeps, edits: readonly ManagedEdit[]): Promise<SavedEdit & { warning?: string }> {
