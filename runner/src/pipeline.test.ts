@@ -2239,6 +2239,24 @@ test("an issue whose runner stopped renewing its claim is taken over and built a
   assert.ok(store.eventsSince(0, { jobId: "codybontecou/time.md#80" }).some(e => e.data?.type === "claim" && e.data.outcome === "adopted"));
 });
 
+test("a taken-over issue still waits for the issues that block it", async () => {
+  const { github, pipeline, store, builder, clock } = setup();
+  github.add(OWNER, NAME, 82, "Step 1", []);
+  github.add(OWNER, NAME, 83, "Step 2", ["isobot:building"], "Do the next thing\n\nBlocked by #82");
+  github.addComment(OWNER, NAME, 83, `🤖 isobot picked this up\n\n${leaseMarker("MacBook-Pro", new Date(clock.t - 5 * 60_000))}`);
+  await pipeline.adoptLapsed();
+  const id = "codybontecou/time.md#83";
+  assert.equal(store.get(id)!.state, "blocked");
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 0);
+
+  github.get(OWNER, NAME, 82).state = "closed";
+  clock.t += 3 * 60_000;
+  await pipeline.followUp();
+  await Promise.all(pipeline.startQueued());
+  assert.equal(builder.implementCalls, 1);
+});
+
 test("a taken-over issue with an open PR continues that PR's branch instead of starting over", async () => {
   const { github, pipeline, store, builder, clock } = setup();
   github.add(OWNER, NAME, 81, "Change", ["isobot:building"]);

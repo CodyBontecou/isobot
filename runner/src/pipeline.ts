@@ -524,13 +524,7 @@ export class Pipeline {
           const { release } = this.policyOf(owner, repo, kind);
           const extraSteps = [...(release.onMerge.length ? ["Release" as const] : []), ...(release.onShip.length ? ["Ship" as const] : [])];
           // "Blocked by #12" in the issue: claimed now, built once #12 is closed.
-          const blockers = await this.openBlockers(issue);
-          if (blockers.length) {
-            store.update(job.id, { state: "blocked" });
-            store.schedule(job.id, "blocked", new Date(this.now().getTime() + BLOCKED_POLL_MS), { on: blockers }, this.now());
-            store.event(job.id, "blocked", blockers.join(", "), { type: "blocked", v: 1, on: blockers });
-            await github.comment(owner, repo, issue.number, `⛓ Waiting on ${blockers.join(", ")}. isobot builds this once ${blockers.length === 1 ? "it's" : "they're all"} closed.`);
-            await this.feed(store.get(job.id)!, { phase: "blocked", title: issue.title, extraSteps, detail: `Waiting on ${blockers.join(", ")}` });
+          if (await this.holdIfBlocked(job, issue, extraSteps)) {
             claimed.push(job);
             continue;
           }
@@ -808,6 +802,11 @@ export class Pipeline {
           if (position && store.cursor(`notes-since:${job.id}`) === null) store.setCursor(`notes-since:${job.id}`, position.since);
           await this.listenForNotes(job);
           if (position) store.setCursor(`notes-read:${job.id}`, position.read);
+          // The last runner may have been waiting on other issues, not building.
+          if (!pr && await this.holdIfBlocked(store.get(job.id)!, issue)) {
+            adopted.push(store.get(job.id)!);
+            continue;
+          }
           await this.feed(store.get(job.id)!, { phase: "queued", title: issue.title, detail: `Taken over from \`${last.runner}\`` });
           adopted.push(store.get(job.id)!);
         } catch (error) {
@@ -1042,6 +1041,19 @@ export class Pipeline {
   handsOff(battery: boolean): boolean {
     return this.builds !== "on" || (this.deps.config.parity?.executor === "mac" && (battery || !this.deps.mac || this.macParityHeld() > this.parityLimit
       || this.deps.store.inState("queued").some(job => this.onMac(job) && this.budgetHolds(job) && !this.deps.store.cursor(handOffKey(job.id)))));
+  }
+
+  /** Parks a claimed job whose issue names open blockers until they close (blockedFollowUp); false when nothing blocks it. */
+  private async holdIfBlocked(job: Job, issue: Issue, extraSteps?: ("Release" | "Ship")[]): Promise<boolean> {
+    const { github, store } = this.deps;
+    const blockers = await this.openBlockers(issue);
+    if (!blockers.length) return false;
+    store.update(job.id, { state: "blocked" });
+    store.schedule(job.id, "blocked", new Date(this.now().getTime() + BLOCKED_POLL_MS), { on: blockers }, this.now());
+    store.event(job.id, "blocked", blockers.join(", "), { type: "blocked", v: 1, on: blockers });
+    await github.comment(job.owner, job.repo, issue.number, `⛓ Waiting on ${blockers.join(", ")}. isobot builds this once ${blockers.length === 1 ? "it's" : "they're all"} closed.`);
+    await this.feed(store.get(job.id)!, { phase: "blocked", title: issue.title, ...(extraSteps ? { extraSteps } : {}), detail: `Waiting on ${blockers.join(", ")}` });
+    return true;
   }
 
   /** The issues named in "Blocked by" / "Depends on" lines of the issue that are still open, as `#12` or `owner/repo#12`. */
