@@ -772,6 +772,26 @@ export interface ManagedTuiOptions {
   board: string;
 }
 
+/**
+ * The last two lines: what's happening (a prompt, a message, unsaved changes, a save on its way), and under it the keys,
+ * which nothing ever covers.
+ */
+export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; text: string } | null; error?: string | null; message?: string; staged?: number; progress?: string; more?: number }, width: number): [status: string, keys: string] {
+  const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
+  const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
+  if (o.prompt) {
+    const room = Math.max(10, width - o.prompt.label.length - 3);
+    return [`\x1b[1m${o.prompt.label}\x1b[0m ${o.prompt.text.slice(-room)}\x1b[7m \x1b[0m`, dim("⏎ done · esc cancel · ctrl+u clear")];
+  }
+  const status = o.error ? `\x1b[31mread failed, showing the last read: ${line(o.error)}\x1b[0m`
+    : [o.staged ? `\x1b[1;35m${plural(o.staged, "change")} not saved\x1b[0m` : "", o.message ? cyan(o.message) : o.progress ? cyan(o.progress) : ""].filter(Boolean).join(dim(" · "));
+  const keys = [
+    ...(o.staged ? ["s save", "u undo all"] : []), "↑↓←→ select", "Space on/watch/off", "a add app", `tab ${o.mode === "apps" ? "by area" : "by app"}`,
+    "n next to look at", "⏎ open", "b board", "r refresh", "q quit", ...(o.more && o.more > 0 ? [`↓ ${o.more} more`] : []),
+  ];
+  return [status, dim(keys.join(" · "))];
+}
+
 /** Lines kept for the selected cell under the list: a rule, then up to seven lines. */
 const DETAIL = 8;
 
@@ -800,7 +820,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     if (!snap) return void out.write(`\x1b[H\x1b[2J${error ? `couldn't read what isobot manages: ${line(error)}` : "reading…"}`);
     state = settle(snap, state);
     const view = managedView(snap, state, { width, color: true });
-    const page = Math.max(1, height - TOP - DETAIL - 2);
+    const page = Math.max(1, height - TOP - DETAIL - 3);
     // Follow the selection; at the first row, show the headings above it too.
     let top = Math.min(state.top, Math.max(0, view.lines.length - page));
     if (view.at < top + 1) top = Math.max(0, view.at - 1);
@@ -812,12 +832,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     const detail = [`\x1b[2m${"─".repeat(width)}\x1b[0m`, ...managedDetail(snap, state, { width, color: true })].slice(0, DETAIL);
     while (detail.length < DETAIL) detail.push("");
     const more = view.lines.length - top - page;
-    const foot = prompt ? `\x1b[1m${prompt.label}\x1b[0m ${cut(prompt.text, Number.MAX_SAFE_INTEGER).slice(-Math.max(10, width - prompt.label.length - 3))}\x1b[7m \x1b[0m`
-      : error ? `\x1b[31mread failed, showing the last read: ${line(error)}\x1b[0m` : message ? `\x1b[36m${message}\x1b[0m`
-      : edits.length ? `\x1b[1;35m${plural(edits.length, "change")} not saved\x1b[0m\x1b[2m · s save · u undo all · Space on/watch/off · a add app · q quit\x1b[0m`
-      : progress ? `\x1b[36m${progress}\x1b[0m`
-      : `\x1b[2m↑↓←→ select · Space on/watch/off · a add app · tab ${state.mode === "apps" ? "by area" : "by app"} · n next to look at · ⏎ open · b board · r refresh · q quit${more > 0 ? ` · ↓ ${more} more` : ""}\x1b[0m`;
-    out.write(`\x1b[?2026h\x1b[H${[managedHeader(snap, true), "", ...body, ...detail, legend(true), foot].slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
+    const foot = managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more }, width);
+    out.write(`\x1b[?2026h\x1b[H${[managedHeader(snap, true), "", ...body, ...detail, legend(true), ...foot].slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
   };
   const refresh = () => {
     try { base = options.read(); snap = withEdits(base, edits, setups); error = null; } catch (e) { error = (e as Error).message; }
@@ -834,6 +850,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   };
   let following = false;
   const follow = async () => {
+    // How a save ended stays for a minute (or until a key is pressed).
+    if (!saved && progress) { progress = ""; draw(); }
     if (!saved || !options.edit || following) return;
     following = true;
     const { number } = saved;
@@ -905,6 +923,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
           return draw();
         }
         if (!busy) message = "";
+        if (!saved) progress = "";
         for (const key of parseManagedKeys(chunk.toString())) {
           if (key === "quit") {
             if (!edits.length || quitting) return quit();
