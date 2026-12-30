@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import type { ManagedEdit } from "./managedEdit.js";
-import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedSnapshot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
+import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedFoot, managedSnapshot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
 import { Store } from "./store.js";
 import { visibleWidth } from "./storesView.js";
 import { loadSetup } from "./testing.js";
@@ -226,4 +226,14 @@ test("the prompt takes typing, pasting and links", () => {
   assert.equal(repoFrom("https://github.com/me/app/pulls"), "me/app");
   assert.equal(repoFrom("just-a-name"), null);
   assert.equal(repoFrom("me/../x"), null);
+});
+
+test("messages have their own line and never cover the keys", () => {
+  const plain = (o: Parameters<typeof managedFoot>[0]) => managedFoot(o, 120).map(l => l.replace(/\x1b\[[\d;]*m/g, ""));
+  const keys = plain({ mode: "apps" })[1];
+  assert.match(keys, /Space on\/watch\/off · a add app .* q quit$/);
+  assert.deepEqual(plain({ mode: "apps", progress: "#7 merges when CI passes" }), ["#7 merges when CI passes", keys]);
+  assert.equal(plain({ mode: "apps", error: "locked" })[1], keys);
+  assert.deepEqual(plain({ mode: "apps", staged: 2, message: "SEO: off" }), ["2 changes not saved · SEO: off", `s save · u undo all · ${keys}`]);
+  assert.match(plain({ mode: "apps", prompt: { label: "Add app:", text: "me/app" } }).join("|"), /^Add app: me\/app \|⏎ done · esc cancel/);
 });
