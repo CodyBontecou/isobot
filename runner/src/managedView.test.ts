@@ -176,26 +176,38 @@ test("a switched-off area stays in the grid as off, without its old alarm", () =
   assert.match(managedText(snap, { width: 200, color: false, now }), /○ off/);
 });
 
-test("Space stages a switch and takes it back; what needs setup says what", () => {
-  const c = config();
-  c.repos[APP].off = ["seo"];
-  const snap = managedSnapshot(c, new Store(":memory:"), now);
-  const off = toggleEdit(snap, [], { repo: APP, area: "aso" });
-  assert.deepEqual(off.edits, [{ kind: "toggle", repo: APP, area: "aso", on: false }]);
-  assert.equal(withEdits(snap, off.edits).things.find(t => t.repo === APP)!.cells.aso!.staged, "off");
-  assert.equal(snap.things.find(t => t.repo === APP)!.cells.aso!.staged, undefined, "the read snapshot isn't changed");
-  assert.deepEqual(toggleEdit(snap, off.edits, { repo: APP, area: "aso" }).edits, []);
-  assert.deepEqual(toggleEdit(snap, [], { repo: APP, area: "seo" }).edits, [{ kind: "toggle", repo: APP, area: "seo", on: true }]);
-  assert.deepEqual(toggleEdit(snap, [], { repo: SITE, area: "i18n" }).edits, [{ kind: "toggle", repo: SITE, area: "i18n", on: true }]);
-  const needs = toggleEdit(snap, [], { repo: SITE, area: "seo" });
-  assert.deepEqual(needs.edits, []);
-  assert.match(needs.message, /needs a content block/);
+test("Space goes through an area's modes and back to the saved one", () => {
+  const snap = managedSnapshot(config(), new Store(":memory:"), now);
+  const seen: string[] = [];
+  let edits: ManagedEdit[] = [];
+  for (let i = 0; i < 3; i++) {
+    edits = toggleEdit(snap, edits, { repo: APP, area: "seo" }).edits;
+    seen.push(withEdits(snap, edits).things.find(t => t.repo === APP)!.cells.seo!.staged ?? "saved");
+  }
+  assert.deepEqual(seen, ["watch", "off", "saved"]);
+  assert.deepEqual(toggleEdit(snap, [], { repo: APP, area: "security" }).edits, [{ kind: "set", repo: APP, area: "security", mode: "off" }]);
+  assert.deepEqual(toggleEdit(snap, [], { repo: SITE, area: "i18n" }).edits, [{ kind: "set", repo: SITE, area: "i18n", mode: "on" }]);
   assert.match(toggleEdit(snap, [], { repo: APP, area: "builds" }).message, /can't be switched off/);
+  assert.equal(snap.things.find(t => t.repo === APP)!.cells.seo!.staged, undefined, "the read snapshot isn't changed");
+});
+
+test("Space on an area that was never set up asks, stages a setup, and shows one under way", () => {
+  const snap = managedSnapshot(config(), new Store(":memory:"), now);
+  const spot = { repo: SITE, area: "seo" };
+  const asked = toggleEdit(snap, [], spot);
+  assert.deepEqual([asked.edits, asked.ask!.area], [[], "seo"]);
+  assert.match(asked.ask!.label, /example\.com/);
+  const edits: ManagedEdit[] = [{ kind: "setup", repo: SITE, area: "seo", details: "site.example" }];
+  assert.equal(withEdits(snap, edits).things.find(t => t.repo === SITE)!.cells.seo!.staged, "add");
+  assert.deepEqual(toggleEdit(snap, edits, spot).edits, []);
+  const setups = [{ repo: SITE, area: "seo" as const, url: "https://x/1" }];
+  assert.match(managedText(withEdits(snap, [], setups), { width: 200, color: false, now }), /… add/);
+  assert.match(toggleEdit(snap, [], spot, setups).message, /already setting up/);
 });
 
 test("an app being added has its own row, and staged views fit every pane", () => {
   const snap = snapshot();
-  const edits: ManagedEdit[] = [{ kind: "add", repo: "me/new-app", checks: ["npm test"] }, { kind: "toggle", repo: APP, area: "aso", on: false }];
+  const edits: ManagedEdit[] = [{ kind: "add", repo: "me/new-app", checks: ["npm test"] }, { kind: "set", repo: APP, area: "aso", mode: "watch" }];
   const shown = withEdits(snap, edits);
   assert.equal(shown.things.at(-1)!.repo, "me/new-app");
   assert.match(toggleEdit(snap, edits, { repo: "me/new-app", area: "security" }).message, /save this app first/);

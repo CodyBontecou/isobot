@@ -31,13 +31,18 @@ export type Autonomy = "off" | "pr" | "merge";
 /** Areas that can be switched off for one repository (RepoPolicy.off), keeping their setup; managedView.ts AREAS. */
 export const SWITCHABLE = ["ios", "play", "seo", "aeo", "site", "aso", "pricing", "growth", "ads", "security", "crashes", "parity", "e2e", "i18n", "tests", "jobs"] as const;
 export type SwitchArea = typeof SWITCHABLE[number];
+/** Areas that can also only watch: read their numbers and report weekly, but change nothing. */
+export const WATCHABLE = ["seo", "aso", "pricing"] as const satisfies readonly SwitchArea[];
+export type WatchArea = typeof WATCHABLE[number];
 
 export interface RepoPolicy {
   /**
    * Areas switched off here (`runner managed`, Space). The setup below stays, so switching one back on needs nothing else.
-   * SEO, ASO and pricing keep measuring, since AEO, crashes and growth read their numbers; they change nothing.
+   * ASO and pricing still read their numbers, since crashes and growth use them, but post and change nothing.
    */
   off?: SwitchArea[];
+  /** Areas that only watch here: numbers and weekly reports, no changes. */
+  watch?: WatchArea[];
   autonomy: Autonomy;
   /** Commands the runner executes itself to verify a change; required for merge/release. */
   checks: string[];
@@ -1653,6 +1658,9 @@ export function validateConfig(config: RunnerConfig): void {
     if (policy.off !== undefined && !(Array.isArray(policy.off) && policy.off.every(a => (SWITCHABLE as readonly string[]).includes(a)))) {
       fail(`${name}: off must list areas from ${SWITCHABLE.join(", ")}`);
     }
+    if (policy.watch !== undefined && !(Array.isArray(policy.watch) && policy.watch.every(a => (WATCHABLE as readonly string[]).includes(a) && !policy.off?.includes(a)))) {
+      fail(`${name}: watch must list areas from ${WATCHABLE.join(", ")} that aren't in off`);
+    }
   }
   for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;
@@ -2013,7 +2021,7 @@ export function areaOn(config: Pick<RunnerConfig, "repos">, repo: string, area: 
 
 /** The policy with its switched-off areas taken out, or down to measuring where other areas need the numbers. */
 function withoutOff(policy: RepoPolicy): RepoPolicy {
-  if (!policy.off?.length) return policy;
+  if (!policy.off?.length && !policy.watch?.length) return policy;
   const off = new Set<SwitchArea>(policy.off);
   const out = { ...policy };
   if (off.has("ios")) delete out.train;
@@ -2025,10 +2033,11 @@ function withoutOff(policy: RepoPolicy): RepoPolicy {
   if (off.has("tests")) delete out.experiments;
   if (off.has("jobs")) delete out.jobReview;
   // Content issues already filed still build under the content policy, so the block stays.
-  if (off.has("seo") && out.content) out.content = { ...out.content, perDay: undefined, perWeek: 0 };
+  const still = (area: WatchArea) => off.has(area) || Boolean(policy.watch?.includes(area));
+  if (still("seo") && out.content) out.content = { ...out.content, perDay: undefined, perWeek: 0 };
   const measure = <T extends { autonomy?: "off" | "report" | "propose" | "apply" }>(c: T): T => (c.autonomy === "off" ? c : { ...c, autonomy: "report" });
-  if (off.has("aso") && out.aso) out.aso = { ...measure(out.aso), ...(out.aso.play ? { play: measure(out.aso.play) } : {}) };
-  if (off.has("pricing") && out.pricing) out.pricing = measure(out.pricing);
+  if (still("aso") && out.aso) out.aso = { ...measure(out.aso), ...(out.aso.play ? { play: measure(out.aso.play) } : {}) };
+  if (still("pricing") && out.pricing) out.pricing = measure(out.pricing);
   return out;
 }
 

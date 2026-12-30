@@ -666,7 +666,8 @@ export class AsoTrain {
       movers: usable && latest ? movers(usable.snap, latest.snap) : null, analytics: this.analyticsLine(app), store: app.store,
     });
     store.setCursor(key, today);
-    await this.deps.notifier.discord(text);
+    // Switched off, the ranks are still kept (crashes and growth use them) but nobody is told.
+    if (force || areaOn(this.deps.config, `${app.owner}/${app.repo}`, "aso")) await this.deps.notifier.discord(text);
     // The app's Apple Ads week goes right after, as its own message so neither is clipped.
     const ads = isPlay(app) ? null : this.adsLine(app);
     if (ads) await this.deps.notifier.discord(ads);

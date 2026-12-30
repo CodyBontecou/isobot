@@ -30,7 +30,7 @@ export const canSandbox = process.platform === "darwin" && existsSync("/usr/bin/
  */
 export function loadSetup(file?: string): RunnerConfig {
   const config = loadConfig(file);
-  for (const policy of Object.values(config.repos)) delete policy.off;
+  for (const policy of Object.values(config.repos)) { delete policy.off; delete policy.watch; }
   return config;
 }
 

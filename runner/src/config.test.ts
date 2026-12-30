@@ -265,6 +265,7 @@ test("a switched-off area stops acting but keeps its setup", () => {
   const config = loadConfig();
   const name = "codybontecou/health-md";
   delete config.repos[name].off;
+  delete config.repos[name].watch;
   const before = structuredClone(config.repos[name]);
   config.repos[name].off = [...SWITCHABLE];
   validateConfig(config);
@@ -276,6 +277,10 @@ test("a switched-off area stops acting but keeps its setup", () => {
   assert.equal(areaOn(config, "CODYBONTECOU/health-md", "security"), false);
   delete config.repos[name].off;
   assert.deepEqual(config.repos[name], before);
+  config.repos[name].off = ["seo"];
+  config.repos[name].watch = ["seo"];
+  assert.throws(() => validateConfig(config), /watch must list areas/);
+  delete config.repos[name].watch;
   config.repos[name].off = ["builds" as never];
   assert.throws(() => validateConfig(config), /off must list areas/);
 });

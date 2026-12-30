@@ -1,4 +1,4 @@
-import { policyFor, type PricingAppConfig, type PricingLimits, type RunnerConfig } from "./config.js";
+import { areaOn, policyFor, type PricingAppConfig, type PricingLimits, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import { localDay, type ContentRepoOps } from "./content.js";
 import type { GitHubApi } from "./github.js";
@@ -451,12 +451,11 @@ export class PricingTrain {
   async tick(): Promise<void> {
     let decided = false;
     for (const app of this.apps()) {
-      const steps: [string, () => Promise<unknown>][] = [
-        ["snapshot", () => this.snapshot(app)],
-        ["reactions", () => this.reactions(app)],
-        ["evaluate", () => this.evaluate(app)],
-      ];
-      if (!decided) steps.push(["decide", async () => { decided = (await this.maybeDecide(app)) !== null; }]);
+      const steps: [string, () => Promise<unknown>][] = [["snapshot", () => this.snapshot(app)]];
+      // Switched off, prices are still read (growth uses them); a change being measured is judged once it's back on.
+      const on = areaOn(this.deps.config, `${app.owner}/${app.repo}`, "pricing");
+      if (on) steps.push(["reactions", () => this.reactions(app)], ["evaluate", () => this.evaluate(app)]);
+      if (on && !decided) steps.push(["decide", async () => { decided = (await this.maybeDecide(app)) !== null; }]);
       for (const [what, step] of steps) {
         try {
           await step();

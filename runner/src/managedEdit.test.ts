@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { RunnerConfig } from "./config.js";
-import { CONFIG_PATH, editConfig, followEdit, guessChecks, saveEdits, type ManagedEdit, type SaveDeps } from "./managedEdit.js";
+import { areaOn, policyFor, type RunnerConfig } from "./config.js";
+import { CONFIG_PATH, areaModes, editConfig, fileSetups, followEdit, guessChecks, openSetups, saveEdits, type ManagedEdit, type SaveDeps } from "./managedEdit.js";
 
 /** The real file: edits must work on its formatting. Its own switches are cleared so these don't depend on them. */
-const text = readFileSync(new URL("../config/isobot.json", import.meta.url), "utf8").replace(/\n      "off": \[[^\]]*\],?/g, "");
+const text = readFileSync(new URL("../config/isobot.json", import.meta.url), "utf8").replace(/\n      "(?:off|watch)": \[[^\]]*\],?/g, "");
 const APP = "codybontecou/vox.md";
 const parse = (s: string) => JSON.parse(s) as RunnerConfig;
-const toggle = (area: string, on: boolean, repo = APP) => ({ kind: "toggle", repo, area, on }) as ManagedEdit;
+const toggle = (area: string, on: boolean, repo = APP) => ({ kind: "set", repo, area, mode: on ? "on" : "off" }) as ManagedEdit;
+const set = (area: string, mode: string, repo = HEALTH) => ({ kind: "set", repo, area, mode }) as ManagedEdit;
+const HEALTH = "codybontecou/health-md";
 
 test("switching off adds one line, and back on gives the same file", () => {
-  const off = editConfig(text, [toggle("seo", false), toggle("ios", false)]);
-  assert.deepEqual(parse(off).repos[APP].off, ["ios", "seo"]);
+  const off = editConfig(text, [toggle("seo", false), toggle("ios", false), toggle("aso", false)]);
+  assert.deepEqual(parse(off).repos[APP].off, ["ios", "seo", "aso"]);
   assert.equal(off.split("\n").length, text.split("\n").length + 1);
-  assert.equal(editConfig(off, [toggle("ios", true), toggle("seo", true)]), text);
+  assert.equal(editConfig(off, [toggle("ios", true), toggle("aso", true), set("seo", "watch", APP)]), text, "vox.md's own setup writes no pieces");
 });
 
 test("every app in the file can be switched", () => {
@@ -86,4 +88,45 @@ test("a saved change is followed: brought up to date, merged or failed", async (
   assert.ok(behind.calls.includes("pr update-branch"));
   assert.equal((await followEdit(at({ state: "MERGED" }).deps, saved)).state, "merged");
   assert.match((await followEdit(at({ statusCheckRollup: [{ name: "test", conclusion: "FAILURE" }] }).deps, saved)).text, /didn't pass test/);
+});
+
+test("watch sits between on and off, and each way back gives the same file", () => {
+  const watch = editConfig(text, [set("seo", "watch"), set("aso", "watch"), set("pricing", "off")]);
+  assert.deepEqual([parse(watch).repos[HEALTH].watch, parse(watch).repos[HEALTH].off], [["seo", "aso"], ["pricing"]]);
+  const policy = policyFor(parse(watch), HEALTH);
+  assert.deepEqual([policy.content!.perWeek, policy.aso!.autonomy, policy.pricing!.autonomy], [0, "report", "report"]);
+  assert.equal(areaOn(parse(watch), HEALTH, "aso"), true, "watching still reports");
+  assert.deepEqual(parse(editConfig(watch, [set("seo", "off")])).repos[HEALTH].watch, ["aso"]);
+  assert.equal(editConfig(watch, [set("seo", "on"), set("aso", "on"), set("pricing", "on")]), text);
+  assert.deepEqual(areaModes(parse(watch), HEALTH, "seo"), { now: "watch", can: ["on", "watch", "off"] });
+  assert.throws(() => editConfig(text, [set("security", "watch")]), /can't be set to watch/);
+});
+
+test("a site whose setup writes nothing gets one piece a week when switched on", () => {
+  const zero = parse(text);
+  zero.repos[HEALTH].content!.perWeek = 0;
+  const raw = text.replace(/("codybontecou\/health-md": \{[\s\S]*?"perWeek": )\d+/, "$10");
+  assert.deepEqual(parse(raw), zero);
+  assert.equal(areaModes(zero, HEALTH, "seo").now, "watch");
+  assert.equal(parse(editConfig(raw, [set("seo", "on")])).repos[HEALTH].content!.perWeek, 1);
+});
+
+test("a setup is filed once, from the owner's account, for the owner to merge", async () => {
+  const seen: string[][] = [];
+  const open = [{ title: "Managed apps: set up seo for me/app", url: "u1" }, { title: "Managed apps: set up nonsense for me/app", url: "u2" }, { title: "Something else", url: "u3" }];
+  const deps = { self: "me/isobot", gh: async (args: string[]) => {
+    seen.push(args);
+    if (args[1] === "list") return JSON.stringify(open);
+    if (args.join(" ").includes("parity")) throw new Error("rate limited");
+    return "Creating issue\nhttps://github.com/me/isobot/issues/9\n";
+  } };
+  assert.deepEqual(await openSetups(deps), [{ repo: "me/app", area: "seo", url: "u1" }]);
+  assert.ok(seen[0].includes("@me"));
+  const setup = (area: "seo" | "aso" | "parity") => ({ kind: "setup" as const, repo: "me/app", area, details: "id 123" });
+  const r = await fileSetups(deps, [setup("seo"), setup("aso"), setup("parity")], "isobot:ready");
+  assert.deepEqual(r.filed.map(f => f.url), ["u1", "https://github.com/me/isobot/issues/9"]);
+  assert.deepEqual([r.failed.map(f => f.area), r.error], [["parity"], "rate limited"]);
+  const created = seen.find(a => a[1] === "create")!;
+  assert.match(created.join(" "), /set up aso for me\/app.*id 123.*--label isobot:ready/s);
+  assert.ok(!created.join(" ").includes("isobot:auto"), "isobot opens the PR and the owner merges it");
 });
