@@ -4,8 +4,13 @@ import { test } from "node:test";
 import { areaOn, policyFor, type RunnerConfig } from "./config.js";
 import { CONFIG_PATH, areaModes, editConfig, fileSetups, followEdit, guessChecks, openSetups, saveEdits, type ManagedEdit, type SaveDeps } from "./managedEdit.js";
 
-/** The real file: edits must work on its formatting. Its own switches are cleared so these don't depend on them. */
-const text = readFileSync(new URL("../config/isobot.json", import.meta.url), "utf8").replace(/\n      "(?:off|watch)": \[[^\]]*\],?/g, "");
+/**
+ * The real file: edits must work on its formatting. What the owner can change in `runner managed` is set to known
+ * values first (no switches, vox.md writing no pieces and Health.md one a week), or their save would fail these tests.
+ */
+const perWeek = (s: string, repo: string, n: number) => s.replace(new RegExp(`("${repo}": \\{[\\s\\S]*?"perWeek": )\\d+`), `$1${n}`);
+const text = perWeek(perWeek(readFileSync(new URL("../config/isobot.json", import.meta.url), "utf8")
+  .replace(/\n      "(?:off|watch)": \[[^\]]*\],?/g, ""), "codybontecou/vox.md", 0), "codybontecou/health-md", 1);
 const APP = "codybontecou/vox.md";
 const parse = (s: string) => JSON.parse(s) as RunnerConfig;
 const toggle = (area: string, on: boolean, repo = APP) => ({ kind: "set", repo, area, mode: on ? "on" : "off" }) as ManagedEdit;
@@ -105,7 +110,7 @@ test("watch sits between on and off, and each way back gives the same file", () 
 test("a site whose setup writes nothing gets one piece a week when switched on", () => {
   const zero = parse(text);
   zero.repos[HEALTH].content!.perWeek = 0;
-  const raw = text.replace(/("codybontecou\/health-md": \{[\s\S]*?"perWeek": )\d+/, "$10");
+  const raw = perWeek(text, HEALTH, 0);
   assert.deepEqual(parse(raw), zero);
   assert.equal(areaModes(zero, HEALTH, "seo").now, "watch");
   assert.equal(parse(editConfig(raw, [set("seo", "on")])).repos[HEALTH].content!.perWeek, 1);
