@@ -165,7 +165,8 @@ export function infraOnly(failures: CiFailure[]): boolean {
   return real.length > 0 && real.every(f => {
     if (f.runId === null) return false;
     if (/^(abandoned|startup_failure)$/.test(f.conclusion)) return true;
-    const lines = excerpt(f).split("\n");
+    // A job no machine picked up has no log: GitHub says so only in its annotations.
+    const lines = [...excerpt(f).split("\n"), ...f.notes];
     return lines.some(line => CI_INFRA.some(re => re.test(line))) && !lines.some(line => CODE_ERROR.test(line));
   });
 }

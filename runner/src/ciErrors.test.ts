@@ -55,6 +55,15 @@ test("machine failures are told apart from the change's own", () => {
   assert.equal(infraOnly([]), false);
 });
 
+test("a job no machine picked up has no log, so its annotation says it was the machine", () => {
+  const note = "The job was not acquired by Runner of type hosted even after multiple attempts";
+  const unacquired = failure({ name: "Desktop app", conclusion: "cancelled", runner: null, steps: [], log: null, notes: [note] });
+  assert.equal(infraOnly([unacquired]), true);
+  assert.equal(infraOnly([unacquired, failure({ log: log("A.swift:1:1: error: a") })]), false);
+  assert.equal(infraOnly([{ ...unacquired, notes: ["The operation was canceled."] }]), false);
+  assert.equal(infraOnly([{ ...unacquired, notes: [note, "src/a.ts:1:2: error: broken"] }]), false);
+});
+
 test("the key ignores line numbers but changes when some of the errors are fixed", () => {
   const two = failureKey([failure({ log: log("A.swift:1:1: error: a", "B.swift:2:2: error: b") })]);
   assert.equal(two, failureKey([failure({ log: log("A.swift:9:1: error: a", "B.swift:7:2: error: b") })]));
