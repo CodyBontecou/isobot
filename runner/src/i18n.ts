@@ -653,7 +653,7 @@ interface OpenPr { pr: number; sha: string; branch: string; openedAt: string; st
 
 const CI_TIMEOUT_MS = 6 * 3600_000;
 /** Failed i18n PRs in a row before the train stops opening them for a repo. */
-const MAX_FAILED_PRS = 2;
+export const I18N_MAX_FAILED_PRS = 2;
 export const I18N_MARKER = "<!-- isobot:i18n";
 
 export class I18nTrain {
@@ -921,7 +921,7 @@ export class I18nTrain {
 
   /** A repo whose last PRs kept failing CI (its own checks reject what the train writes) waits for the owner. */
   paused(repo: string): boolean {
-    return Number(this.deps.store.cursor(this.key(repo, "fails")) ?? 0) >= MAX_FAILED_PRS;
+    return Number(this.deps.store.cursor(this.key(repo, "fails")) ?? 0) >= I18N_MAX_FAILED_PRS;
   }
 
   /** Keys whose English changed since the last run (Android, JSON): retranslated in every language. */
@@ -947,8 +947,8 @@ export class I18nTrain {
       store.event(null, "i18n_pr", `${repo}#${open.pr}: ${outcome}`);
       const fails = failed ? Number(store.cursor(this.key(repo, "fails")) ?? 0) + 1 : 0;
       store.setCursor(this.key(repo, "fails"), String(fails));
-      if (failed && fails === MAX_FAILED_PRS) {
-        void this.deps.notify(`🌐 **i18n** paused ${repo}: its last ${MAX_FAILED_PRS} translation PRs failed CI (last #${open.pr}). Its own checks reject what the train writes; ` +
+      if (failed && fails === I18N_MAX_FAILED_PRS) {
+        void this.deps.notify(`🌐 **i18n** paused ${repo}: its last ${I18N_MAX_FAILED_PRS} translation PRs failed CI (last #${open.pr}). Its own checks reject what the train writes; ` +
           `fix the cause, then \`runner i18n resume ${repo}\`.`).catch(() => undefined);
       }
     };
