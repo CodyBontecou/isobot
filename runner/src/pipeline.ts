@@ -22,7 +22,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { MERGE_RACE } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
-import { asksToRetry, COMMUNITY_MARKER, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
+import { asksToRetry, COMMUNITY_MARKER, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withEarlier, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { CI_RERUN_GRACE_MS, CI_SETTLE_MS, ciEvidence, ciSummary, failureKey, infraOnly, linkedRuns, MAX_CI_FIX_ROUNDS, type CiFailure, type CiFailures } from "./ciErrors.js";
 import { evidenceSection, gatherEvidence, type Evidence, type EvidenceDeps, type EvidenceFile } from "./evidence.js";
@@ -1442,7 +1442,7 @@ export class Pipeline {
       // What the issue only points at (a Discord thread's screenshots, a TestFlight tester's note), read privately.
       const evidence = landing ? null : await this.evidenceFor(job, issue);
       const sourceTask = evidence ? `${source.task}\n\n${evidenceSection(evidence, Boolean(repo.putEvidence))}` : source.task;
-      const baseTask = landing ? `${LAND_TASK}\n\n${sourceTask}` : sourceTask;
+      const baseTask = withEarlier(landing ? `${LAND_TASK}\n\n${sourceTask}` : sourceTask, notes.earlier);
       let task = withNotes(baseTask, notes.all);
       // For the builder only: the reviewer judges the new commit, not the errors of the one before.
       const ciErrors = resume ? null : await this.ciErrorsFor(job, issue, revising ? prSha : null, Boolean(repo.putEvidence));
@@ -2601,7 +2601,7 @@ export class Pipeline {
     return [...await this.ownLogins(), ...(this.deps.config.trustedAuthors ?? [])];
   }
 
-  /** Starts listening for owner notes on a newly claimed issue. Comments before the first claim are history. */
+  /** Starts listening for owner notes on a newly claimed issue. Comments before the first claim are `earlier` notes: context, never a revision. */
   private async listenForNotes(job: Job): Promise<void> {
     const latest = String(maxCommentId(await this.deps.github.issueComments(job.owner, job.repo, job.number)));
     if (this.deps.store.cursor(`notes-since:${job.id}`) === null) this.deps.store.setCursor(`notes-since:${job.id}`, latest);
@@ -2609,8 +2609,11 @@ export class Pipeline {
     this.deps.store.setCursor(`notes-warned:${job.id}`, latest);
   }
 
-  /** The owner's notes on a job since it was first approved (`all`) and those not yet acted on (`fresh`). */
-  private async readNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[]; latest: number }> {
+  /**
+   * The owner's notes on a job since it was first approved (`all`), those not yet acted on (`fresh`), and what the owner
+   * wrote before this runner first claimed it (`earlier`), from isobot's newest proposal on: that one replaced what came before.
+   */
+  private async readNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[]; earlier: OwnerNote[]; latest: number }> {
     const { store } = this.deps;
     const comments = await this.deps.github.issueComments(job.owner, job.repo, job.number);
     const latest = maxCommentId(comments);
@@ -2622,18 +2625,22 @@ export class Pipeline {
     };
     const trusted = await this.trustedLogins();
     const read = cursor("read");
-    const all = ownerNotes(comments, trusted, cursor("since")).notes;
+    const since = cursor("since");
+    const all = ownerNotes(comments, trusted, since).notes;
+    const own = await this.ownLogins();
+    const proposed = maxCommentId(comments.filter(c => isOneOf(c.author, own) && isProposalComment(c.body)));
+    const earlier = ownerNotes(comments, trusted, proposed).notes.filter(n => n.id <= since);
     const untrusted = ownerNotes(comments, trusted, cursor("warned")).relayedByUntrusted;
     if (untrusted.length) {
       store.setCursor(`notes-warned:${job.id}`, String(latest));
       await this.deps.notifier.say(job, `⚠️ A Discord reply reached the issue as @${untrusted[0]}, which isobot doesn't trust, so it was ignored. ` +
         "Give the bridge a GitHub token for your account, or add that account to `trustedAuthors`.");
     }
-    return { all, fresh: all.filter(n => n.id > read), latest };
+    return { all, fresh: all.filter(n => n.id > read), earlier, latest };
   }
 
   /** Like readNotes, and marks the fresh notes as acted on. */
-  private async takeNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[] }> {
+  private async takeNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[]; earlier: OwnerNote[] }> {
     const notes = await this.readNotes(job);
     const key = `notes-read:${job.id}`;
     if (notes.latest > Number(this.deps.store.cursor(key))) this.deps.store.setCursor(key, String(notes.latest));

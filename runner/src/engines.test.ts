@@ -18,6 +18,7 @@ function fake(name: EngineName, calls: string[], fail?: () => Error): Builder {
     revise: () => run("revise"),
     review: async () => { await run("review"); return { verdict: "approve", confidence: 1, risk: "low", summary: name, concerns: [], blockers: [], nits: [], preExisting: [] }; },
     verify: async () => { await run("verify"); return []; },
+    judgeFollowUps: async () => { await run("judgeFollowUps"); return []; },
     triage: async () => { await run("triage"); return { decisions: [] } as never; },
   };
 }
@@ -31,7 +32,9 @@ test("builds and reviews go to their own engines", async () => {
   await builder.implement(input);
   await builder.review(review);
   await builder.verify({ ...review, concerns: ["x"] });
-  assert.deepEqual(calls, ["codex implement", "claude review", "claude verify"]);
+  assert.ok((builder as Builder).judgeFollowUps, "the pipeline skips judging when the builder has no judgeFollowUps");
+  await builder.judgeFollowUps({ cwd: "/w", task: "t", items: ["x"] });
+  assert.deepEqual(calls, ["codex implement", "claude review", "claude verify", "claude judgeFollowUps"]);
 });
 
 test("an engine that isn't set up, or is refused for the repository, hands over and says why", async () => {

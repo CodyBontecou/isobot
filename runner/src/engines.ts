@@ -1,5 +1,5 @@
 import type { IssueMatch, MatchInput } from "./issueHygiene.js";
-import type { AgentRun, Builder, ConcernVerdict, ReviewInput, ReviseInput, SecurityReview, SecurityReviewInput, TriageInput, VerifyInput } from "./builder.js";
+import type { AgentRun, Builder, ConcernVerdict, FollowUpInput, FollowUpVerdict, ReviewInput, ReviseInput, SecurityReview, SecurityReviewInput, TriageInput, VerifyInput } from "./builder.js";
 import { UsageLimitError } from "./errors.js";
 import type { ReleaseNotes, ReleaseNotesInput, WhatsNewTranslationInput } from "./launch.js";
 import type { Review, TriageResult } from "./builder.js";
@@ -15,7 +15,7 @@ export const ENGINE_NAMES: EngineName[] = ["claude", "codex"];
 export interface EngineChoice {
   /** implement and revise */
   build: EngineName;
-  /** review, verify and the security pass */
+  /** review, verify, the security pass and judging follow-ups */
   review: EngineName;
 }
 
@@ -103,6 +103,10 @@ export class RoutedBuilder implements Builder {
 
   securityReview(input: SecurityReviewInput): Promise<SecurityReview> {
     return this.route("review", b => b.securityReview?.(input));
+  }
+
+  judgeFollowUps(input: FollowUpInput): Promise<FollowUpVerdict[]> {
+    return this.route("review", b => b.judgeFollowUps?.(input));
   }
 
   triage(input: TriageInput): Promise<TriageResult> {
