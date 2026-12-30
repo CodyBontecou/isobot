@@ -7,7 +7,7 @@ import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
 import type { JobReviewSnapshot } from "./jobReview.js";
-import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
+import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, whyNever, BUILT_IN, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
 import type { NightlyReport } from "./nightlyE2e.js";
 import { activeHold } from "./outcomes.js";
 import type { ParitySnapshot } from "./parity.js";
@@ -95,6 +95,8 @@ export interface ManagedThing {
   cells: Partial<Record<AreaId, Cell>>;
   /** Areas not managed here that only need switching on. */
   canAdd: SwitchArea[];
+  /** Areas not managed here that can't be, each with why. The rest are off until Space sets them up. */
+  never: Partial<Record<AreaId, string>>;
   /** For each switchable cell: its mode, and those Space goes through. */
   modes: Partial<Record<AreaId, { now: AreaMode; can: AreaMode[] }>>;
 }
@@ -432,12 +434,17 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
     }
     const modes: ManagedThing["modes"] = {};
     for (const area of Object.keys(cells)) if (isSwitchable(area)) modes[area] = areaModes(live, repo, area);
-    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo), modes };
+    const never: ManagedThing["never"] = {};
+    for (const { id } of AREAS) {
+      const why = !cells[id] && isSwitchable(id) ? whyNever(policy, id) : null;
+      if (why) never[id] = why;
+    }
+    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never };
   });
 
   // The most managed first, so the apps that matter most are at the top.
   things.sort((a, b) => Object.keys(b.cells).length - Object.keys(a.cells).length || a.name.localeCompare(b.name));
-  return { at: now.toISOString(), areas: AREAS.filter(a => things.some(t => t.cells[a.id])), things };
+  return { at: now.toISOString(), areas: [...AREAS], things };
 }
 
 const hostOf = (site: string) => site.replace(/^sc-domain:|^https?:\/\//, "").replace(/\/.*$/, "");
@@ -537,7 +544,7 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
       const cells = areas.map((a, i) => {
         row.push({ from: 2 + nameWidth + i * col, pick: { repo: t.repo, area: a.id } });
         const cell = t.cells[a.id as AreaId];
-        const text = !cell ? "·" : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
+        const text = !cell ? (t.never[a.id as AreaId] ? "-" : `${STATES.off.icon} off`) : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
         if (here && a.id === state.area) return `${c("7", pad(text, col - 1))} `;
         if (cell?.staged) return pad(c("1;35", text), col);
         return pad(cell ? `${c(STATES[cell.state].color, text.slice(0, 1))}${c("2", text.slice(1))}` : c("2", text), col);
@@ -577,8 +584,10 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   const cell = thing.cells[area.id as AreaId];
   const head = `${c("1", thing.name)} ${c("2", "·")} ${c("1", area.name)}  ${c("2", thing.is.join(" · "))}`;
   if (!cell) {
+    const never = thing.never[area.id as AreaId];
+    if (never) return [head, ...wrap(`- Can't be turned on here: ${never}. ${area.name}: ${area.what}.`, Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
     const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `Space has isobot set it up: it needs ${NEEDS[area.id]}.`) : "";
-    return [head, ...wrap(`Not managed here. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
+    return [head, ...wrap(`○ Off: not set up yet. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
   }
   const s = STATES[cell.state];
   const when = (iso: string) => new Date(iso).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -616,7 +625,7 @@ export function managedText(snap: ManagedSnapshot, o: { width: number; color: bo
     ...managedView(snap, { ...none, mode: "areas" }, { ...o, width }).lines, "", legend(o.color)].join("\n");
 }
 
-const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  · not managed; times are since its last run";
+const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  - can't be on here; times are since its last run";
 
 // ── The full-screen view ─────────────────────────────────────────────────────
 
@@ -690,7 +699,7 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
   }
   for (const e of edits) {
     if (e.kind === "add") {
-      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
+      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
       continue;
     }
     const thing = things.find(t => t.repo === e.repo);
@@ -725,6 +734,7 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
   const modes = thing.modes[area];
   if (!modes) {
     if (staged) return { edits: rest, message: `took back ${describeEdit(staged)}` };
+    if (thing.never[area]) return keep(`${name} can't be turned on for ${thing.name}: ${thing.never[area]}`);
     if (thing.canAdd.includes(area)) return { edits: [...rest, { kind: "set", repo, area, mode: "on" }], message: `${thing.name} ${name}: on; s saves` };
     if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return keep(`isobot is already setting up ${name} for ${thing.name}; Enter opens the task`);
     return { ...keep(""), ask: { repo, area, label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
@@ -739,8 +749,9 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
   }
   const at = staged?.kind === "set" ? staged.mode : modes.now;
   const mode = modes.can[(modes.can.indexOf(at) + 1) % modes.can.length];
-  if (mode === modes.now) return { edits: rest, message: `${thing.name} ${name}: stays ${MODE_TEXT[mode]}` };
-  return { edits: [...rest, { kind: "set", repo, area, mode }], message: `${thing.name} ${name}: ${MODE_TEXT[mode]}; s saves, Space goes on` };
+  const account = area === "ads" ? "; ads change campaigns for every app or none (appleAds.autonomy)" : "";
+  if (mode === modes.now) return { edits: rest, message: `${thing.name} ${name}: stays ${MODE_TEXT[mode]}${account}` };
+  return { edits: [...rest, { kind: "set", repo, area, mode }], message: `${thing.name} ${name}: ${MODE_TEXT[mode]}; s saves, Space goes on${account}` };
 }
 
 /** Typing into the prompt line; "enter" and "cancel" end it. */

@@ -43,6 +43,8 @@ export interface RepoPolicy {
   off?: SwitchArea[];
   /** Areas that only watch here: numbers and weekly reports, no changes. */
   watch?: WatchArea[];
+  /** Areas that make no sense here (Google Play for an app without Android): `runner managed` shows "-" and never offers them. */
+  never?: SwitchArea[];
   autonomy: Autonomy;
   /** Commands the runner executes itself to verify a change; required for merge/release. */
   checks: string[];
@@ -1660,6 +1662,9 @@ export function validateConfig(config: RunnerConfig): void {
     }
     if (policy.watch !== undefined && !(Array.isArray(policy.watch) && policy.watch.every(a => (WATCHABLE as readonly string[]).includes(a) && !policy.off?.includes(a)))) {
       fail(`${name}: watch must list areas from ${WATCHABLE.join(", ")} that aren't in off`);
+    }
+    if (policy.never !== undefined && !(Array.isArray(policy.never) && policy.never.every(a => (SWITCHABLE as readonly string[]).includes(a) && !policy.off?.includes(a) && !(policy.watch as string[] | undefined)?.includes(a)))) {
+      fail(`${name}: never must list areas from ${SWITCHABLE.join(", ")} that aren't in off or watch`);
     }
   }
   for (const [name, policy] of Object.entries(config.repos)) {
