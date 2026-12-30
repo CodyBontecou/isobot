@@ -52,7 +52,7 @@ export const METRICS = {
   search: { lane: "installs", what: "App Store search impressions a day" },
   pageConversion: { lane: "installs", what: "first downloads per store page view" },
   trialRate: { lane: "proceeds", what: "free trials started per first download" },
-  trialPaid: { lane: "proceeds", what: "trials that became paid, of those that ended (converted or cancelled)" },
+  trialPaid: { lane: "proceeds", what: "trials that became paid, by the day the trial started" },
   value: { lane: "proceeds", what: "value per first download" },
 } as const satisfies Record<string, { lane: Lane; what: string }>;
 export type Metric = keyof typeof METRICS;
@@ -332,7 +332,14 @@ export class GrowthLoop {
     const point = (day: string, value: number, per: number): DayValue => ({ day, value, downloads: per, lifetime: 0, subs: {} });
     if (metric === "value") return pricing.dayValues(app, from, to);
     if (metric === "downloads") return pricing.dayValues(app, from, to).map(d => point(d.day, d.downloads, 1));
-    if (metric === "trialPaid") return app.market === "play" ? [] : eventDays(store, app.appId, from).filter(d => d.day <= to).map(({ day, e }) => point(day, e.converted ?? 0, (e.converted ?? 0) + (e.trialCancels ?? 0)));
+    if (metric === "trialPaid") {
+      if (app.market === "play") return [];
+      // A trial converts when it ends, so its conversion is counted on the day it started, as the pricing train does.
+      const trialDays = this.deps.config.pricing?.trialDays ?? PRICING_DEFAULTS.trialDays;
+      const events = eventDays(store, app.appId, from);
+      const converted = new Map(events.map(({ day, e }) => [addDays(day, -trialDays), e.converted ?? 0]));
+      return events.filter(d => d.day <= to).map(({ day, e }) => point(day, converted.get(day) ?? 0, e.trialStarts ?? 0));
+    }
     const prefix = app.market === "play" ? `playstats:${app.appId}:day:` : `analytics:${app.appId}:day:`;
     return store.cursorsWithPrefix(prefix).flatMap(({ key, value }) => {
       const day = key.slice(prefix.length);

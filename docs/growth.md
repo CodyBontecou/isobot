@@ -65,7 +65,6 @@ any. The isobot repository is public too: keep business figures out of `growth.n
 
 - Volumes are small, so many verdicts will be unclear. The review is told the smallest change each metric can show, so
   it favours bets big enough to see.
-- `trialPaid` counts trials on the day they end, so the first week after a change still holds trials that began before it.
 - It compares before with after, not two groups at once: a season, a feature by Apple or press moves it too.
 - Apple's numbers stop at the store and StoreKit. What people do between install and trial isn't measured, and the apps
   stay without in-app analytics.

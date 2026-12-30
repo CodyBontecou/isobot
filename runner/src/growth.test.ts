@@ -201,11 +201,12 @@ test("the score marks a change within normal swings", () => {
   assert.match(loop.scoreLines(REPO)[0], /\+100%: downloads \+0%, value per download \+100%$/);
 });
 
-test("trialPaid is conversions over the trials that ended, App Store only", () => {
+test("trialPaid matches conversions to the day their trial started, App Store only", () => {
   const { loop, store } = setup();
-  store.setCursor(`subev:${APP}:day:2026-12-20`, JSON.stringify({ converted: 2, trialCancels: 6 }));
+  store.setCursor(`subev:${APP}:day:2026-12-13`, JSON.stringify({ trialStarts: 8, converted: 1 }));
+  store.setCursor(`subev:${APP}:day:2026-12-20`, JSON.stringify({ trialStarts: 5, converted: 2 }));
   const app = { owner: "codybontecou", repo: "health-md", market: "appstore", appId: APP, pricing: {} } as PricingApp;
-  assert.deepEqual(loop.series(app, "trialPaid", "2026-12-01", "2026-12-28").map(d => [d.day, d.value, d.downloads]), [["2026-12-20", 2, 8]]);
+  assert.deepEqual(loop.series(app, "trialPaid", "2026-12-01", "2026-12-13").map(d => [d.day, d.value, d.downloads]), [["2026-12-13", 2, 8]]);
   assert.deepEqual(loop.series({ ...app, market: "play", appId: PKG }, "trialPaid", "2026-12-01", "2026-12-28"), []);
   assert.equal(parseReview(review({ ...ONBOARD, store: "play", metric: "trialPaid" })).bets.length, 0);
 });
