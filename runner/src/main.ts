@@ -62,7 +62,7 @@ import { Pipeline } from "./pipeline.js";
 import { runChecks } from "./checks.js";
 import { buildMetrics } from "./metrics.js";
 import { readNotebook } from "./voxNotebook.js";
-import { formatSweep, PrSweep } from "./prSweep.js";
+import { latestSweep, formatSweep, PrSweep } from "./prSweep.js";
 import { formatSweep as formatIssueSweep, IssueSweep } from "./issueHygiene.js";
 import { AUTO_RETRY_DELAYS_MS, autoRetry, autoRetryLine, ledger } from "./autoRetry.js";
 import { PURSUIT_DELAYS_MS, pursuePrs, pursuitLine } from "./prPursuit.js";
@@ -86,6 +86,7 @@ import { bestConversation, type KeptCopy, choiceFor, claudeTab, conversations, o
 import { OriginCache } from "./origin.js";
 import { Priorities } from "./priority.js";
 import { GOVERNOR_DEFAULTS, Governor, deviceSlots, type GovernorState } from "./governor.js";
+import { NeedsCache } from "./queueNeeds.js";
 import { Dashboard, WEEKDAYS, every, nextDailyAt, nextWeeklyAt, type ScheduleItem } from "./dashboard.js";
 import { type Duty, DUTIES, laneOf } from "./duties.js";
 import { httpCoordinator, type LaneOptions, Leadership, RENEW_MS } from "./leader.js";
@@ -2469,6 +2470,11 @@ async function main(): Promise<void> {
       const args = process.argv.slice(3);
       const origins = OriginCache.in(rt.env.home, rt.config.labels.hotfix);
       const lookup = (job: { owner: string; repo: string; number: number }) => rt.github.issue(job.owner, job.repo, job.number);
+      // What waits on the owner (the board's "Needs you" and "PRs need you"), from the board's repositories.
+      const needs = NeedsCache.in(rt.env.home, {
+        repos: () => Object.keys(rt.config.repos).filter(name => policyFor(rt.config, name).autonomy !== "off"),
+        read: (owner, repo) => rt.github.boardItems(owner, repo, null), sweep: () => latestSweep(rt.store),
+      });
       // A Mac whose own runner is off (the MacBook) shows the leader's heartbeat from the watchdog, read at most every 20 s.
       const watchdog = watchdogStatus(rt.env.heartbeatUrl);
       let remote: { at: number; status: Promise<Awaited<ReturnType<NonNullable<typeof watchdog>>>> } | null = null;
@@ -2478,7 +2484,7 @@ async function main(): Promise<void> {
       });
       const shown = () => {
         const failedSince = new Date(Date.now() - FAILED_WINDOW_MS).toISOString();
-        return rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "failed")
+        return rt.store.historyInState("building", "queued", "blocked", "awaiting_ci", "pr_open", "awaiting_ship", "failed")
           .filter(job => job.state !== "failed" || job.updatedAt >= failedSince);
       };
       const snapshot = async (): Promise<QueueSnapshot> => {
@@ -2491,12 +2497,13 @@ async function main(): Promise<void> {
         return queueSnapshot({
           now, heartbeat: await shownHeartbeat(readHeartbeat(rt.env.home), rt.config.pollSeconds * 3000, cachedWatchdog, now.getTime()), aliveMs: rt.config.pollSeconds * 3000,
           paused: existsSync(pausedFile(rt.env)), pausedUntil: rt.store.pausedUntil(), jobs,
-          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), pursuitLine: job => job.kind === "issue" && canMergeAlone(rt.config, job) ? pursuitLine(rt.store, job) : null, facts: id => origins.facts(id),
+          followUps: rt.store.followUps(), retryLine: job => autoRetryLine(rt.store, job), pursuitLine: job => job.kind === "issue" && canMergeAlone(rt.config, job) ? pursuitLine(rt.store, job) : null, facts: id => origins.facts(id), needs: needs.latest(),
           budget: (({ mode, why, open }) => ({ mode, why, open }))(rt.budget.plan()),
         });
       };
       if (args.includes("--json")) return console.log(JSON.stringify(await snapshot(), null, 2));
       const watch = args.indexOf("--watch");
+      if (watch === -1) await needs.refresh();
       if (watch === -1) return console.log(formatQueue(await snapshot(), { width: process.stdout.columns, color: process.stdout.isTTY }));
       const seconds = Number(args[watch + 1] ?? 5);
       if (!(seconds >= 1 && seconds <= 600)) throw new Error("Usage: queue --watch [seconds, 1-600]");
@@ -2529,6 +2536,8 @@ async function main(): Promise<void> {
         },
         ...(owner ? { requests: { read: () => owner.open(), approve: id => owner.approve(id), deny: id => owner.deny(id) } } : {}),
         snapshot: async () => {
+          // Beside the draw: a new read shows on the next refresh.
+          void needs.refresh().catch(() => null);
           const snap = await snapshot();
           rateInBackground();
           return snap;

@@ -19,7 +19,7 @@ export interface OriginIssue {
   author: string;
 }
 
-const SOURCE_WORD: Record<string, string> = {
+export const SOURCE_WORD: Record<string, string> = {
   discord: "discord", email: "email", vox: "vox", appstore: "app store", chat: "chat", content: "content",
   release: "release", crash: "crash", security: "security", parity: "parity", growth: "growth",
 };

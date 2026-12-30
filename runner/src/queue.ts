@@ -1,5 +1,8 @@
 import type { Heartbeat } from "./ops.js";
 import type { IssueFacts } from "./origin.js";
+import { needKind, prNeedsYou, type NeedKind, type NeedsRead } from "./queueNeeds.js";
+import { SOURCE_WORD } from "./origin.js";
+import type { BoardItem } from "./dashboard.js";
 import { priorityOf, type Severity } from "./severity.js";
 import { startOrder } from "./priority.js";
 import type { FollowUp, HistoryJob, JobState } from "./store.js";
@@ -9,7 +12,7 @@ import type { FollowUp, HistoryJob, JobState } from "./store.js";
  * script (`--json`). Every runner's jobs count, like `status`: a job another Mac holds is marked with its runner.
  */
 
-export type QueueSection = "building" | "queued" | "waiting" | "failed";
+export type QueueSection = "building" | "queued" | "waiting" | "failed" | "needsYou" | "prs";
 
 export interface QueueJob {
   /** `owner/repo#n`, lowercase, like Store.jobId. */
@@ -19,7 +22,8 @@ export interface QueueJob {
   repo: string;
   number: number;
   title: string;
-  state: JobState;
+  /** The job's state; in needsYou an item without a live job has what it asks, and in prs it's "open". */
+  state: JobState | NeedKind | "open";
   section: QueueSection;
   kind: string;
   prNumber: number | null;
@@ -45,6 +49,15 @@ export interface QueueJob {
   openedAt: string;
   /** A queued job's place in the order the runner starts them (1 = next), whatever order the view shows it in. */
   position: number | null;
+  /** needsYou and prs: the heading it goes under ("proposed, waiting for your approval"). */
+  group?: string;
+}
+
+/** What waits on the owner, counted as the board does. */
+export interface NeedsSection {
+  /** The board's number: `jobs` plus the ones already in another section. */
+  total: number;
+  jobs: QueueJob[];
 }
 
 export interface QueueSnapshot {
@@ -71,6 +84,12 @@ export interface QueueSnapshot {
   waiting: QueueJob[];
   /** Failed recently (see FAILED_WINDOW_MS), newest first. */
   failed: QueueJob[];
+  /** The board's "Needs you": proposals to approve, failures, reviews and releases to confirm. Null before GitHub was read. */
+  needsYou: NeedsSection | null;
+  /** The board's "PRs need you": what the last PR sweep left to the owner. */
+  prs: NeedsSection | null;
+  /** When the two above were read from GitHub, and the repositories that read failed for. */
+  needsRead: { at: string; errors: string[] } | null;
 }
 
 /** Failed jobs older than this aren't in the queue view; `status` and `inspect` still show them. */
@@ -101,6 +120,8 @@ export interface QueueInputs {
   /** What's known about a job's issue (origin.ts OriginCache), or null when nothing is yet. */
   facts?: (jobId: string) => IssueFacts | null;
   budget?: QueueBudget;
+  /** The open items that may wait on the owner (queueNeeds.ts), or null before the first read. */
+  needs?: NeedsRead | null;
 }
 
 export function queueSnapshot(input: QueueInputs): QueueSnapshot {
@@ -137,6 +158,20 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
     .sort((a, b) => a.notBefore!.localeCompare(b.notBefore!));
   const failedSince = new Date(now.getTime() - FAILED_WINDOW_MS).toISOString();
 
+  const sections = {
+    building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
+    queued: byPriority([
+      ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : heldNote(job))),
+      ...later.map(job => toJob(job, "queued", `retry after ${clock(job.notBefore!)}${job.lastError ? `: ${firstLine(job.lastError)}` : ""}`)),
+    ].map((job, i) => ({ ...job, position: i + 1 }))),
+    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", [waitingNote(job, follow.get(job.id), now), input.pursuitLine?.(job)].filter(Boolean).join(" · ") || null))),
+    failed: byPriority(of("failed").filter(job => job.updatedAt >= failedSince)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null))),
+  };
+  const shown = Object.values(sections).flat();
+  const needs = input.needs ? needsSections(input.needs.items, shown, of("awaiting_ship").map(job => toJob(job, "needsYou", null)), input.facts) : null;
+
   return {
     at: nowIso,
     runner: {
@@ -151,16 +186,54 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
       ...(input.budget ? { budget: input.budget } : {}),
       ...(heartbeat?.runner ? { from: heartbeat.runner } : {}),
     },
-    building: byPriority(of("building").sort(byCreated).map(job => toJob(job, "building", null))),
-    queued: byPriority([
-      ...ready.map(job => toJob(job, "queued", job.revising ? "revising its PR with your notes" : heldNote(job))),
-      ...later.map(job => toJob(job, "queued", `retry after ${clock(job.notBefore!)}${job.lastError ? `: ${firstLine(job.lastError)}` : ""}`)),
-    ].map((job, i) => ({ ...job, position: i + 1 }))),
-    waiting: byPriority(of(...WAITING).sort(byCreated).map(job => toJob(job, "waiting", [waitingNote(job, follow.get(job.id), now), input.pursuitLine?.(job)].filter(Boolean).join(" · ") || null))),
-    failed: byPriority(of("failed").filter(job => job.updatedAt >= failedSince)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(job => toJob(job, "failed", [job.lastError && firstLine(job.lastError), input.retryLine(job)].filter(Boolean).join(" · ") || null))),
+    ...sections,
+    needsYou: needs?.needsYou ?? null,
+    prs: needs?.prs ?? null,
+    needsRead: input.needs ? { at: input.needs.at, errors: input.needs.errors } : null,
   };
+}
+
+const NEED_GROUPS: Record<NeedKind, string> = {
+  proposed: "proposed, waiting for your approval", failed: "failed", review: "in review, left to you",
+};
+/** The sweep's verdicts (prSweep.ts PullStatus) in words, in the order they're worth acting on. */
+const PR_GROUPS: Record<string, string> = {
+  ready: "ready to merge", failing: "CI failing", conflicting: "conflicts with main", duplicate: "duplicate", superseded: "superseded", draft: "stale draft",
+};
+const SHIP_GROUP = "ready to ship";
+const NEED_ORDER = [SHIP_GROUP, NEED_GROUPS.review, NEED_GROUPS.failed, NEED_GROUPS.proposed];
+
+/** The items waiting on the owner that no section shows yet, with the board's totals. An item is listed once. */
+function needsSections(items: BoardItem[], shown: QueueJob[], shipping: QueueJob[], facts: QueueInputs["facts"]): { needsYou: NeedsSection; prs: NeedsSection } {
+  const listed = new Set(shown.flatMap(job => [job.id, ...(job.prNumber ? [`${job.repo}#${job.prNumber}`.toLowerCase()] : [])]));
+  const toItem = (item: BoardItem, section: QueueSection, state: QueueJob["state"], group: string, note: string | null): QueueJob => {
+    const id = `${item.repo}#${item.number}`.toLowerCase();
+    const known = facts?.(id) ?? null;
+    return {
+      id, ref: `${item.repo}#${item.number}`, repo: item.repo, number: item.number, title: item.title, state, section, group, note,
+      kind: item.kind === "pr" ? "pr" : "issue", prNumber: null, issueUrl: item.url, prUrl: item.kind === "pr" ? item.url : null,
+      runner: null, createdAt: item.createdAt, updatedAt: item.updatedAt, notBefore: null, position: null,
+      ...factsOf(known, item.createdAt), origin: known?.origin ?? SOURCE_WORD[item.source.kind] ?? item.source.kind,
+    };
+  };
+  const take = (jobs: QueueJob[], order: (group: string) => number): NeedsSection => {
+    const fresh = byPriority(jobs.filter(job => !listed.has(job.id))).sort((a, b) => order(a.group!) - order(b.group!));
+    for (const job of fresh) listed.add(job.id);
+    return { total: jobs.length, jobs: fresh };
+  };
+  const releases = new Set(shipping.map(job => job.id));
+  const needsYou = take([
+    ...shipping.map(job => ({ ...job, group: SHIP_GROUP })),
+    ...items.flatMap(item => {
+      const kind = needKind(item);
+      return kind && !releases.has(`${item.repo}#${item.number}`.toLowerCase()) ? [toItem(item, "needsYou", kind, NEED_GROUPS[kind], null)] : [];
+    }),
+  ], group => NEED_ORDER.indexOf(group));
+  const waiting = items.filter(prNeedsYou);
+  const groups = Object.values(PR_GROUPS);
+  const prs = take(waiting.map(item => toItem(item, "prs", "open", PR_GROUPS[item.attention!.status] ?? item.attention!.status, `${item.attention!.reason} · ${item.attention!.action}`)),
+    group => groups.includes(group) ? groups.indexOf(group) : groups.length);
+  return { needsYou, prs };
 }
 
 function factsOf(facts: IssueFacts | null, jobCreatedAt: string): Pick<QueueJob, "origin" | "severity" | "severityBy" | "severityWhy" | "openedAt"> {
@@ -241,7 +314,14 @@ export interface QueueLine {
   text: string;
   kind: "header" | "title" | "group" | "row" | "note" | "blank" | "empty";
   jobId?: string;
+  /** A line that's selectable without being a job's: a "… N more" line (moreKey). */
+  key?: string;
 }
+
+/** The item key of a group's "… N more" line; opening it lists the whole group. */
+export const moreKey = (section: string, group: string) => `more:${section}:${group}`;
+/** Rows a group of needsYou or prs shows before its "… N more" line, in the tab. */
+const GROUP_SHOWN = 5;
 
 /** The queue as text: a header line, then a section per kind of job. */
 export function formatQueue(snap: QueueSnapshot, options: FormatOptions = {}): string {
@@ -272,13 +352,31 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   const held = b?.mode === "reserving" ? (Object.keys(b.open) as Severity[]).filter(sev => !b.open[sev]) : [];
   const budget = b?.mode === "reserving" ? style.color(33, `budget: holding ${held.join(", ")}`, color)
     : b?.mode === "surplus" ? style.color(32, "budget: surplus before the reset", color) : "";
-  const pauses = [r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, narrow ? `paused to ${time(r.pausedUntil)}` : `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", budget, load].filter(Boolean);
+  // How much waits on the owner, at the top because its sections are at the bottom.
+  const asks = [snap.needsYou?.total ? `${snap.needsYou.total} need you` : "", snap.prs?.total ? `${snap.prs.total} PRs` : ""].filter(Boolean).join(" · ");
+  const pauses = [asks ? style.color(33, asks, color) : "", r.paused ? style.color(33, "PAUSED", color) : "", r.pausedUntil ? style.color(33, narrow ? `paused to ${time(r.pausedUntil)}` : `usage-limit pause until ${time(r.pausedUntil)}`, color) : "", budget, load].filter(Boolean);
   lines.push({ kind: "header", text: fit(`${style.bold("isobot", color)}  ${health}${pauses.length ? `  ${pauses.join("  ")}` : ""}  ${style.dim(`· ${time(snap.at)}`, color)}`) });
 
   // A row is its columns, then its title (with PR and runner).
-  const section = (title: string, code: number, jobs: QueueJob[], line: (job: QueueJob, i: number) => [string, string], empty: string) => {
+  type Row = (job: QueueJob, i: number) => [string, string];
+  const pushRow = (job: QueueJob, i: number, line: Row) => {
+    const [first, title] = line(job, i);
+    if (titleLine) {
+      // The title on a line of its own under the row, part of the row: it highlights and opens with it.
+      lines.push({ kind: "row", jobId: job.id, text: fit(first) });
+      // An open job shows its whole title, wrapped; the others keep to one line.
+      const pieces = options.expanded?.has(job.id) ? wordWrap(job.title, width - 7) : [title];
+      if (pieces.length > 1) pieces[pieces.length - 1] += title.slice(job.title.length);
+      for (const piece of pieces) lines.push({ kind: "row", jobId: job.id, text: fit(`      ${piece}`) });
+    } else lines.push({ kind: "row", jobId: job.id, text: fit(`${first}  ${title}`) });
+    if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`${narrow ? "      " : "        "}↳ ${job.note}`, color)) });
+  };
+  const heading = (title: string, code: number, count: number) => {
     lines.push({ kind: "blank", text: "" });
-    lines.push({ kind: "title", text: fit(style.bold(style.color(code, `${title} (${jobs.length})`, color), color)) });
+    lines.push({ kind: "title", text: fit(style.bold(style.color(code, `${title} (${count})`, color), color)) });
+  };
+  const section = (title: string, code: number, jobs: QueueJob[], line: Row, empty: string) => {
+    heading(title, code, jobs.length);
     if (!jobs.length) lines.push({ kind: "empty", text: style.dim(`  ${empty}`, color) });
     // Jobs come most severe first; a section with more than one severity gets a divider for each.
     const groups = new Set(jobs.map(job => job.severity ?? "unrated"));
@@ -289,21 +387,29 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
         const label = group === "unrated" ? "not rated yet" : group;
         lines.push({ kind: "group", text: fit(`  ${tint(job.severity, `── ${label} (${count})`)}`) });
       }
-      const [first, title] = line(job, i);
-      if (titleLine) {
-        // The title on a line of its own under the row, part of the row: it highlights and opens with it.
-        lines.push({ kind: "row", jobId: job.id, text: fit(first) });
-        // An open job shows its whole title, wrapped; the others keep to one line.
-        const pieces = options.expanded?.has(job.id) ? wordWrap(job.title, width - 7) : [title];
-        if (pieces.length > 1) pieces[pieces.length - 1] += title.slice(job.title.length);
-        for (const piece of pieces) lines.push({ kind: "row", jobId: job.id, text: fit(`      ${piece}`) });
-      } else lines.push({ kind: "row", jobId: job.id, text: fit(`${first}  ${title}`) });
-      if (job.note) lines.push({ kind: "note", jobId: job.id, text: fit(style.dim(`${narrow ? "      " : "        "}↳ ${job.note}`, color)) });
+      pushRow(job, i, line);
     });
+  };
+  // What waits on the owner: a divider per group; in the tab a long group folds to its first few rows.
+  const needsSection = (id: string, title: string, needs: NeedsSection | null, line: Row) => {
+    if (!needs) return;
+    heading(title, 33, needs.total);
+    if (!needs.total) lines.push({ kind: "empty", text: style.dim("  nothing", color) });
+    for (const group of new Set(needs.jobs.map(job => job.group!))) {
+      const jobs = needs.jobs.filter(job => job.group === group);
+      lines.push({ kind: "group", text: fit(style.dim(`  ── ${group} (${jobs.length})`, color)) });
+      const key = moreKey(id, group);
+      const folds = options.expanded !== undefined && jobs.length > GROUP_SHOWN + 1;
+      const open = options.expanded?.has(key);
+      (folds && !open ? jobs.slice(0, GROUP_SHOWN) : jobs).forEach((job, i) => pushRow(job, i, line));
+      if (folds) lines.push({ kind: "row", key, text: fit(style.dim(open ? "      ▴ show fewer" : `      … ${jobs.length - GROUP_SHOWN} more`, color)) });
+    }
+    const above = needs.total - needs.jobs.length;
+    if (above) lines.push({ kind: "empty", text: fit(style.dim(`  ${needs.jobs.length ? `${above} more` : `all ${above}`} already listed above`, color)) });
   };
   const who = (job: QueueJob) => job.runner ? style.dim(` @${job.runner}`, color) : "";
   // Columns: a 6-wide lead (severity bar, ▾, marker or queue position), repo#n sized to the longest one shown, then the origin.
-  const all = [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
+  const all = [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting, ...(snap.needsYou?.jobs ?? []), ...(snap.prs?.jobs ?? [])];
   const refWidth = Math.max(8, ...all.map(job => shortRef(job).length));
   const originWidth = Math.min(11, Math.max(6, ...all.map(job => (job.origin ?? "?").length)));
   // The lead: a bar in the severity's colour, ▾ when the details are open (✦ when it changed since you looked), then the
@@ -343,6 +449,10 @@ export function queueLines(snap: QueueSnapshot, options: FormatOptions = {}): Qu
   section("Queued", 34, snap.queued, job => [`${lead(job, `${job.position ?? "?"}.`)}${name(job)}`, `${job.title}${who(job)}`], "empty");
   section("Failed, last 48 h", 31, snap.failed, job => [`${lead(job, "✗")}${name(job)}`, `${job.title}${who(job)}`], "nothing");
   section("Waiting on CI, review or merge", 35, snap.waiting, job => [`${lead(job, "◌")}${name(job)}`, `${job.title}${pr(job)}${who(job)}`], "nothing");
+  const ask = (job: QueueJob): [string, string] => [`${lead(job, "◇")}${name(job)}`, `${job.title}${pr(job)}${who(job)}`];
+  needsSection("needsYou", "Needs you", snap.needsYou, ask);
+  needsSection("prs", "PRs need you", snap.prs, ask);
+  if (snap.needsRead?.errors.length) lines.push({ kind: "empty", text: fit(style.dim(`  couldn't read ${snap.needsRead.errors.join(", ")}: shown as last read`, color)) });
   return lines;
 }
 

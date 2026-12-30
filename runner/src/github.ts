@@ -688,16 +688,16 @@ export class GitHub implements GitHubApi {
   }
 
   /** For the board (dashboard.ts): open issues and PRs, plus those closed since `closedSince`. */
-  async boardItems(owner: string, repo: string, closedSince: string): Promise<BoardItem[]> {
+  async boardItems(owner: string, repo: string, closedSince: string | null): Promise<BoardItem[]> {
     const [open, closed] = await Promise.all([
       this.octokit.paginate(this.octokit.issues.listForRepo, { owner, repo, state: "open", per_page: 100 }, (r, done) => {
         // Enough for a board; a repo with hundreds of open items shows its newest 300.
         if (r.data.length < 100 || r.data.length >= 300) done();
         return r.data;
       }),
-      this.octokit.issues.listForRepo({ owner, repo, state: "closed", since: closedSince, sort: "updated", direction: "desc", per_page: 100 }).then(r => r.data),
+      closedSince === null ? [] : this.octokit.issues.listForRepo({ owner, repo, state: "closed", since: closedSince, sort: "updated", direction: "desc", per_page: 100 }).then(r => r.data),
     ]);
-    return [...open, ...closed.filter(item => item.closed_at && item.closed_at >= closedSince)].map(item => {
+    return [...open, ...closed.filter(item => item.closed_at && item.closed_at >= closedSince!)].map(item => {
       const labels = item.labels.map(label => typeof label === "string" ? label : label.name ?? "").filter(Boolean);
       return {
         repo: `${owner}/${repo}`,
