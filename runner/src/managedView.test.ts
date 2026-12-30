@@ -45,7 +45,7 @@ test("each repository gets a cell only in the areas its config turns on, the mos
   assert.deepEqual(snap.things.map(t => t.repo), [APP, SITE]);
   assert.deepEqual(Object.keys(thing(snap, SITE).cells).sort(), ["builds", "security"]);
   assert.deepEqual(Object.keys(thing(snap).cells).sort(), ["aeo", "aso", "builds", "crashes", "growth", "i18n", "security", "seo", "site"]);
-  assert.ok(!snap.areas.some(a => a.id === "parity"), "an area nothing is managed in has no column");
+  assert.deepEqual(snap.areas.map(a => a.id), AREAS.map(a => a.id), "an area nothing is managed in still has its column, to turn it on from");
   assert.equal(thing(snap).cells.seo!.state, "new", "set up, but no run recorded");
   assert.ok(AREAS.every(a => a.short.length <= 6), "headings fit the narrowest column");
 });
@@ -129,9 +129,9 @@ test("arrows move in the grid and through the areas; tab keeps the selection", (
   const snap = snapshot();
   let s = settle(snap, start);
   assert.deepEqual([s.repo, s.area], [APP, "builds"]);
-  s = applyManagedKey(snap, applyManagedKey(snap, s, "right"), "down");
+  for (const key of ["right", "right", "right", "down"] as const) s = applyManagedKey(snap, s, key);
   assert.deepEqual([s.repo, s.area], [SITE, "seo"]);
-  assert.match(managedDetail(snap, s, { width: 100, color: false, now })[1], /^Not managed here/);
+  assert.match(managedDetail(snap, s, { width: 100, color: false, now })[1], /^○ Off: not set up yet/);
   s = applyManagedKey(snap, s, "mode");
   assert.deepEqual([s.mode, s.repo, s.area], ["areas", APP, "seo"], "the areas view has only managed cells");
   assert.equal(applyManagedKey(snap, s, "right").area, "aeo");
@@ -225,6 +225,23 @@ test("Space reaches on for an area whose setup only watches, by way of a setup",
   assert.deepEqual([waiting.edits, waiting.ask], [[], undefined]);
   assert.match(waiting.message, /already setting up/);
   assert.match(withEdits(snap, [], setups).things.find(t => t.repo === SITE)!.cells.seo!.note!, /https:\/\/x\/1/);
+});
+
+test("every square can be used, or shows - and says why", () => {
+  const c = config();
+  c.repos[SITE].never = ["play"];
+  const snap = managedSnapshot(c, new Store(":memory:"), now);
+  const site = snap.things.find(t => t.repo === SITE)!;
+  assert.deepEqual(Object.keys(site.never).filter(a => a !== "tests" && a !== "jobs"), ["play"]);
+  const no = toggleEdit(snap, [], { repo: SITE, area: "play" });
+  assert.deepEqual([no.edits, no.ask], [[], undefined]);
+  assert.match(no.message, /can't be turned on/);
+  assert.match(managedDetail(snap, { repo: SITE, area: "play", mode: "apps", top: 0 }, { width: 100, color: false, now })[1], /^- Can't be turned on here/);
+  for (const t of snap.things) for (const a of snap.areas) {
+    if (a.id === "builds") continue;
+    const r = toggleEdit(snap, [], { repo: t.repo, area: a.id });
+    assert.equal(Boolean(r.edits.length || r.ask), !t.never[a.id as keyof typeof t.never], `${t.name} ${a.id}`);
+  }
 });
 
 test("an app being added has its own row, and staged views fit every pane", () => {

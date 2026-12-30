@@ -50,6 +50,17 @@ export const NEEDS: Record<SwitchArea, string> = {
   jobs: "a jobReview block (its site and queue)",
 };
 
+/** Areas that act on something the app itself has to have built first, so they're only offered where they're set up. */
+export const BUILT_IN: Partial<Record<SwitchArea, string>> = {
+  tests: "its site has no A/B testing built in for isobot to run",
+  jobs: "it isn't a job board",
+};
+
+/** Why `area` can't be turned on for an app that doesn't have it, or null when it can. */
+export function whyNever(policy: Partial<RepoPolicy> | undefined, area: SwitchArea): string | null {
+  return BUILT_IN[area] ?? (policy?.never?.includes(area) ? "it doesn't fit this app" : null);
+}
+
 /** What to ask the owner for when an area is set up; isobot looks for the rest itself. */
 export const ASKS: Record<SwitchArea, string> = {
   ios: "App Store id", play: "Play package name", seo: "site, e.g. example.com", aeo: "site, e.g. example.com", site: "site, e.g. example.com",
@@ -257,6 +268,7 @@ It needs ${NEEDS[edit.area]}. From the owner: ${edit.details.trim() || "nothing 
 ${edit.on
     ? `- It only watches today, and the owner asked for it on: once your PR merges it has to run. Keep it out of the app's \`watch\` and \`off\` lists, taking it out if it's there.${edit.area === "seo" ? " Set `perWeek` to 1." : ""}`
     : "- Start careful: for seo, aso and pricing add the area to the app's `watch` list, so it only reports until the owner switches it on."}
+- If the app can't have this area at all (no Android app, no public site), add the area to its \`never\` list instead and say why.
 - Never guess an id, a site, a price or a credential. If one is missing and can't be found, change nothing and say exactly what the owner has to provide.
 - Change nothing else about this app or any other. \`npm test\` has to pass.`,
   };

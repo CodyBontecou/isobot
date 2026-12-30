@@ -125,7 +125,8 @@ what isobot may do there, its last and next run, what it found, and what to do w
 | ✕ stopped | It gave up (translation PRs failing CI), its last run failed, or it's overdue |
 | … no run yet | Set up, nothing recorded |
 | ○ off | You switched it off; its setup is kept |
-| · | Not managed: the repository's config has no block for it |
+| ○ off, no setup yet | The app could have it; Space starts it |
+| - | Can't be on here: the area is in the app's `never` list (Google Play for an app without Android), or the site has nothing for it to work on (A/B tests, a job board) |
 
 Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
 the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
