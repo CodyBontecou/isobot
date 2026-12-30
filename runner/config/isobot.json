@@ -780,6 +780,7 @@
       "notes": "This is isobot itself: the runner (runner/), its staff chat and board chat tools (runner/src/chatTools.ts, chat.ts, boardChat.ts), the board Worker and UI (board/), the Pi Worker (cloudflare/), the Discord bridge (bridge/), the watchdog, the build sandbox and the control container (control/). The checks mirror .github/workflows/ci.yml. Keep the chat's safety model: chat tools stay read-only and every action goes through propose and the owner's confirmation. Never loosen policy (runner/config/isobot.json autonomy, protectedPaths, grants) unless the issue asks for exactly that. Update docs/ when behaviour changes. After the owner merges, the live runner pulls, rebuilds, deploys the board and restarts itself (runner/src/selfUpdate.ts); the watchdog, sandbox and control Workers deploy from .github/workflows/deploy-cloud.yml on merge (the control container restarts onto the new runner); the Pi Worker and bridge are deployed by hand, so say in the PR when one changes."
     },
     "codybontecou/isolated-tech-website": {
+      "off": ["i18n"],
       "executor": "cloudflare",
       "checks": [
         "npm ci --no-audit --no-fund",
