@@ -196,7 +196,7 @@ const SELECT_BG = "\x1b[48;5;236m";
 const NO_BG = "\x1b[49m";
 
 export function jobsInOrder(snap: QueueSnapshot): QueueJob[] {
-  return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting];
+  return [...snap.building, ...snap.queued, ...snap.failed, ...snap.waiting, ...(snap.needsYou?.jobs ?? []), ...(snap.prs?.jobs ?? [])];
 }
 
 /**
@@ -214,7 +214,7 @@ export function render(snap: QueueSnapshot, state: TuiState, options: RenderOpti
   const header = all[0];
   const jobs = jobsInOrder(snap);
   const byId = new Map(jobs.map(job => [job.id, job]));
-  const expanded = new Set([...state.expanded].filter(key => byId.has(jobOf(key))));
+  const expanded = new Set([...state.expanded].filter(key => byId.has(jobOf(key)) || key.startsWith("more:")));
 
   // The body: the queue's lines, with each expanded job's details after its row (and note), and each open event's
   // everything after its timeline line.
@@ -540,7 +540,7 @@ export function apply(state: TuiState, input: Input, layout: Layout): { state: T
     return { state, effect: { claude: jobOf(state.selected!), conversation: conversation(state.selected)!, focus: null } };
   }
   if (input.type === "key" && (input.key === "claude" || input.key === "claudeNew")) {
-    if (!state.selected || state.selected.startsWith("req:")) return { state, effect: null };
+    if (!state.selected || /^(?:req|more):/.test(state.selected)) return { state, effect: null };
     const ref = refOf(state.selected);
     const focus = ref && !ref.startsWith("@") ? ref : null;
     const which = input.key === "claudeNew" ? "new" : conversation(state.selected) ?? "best";
@@ -773,7 +773,7 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
   const facts = [
     job.state.replace("_", " "),
     `from ${job.origin ?? "?"}`,
-    job.runner ? `on ${job.runner}` : "on this Mac",
+    ...(job.group ? [] : [job.runner ? `on ${job.runner}` : "on this Mac"]),
     `opened ${ago(job.openedAt, d.now)}`,
     `updated ${ago(job.updatedAt, d.now)}`,
     ...(d.attempts ? [`${d.attempts} attempt${d.attempts === 1 ? "" : "s"}`] : []),
@@ -785,8 +785,8 @@ export function jobDetails(job: QueueJob, d: DetailInputs): Detail[] {
       : job.severityBy === "jev" ? job.severityWhy || "rated by Jev" : "from the issue";
     lines.push(`${label("severity")} ${job.severity} ${label(`(${why})`)}`);
   } else lines.push(label("severity not rated yet"));
-  lines.push(`${label("issue ")} ${color ? hyperlink(job.issueUrl, shortUrl(job.issueUrl), true) : job.issueUrl}`);
-  if (job.prUrl) lines.push(`${label("PR    ")} ${color ? hyperlink(job.prUrl, shortUrl(job.prUrl), true) : job.prUrl}`);
+  lines.push(`${label(job.kind === "pr" ? "PR    " : "issue ")} ${color ? hyperlink(job.issueUrl, shortUrl(job.issueUrl), true) : job.issueUrl}`);
+  if (job.prUrl && job.prUrl !== job.issueUrl) lines.push(`${label("PR    ")} ${color ? hyperlink(job.prUrl, shortUrl(job.prUrl), true) : job.prUrl}`);
   if (d.lastError) {
     const errorLines = d.lastError.split("\n").map(l => l.trim()).filter(Boolean).slice(0, 4);
     errorLines.forEach((l, i) => lines.push(`${label(i ? "      " : "error ")} ${l}`));

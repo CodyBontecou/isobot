@@ -37,7 +37,7 @@ const STATE_WORDS: Partial<Record<JobState, string>> = {
 /** A job's state in words, with its PR once it has one ("PR #12 open"). */
 export function jobStep(job: QueueJob): string {
   if (job.state === "pr_open" && job.prNumber) return `PR #${job.prNumber} open`;
-  return STATE_WORDS[job.state] ?? job.state.replaceAll("_", " ");
+  return STATE_WORDS[job.state as JobState] ?? job.state.replaceAll("_", " ");
 }
 
 /** The runner's state in words. */
