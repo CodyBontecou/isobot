@@ -13,6 +13,7 @@ LABEL="tech.isolated.isobot-runner"
 LAUNCHD="$(cd "$(dirname "$0")" && pwd)"
 RUNNER="$(cd "$LAUNCHD/.." && pwd)"
 DOMAIN="gui/$(id -u)"
+LOCK="${ISOBOT_HOME:-$HOME/Library/Application Support/isobot}/runner.lock"
 runner() { node "$RUNNER/dist/main.js" "$@"; }
 
 case "${1:-status}" in
@@ -27,7 +28,12 @@ case "${1:-status}" in
     if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
       runner drain "$minutes" || drained=no
     fi
+    pid="$(cat "$LOCK" 2>/dev/null || true)"
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    # bootout returns while the runner is still stopping (it hands the lead on and flushes its store first), and
+    # `handback` refuses to run until the process holding the lock is gone.
+    i=0
+    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
     rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
     # The killed builds keep their work on this Mac; another runner takes the issues over from GitHub.
     [ "$drained" = yes ] || runner handback
