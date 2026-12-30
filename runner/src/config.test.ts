@@ -18,6 +18,13 @@ test("the shipped config is valid and lets every app repo merge behind its check
       assert.equal(policy.requireCi, false);
       continue;
     }
+    // Loupecut starts with the owner merging everything; promote it once its isobot PRs need no changes.
+    if (`${owner}/${repo}` === "isolated-tech/loupecut") {
+      assert.equal(policy.autonomy, "pr");
+      assert.equal(policy.ownerAutonomy ?? policy.autonomy, "pr");
+      assert.ok(policy.requireCi);
+      continue;
+    }
     // isobot itself merges only the owner's own work (isobot:auto added by the owner); anything else waits for them.
     assert.equal(policy.autonomy, repo === "isobot" ? "pr" : "merge");
     if (repo === "isobot") assert.equal(policy.ownerAutonomy, "merge");
