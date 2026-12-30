@@ -35,6 +35,7 @@ export const DUTIES = {
   "site-audit": { what: "the weekly site audit" },
   "e2e-nightly": { what: "the nightly e2e regression run", mac: "boots simulators and emulators on the Mac" },
   parity: { what: "the weekly iOS/Android feature parity audit" },
+  growth: { what: "the growth loop: installs × proceeds per download, bets and their outcomes" },
   experiments: { what: "A/B experiments: results, decisions and new tests" },
   i18n: { what: "the nightly i18n train" },
   "job-review": { what: "the job board review" },

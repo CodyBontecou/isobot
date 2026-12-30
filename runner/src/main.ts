@@ -17,6 +17,7 @@ import { SiteAudit } from "./siteAudit.js";
 import { NightlyE2e } from "./nightlyE2e.js";
 import { ParityAudit } from "./parity.js";
 import { Experiments, fetchReportJson } from "./experiments.js";
+import { GrowthLoop, growthBrief, growthHold } from "./growth.js";
 import { I18nTrain, type I18nDeps } from "./i18n.js";
 import { TrainGate } from "./trainGate.js";
 import { JobReview } from "./jobReview.js";
@@ -168,6 +169,8 @@ interface Runtime {
   nightlyE2e: NightlyE2e;
   /** The weekly iOS/Android feature parity audit (parity.ts); off without config.parity. */
   parity: ParityAudit;
+  /** The growth loop (growth.ts); off without config.growth. */
+  growth: GrowthLoop;
   /** A/B experiments run by isobot (experiments.ts); off without config.experiments. */
   experiments: Experiments;
   /** The job board review (jobReview.ts); off without config.jobReview. */
@@ -772,11 +775,19 @@ function runtime(): Runtime {
       reactors: (channelId, messageId, emoji) => asoDiscord.reactors(channelId, messageId, emoji),
       owners: () => (asoOwners ??= chatAllowlist(asoDiscord).catch(error => { asoOwners = null; throw error; })),
     } : undefined,
+    hold: app => growthHold(store, `${app.owner}/${app.repo}`, app.market),
+    brief: app => growthBrief(store, `${app.owner}/${app.repo}`, "pricing"),
     // Price writes need asc's write access; every other runner read of App Store Connect stays read-only.
     asc: async args => {
       const result = await run("asc", args, { cwd: env.home, env: workerEnv(), timeoutMs: 600_000, maxBytes: 16 * 1024 * 1024 });
       return { ok: result.code === 0 && !result.timedOut, stdout: result.stdout, stderr: result.stderr };
     },
+  });
+  const growth = new GrowthLoop({
+    config, store, github, pricing, repo: repoFor,
+    liveVersion: async appId => (await ascLiveVersion(appId, "IOS"))?.version ?? null,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
   });
   const issueSweep = new IssueSweep({
     github, store, repos: () => configuredRepos(config),
@@ -824,7 +835,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1028,6 +1039,8 @@ const SITE_AUDIT_EVERY_MS = 20 * 60_000;
 const NIGHTLY_E2E_EVERY_MS = 5 * 60_000;
 /** How often the parity audit looks; inside its hours on or after its weekday it audits one repository per look. */
 const PARITY_EVERY_MS = 20 * 60_000;
+/** How often the growth loop looks; bets are tracked daily and one app is reviewed per look inside its weekly hours. */
+const GROWTH_EVERY_MS = 20 * 60_000;
 /** How often the experiments duty looks; it reads each app's report every experiments.everyHours itself. */
 const EXPERIMENTS_LOOK_MS = 15 * 60_000;
 /** How often the job board review looks; it reviews a repository every jobReview.everyHours itself. */
@@ -1110,6 +1123,8 @@ async function loop(rt: Runtime): Promise<void> {
   let lastSiteAudit = 0;
   let lastParity = 0;
   let parityRunning = false;
+  let lastGrowth = 0;
+  let growthRunning = false;
   let siteAuditRunning = false;
   let lastNightlyE2e = 0;
   let nightlyE2eRunning = false;
@@ -1264,6 +1279,10 @@ async function loop(rt: Runtime): Promise<void> {
       lastAt: lastParity ? new Date(lastParity).toISOString() : null, running: parityRunning,
       nextAt: parityRunning ? null : nextWeeklyAt(now, rt.parity.limits.weekday, rt.parity.limits.hours[0]).toISOString(),
       detail: `${rt.parity.repos().map(r => r.split("/")[1]).join(", ")}: iOS against Android, drifts filed${rt.parity.limits.autoApprove ? " and built" : ""}` });
+    if (rt.growth.enabled()) items.push({ id: "growth", name: "Growth loop", cadence: `weekly, ${WEEKDAYS[rt.growth.limits.weekday]}`,
+      lastAt: lastGrowth ? new Date(lastGrowth).toISOString() : null, running: growthRunning,
+      nextAt: growthRunning ? null : nextWeeklyAt(now, rt.growth.limits.weekday, rt.growth.limits.hours[0]).toISOString(),
+      detail: `${rt.growth.repos().map(r => r.split("/")[1]).join(", ")}: downloads × value per download, one measured bet per lane` });
     if (rt.experiments.enabled()) items.push(every("experiments", "Experiments", EXPERIMENTS_LOOK_MS, lastExperiments, experimentsRunning,
       `${rt.experiments.repos().map(r => r.split("/")[1]).join(", ")}: A/B results every ${rt.experiments.limits.everyHours} h, decisions by the app's rule, new tests when one ends`));
     if (rt.jobReview.enabled()) {
@@ -1372,7 +1391,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !growthRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env)) || Boolean(rt.standby?.leaving);
     let renewing = false;
@@ -1612,6 +1631,14 @@ async function loop(rt: Runtime): Promise<void> {
           void withUsage({ duty: "parity" }, () => rt.parity.tick()).then(({ repo, filed }) => { if (repo) console.log(`[parity] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[parity] failed: ${(error as Error).message}`))
             .finally(() => { parityRunning = false; });
+        }
+        if (leads("growth") && !growthRunning && rt.budget.allowsDuty("growth") && Date.now() - lastGrowth > GROWTH_EVERY_MS && rt.growth.enabled()) {
+          lastGrowth = Date.now();
+          growthRunning = true;
+          // Beside the cycle, one app per look; failures are posted once by the loop itself.
+          void withUsage({ duty: "growth" }, () => rt.growth.tick()).then(({ repo, filed }) => { if (repo) console.log(`[growth] reviewed ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+            .catch(error => console.warn(`[growth] failed: ${(error as Error).message}`))
+            .finally(() => { growthRunning = false; });
         }
         if (leads("experiments") && !experimentsRunning && Date.now() - lastExperiments > EXPERIMENTS_LOOK_MS && rt.experiments.enabled()) {
           lastExperiments = Date.now();
@@ -2293,6 +2320,10 @@ const HELP = `isobot runner
   parity [sync [owner/repo] | checkin]
                       Compare the iOS and Android apps of the next repository not audited this week, or the one
                       named, now, and file the drifts (sync), or print each app's last audit (checkin, the default)
+  growth [review <owner/repo> [--dry-run] | track | live <owner/repo> <issue> <YYYY-MM-DD>]
+                      Print every app's downloads × value per download and its bets (the default); review an app now
+                      (--dry-run prints the review and files nothing); move bets along now (track); or record the day
+                      a bet went live when it shipped by hand (live)
   experiments [sync [owner/repo] | checkin]
                       Read the next app's experiment report now and act on it (sync), or print each app's last
                       look (checkin, the default)
@@ -2939,6 +2970,34 @@ async function main(): Promise<void> {
       }
       const { lines, flags } = rt.parity.checkIn();
       console.log([...flags, ...lines].join("\n") || "(no parity audits recorded: run `parity sync`)");
+      return;
+    }
+    case "growth": {
+      const [what = "checkin", arg, number, day] = process.argv.slice(3);
+      if (!rt.growth.enabled()) {
+        console.error("The growth loop is off: add \"growth\": {} to the runner config and a growth block to each app repository.");
+        process.exitCode = 2;
+        return;
+      }
+      const repo = arg ? rt.growth.repos().find(r => r.toLowerCase() === arg.toLowerCase()) : undefined;
+      if ((what === "review" || what === "live") && !repo) {
+        console.error(`Name an app: ${rt.growth.repos().join(", ")}`);
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "review" && process.argv.includes("--dry-run")) {
+        console.log(rt.growth.context(repo!));
+        console.log(JSON.stringify(await rt.growth.propose(repo!), null, 1));
+        return;
+      }
+      if (what === "review") {
+        const { filed } = await rt.growth.tick(true, repo);
+        console.log(filed.join("\n") || "No new bets.");
+      }
+      if (what === "track") for (const r of rt.growth.repos()) await rt.growth.track(r, true);
+      if (what === "live") await rt.growth.markLive(repo!, Number(number), day ?? "");
+      const { lines, flags } = rt.growth.checkIn();
+      console.log([...flags, ...lines].join("\n"));
       return;
     }
     case "experiments": {

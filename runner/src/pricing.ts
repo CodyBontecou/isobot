@@ -119,6 +119,10 @@ export interface PricingDeps {
   /** Google's Android Publisher API (an authorized JSON call). */
   google?: { json(scope: string, url: string, init?: { method?: string; body?: unknown }): Promise<unknown> };
   approvals?: Approvals;
+  /** Why this app's prices should wait (a growth bet on the same number is being measured), or null. */
+  hold?(app: PricingApp): string | null;
+  /** The growth review's note for this app's decision, or "". */
+  brief?(app: PricingApp): string;
   repo(owner: string, repo: string): ContentRepoOps;
   agent(input: AgentJsonInput): Promise<{ output: unknown }>;
   now?(): Date;
@@ -556,7 +560,8 @@ export class PricingTrain {
       for (let d = from; d <= to; d = addDays(d, 1)) {
         const r = sales.get(d);
         const subs = subsByDay.get(d) ?? {};
-        let value = r?.proceeds.lifetime ?? 0;
+        // An app sold upfront earns on the download itself.
+        let value = (r?.proceeds.lifetime ?? 0) + (r?.proceeds.paidDownloads ?? 0);
         for (const [name, n] of Object.entries(subs)) {
           const p = products.find(x => x.name === name && x.kind === "subscription");
           if (p) value += n * subValue(p, d);
@@ -670,6 +675,8 @@ export class PricingTrain {
     if (change && !change.outcome && !change.reverted && change.by !== "outside") return "the last change is still being measured";
     const newest = [...products.map(p => p.since), change?.liveDay ?? "0000"].sort().at(-1)!;
     const ready = addDays(newest, limits.minDays);
+    const held = this.deps.hold?.(app);
+    if (held) return held;
     if (this.today() < ready) return `prices live since ${newest}; next decision from ${ready}`;
     if (!this.inHours()) return "outside hours";
     if (store.pausedUntil()) return "Claude usage limit";
@@ -747,6 +754,7 @@ export class PricingTrain {
       `App: ${this.name(app)} (${app.market === "play" ? "package" : "App Store id"} ${app.appId})`, `Today: ${this.today()}`,
       this.context(app, products),
       pending?.expect ? `Your previous decision expected: ${pending.expect}` : "",
+      this.deps.brief?.(app) ?? "",
     ].filter(Boolean).join("\n\n");
     const repo = this.deps.repo(app.owner, app.repo);
     const name = `pricing__decide-${Date.now()}`;

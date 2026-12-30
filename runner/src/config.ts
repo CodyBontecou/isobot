@@ -83,6 +83,8 @@ export interface RepoPolicy {
   parity?: ParityConfig;
   /** The job board review (jobReview.ts): the repo's listing queue, decided by an agent and applied. Needs the runner-wide `jobReview`. */
   jobReview?: JobReviewConfig;
+  /** The app is in the growth loop (growth.ts). Needs the runner-wide `growth` and this repository's `pricing`. */
+  growth?: GrowthConfig;
   /** The app's A/B experiments, run by isobot (experiments.ts). Needs the runner-wide `experiments`. */
   experiments?: ExperimentsConfig;
   /**
@@ -396,6 +398,31 @@ export interface ParityLimits {
    * Only issues isobot opened itself count, whatever a title says. Default: like the repository's other work.
    */
   executor?: "mac";
+}
+
+export interface GrowthConfig {
+  /** Told to the review. The isobot repository is public, so no business figures here. */
+  notes?: string;
+}
+
+/** The growth loop (growth.ts, docs/growth.md). */
+export interface GrowthLimits {
+  /** True: bets that don't need the owner are approved as they're opened (isobot:ready + isobot:auto). Default false. */
+  autoApprove?: boolean;
+  /** The day of the week reviews start, 0 = Sunday. Default 4 (Thursday); a missed day catches up the next day. */
+  weekday?: number;
+  /** Local hours [from, to) reviews run in. Default [2, 8]. */
+  hours?: [number, number];
+  /** Bets below this confidence aren't filed. Default 0.5. */
+  minConfidence?: number;
+  /** Days live before a bet is judged. Default 28. */
+  minDays?: number;
+  /** Judged after this many days even with fewer than minDownloads. Default 56. */
+  maxDays?: number;
+  /** First downloads a bet's window needs before maxDays. Default 150. */
+  minDownloads?: number;
+  /** Repositories, owner/repo. Default every repository with a `growth` block. */
+  repos?: string[];
 }
 
 export interface SiteAuditLimits {
@@ -1010,6 +1037,8 @@ export interface RunnerConfig {
   siteAudit?: SiteAuditLimits;
   /** The weekly feature parity audit (parity.ts); per-app settings live in each repo's `parity`. Off without this block. */
   parity?: ParityLimits;
+  /** The growth loop (growth.ts); an app joins with a `growth` block. Off without this block. */
+  growth?: GrowthLimits;
   /** The job board review (jobReview.ts); per-board settings live in each repo's `jobReview`. Off without this block. */
   jobReview?: JobReviewLimits;
   /** The experiments duty (experiments.ts); per-app settings live in each repo's `experiments`. Off without this block. */
@@ -1534,6 +1563,21 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.executor !== undefined && c.executor !== "mac") fail('parity.executor must be "mac" (or left out)');
     if (c.maxBuilds !== undefined && !(Number.isInteger(c.maxBuilds) && c.maxBuilds >= 1 && c.maxBuilds <= 32)) fail("parity.maxBuilds must be 1-32");
     for (const r of c.repos ?? []) if (!config.repos[r]?.parity) fail(`parity.repos: ${r} has no parity block in repos`);
+  }
+  if (config.growth) {
+    const c = config.growth;
+    const whole = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
+    if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("growth.autoApprove must be true or false");
+    if (!whole(c.weekday, 0, 6)) fail("growth.weekday must be 0-6 (0 = Sunday)");
+    if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => whole(h, 0, 24)) && c.hours[0] < c.hours[1])) fail("growth.hours must be [from, to], hours 0-24, from before to");
+    if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("growth.minConfidence must be 0-1");
+    if (!whole(c.minDays, 14, 120)) fail("growth.minDays must be 14-120");
+    if (!whole(c.maxDays, 14, 180) || (c.maxDays ?? 56) < (c.minDays ?? 28)) fail("growth.maxDays must be 14-180 and at least minDays");
+    if (!whole(c.minDownloads, 0, 100_000)) fail("growth.minDownloads must be 0-100000");
+    for (const r of c.repos ?? []) if (!config.repos[r]?.growth) fail(`growth.repos: ${r} has no growth block in repos`);
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
+    if (policy.growth && !policy.pricing) fail(`${name}: growth needs a pricing block (it defines the app's value per download)`);
   }
   if (config.jobReview) {
     const c = config.jobReview;

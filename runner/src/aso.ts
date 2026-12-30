@@ -1,3 +1,4 @@
+import { growthBrief } from "./growth.js";
 import { asoApps, type AsoAppConfig, type AsoLimits, type AsoPlayConfig, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import { localDay, type ContentRepoOps } from "./content.js";
@@ -1296,6 +1297,7 @@ export class AsoTrain {
       `Other languages on Play: ${Object.keys(listings).filter(l => l !== language).join(", ") || "none"} (not part of this draft)`,
       `Measured phrases on Google Play (${cells.length} tracked in ${storefront}${seeded ? `; ${seeded} were just seeded from the App Store app's phrases with the most demand` : ""}). phrase | Play rank | results shown | App Store demand:\n${table.join("\n") || "(none measured yet)"}`,
       this.trackerCaveat(),
+      growthBrief(this.deps.store, `${app.owner}/${app.repo}`, "listing"),
       previous ? `Your previous Play proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 6000)}` : "No previous Play proposal.",
       this.outcomes(app),
       ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search; when Play files traffic under "Other" the search share is unknown, not zero, so don't read it as no search traffic):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
@@ -1368,6 +1370,7 @@ export class AsoTrain {
       previous ? `Your previous proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 4000)}` : "No previous proposal.",
       this.outcomes(app),
       this.aiHints(app),
+      growthBrief(this.deps.store, `${app.owner}/${app.repo}`, "listing"),
       ((line) => line ? `How the App Store listing converts, from Apple's analytics (impressions and product page views are App Store visits; page → download is first-time downloads per product page view; the promotional text, screenshots and subtitle are what a visitor reads):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
       "The app's repository (main branch) is the current directory, read-only.",
     ].filter(Boolean).join("\n\n");
