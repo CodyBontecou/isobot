@@ -640,7 +640,7 @@
         "executor": "cloudflare",
         "deploy": { "workflow": "website-publish.yml" },
         "openseoProjectId": "b399ac99-f23c-40ca-8817-00d4316e8934",
-        "perWeek": 0,
+        "perWeek": 1,
         "allowedPaths": [
           "website-content/guides/**",
           "scripts/website/test_*.py",
