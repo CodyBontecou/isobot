@@ -1,6 +1,6 @@
 import { createPrivateKey, createSign, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
-import type { AppleAdsConfig, RunnerConfig } from "./config.js";
+import { areaOn, type AppleAdsConfig, type RunnerConfig } from "./config.js";
 import { localDay } from "./content.js";
 import type { Fetch } from "./google.js";
 import { eventDays, perMonth, salesRecords, subsSnapshots } from "./sales.js";
@@ -470,7 +470,7 @@ export class AppleAds {
 
   /** The managed apps: App Store id → repository. */
   apps(): { adamId: string; repo: string }[] {
-    const all = Object.entries(this.deps.config.appStore?.apps ?? {}).map(([adamId, repo]) => ({ adamId, repo }));
+    const all = Object.entries(this.deps.config.appStore?.apps ?? {}).map(([adamId, repo]) => ({ adamId, repo })).filter(a => areaOn(this.deps.config, a.repo, "ads"));
     const only = this.deps.config.appleAds?.apps;
     return only ? all.filter(a => only.includes(a.adamId)) : all;
   }

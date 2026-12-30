@@ -1,5 +1,5 @@
 import { failure, parseTsv, RateLimited, type AscRun } from "./analytics.js";
-import { asoApps, type RunnerConfig } from "./config.js";
+import { areaOn, asoApps, type RunnerConfig } from "./config.js";
 import { localDay } from "./content.js";
 import { CONTROLS, PROPOSAL_CONTROLS } from "./notify.js";
 import type { GitHubApi } from "./github.js";
@@ -264,12 +264,12 @@ export class CrashAudit {
 
   iosApps(): { appId: string; repo: string }[] {
     if (!this.deps.config.crashes) return [];
-    return Object.entries(this.deps.config.appStore?.apps ?? {}).map(([appId, repo]) => ({ appId, repo }));
+    return Object.entries(this.deps.config.appStore?.apps ?? {}).map(([appId, repo]) => ({ appId, repo })).filter(a => areaOn(this.deps.config, a.repo, "crashes"));
   }
 
   playApps(): { pkg: string; repo: string }[] {
     if (!this.deps.config.crashes || !this.deps.google) return [];
-    return asoApps(this.deps.config).filter(a => a.store === "play").map(a => ({ pkg: a.aso.appId, repo: `${a.owner}/${a.repo}` }));
+    return asoApps(this.deps.config).filter(a => a.store === "play" && areaOn(this.deps.config, `${a.owner}/${a.repo}`, "crashes")).map(a => ({ pkg: a.aso.appId, repo: `${a.owner}/${a.repo}` }));
   }
 
   /** Apple's name for the app (from analytics), also for its Play twin; else the repository's. */

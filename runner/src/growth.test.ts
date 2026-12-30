@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadConfig, validateConfig } from "./config.js";
+import { validateConfig } from "./config.js";
 import { itemSource } from "./dashboard.js";
 import { betId, detectable, figures, growthBrief, growthHold, GrowthLoop, growthTask, parseReview, type Bet } from "./growth.js";
 import type { DayValue, PricingApp } from "./pricing.js";
 import { recordRelease } from "./reporters.js";
 import { Store } from "./store.js";
-import { FakeGitHub, testConfig } from "./testing.js";
+import { loadSetup, FakeGitHub, testConfig } from "./testing.js";
 
 const REPO = "codybontecou/health-md";
 const APP = "111";
@@ -231,7 +231,7 @@ test("config: growth needs pricing and sane windows; the shipped config is valid
   config.repos[REPO] = { ...config.repos[REPO], growth: {} };
   delete config.repos[REPO].pricing;
   assert.throws(() => validateConfig(config), /growth needs a pricing block/);
-  const live = loadConfig(new URL("../config/isobot.json", import.meta.url).pathname);
+  const live = loadSetup(new URL("../config/isobot.json", import.meta.url).pathname);
   assert.ok(live.cloudDuties?.includes("growth"));
   assert.equal(Object.values(live.repos).filter(r => r.growth).length, 4);
 });

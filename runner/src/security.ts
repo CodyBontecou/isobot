@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { configuredRepos, policyFor, type RunnerConfig, type SecurityLimits } from "./config.js";
+import { areaOn, configuredRepos, policyFor, type RunnerConfig, type SecurityLimits } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import { localDay } from "./content.js";
 import type { GitHubApi, SecretAlert } from "./github.js";
@@ -284,7 +284,8 @@ export class SecurityAudit {
 
   repos(): string[] {
     if (!this.deps.config.security) return [];
-    return this.deps.config.security.repos ?? configuredRepos(this.deps.config).map(r => `${r.owner}/${r.repo}`);
+    const all = this.deps.config.security.repos ?? configuredRepos(this.deps.config).map(r => `${r.owner}/${r.repo}`);
+    return all.filter(r => areaOn(this.deps.config, r, "security"));
   }
 
   /** Why the last audit of a repository (or a scanner) failed, by source. */

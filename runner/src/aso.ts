@@ -1,5 +1,5 @@
 import { growthBrief } from "./growth.js";
-import { asoApps, type AsoAppConfig, type AsoLimits, type AsoPlayConfig, type RunnerConfig } from "./config.js";
+import { areaOn, asoApps, type AsoAppConfig, type AsoLimits, type AsoPlayConfig, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import { localDay, type ContentRepoOps } from "./content.js";
 import type { GitHubApi } from "./github.js";
@@ -878,6 +878,8 @@ export class AsoTrain {
   /** Every few minutes: owners' reactions on open proposals, and approved ones waiting for a version. */
   async poll(): Promise<void> {
     for (const app of asoApps(this.deps.config)) {
+      // Switched off: an approved proposal still waiting for a version isn't written either.
+      if (!areaOn(this.deps.config, `${app.owner}/${app.repo}`, "aso")) continue;
       try {
         await this.pollApp(app);
       } catch (error) {

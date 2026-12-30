@@ -1,12 +1,13 @@
 import type { AppWeek } from "./appleAds.js";
 import type { TrackerState } from "./asoHealth.js";
-import { asoApps, configuredRepos, contentRepos, policyFor, type RunnerConfig } from "./config.js";
+import { asoApps, configuredRepos, contentRepos, policyFor, type RunnerConfig, type SwitchArea } from "./config.js";
 import type { AiWeek } from "./content.js";
 import { nextDailyAt, nextWeeklyAt, WEEKDAYS } from "./dashboard.js";
 import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
 import type { JobReviewSnapshot } from "./jobReview.js";
+import { canSwitchOn, describeEdit, isSwitchable, NEEDS, REPO, type EditProgress, type ManagedEdit, type SavedEdit } from "./managedEdit.js";
 import type { NightlyReport } from "./nightlyE2e.js";
 import { activeHold } from "./outcomes.js";
 import type { ParitySnapshot } from "./parity.js";
@@ -22,18 +23,21 @@ import { cut, visibleWidth } from "./storesView.js";
  * website, store listings, prices, security…), for a Rex tab ("isobot: Managed Apps" in runner/rex/isobot.lua).
  *
  * What is managed comes from the config; how it's going comes from the records the duties keep in runner.sqlite. Those
- * are shared cursors (leader.ts), so any Mac shows the same picture whichever runner leads. Nothing here calls out,
- * and nothing here writes.
+ * are shared cursors (leader.ts), so any Mac shows the same picture whichever runner leads. Reading calls nothing and
+ * writes nothing. Changes (Space, `a`) are staged here and saved as one pull request to the config (managedEdit.ts).
  *
  * A cell says one of: on (acting, and it ran when it should), running, watch (it measures and reports but changes
- * nothing), you (it waits for the owner), stopped (it gave up, failed or is overdue), new (set up, no run yet).
+ * nothing), you (it waits for the owner), stopped (it gave up, failed or is overdue), new (set up, no run yet), off
+ * (switched off by the owner; its setup is kept).
  *
  * Pure: managedSnapshot, managedView and applyManagedKey are tested; runManagedTui wires them to the terminal.
  */
 
-export type CellState = "on" | "running" | "watch" | "you" | "stopped" | "new";
+export type CellState = "on" | "running" | "watch" | "you" | "stopped" | "new" | "off";
 
 export interface Cell {
+  /** A change made in this view and not saved yet. */
+  staged?: "on" | "off";
   state: CellState;
   /** What it covers: a host, the stores, the apps. */
   target: string;
@@ -85,6 +89,8 @@ export interface ManagedThing {
   /** "iOS", "Android", hosts: what it is, in a few words. */
   is: string[];
   cells: Partial<Record<AreaId, Cell>>;
+  /** Areas not managed here that only need switching on. */
+  canAdd: SwitchArea[];
 }
 
 export interface ManagedSnapshot {
@@ -108,7 +114,9 @@ const latest = (times: (string | null | undefined)[]) => times.filter((t): t is 
 
 type ManagedStore = Pick<Store, "cursor" | "cursorsWithPrefix" | "historyInState">;
 
-export function managedSnapshot(config: RunnerConfig, store: ManagedStore, now = new Date()): ManagedSnapshot {
+export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = new Date()): ManagedSnapshot {
+  // Cells are worked out as if nothing were off, then marked: a switched-off area still shows what it covers.
+  const config: RunnerConfig = { ...live, repos: Object.fromEntries(Object.entries(live.repos).map(([name, policy]) => [name, { ...policy, off: undefined }])) };
   // One unreadable record must not blank the whole view: it counts as no record.
   const json = <T>(key: string): T | null => {
     try { return JSON.parse(store.cursor(key) || "null") as T | null; } catch { return null; }
@@ -412,7 +420,11 @@ export function managedSnapshot(config: RunnerConfig, store: ManagedStore, now =
       appIds.length || train || policy.devices?.ios ? "iOS" : "",
       playIds.length || play || policy.devices?.android ? "Android" : "", host ?? "",
     ].filter(Boolean);
-    return { repo, name: short, is, cells };
+    for (const area of live.repos[Object.keys(live.repos).find(r => same(r, repo))!].off ?? []) {
+      const was = cells[area];
+      if (was) cells[area] = { ...was, state: "off", mode: "switched off; its setup is kept", next: null, problem: null };
+    }
+    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo) };
   });
 
   // The most managed first, so the apps that matter most are at the top.
@@ -445,6 +457,7 @@ export const STATES: Record<CellState, { icon: string; color: string; text: stri
   you: { icon: "!", color: "33", text: "needs you" },
   stopped: { icon: "✕", color: "31", text: "stopped" },
   new: { icon: "…", color: "2", text: "no run yet" },
+  off: { icon: "○", color: "2", text: "off" },
 };
 
 const pad = (s: string, n: number) => s + " ".repeat(Math.max(0, n - visibleWidth(s)));
@@ -516,8 +529,9 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
       const cells = areas.map((a, i) => {
         row.push({ from: 2 + nameWidth + i * col, pick: { repo: t.repo, area: a.id } });
         const cell = t.cells[a.id as AreaId];
-        const text = cell ? `${STATES[cell.state].icon} ${cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}` : "·";
+        const text = !cell ? "·" : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
         if (here && a.id === state.area) return `${c("7", pad(text, col - 1))} `;
+        if (cell?.staged) return pad(c("1;35", text), col);
         return pad(cell ? `${c(STATES[cell.state].color, text.slice(0, 1))}${c("2", text.slice(1))}` : c("2", text), col);
       });
       hits.set(lines.length, row);
@@ -534,7 +548,7 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
         const here = t.repo === state.repo && a.id === state.area;
         if (here) at = lines.length;
         hits.set(lines.length, [{ from: 0, pick: { repo: t.repo, area: a.id } }]);
-        const text = cell.problem ?? cell.note ?? cell.mode;
+        const text = cell.staged ? `→ ${cell.staged} (not saved)` : cell.state === "off" ? cell.mode : cell.problem ?? cell.note ?? cell.mode;
         const age = pad(cell.last ? ago(cell.last, now) : "–", 7);
         const plain = `  ${pad(clip(t.name, nameWidth - 1), nameWidth)}${s.icon} ${age}${pad(clip(cell.target, 27), 29)}${text}`;
         lines.push(here ? c("7", pad(clip(plain, o.width), o.width))
@@ -554,7 +568,10 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   if (!thing || !area) return [];
   const cell = thing.cells[area.id as AreaId];
   const head = `${c("1", thing.name)} ${c("2", "·")} ${c("1", area.name)}  ${c("2", thing.is.join(" · "))}`;
-  if (!cell) return [head, c("2", `Not managed here. ${area.name}: ${area.what}.`)];
+  if (!cell) {
+    const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `To switch it on it needs ${NEEDS[area.id]}; ask isobot or Claude to add it.`) : "";
+    return [head, ...wrap(`Not managed here. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
+  }
   const s = STATES[cell.state];
   const when = (iso: string) => new Date(iso).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   const facts = [
@@ -566,6 +583,7 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   };
   return [
     head,
+    ...(cell.staged ? [c("1;35", `→ ${cell.staged} once you save (s); Space takes it back`)] : []),
     `${c(s.color, `${s.icon} ${s.text}`)}  ${cell.target}: ${cell.mode}${facts ? c("2", `  ${facts}`) : ""}`,
     ...(cell.problem ? long(cell.problem, 2).map(l => c(s.color, l)) : []),
     ...(cell.note ? long(cell.note, 3).map(l => c("2", l)) : []),
@@ -578,7 +596,7 @@ export function managedHeader(snap: ManagedSnapshot, color: boolean): string {
   const n = (state: CellState) => cells.filter(x => x.cell.state === state).length;
   const parts = [`${snap.things.length} apps and sites`, `${snap.areas.length} areas`, n("running") ? `${n("running")} running` : ""].filter(Boolean).join(" · ");
   const you = n("you") ? c("33", ` · ${n("you")} need you`) : "";
-  const stopped = n("stopped") ? c("31", ` · ${n("stopped")} stopped`) : "";
+  const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} stopped`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
   return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}`;
 }
 
@@ -594,12 +612,12 @@ const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x
 
 // ── The full-screen view ─────────────────────────────────────────────────────
 
-export type ManagedKey = "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "mode" | "look" | "refresh" | "open" | "board" | "quit" | { click: [x: number, y: number] };
+export type ManagedKey = "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "mode" | "look" | "refresh" | "open" | "board" | "toggle" | "add" | "save" | "undo" | "quit" | { click: [x: number, y: number] };
 
 const KEYS: Record<string, ManagedKey> = {
   "\x1b[A": "up", "\x1bOA": "up", k: "up", "\x1b[B": "down", "\x1bOB": "down", j: "down",
   "\x1b[D": "left", "\x1bOD": "left", h: "left", "\x1b[C": "right", "\x1bOC": "right", l: "right",
-  "\x1b[5~": "pageup", "\x1b[6~": "pagedown", " ": "pagedown", "\x1b[H": "home", g: "home", "\x1b[F": "end", G: "end",
+  "\x1b[5~": "pageup", "\x1b[6~": "pagedown", " ": "toggle", a: "add", s: "save", u: "undo", "\x1b[H": "home", g: "home", "\x1b[F": "end", G: "end",
   "\t": "mode", n: "look", r: "refresh", o: "open", "\r": "open", b: "board", q: "quit", "\x03": "quit",
 };
 
@@ -652,8 +670,75 @@ export function applyManagedKey(snap: ManagedSnapshot, before: ManagedState, key
   return { ...state, repo: snap.things[by(snap.things.length, snap.things.findIndex(t => t.repo === state.repo), step)]?.repo ?? state.repo };
 }
 
+/** The snapshot with staged edits marked, and apps being added as rows of their own. */
+export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[]): ManagedSnapshot {
+  if (!edits.length) return snap;
+  const things = snap.things.map(t => ({ ...t, cells: { ...t.cells } }));
+  const blank = (mode: string): Cell => ({ state: "new", target: "", mode, last: null, next: null, note: null, problem: null, url: null });
+  for (const e of edits) {
+    if (e.kind === "add") {
+      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
+      continue;
+    }
+    const thing = things.find(t => t.repo === e.repo);
+    if (thing) thing.cells[e.area] = { ...(thing.cells[e.area] ?? blank("starts at its next scheduled run")), staged: e.on ? "on" : "off" };
+  }
+  return { ...snap, things };
+}
+
+/** Space on the selected square: stages the switch, or takes a staged one back. */
+export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot): { edits: ManagedEdit[]; message: string } {
+  const { repo, area } = spot;
+  const keep = (message: string) => ({ edits: [...edits], message });
+  const thing = snap.things.find(t => t.repo === repo);
+  const name = AREAS.find(a => a.id === area)?.name ?? area;
+  if (!thing) {
+    const adding = edits.find(e => e.kind === "add" && e.repo === repo);
+    if (!adding) return keep("nothing selected");
+    return area === "builds" ? { edits: edits.filter(e => e !== adding), message: `${repo} won't be added` } : keep("save this app first; its areas can be switched after that");
+  }
+  if (!isSwitchable(area)) return keep("Builds is what makes an app managed, so it can't be switched off here");
+  const staged = edits.find(e => e.kind === "toggle" && e.repo === repo && e.area === area);
+  if (staged) return { edits: edits.filter(e => e !== staged), message: `took back ${describeEdit(staged)}` };
+  const cell = thing.cells[area];
+  if (!cell && !thing.canAdd.includes(area)) return keep(`${name} can't just be switched on for ${thing.name}: it needs ${NEEDS[area]}`);
+  const edit: ManagedEdit = { kind: "toggle", repo, area, on: !cell || cell.state === "off" };
+  return { edits: [...edits, edit], message: `${describeEdit(edit)}: s saves, Space takes it back` };
+}
+
+/** Typing into the prompt line; "enter" and "cancel" end it. */
+export function typeInto(text: string, data: string): { text: string; end?: "enter" | "cancel" } {
+  let out = text;
+  // Pasted text arrives bracketed or as one chunk; other escape sequences (arrows, the mouse) type nothing.
+  for (const m of data.matchAll(/\x1b\[<[\d;]*[Mm]|\x1b(?:\[|O)[\d;]*[A-Za-z~]|[\s\S]/g)) {
+    const k = m[0];
+    if (k === "\r" || k === "\n") return { text: out, end: "enter" };
+    if (k === "\x1b" || k === "\x03") return { text: out, end: "cancel" };
+    if (k === "\x7f" || k === "\b") out = out.slice(0, -1);
+    else if (k === "\x15") out = "";
+    else if (k.length === 1 && k >= " ") out += k;
+  }
+  return { text: out };
+}
+
+/** "owner/repo" from what was typed: that, or a GitHub link. */
+export function repoFrom(text: string): string | null {
+  const name = text.trim().replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, "").replace(/(?:\.git)?\/?$/, "").split("/").slice(0, 2).join("/");
+  return REPO.test(name) ? name : null;
+}
+
+/** Saving changes: absent, the view is read-only. */
+export interface ManagedEditor {
+  lookUp: (repo: string) => Promise<{ checks: string[] }>;
+  save: (edits: ManagedEdit[]) => Promise<SavedEdit & { warning?: string }>;
+  /** A change saved earlier that's still merging. */
+  pending: () => Promise<SavedEdit | null>;
+  follow: (saved: SavedEdit) => Promise<EditProgress>;
+}
+
 export interface ManagedTuiOptions {
   read: () => ManagedSnapshot;
+  edit?: ManagedEditor;
   seconds: number;
   /** Opens a link where the owner is looking (Rex), or on this Mac. */
   open: (url: string) => void;
@@ -667,7 +752,15 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   const out = process.stdout;
   const input = process.stdin;
   let state: ManagedState = { mode: "apps", repo: "", area: "", top: 0 };
+  /** As read, and with the staged edits shown on it. */
+  let base: ManagedSnapshot | null = null;
   let snap: ManagedSnapshot | null = null;
+  let edits: ManagedEdit[] = [];
+  let prompt: { label: string; text: string; enter: (text: string) => void } | null = null;
+  let busy = false;
+  let quitting = false;
+  let saved: SavedEdit | null = null;
+  let progress = "";
   let error: string | null = null;
   let message = "";
   let shown: { hits: ManagedLayout["hits"]; page: number } = { hits: new Map(), page: 1 };
@@ -691,23 +784,77 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     const detail = [`\x1b[2m${"─".repeat(width)}\x1b[0m`, ...managedDetail(snap, state, { width, color: true })].slice(0, DETAIL);
     while (detail.length < DETAIL) detail.push("");
     const more = view.lines.length - top - page;
-    const foot = error ? `\x1b[31mread failed, showing the last read: ${line(error)}\x1b[0m` : message ? `\x1b[36m${message}\x1b[0m`
-      : `\x1b[2m↑↓←→ select · tab ${state.mode === "apps" ? "by area" : "by app"} · n next to look at · ⏎ open · b board · r refresh · q quit${more > 0 ? ` · ↓ ${more} more` : ""}\x1b[0m`;
+    const foot = prompt ? `\x1b[1m${prompt.label}\x1b[0m ${cut(prompt.text, Number.MAX_SAFE_INTEGER).slice(-Math.max(10, width - prompt.label.length - 3))}\x1b[7m \x1b[0m`
+      : error ? `\x1b[31mread failed, showing the last read: ${line(error)}\x1b[0m` : message ? `\x1b[36m${message}\x1b[0m`
+      : edits.length ? `\x1b[1;35m${plural(edits.length, "change")} not saved\x1b[0m\x1b[2m · s save · u undo all · Space on/off · a add app · q quit\x1b[0m`
+      : progress ? `\x1b[36m${progress}\x1b[0m`
+      : `\x1b[2m↑↓←→ select · Space on/off · a add app · tab ${state.mode === "apps" ? "by area" : "by app"} · n next to look at · ⏎ open · b board · r refresh · q quit${more > 0 ? ` · ↓ ${more} more` : ""}\x1b[0m`;
     out.write(`\x1b[?2026h\x1b[H${[managedHeader(snap, true), "", ...body, ...detail, legend(true), foot].slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
   };
   const refresh = () => {
-    try { snap = options.read(); error = null; } catch (e) { error = (e as Error).message; }
+    try { base = options.read(); snap = withEdits(base, edits); error = null; } catch (e) { error = (e as Error).message; }
     draw();
   };
 
+  const stage = (next: ManagedEdit[]) => { edits = next; if (base) snap = withEdits(base, edits); };
+  /** One slow step at a time (GitHub), with the view still drawn. */
+  const work = (what: string, step: () => Promise<string>) => {
+    if (busy) { message = "still working on the last one"; return; }
+    busy = true;
+    message = what;
+    void step().then(text => { message = text; }, (e: Error) => { message = line(e.message); }).finally(() => { busy = false; draw(); });
+  };
+  let following = false;
+  const follow = async () => {
+    if (!saved || !options.edit || following) return;
+    following = true;
+    const { number } = saved;
+    try {
+      const now = await options.edit.follow(saved);
+      progress = line(now.text);
+      if (now.state !== "waiting") saved = null;
+    } catch (e) { progress = `couldn't check #${number}: ${line((e as Error).message, 120)}`; }
+    following = false;
+    draw();
+  };
+  const askApp = (edit: ManagedEditor) => {
+    prompt = { label: "Add app (owner/repo or a GitHub link):", text: "", enter: text => {
+      const repo = repoFrom(text);
+      if (!repo) { message = "that isn't owner/repo"; return; }
+      const there = snap?.things.find(t => t.repo.toLowerCase() === repo.toLowerCase());
+      if (there) { state = { ...state, repo: there.repo }; message = `${there.repo} is already here`; return; }
+      work(`looking up ${repo}…`, async () => {
+        const { checks } = await edit.lookUp(repo);
+        prompt = { label: `Test command for ${repo.split("/")[1]}:`, text: checks.join(" && "), enter: command => {
+          if (!command.trim()) { message = "not added: isobot needs a command that tests a change"; return; }
+          stage([...edits, { kind: "add", repo, checks: [command.trim()] }]);
+          state = { ...state, mode: "apps", repo, area: "builds" };
+          message = `${repo} added: s saves it. isobot's config is public, so its name will be too`;
+        } };
+        return "";
+      });
+    } };
+  };
+  const save = (edit: ManagedEditor) => work(`saving ${plural(edits.length, "change")}…`, async () => {
+    const sending = edits;
+    const result = await edit.save(sending);
+    // Only what was sent: a switch flipped while saving stays staged.
+    stage(edits.filter(e => !sending.includes(e)));
+    saved = result;
+    progress = `#${result.number} merges when CI passes (about 3 min)`;
+    return result.warning ? `opened ${result.url}, but ${result.warning}` : `opened ${result.url}; it merges when CI passes, then the runners pick it up`;
+  });
+
   out.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h");
   let timer: NodeJS.Timeout | undefined;
+  let followTimer: NodeJS.Timeout | undefined;
   await new Promise<void>(resolve => {
     let done = false;
     const quit = () => {
       if (done) return;
       done = true;
       clearInterval(timer);
+      clearInterval(followTimer);
       out.off("resize", draw);
       out.write("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
       if (input.isTTY) input.setRawMode(false);
@@ -718,12 +865,34 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
       input.setRawMode(true);
       input.resume();
       input.on("data", chunk => {
-        message = "";
+        if (prompt) {
+          const typed = typeInto(prompt.text, chunk.toString());
+          const { enter } = prompt;
+          prompt = typed.end ? null : { ...prompt, text: typed.text };
+          if (typed.end === "enter") enter(typed.text);
+          return draw();
+        }
+        if (!busy) message = "";
         for (const key of parseManagedKeys(chunk.toString())) {
-          if (key === "quit") return quit();
+          if (key === "quit") {
+            if (!edits.length || quitting) return quit();
+            quitting = true;
+            message = `${plural(edits.length, "change")} not saved: q again quits without saving, s saves`;
+            continue;
+          }
+          quitting = false;
           if (key === "refresh") { refresh(); continue; }
           if (key === "board") { options.open(options.board); message = `opened ${options.board}`; continue; }
-          if (!snap) continue;
+          if (!snap || !base) continue;
+          if (key === "toggle" || key === "add" || key === "save" || key === "undo") {
+            if (!options.edit) { message = "this view is read-only"; continue; }
+            if (key === "toggle") { state = settle(snap, state); const next = toggleEdit(base, edits, state); stage(next.edits); message = next.message; }
+            else if (key === "undo") { message = edits.length ? `took back ${plural(edits.length, "change")}` : "nothing to take back"; stage([]); }
+            else if (key === "save") { if (edits.length) save(options.edit); else message = "nothing to save"; }
+            else if (busy) message = "still working on the last one";
+            else { askApp(options.edit); break; }
+            continue;
+          }
           if (typeof key === "object") {
             const [x, y] = key.click;
             // Only the list: a click on the detail or the footer selects nothing.
@@ -743,5 +912,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     out.on("resize", draw);
     refresh();
     timer = setInterval(refresh, options.seconds * 1000);
+    void options.edit?.pending().then(open => { if (open) { saved = open; void follow(); } }, () => undefined);
+    // Once a minute: gh's hourly limit is shared with everything else on this Mac.
+    followTimer = setInterval(() => void follow(), 60_000);
   });
 }

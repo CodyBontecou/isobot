@@ -28,7 +28,16 @@ import type { SelfUpdateConfig } from "./selfUpdate.js";
  */
 export type Autonomy = "off" | "pr" | "merge";
 
+/** Areas that can be switched off for one repository (RepoPolicy.off), keeping their setup; managedView.ts AREAS. */
+export const SWITCHABLE = ["ios", "play", "seo", "aeo", "site", "aso", "pricing", "growth", "ads", "security", "crashes", "parity", "e2e", "i18n", "tests", "jobs"] as const;
+export type SwitchArea = typeof SWITCHABLE[number];
+
 export interface RepoPolicy {
+  /**
+   * Areas switched off here (`runner managed`, Space). The setup below stays, so switching one back on needs nothing else.
+   * SEO, ASO and pricing keep measuring, since AEO, crashes and growth read their numbers; they change nothing.
+   */
+  off?: SwitchArea[];
   autonomy: Autonomy;
   /** Commands the runner executes itself to verify a change; required for merge/release. */
   checks: string[];
@@ -1641,6 +1650,11 @@ export function validateConfig(config: RunnerConfig): void {
     }
   }
   for (const [name, policy] of Object.entries(config.repos)) {
+    if (policy.off !== undefined && !(Array.isArray(policy.off) && policy.off.every(a => (SWITCHABLE as readonly string[]).includes(a)))) {
+      fail(`${name}: off must list areas from ${SWITCHABLE.join(", ")}`);
+    }
+  }
+  for (const [name, policy] of Object.entries(config.repos)) {
     const s = policy.siteAudit;
     if (!s) continue;
     if (typeof s.site !== "string" || !s.site || /[/:]/.test(s.site)) fail(`${name}: siteAudit.site must be a bare host, e.g. example.com`);
@@ -1991,11 +2005,38 @@ export function validateConfig(config: RunnerConfig): void {
   if (config.appleAds) validateAppleAds(config, fail);
 }
 
+/** Whether `area` isn't switched off for `repo`. For duties that list repositories themselves; policyFor covers the rest. */
+export function areaOn(config: Pick<RunnerConfig, "repos">, repo: string, area: SwitchArea): boolean {
+  const key = Object.keys(config.repos).find(k => k.toLowerCase() === repo.toLowerCase());
+  return !(key && config.repos[key].off?.includes(area));
+}
+
+/** The policy with its switched-off areas taken out, or down to measuring where other areas need the numbers. */
+function withoutOff(policy: RepoPolicy): RepoPolicy {
+  if (!policy.off?.length) return policy;
+  const off = new Set<SwitchArea>(policy.off);
+  const out = { ...policy };
+  if (off.has("ios")) delete out.train;
+  if (off.has("play")) delete out.playTrain;
+  if (off.has("site")) delete out.siteAudit;
+  if (off.has("growth")) delete out.growth;
+  if (off.has("parity")) delete out.parity;
+  if (off.has("e2e")) delete out.e2eNightly;
+  if (off.has("tests")) delete out.experiments;
+  if (off.has("jobs")) delete out.jobReview;
+  // Content issues already filed still build under the content policy, so the block stays.
+  if (off.has("seo") && out.content) out.content = { ...out.content, perDay: undefined, perWeek: 0 };
+  const measure = <T extends { autonomy?: "off" | "report" | "propose" | "apply" }>(c: T): T => (c.autonomy === "off" ? c : { ...c, autonomy: "report" });
+  if (off.has("aso") && out.aso) out.aso = { ...measure(out.aso), ...(out.aso.play ? { play: measure(out.aso.play) } : {}) };
+  if (off.has("pricing") && out.pricing) out.pricing = measure(out.pricing);
+  return out;
+}
+
 export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
   const key = Object.keys(config.repos).find(k => k.toLowerCase() === repo.toLowerCase());
   const own = key ? config.repos[key] : undefined;
   const base = config.defaults;
-  return {
+  return withoutOff({
     ...base,
     ...own,
     autonomy: own?.autonomy ?? (key ? base.autonomy : "off"),
@@ -2005,7 +2046,7 @@ export function policyFor(config: RunnerConfig, repo: string): RepoPolicy {
       onShip: own?.release?.onShip ?? base.release.onShip,
       replaySafe: own?.release?.replaySafe ?? base.release.replaySafe ?? false,
     },
-  };
+  });
 }
 
 /**

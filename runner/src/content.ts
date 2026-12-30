@@ -1,4 +1,4 @@
-import { contentRepos, type ContentConfig, type ContentLimits, type ContentTurn, type RunnerConfig } from "./config.js";
+import { areaOn, contentRepos, type ContentConfig, type ContentLimits, type ContentTurn, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import type { GitHubApi } from "./github.js";
 import type { Notifier } from "./notify.js";
@@ -649,6 +649,7 @@ export class ContentTrain {
    */
   async aiVisibility(site: Site, force = false): Promise<AiAuditResult | null> {
     const { store } = this.deps;
+    if (!force && !areaOn(this.deps.config, `${site.owner}/${site.repo}`, "aeo")) return null;
     const now = this.now();
     const weekday = this.limits.aiVisibilityWeekday;
     const key = this.key(site, "ai");

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { areaOn, type RunnerConfig } from "./config.js";
 import type { GitHubApi } from "./github.js";
 import type { Store } from "./store.js";
 import type { TrainGateApi } from "./trainGate.js";
@@ -637,7 +638,7 @@ export interface TranslateInput {
 }
 
 export interface I18nDeps {
-  config: { i18n?: I18nLimits; labels: { ready: string; auto?: string } };
+  config: { i18n?: I18nLimits; labels: { ready: string; auto?: string }; repos?: RunnerConfig["repos"] };
   github: Pick<GitHubApi, "defaultBranch" | "createPull" | "merge" | "ciState" | "closePull" | "createIssue" | "openIssues"> & Required<Pick<GitHubApi, "fileAt" | "commitFiles" | "compare" | "treePaths">> & Partial<Pick<GitHubApi, "comment">>;
   store: Pick<Store, "cursor" | "setCursor" | "deleteCursor" | "event">;
   repos(): string[];
@@ -667,7 +668,7 @@ export class I18nTrain {
 
   enabled(): boolean { return Boolean(this.deps.config.i18n?.languages?.length) && this.repos().length > 0; }
 
-  repos(): string[] { return this.deps.config.i18n?.repos ?? this.deps.repos(); }
+  repos(): string[] { return (this.deps.config.i18n?.repos ?? this.deps.repos()).filter(r => areaOn({ repos: this.deps.config.repos ?? {} }, r, "i18n")); }
 
   private key(repo: string, what: string): string { return `i18n:${what}:${repo.toLowerCase()}`; }
 

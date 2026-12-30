@@ -124,13 +124,34 @@ what isobot may do there, its last and next run, what it found, and what to do w
 | ! needs you | A proposal waits for your ✅, a bet or a security step only you can do, merges paused after a bad one |
 | ✕ stopped | It gave up (translation PRs failing CI), its last run failed, or it's overdue |
 | … no run yet | Set up, nothing recorded |
+| ○ off | You switched it off; its setup is kept |
 | · | Not managed: the repository's config has no block for it |
 
 Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
 the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
-runner.sqlite, which every runner shares, so it makes no API calls and changes nothing. A new duty that works per
+runner.sqlite, which every runner shares, so reading it makes no API calls. A new duty that works per
 repository needs an entry in `AREAS` and its cell in `managedSnapshot`. `managed` alone prints both views; `--json` the
 snapshot.
+
+**Changing it from the tab** ([managedEdit.ts](../runner/src/managedEdit.ts)). Space switches the selected area on or
+off for that app and `a` adds an app; both are only staged (`→ off`) until `s` saves them, and `u` or a second Space
+takes them back. A save is one pull request to `runner/config/isobot.json`, opened from `main` and merged by GitHub once
+CI passes; the runners then pick it up like any config change. The tab follows it (one check a minute, bringing the
+branch up to date if `main` moved) and one save has to merge before the next.
+
+- **Off** is `"off": ["seo", "pricing"]` in the app's block, and its setup stays, so back on is one key. `policyFor`
+  takes the switched-off blocks out, and duties that list repositories themselves ask `areaOn`: a new duty needs one or
+  the other. SEO, ASO and pricing keep reading their numbers and sending their weekly reports, because AEO, crashes and
+  growth use them, but write nothing (SEO: no new pieces). A Play rollout already under way still finishes, or halts on
+  crashes. Builds can't be switched off here.
+- **On** for an area that was never set up works when it needs nothing else (growth for an app with pricing,
+  translations). For the others the tab says which block is missing.
+- **Adding an app** takes `owner/repo` or a GitHub link, checks isobot can read it (its GitHub App has to be installed
+  there), and suggests a test command from what's in its root. It starts at `"autonomy": "pr"`: isobot opens PRs and you
+  merge them. This repository is public, so a private app's name becomes public with it.
+
+Tests that use the shipped config as a fixture load it with `loadSetup` (testing.ts), which ignores the switches, so
+switching something off can't fail the CI it has to pass.
 
 #### Claude Code conversations about a job
 
