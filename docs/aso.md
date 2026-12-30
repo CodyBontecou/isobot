@@ -46,6 +46,8 @@ strategy, so it goes only to the private staff channel, never into GitHub issues
 
 ## Applying a proposal
 
+Research also reads the [growth loop](growth.md)'s note about the listing, when its weekly review left one.
+
 With `autonomy: "apply"`, a proposal is applied as soon as it's measured, exactly as a ✅ would apply it, and the
 staff channel gets the diff and what was written, for the record. A new weekly proposal replaces one whose fields
 haven't gone live yet. Guards that hold either way: the brand stays at the start of the name, Apple's limits are

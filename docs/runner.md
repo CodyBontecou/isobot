@@ -1748,6 +1748,12 @@ Run one now with `site-audit sync [owner/repo]`; `site-audit` prints each site's
 | `storeUrls` | Live App Store, Google Play and F-Droid pages |
 | `notes` | What the agent should know about the site |
 
+## Growth loop
+
+With `"growth": {}` and a repo's `growth` block, the runner tracks each app's downloads × value per download, reviews
+one app at a time each week (`weekday`, default Thursday), files at most one bet per lane as a `growth` issue, and
+judges each bet once it has been live for `minDays`. See [Growth loop](growth.md).
+
 ## Parity audit
 
 With `"parity": {}` and a repo's `parity` block, the runner compares each app's iOS and Android codebases once a

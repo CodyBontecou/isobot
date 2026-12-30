@@ -239,6 +239,13 @@ export function releaseOf(store: Store, kind: ReleaseStore, owner: string, repo:
   return { release: read<Release>(store, RELEASE + key), done: Boolean(read<Outbox>(store, SENT + key)?.done) };
 }
 
+/** The release that carries an issue, settled or not; null while none is recorded, or when it never went live. */
+export function shippedIn(store: Pick<Store, "cursor">, kind: ReleaseStore, owner: string, repo: string, number: number): Release | null {
+  const key = `${kind}:${issueKey(owner, repo, number)}`;
+  const outbox = read<Outbox>(store as Store, SENT + key);
+  return read<Release>(store as Store, RELEASE + key) ?? (outbox?.gaveUp ? null : outbox?.release ?? null);
+}
+
 /** Settles a store for an issue without any updates (discovery: closed as not planned, or never went live). */
 export function closeOutStore(store: Store, kind: ReleaseStore, owner: string, repo: string, number: number, detail: string): void {
   const key = `${kind}:${issueKey(owner, repo, number)}`;

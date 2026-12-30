@@ -2,6 +2,7 @@ import { describeEvent } from "./events.js";
 import { latestSweep, type SweepResult } from "./prSweep.js";
 import { CRASH_MARKER } from "./crashes.js";
 import { SECURITY_MARKER } from "./security.js";
+import { GROWTH_MARKER } from "./growth.js";
 import { PARITY_MARKER } from "./parity.js";
 import { CHAT_MARKER } from "./notes.js";
 import type { BoardMetrics } from "./metrics.js";
@@ -51,7 +52,7 @@ export interface BoardItem {
   attention?: { status: string; reason: string; action: string | null; at: string };
 }
 
-export type SourceKind = "github" | "discord" | "email" | "vox" | "appstore" | "chat" | "content" | "release" | "crash" | "security" | "parity";
+export type SourceKind = "github" | "discord" | "email" | "vox" | "appstore" | "chat" | "content" | "release" | "crash" | "security" | "parity" | "growth";
 
 export interface ItemSource {
   kind: SourceKind;
@@ -78,6 +79,7 @@ export function itemSource(body: string | null | undefined, labels: string[] = [
   if (text.includes(CRASH_MARKER)) return { kind: "crash" };
   if (text.includes(SECURITY_MARKER)) return { kind: "security" };
   if (text.includes(PARITY_MARKER)) return { kind: "parity" };
+  if (text.includes(GROWTH_MARKER)) return { kind: "growth" };
   if (text.includes(CHAT_MARKER)) return { kind: "chat" };
   if (text.includes("Researched by isobot's content train")) return { kind: "content" };
   if (isReleaseIssue(text)) return { kind: "release" };

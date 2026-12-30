@@ -17,6 +17,7 @@ import { securityTask } from "./security.js";
 import { parityTask } from "./parity.js";
 import { siteAuditTask } from "./siteAudit.js";
 import { experimentTask } from "./experiments.js";
+import { growthTask } from "./growth.js";
 import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { MERGE_RACE } from "./github.js";
@@ -1255,6 +1256,9 @@ export class Pipeline {
     // A parity audit drift: build the feature the other platform has, the target platform's way.
     const parity = parityTask(issue.body);
     if (parity) task = [task, parity].join("\n\n");
+    // A growth bet: build that one change, so its effect can be measured.
+    const growth = growthTask(issue.body);
+    if (growth) task = [task, growth].join("\n\n");
     // An experiment decision or design: build exactly that, inside the app's experiment bounds.
     const experiment = experimentTask(issue.body);
     if (experiment) task = [task, experiment].join("\n\n");
