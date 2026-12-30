@@ -7,7 +7,7 @@ import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
 import type { JobReviewSnapshot } from "./jobReview.js";
-import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
+import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
 import type { NightlyReport } from "./nightlyE2e.js";
 import { activeHold } from "./outcomes.js";
 import type { ParitySnapshot } from "./parity.js";
@@ -40,6 +40,8 @@ export interface Cell {
   staged?: AreaMode | "add";
   /** isobot is writing its setup: the open issue is `url`. */
   settingUp?: boolean;
+  /** Staged on, by way of a task for isobot. */
+  setup?: boolean;
   state: CellState;
   /** What it covers: a host, the stores, the apps. */
   target: string;
@@ -589,7 +591,7 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   };
   return [
     head,
-    ...(cell.staged ? [c("1;35", cell.staged === "add" ? "→ isobot sets it up once you save (s); Space takes it back" : `→ ${cell.staged} once you save (s); Space goes on to the next, u takes everything back`)] : []),
+    ...(cell.staged ? [c("1;35", cell.staged === "add" || cell.setup ? "→ isobot sets it up once you save (s); Space takes it back" : `→ ${cell.staged} once you save (s); Space goes on to the next, u takes everything back`)] : []),
     `${c(s.color, `${s.icon} ${s.text}`)}  ${cell.target}: ${cell.mode}${facts ? c("2", `  ${facts}`) : ""}`,
     ...(cell.problem ? long(cell.problem, 2).map(l => c(s.color, l)) : []),
     ...(cell.note ? long(cell.note, 3).map(l => c("2", l)) : []),
@@ -684,6 +686,7 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
   for (const s of setups) {
     const thing = things.find(t => t.repo.toLowerCase() === s.repo.toLowerCase());
     if (thing && !thing.cells[s.area]) thing.cells[s.area] = { ...blank("isobot is writing its setup; you merge the PR"), target: "its setup", settingUp: true, url: s.url };
+    else if (thing) thing.cells[s.area] = { ...thing.cells[s.area]!, note: `isobot is setting it up to be on; you merge the PR: ${s.url}` };
   }
   for (const e of edits) {
     if (e.kind === "add") {
@@ -692,7 +695,8 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
     }
     const thing = things.find(t => t.repo === e.repo);
     if (!thing) continue;
-    if (e.kind === "setup") thing.cells[e.area] = { ...blank(`isobot works out ${NEEDS[e.area]}`), target: "its setup", note: e.details ? `you said: ${e.details}` : null, staged: "add" };
+    if (e.kind === "setup" && e.on) thing.cells[e.area] = { ...thing.cells[e.area]!, staged: "on", setup: true, note: `isobot first has to add ${NEEDS[e.area]}; you merge its PR${e.details ? `. You said: ${e.details}` : ""}` };
+    else if (e.kind === "setup") thing.cells[e.area] = { ...blank(`isobot works out ${NEEDS[e.area]}`), target: "its setup", note: e.details ? `you said: ${e.details}` : null, staged: "add" };
     else thing.cells[e.area] = { ...(thing.cells[e.area] ?? blank("starts at its next scheduled run")), staged: e.mode };
   }
   return { ...snap, things };
@@ -702,9 +706,10 @@ const MODE_TEXT: Record<AreaMode, string> = { on: "on", watch: "watch only: numb
 
 /**
  * Space on the selected square: on to its next mode (on, watch, off, as the area allows), back at the saved one after the
- * last. An area that was never set up answers `ask`: what to ask the owner for before staging its setup.
+ * last. An area that was never set up, or whose setup can't do more than watch, answers `ask`: what to ask the owner for
+ * before staging its setup.
  */
-export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot, setups: readonly OpenSetup[] = []): { edits: ManagedEdit[]; message: string; ask?: { repo: string; area: SwitchArea; label: string } } {
+export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot, setups: readonly OpenSetup[] = []): { edits: ManagedEdit[]; message: string; ask?: { repo: string; area: SwitchArea; label: string; on?: boolean } } {
   const { repo, area } = spot;
   const keep = (message: string) => ({ edits: [...edits], message });
   const thing = snap.things.find(t => t.repo === repo);
@@ -723,6 +728,14 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
     if (thing.canAdd.includes(area)) return { edits: [...rest, { kind: "set", repo, area, mode: "on" }], message: `${thing.name} ${name}: on; s saves` };
     if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return keep(`isobot is already setting up ${name} for ${thing.name}; Enter opens the task`);
     return { ...keep(""), ask: { repo, area, label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
+  }
+  if (onNeedsSetup(area, modes)) {
+    // On comes last, so leaving its question unanswered is back at the saved mode.
+    if (staged?.kind === "setup") return { edits: rest, message: `${thing.name} ${name}: stays ${MODE_TEXT[modes.now]}` };
+    const other = modes.can.find(m => m !== modes.now)!;
+    if (!staged) return { edits: [...rest, { kind: "set", repo, area, mode: other }], message: `${thing.name} ${name}: ${MODE_TEXT[other]}; s saves, Space again for on` };
+    if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return { edits: rest, message: `isobot is already setting up ${name} for ${thing.name}; it's on once you merge its PR` };
+    return { edits: rest, message: "", ask: { repo, area, on: true, label: `Turn on ${name} for ${thing.name}; isobot sets it up first (${ASKS[area]}; empty: isobot looks):` } };
   }
   const at = staged?.kind === "set" ? staged.mode : modes.now;
   const mode = modes.can[(modes.can.indexOf(at) + 1) % modes.can.length];
@@ -942,9 +955,9 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
               stage(next.edits);
               message = next.message;
               if (next.ask) {
-                const { repo, area, label } = next.ask;
+                const { repo, area, label, on } = next.ask;
                 prompt = { label, text: "", enter: details => {
-                  stage([...edits, { kind: "setup", repo, area, details: details.trim() }]);
+                  stage([...edits, { kind: "setup", repo, area, details: details.trim(), ...(on ? { on } : {}) }]);
                   message = `s saves it: a public task for isobot, in your name; you merge its PR`;
                 } };
                 break;

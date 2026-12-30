@@ -147,6 +147,8 @@ branch up to date if `main` moved) and one save has to merge before the next.
 - **Watch** is `"watch": ["seo", "aso"]`, for SEO, ASO and pricing: numbers and weekly reports, no changes. Apple Ads
   watch or act for the whole account (`appleAds.autonomy`), so per app they only switch off. SEO for a site whose
   `perWeek` is 0 already watches; switched on, it gets 1 piece a week.
+  A site that only has Search Console (no `content` block) can't write pages yet, so there Space goes watch, off, then
+  on, and on files a setup like the next point; it's on once you merge that PR.
 - **An area that was never set up** goes on at once when it needs nothing else (growth for an app with pricing,
   translations). For the others Space asks for what you know (a site, a store id), and the save files an
   `isobot:ready` issue in this repository from your account: isobot writes the block and opens a PR **you** merge. The

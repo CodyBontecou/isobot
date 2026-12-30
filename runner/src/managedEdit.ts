@@ -17,7 +17,8 @@ import type { GitHubApi } from "./github.js";
  * made to the parsed config, and refuses anything else.
  */
 export type AreaMode = "on" | "watch" | "off";
-export type SetupEdit = { kind: "setup"; repo: string; area: SwitchArea; details: string };
+/** `on`: the area already watches, and the owner asked for it on. */
+export type SetupEdit = { kind: "setup"; repo: string; area: SwitchArea; details: string; on?: boolean };
 export type ManagedEdit =
   | { kind: "set"; repo: string; area: SwitchArea; mode: AreaMode }
   | SetupEdit
@@ -96,6 +97,9 @@ export function newPolicy(checks: string[]): Partial<RepoPolicy> {
   const mac = checks.some(c => /\b(swift|xcodebuild|xcrun|xcodegen|gradlew|gradle)\b/.test(c));
   return { executor: "cloudflare", ...(mac ? { macRelay: true, checksOn: "mac" } : {}), autonomy: "pr", checks } as Partial<RepoPolicy>;
 }
+
+/** Whether a set-up area only watches or is off because its setup can't do more: on takes a task for isobot. Ads act for the whole account. */
+export const onNeedsSetup = (area: string, modes: { can: AreaMode[] }): boolean => area !== "ads" && !modes.can.includes("on");
 
 /** The edit made to the parsed config; editConfig's text has to come out the same. */
 function editParsed(config: RunnerConfig, edit: ManagedEdit): void {
@@ -250,7 +254,9 @@ export function setupIssue(edit: SetupEdit): { title: string; body: string } {
 It needs ${NEEDS[edit.area]}. From the owner: ${edit.details.trim() || "nothing more; find what it needs"}
 
 - Add it to \`${CONFIG_PATH}\`. Follow the fields in \`runner/src/config.ts\`, that area's page in \`docs/\`, and how the other apps are set up. Read the app's repository for what isn't given here (paths, ids, commands).
-- Start careful: for seo, aso and pricing add the area to the app's \`watch\` list, so it only reports until the owner switches it on.
+${edit.on
+    ? `- It only watches today, and the owner asked for it on: once your PR merges it has to run. Keep it out of the app's \`watch\` and \`off\` lists, taking it out if it's there.${edit.area === "seo" ? " Set `perWeek` to 1." : ""}`
+    : "- Start careful: for seo, aso and pricing add the area to the app's `watch` list, so it only reports until the owner switches it on."}
 - Never guess an id, a site, a price or a credential. If one is missing and can't be found, change nothing and say exactly what the owner has to provide.
 - Change nothing else about this app or any other. \`npm test\` has to pass.`,
   };

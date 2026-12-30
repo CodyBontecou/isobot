@@ -205,6 +205,28 @@ test("Space on an area that was never set up asks, stages a setup, and shows one
   assert.match(toggleEdit(snap, [], spot, setups).message, /already setting up/);
 });
 
+test("Space reaches on for an area whose setup only watches, by way of a setup", () => {
+  const snap = managedSnapshot(config(), new Store(":memory:"), now);
+  const thing = snap.things.find(t => t.repo === SITE)!;
+  thing.modes.seo = { now: "watch", can: ["watch", "off"] };
+  thing.cells.seo = { state: "watch", target: "site.example", mode: "Search Console", last: null, next: null, note: null, problem: null, url: null };
+  const spot = { repo: SITE, area: "seo" };
+  const off = toggleEdit(snap, [], spot);
+  assert.deepEqual(off.edits, [{ kind: "set", repo: SITE, area: "seo", mode: "off" }]);
+  assert.match(off.message, /Space again for on/);
+  const asked = toggleEdit(snap, off.edits, spot);
+  assert.deepEqual([asked.edits, asked.ask!.on], [[], true], "Esc on the question leaves it watching");
+  const edits: ManagedEdit[] = [{ kind: "setup", repo: SITE, area: "seo", details: "", on: true }];
+  const cell = withEdits(snap, edits).things.find(t => t.repo === SITE)!.cells.seo!;
+  assert.deepEqual([cell.staged, cell.target], ["on", "site.example"]);
+  assert.deepEqual(toggleEdit(snap, edits, spot).edits, [], "and round to watching again");
+  const setups = [{ repo: SITE, area: "seo" as const, url: "https://x/1" }];
+  const waiting = toggleEdit(snap, off.edits, spot, setups);
+  assert.deepEqual([waiting.edits, waiting.ask], [[], undefined]);
+  assert.match(waiting.message, /already setting up/);
+  assert.match(withEdits(snap, [], setups).things.find(t => t.repo === SITE)!.cells.seo!.note!, /https:\/\/x\/1/);
+});
+
 test("an app being added has its own row, and staged views fit every pane", () => {
   const snap = snapshot();
   const edits: ManagedEdit[] = [{ kind: "add", repo: "me/new-app", checks: ["npm test"] }, { kind: "set", repo: APP, area: "aso", mode: "watch" }];

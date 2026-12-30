@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { areaOn, policyFor, type RunnerConfig } from "./config.js";
-import { CONFIG_PATH, areaModes, editConfig, fileSetups, followEdit, guessChecks, openSetups, saveEdits, type ManagedEdit, type SaveDeps } from "./managedEdit.js";
+import { CONFIG_PATH, areaModes, editConfig, fileSetups, followEdit, guessChecks, openSetups, saveEdits, setupIssue, type ManagedEdit, type SaveDeps } from "./managedEdit.js";
 
 /**
  * The real file: edits must work on its formatting. What the owner can change in `runner managed` is set to known
@@ -114,6 +114,14 @@ test("a site whose setup writes nothing gets one piece a week when switched on",
   assert.deepEqual(parse(raw), zero);
   assert.equal(areaModes(zero, HEALTH, "seo").now, "watch");
   assert.equal(parse(editConfig(raw, [set("seo", "on")])).repos[HEALTH].content!.perWeek, 1);
+});
+
+test("a setup for an area that watches asks for it on; a new one starts by watching", () => {
+  const edit = { kind: "setup" as const, repo: "me/app", area: "seo" as const, details: "" };
+  assert.match(setupIssue(edit).body, /Start careful/);
+  const on = setupIssue({ ...edit, on: true }).body;
+  assert.match(on, /asked for it on.*`perWeek` to 1/);
+  assert.doesNotMatch(on, /Start careful/);
 });
 
 test("a setup is filed once, from the owner's account, for the owner to merge", async () => {
