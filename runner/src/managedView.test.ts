@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadConfig, type RunnerConfig } from "./config.js";
-import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedSnapshot, managedText, managedView, parseManagedKeys, settle, type ManagedState } from "./managedView.js";
+import type { RunnerConfig } from "./config.js";
+import type { ManagedEdit } from "./managedEdit.js";
+import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedSnapshot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
 import { Store } from "./store.js";
 import { visibleWidth } from "./storesView.js";
+import { loadSetup } from "./testing.js";
 
 const now = new Date("2026-12-30T15:00:00");
 const APP = "codybontecou/app";
@@ -11,7 +13,7 @@ const SITE = "codybontecou/site";
 
 /** Two repositories on the real defaults: an app with most areas, and a site with only builds and security. */
 function config(): RunnerConfig {
-  const base = loadConfig();
+  const base = loadSetup();
   return {
     ...base,
     repos: {
@@ -49,7 +51,7 @@ test("each repository gets a cell only in the areas its config turns on, the mos
 });
 
 test("the real config gives every configured repository a row", () => {
-  const snap = managedSnapshot(loadConfig(), new Store(":memory:"), now);
+  const snap = managedSnapshot(loadSetup(), new Store(":memory:"), now);
   assert.ok(snap.things.length > 5);
   assert.ok(snap.things.every(t => t.cells.builds));
 });
@@ -161,4 +163,55 @@ test("the plain text lists the grid and every area", () => {
   const text = managedText(snapshot(), { width: 80, color: false, now });
   for (const word of ["Managed by isobot", "SEO", "Websites", "Security", "app.example"]) assert.ok(text.includes(word), word);
   assert.ok(!text.includes("\x1b"));
+});
+
+test("a switched-off area stays in the grid as off, without its old alarm", () => {
+  const c = config();
+  c.repos[APP].off = ["site", "seo"];
+  const store = new Store(":memory:");
+  store.setCursor(`site-audit:last:${APP}`, JSON.stringify({ day: "2026-12-01", sha: "", summary: "", findings: [], filed: [] }));
+  const snap = managedSnapshot(c, store, now);
+  const { site, seo, aeo } = snap.things.find(t => t.repo === APP)!.cells;
+  assert.deepEqual([site!.state, site!.problem, seo!.state, aeo!.state], ["off", null, "off", "new"]);
+  assert.match(managedText(snap, { width: 200, color: false, now }), /○ off/);
+});
+
+test("Space stages a switch and takes it back; what needs setup says what", () => {
+  const c = config();
+  c.repos[APP].off = ["seo"];
+  const snap = managedSnapshot(c, new Store(":memory:"), now);
+  const off = toggleEdit(snap, [], { repo: APP, area: "aso" });
+  assert.deepEqual(off.edits, [{ kind: "toggle", repo: APP, area: "aso", on: false }]);
+  assert.equal(withEdits(snap, off.edits).things.find(t => t.repo === APP)!.cells.aso!.staged, "off");
+  assert.equal(snap.things.find(t => t.repo === APP)!.cells.aso!.staged, undefined, "the read snapshot isn't changed");
+  assert.deepEqual(toggleEdit(snap, off.edits, { repo: APP, area: "aso" }).edits, []);
+  assert.deepEqual(toggleEdit(snap, [], { repo: APP, area: "seo" }).edits, [{ kind: "toggle", repo: APP, area: "seo", on: true }]);
+  assert.deepEqual(toggleEdit(snap, [], { repo: SITE, area: "i18n" }).edits, [{ kind: "toggle", repo: SITE, area: "i18n", on: true }]);
+  const needs = toggleEdit(snap, [], { repo: SITE, area: "seo" });
+  assert.deepEqual(needs.edits, []);
+  assert.match(needs.message, /needs a content block/);
+  assert.match(toggleEdit(snap, [], { repo: APP, area: "builds" }).message, /can't be switched off/);
+});
+
+test("an app being added has its own row, and staged views fit every pane", () => {
+  const snap = snapshot();
+  const edits: ManagedEdit[] = [{ kind: "add", repo: "me/new-app", checks: ["npm test"] }, { kind: "toggle", repo: APP, area: "aso", on: false }];
+  const shown = withEdits(snap, edits);
+  assert.equal(shown.things.at(-1)!.repo, "me/new-app");
+  assert.match(toggleEdit(snap, edits, { repo: "me/new-app", area: "security" }).message, /save this app first/);
+  assert.deepEqual(toggleEdit(snap, edits, { repo: "me/new-app", area: "builds" }).edits, [edits[1]], "Space on its row takes the app back");
+  for (const width of [40, 100]) for (const mode of ["apps", "areas"] as const) for (const repo of [APP, "me/new-app"]) for (const area of ["builds", "aso"]) {
+    const state = settle(shown, { mode, repo, area, top: 0 });
+    assert.ok([...managedView(shown, state, { width, color: true, now }).lines, ...managedDetail(shown, state, { width, color: true, now })].every(l => visibleWidth(l) <= width));
+  }
+});
+
+test("the prompt takes typing, pasting and links", () => {
+  assert.deepEqual(typeInto("ab", "c\x7f\x1b[Ad\r"), { text: "abd", end: "enter" });
+  assert.deepEqual(typeInto("", "\x1b[200~owner/repo\x1b[201~"), { text: "owner/repo" });
+  assert.equal(typeInto("x", "\x1b").end, "cancel");
+  assert.equal(repoFrom(" https://github.com/me/my.app.git "), "me/my.app");
+  assert.equal(repoFrom("https://github.com/me/app/pulls"), "me/app");
+  assert.equal(repoFrom("just-a-name"), null);
+  assert.equal(repoFrom("me/../x"), null);
 });

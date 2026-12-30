@@ -24,8 +24,18 @@ export const canSandbox = process.platform === "darwin" && existsSync("/usr/bin/
  * The shipped config plus the repo the tests use as their example. time.md itself is retired and no longer in the
  * live config, so tests don't depend on a real app staying there.
  */
+/**
+ * The shipped config with nothing switched off. Tests use its apps as fixtures, and an area the owner turns off in
+ * `runner managed` mustn't fail them: that change merges only when they pass.
+ */
+export function loadSetup(file?: string): RunnerConfig {
+  const config = loadConfig(file);
+  for (const policy of Object.values(config.repos)) delete policy.off;
+  return config;
+}
+
 export function exampleConfig(): RunnerConfig {
-  const config = loadConfig();
+  const config = loadSetup();
   config.repos["codybontecou/time.md"] = { checks: ["make test"] };
   return config;
 }

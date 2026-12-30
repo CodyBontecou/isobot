@@ -7,11 +7,11 @@ import { BoardChat, describePage, type BoardUpdate, type Socket } from "./boardC
 import { BOARD_RULES, CHAT_RULES, type ChatModel, type ChatModelInput } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import type { ChatToolDeps } from "./chatTools.js";
-import { configuredRepos, loadConfig } from "./config.js";
+import { configuredRepos } from "./config.js";
 import { Store } from "./store.js";
-import { FakeGitHub } from "./testing.js";
+import { loadSetup, FakeGitHub } from "./testing.js";
 
-const config = loadConfig();
+const config = loadSetup();
 const [{ owner: OWNER, repo: REPO }] = configuredRepos(config);
 
 class ChatGitHub extends FakeGitHub {

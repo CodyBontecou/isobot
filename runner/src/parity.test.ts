@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadConfig, validateConfig } from "./config.js";
+import { validateConfig } from "./config.js";
 import { itemSource } from "./dashboard.js";
 import { driftId, ParityAudit, parityRules, parityTask, parseDrifts } from "./parity.js";
 import { isParityJob, Store } from "./store.js";
-import { FakeGitHub, testConfig } from "./testing.js";
+import { loadSetup, FakeGitHub, testConfig } from "./testing.js";
 
 const CSV = {
   title: "Android can't export workouts as CSV", feature: "Export CSV", missingOn: "android", gap: "missing",
@@ -157,7 +157,7 @@ test("driftId is the repository, feature and side", () => {
 });
 
 test("validateConfig checks the parity blocks, and the live config's are valid", () => {
-  assert.doesNotThrow(() => validateConfig(loadConfig()));
+  assert.doesNotThrow(() => validateConfig(loadSetup()));
   const config = testConfig();
   config.parity = { weekday: 9 };
   assert.throws(() => validateConfig(config), /parity.weekday/);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyLiveConfig, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, areaOn, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, SWITCHABLE, validateConfig, type RunnerConfig } from "./config.js";
 import { exampleConfig } from "./testing.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
@@ -18,9 +18,9 @@ test("the shipped config is valid and lets every app repo merge behind its check
       assert.equal(policy.requireCi, false);
       continue;
     }
-    // Loupecut starts with the owner merging everything; promote it once its isobot PRs need no changes.
-    if (`${owner}/${repo}` === "isolated-tech/loupecut") {
-      assert.equal(policy.autonomy, "pr");
+    // An app the owner merges themselves: every app added in `runner managed` starts here (Loupecut too). Promote one
+    // once its isobot PRs need no changes.
+    if (repo !== "isobot" && policy.autonomy === "pr") {
       assert.equal(policy.ownerAutonomy ?? policy.autonomy, "pr");
       assert.ok(policy.requireCi);
       continue;
@@ -259,4 +259,23 @@ test("devices.<platform>.builds is checked", () => {
   assert.throws(withBuilds([{ tests: ["a.yaml"], install: "make a" }]), /builds needs tests/);
   assert.throws(withBuilds([{ tests: ["a"], install: " " }]), /builds needs install/);
   assert.throws(withBuilds([{ tests: ["a"], install: "x" }, { tests: ["a"], install: "y" }]), /names a twice/);
+});
+
+test("a switched-off area stops acting but keeps its setup", () => {
+  const config = loadConfig();
+  const name = "codybontecou/health-md";
+  delete config.repos[name].off;
+  const before = structuredClone(config.repos[name]);
+  config.repos[name].off = [...SWITCHABLE];
+  validateConfig(config);
+  const policy = policyFor(config, name);
+  for (const key of ["train", "playTrain", "siteAudit", "growth", "parity"] as const) assert.equal(policy[key], undefined, key);
+  assert.equal(policy.content!.perWeek, 0, "no new pieces, but filed ones still have their content policy");
+  assert.deepEqual([policy.aso!.autonomy, policy.aso!.play!.autonomy, policy.pricing!.autonomy], ["report", "report", "report"], "numbers are still read");
+  assert.equal(policy.autonomy, "merge", "builds go on");
+  assert.equal(areaOn(config, "CODYBONTECOU/health-md", "security"), false);
+  delete config.repos[name].off;
+  assert.deepEqual(config.repos[name], before);
+  config.repos[name].off = ["builds" as never];
+  assert.throws(() => validateConfig(config), /off must list areas/);
 });

@@ -76,7 +76,8 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
-import { managedSnapshot, managedText, runManagedTui } from "./managedView.js";
+import { followEdit, lookUp, openEdit, saveEdits } from "./managedEdit.js";
+import { managedSnapshot, managedText, runManagedTui, type ManagedEditor } from "./managedView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
 import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, type SessionStoreClient, type StoredSession } from "./sessionStore.js";
@@ -2337,6 +2338,36 @@ const HELP = `isobot runner
                       Review the job board queue now (sync; the first board, or the one named), or print each
                       board's last review (checkin, the default)`;
 
+/** Saves what's changed in `runner managed` as a pull request to this repository (managedEdit.ts). */
+function managedEditor(rt: Runtime): ManagedEditor | undefined {
+  const remote = spawnSync("git", ["remote", "get-url", "origin"], { cwd: LIVE_ROOT, encoding: "utf8" }).stdout ?? "";
+  const self = /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\s*$/.exec(remote)?.[1];
+  const { fileAt, treePaths, commitFiles } = rt.github;
+  if (!self || !fileAt || !treePaths || !commitFiles) return undefined;
+  const github = rt.github as Parameters<typeof lookUp>[0];
+  const gh = async (args: string[]) => {
+    const r = await run("gh", args, { cwd: LIVE_ROOT, timeoutMs: 60_000 });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(0, 300) || "gh failed");
+    return r.stdout;
+  };
+  const deps = { github, self, gh };
+  return {
+    lookUp: repo => lookUp(github, repo),
+    pending: () => openEdit(deps),
+    follow: saved => followEdit(deps, saved),
+    save: async edits => {
+      const saved = await saveEdits(deps, edits);
+      const failed: string[] = [];
+      for (const e of edits) {
+        if (e.kind !== "add") continue;
+        const [owner, repo] = e.repo.split("/");
+        await github.ensureLabels(owner, repo, rt.config.labels).catch(() => failed.push(e.repo));
+      }
+      return failed.length ? { ...saved, warning: [saved.warning, `couldn't create isobot's labels in ${failed.join(", ")} (runner setup does it)`].filter(Boolean).join("; ") } : saved;
+    },
+  };
+}
+
 /** Opens a link from a terminal view: in Rex, on the device whose app shows the tab; elsewhere, on this Mac. */
 function openLink(url: string): void {
   const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", url], { timeout: 15_000 }).status === 0 : false;
@@ -2425,13 +2456,14 @@ async function main(): Promise<void> {
     }
     case "managed": {
       const args = process.argv.slice(3);
-      const read = () => managedSnapshot(rt.config, rt.store);
+      // Read afresh, so a saved change shows once this checkout has it.
+      const read = () => managedSnapshot(loadConfig(), rt.store);
       if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));
       const watch = args.indexOf("--watch");
       if (watch === -1) return console.log(managedText(read(), { width: process.stdout.columns ?? 160, color: Boolean(process.stdout.isTTY) }));
       const seconds = Number(args[watch + 1] ?? 30);
       if (!(seconds >= 5 && seconds <= 3600)) throw new Error("Usage: managed --watch [seconds, 5-3600]");
-      return runManagedTui({ read, seconds, open: openLink, board: `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/` });
+      return runManagedTui({ read, seconds, open: openLink, edit: managedEditor(rt), board: `${(rt.env.board?.url ?? "https://bot.isolated.tech").replace(/\/+$/, "")}/` });
     }
     case "queue": {
       const args = process.argv.slice(3);

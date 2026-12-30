@@ -6,14 +6,14 @@ import { test } from "node:test";
 import { split, StaffChat, stripMention, type ChatModel, type ChatModelInput } from "./chat.js";
 import { ChatToolServer } from "./chatMcp.js";
 import { ascArgs, formatCheckIn, insideChatDir, prepareAction, redact, ToolError, type ChatToolDeps, type LiveStatus, type PullDetails } from "./chatTools.js";
-import { configuredRepos, loadConfig } from "./config.js";
+import { configuredRepos } from "./config.js";
 import type { DiscordApi, DiscordMessage, Upload } from "./discordApi.js";
 import type { Repo } from "./git.js";
 import { DISCORD_REPLY_MARKER } from "./notes.js";
 import { Store } from "./store.js";
-import { FakeGitHub } from "./testing.js";
+import { loadSetup, FakeGitHub } from "./testing.js";
 
-const config = loadConfig();
+const config = loadSetup();
 const [{ owner: OWNER, repo: REPO }] = configuredRepos(config);
 const FULL = `${OWNER}/${REPO}`;
 const BOT = "900000000000000001";
