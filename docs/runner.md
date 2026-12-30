@@ -351,6 +351,9 @@ existed get their 💻 on their next update.
 treats your comments on the issue as **notes**, wherever they came from: the thread, the issue
 itself, or `npm run runner -- say time.md#12 "use the system font"`.
 
+- **Before it builds**, what you wrote on the issue (a decision a proposal asked for, say) goes into the task the
+  builder and the reviewer see, from isobot's newest proposal on. That holds on every runner, so a build another Mac
+  takes over still has it.
 - **While it builds**, a note goes to the builder (same Claude session) before the next check or
   review round, at most five per build. The task the reviewer sees includes your notes.
 - **On an open PR**, a note queues a revision: the runner checks out the PR branch, resumes the

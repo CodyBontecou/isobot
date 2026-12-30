@@ -22,7 +22,7 @@ import type { DiffStat } from "./git.js";
 import type { GitHubApi, Issue, IssueComment, PullRequest } from "./github.js";
 import { MERGE_RACE } from "./github.js";
 import { ALARM_EVENTS, ALARM_GATE_PREFIX, alarmFor, alarmNotice, environmentRetry, infraFailure, retryNotice, type Alarm } from "./alarm.js";
-import { asksToRetry, COMMUNITY_MARKER, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withNotes, type OwnerNote } from "./notes.js";
+import { asksToRetry, COMMUNITY_MARKER, maxCommentId, noteFeedback, ownerNotes, quoteNote, RUNNER_MARKER, withEarlier, withNotes, type OwnerNote } from "./notes.js";
 import type { CardUpdate, Notifier } from "./notify.js";
 import { CI_RERUN_GRACE_MS, CI_SETTLE_MS, ciEvidence, ciSummary, failureKey, infraOnly, linkedRuns, MAX_CI_FIX_ROUNDS, type CiFailure, type CiFailures } from "./ciErrors.js";
 import { evidenceSection, gatherEvidence, type Evidence, type EvidenceDeps, type EvidenceFile } from "./evidence.js";
@@ -524,13 +524,7 @@ export class Pipeline {
           const { release } = this.policyOf(owner, repo, kind);
           const extraSteps = [...(release.onMerge.length ? ["Release" as const] : []), ...(release.onShip.length ? ["Ship" as const] : [])];
           // "Blocked by #12" in the issue: claimed now, built once #12 is closed.
-          const blockers = await this.openBlockers(issue);
-          if (blockers.length) {
-            store.update(job.id, { state: "blocked" });
-            store.schedule(job.id, "blocked", new Date(this.now().getTime() + BLOCKED_POLL_MS), { on: blockers }, this.now());
-            store.event(job.id, "blocked", blockers.join(", "), { type: "blocked", v: 1, on: blockers });
-            await github.comment(owner, repo, issue.number, `⛓ Waiting on ${blockers.join(", ")}. isobot builds this once ${blockers.length === 1 ? "it's" : "they're all"} closed.`);
-            await this.feed(store.get(job.id)!, { phase: "blocked", title: issue.title, extraSteps, detail: `Waiting on ${blockers.join(", ")}` });
+          if (await this.holdIfBlocked(job, issue, extraSteps)) {
             claimed.push(job);
             continue;
           }
@@ -808,6 +802,11 @@ export class Pipeline {
           if (position && store.cursor(`notes-since:${job.id}`) === null) store.setCursor(`notes-since:${job.id}`, position.since);
           await this.listenForNotes(job);
           if (position) store.setCursor(`notes-read:${job.id}`, position.read);
+          // The last runner may have been waiting on other issues, not building.
+          if (!pr && await this.holdIfBlocked(store.get(job.id)!, issue)) {
+            adopted.push(store.get(job.id)!);
+            continue;
+          }
           await this.feed(store.get(job.id)!, { phase: "queued", title: issue.title, detail: `Taken over from \`${last.runner}\`` });
           adopted.push(store.get(job.id)!);
         } catch (error) {
@@ -1042,6 +1041,19 @@ export class Pipeline {
   handsOff(battery: boolean): boolean {
     return this.builds !== "on" || (this.deps.config.parity?.executor === "mac" && (battery || !this.deps.mac || this.macParityHeld() > this.parityLimit
       || this.deps.store.inState("queued").some(job => this.onMac(job) && this.budgetHolds(job) && !this.deps.store.cursor(handOffKey(job.id)))));
+  }
+
+  /** Parks a claimed job whose issue names open blockers until they close (blockedFollowUp); false when nothing blocks it. */
+  private async holdIfBlocked(job: Job, issue: Issue, extraSteps?: ("Release" | "Ship")[]): Promise<boolean> {
+    const { github, store } = this.deps;
+    const blockers = await this.openBlockers(issue);
+    if (!blockers.length) return false;
+    store.update(job.id, { state: "blocked" });
+    store.schedule(job.id, "blocked", new Date(this.now().getTime() + BLOCKED_POLL_MS), { on: blockers }, this.now());
+    store.event(job.id, "blocked", blockers.join(", "), { type: "blocked", v: 1, on: blockers });
+    await github.comment(job.owner, job.repo, issue.number, `⛓ Waiting on ${blockers.join(", ")}. isobot builds this once ${blockers.length === 1 ? "it's" : "they're all"} closed.`);
+    await this.feed(store.get(job.id)!, { phase: "blocked", title: issue.title, ...(extraSteps ? { extraSteps } : {}), detail: `Waiting on ${blockers.join(", ")}` });
+    return true;
   }
 
   /** The issues named in "Blocked by" / "Depends on" lines of the issue that are still open, as `#12` or `owner/repo#12`. */
@@ -1442,7 +1454,7 @@ export class Pipeline {
       // What the issue only points at (a Discord thread's screenshots, a TestFlight tester's note), read privately.
       const evidence = landing ? null : await this.evidenceFor(job, issue);
       const sourceTask = evidence ? `${source.task}\n\n${evidenceSection(evidence, Boolean(repo.putEvidence))}` : source.task;
-      const baseTask = landing ? `${LAND_TASK}\n\n${sourceTask}` : sourceTask;
+      const baseTask = withEarlier(landing ? `${LAND_TASK}\n\n${sourceTask}` : sourceTask, notes.earlier);
       let task = withNotes(baseTask, notes.all);
       // For the builder only: the reviewer judges the new commit, not the errors of the one before.
       const ciErrors = resume ? null : await this.ciErrorsFor(job, issue, revising ? prSha : null, Boolean(repo.putEvidence));
@@ -2601,7 +2613,7 @@ export class Pipeline {
     return [...await this.ownLogins(), ...(this.deps.config.trustedAuthors ?? [])];
   }
 
-  /** Starts listening for owner notes on a newly claimed issue. Comments before the first claim are history. */
+  /** Starts listening for owner notes on a newly claimed issue. Comments before the first claim are `earlier` notes: context, never a revision. */
   private async listenForNotes(job: Job): Promise<void> {
     const latest = String(maxCommentId(await this.deps.github.issueComments(job.owner, job.repo, job.number)));
     if (this.deps.store.cursor(`notes-since:${job.id}`) === null) this.deps.store.setCursor(`notes-since:${job.id}`, latest);
@@ -2609,8 +2621,11 @@ export class Pipeline {
     this.deps.store.setCursor(`notes-warned:${job.id}`, latest);
   }
 
-  /** The owner's notes on a job since it was first approved (`all`) and those not yet acted on (`fresh`). */
-  private async readNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[]; latest: number }> {
+  /**
+   * The owner's notes on a job since it was first approved (`all`), those not yet acted on (`fresh`), and what the owner
+   * wrote before this runner first claimed it (`earlier`), from isobot's newest proposal on: that one replaced what came before.
+   */
+  private async readNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[]; earlier: OwnerNote[]; latest: number }> {
     const { store } = this.deps;
     const comments = await this.deps.github.issueComments(job.owner, job.repo, job.number);
     const latest = maxCommentId(comments);
@@ -2622,18 +2637,22 @@ export class Pipeline {
     };
     const trusted = await this.trustedLogins();
     const read = cursor("read");
-    const all = ownerNotes(comments, trusted, cursor("since")).notes;
+    const since = cursor("since");
+    const all = ownerNotes(comments, trusted, since).notes;
+    const own = await this.ownLogins();
+    const proposed = maxCommentId(comments.filter(c => isOneOf(c.author, own) && isProposalComment(c.body)));
+    const earlier = ownerNotes(comments, trusted, proposed).notes.filter(n => n.id <= since);
     const untrusted = ownerNotes(comments, trusted, cursor("warned")).relayedByUntrusted;
     if (untrusted.length) {
       store.setCursor(`notes-warned:${job.id}`, String(latest));
       await this.deps.notifier.say(job, `⚠️ A Discord reply reached the issue as @${untrusted[0]}, which isobot doesn't trust, so it was ignored. ` +
         "Give the bridge a GitHub token for your account, or add that account to `trustedAuthors`.");
     }
-    return { all, fresh: all.filter(n => n.id > read), latest };
+    return { all, fresh: all.filter(n => n.id > read), earlier, latest };
   }
 
   /** Like readNotes, and marks the fresh notes as acted on. */
-  private async takeNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[] }> {
+  private async takeNotes(job: Job): Promise<{ all: OwnerNote[]; fresh: OwnerNote[]; earlier: OwnerNote[] }> {
     const notes = await this.readNotes(job);
     const key = `notes-read:${job.id}`;
     if (notes.latest > Number(this.deps.store.cursor(key))) this.deps.store.setCursor(key, String(notes.latest));

@@ -88,6 +88,19 @@ export function withNotes(task: string, all: OwnerNote[]): string {
   return `${task}\n\n## Follow-up notes from the owner (newest last; these take precedence)\n\n${notes.map(n => n.text).join("\n\n---\n\n")}`;
 }
 
+/** Notes older than this many, counted from the newest, are left out of `withEarlier`. */
+const MAX_EARLIER = 10;
+
+/**
+ * The task plus what the owner wrote on the issue before this runner first claimed it: a decision a proposal asked
+ * for, or notes on a build another runner made (each runner keeps its own claim cursor).
+ */
+export function withEarlier(task: string, earlier: OwnerNote[]): string {
+  const notes = earlier.filter(n => !isBareRetry(n.text)).slice(-MAX_EARLIER);
+  if (!notes.length) return task;
+  return `${task}\n\n## What the owner already wrote on the issue (newest last)\n\nDecisions and approvals here are the owner's; where two disagree, the newer one counts.\n\n${notes.map(n => n.text).join("\n\n---\n\n")}`;
+}
+
 export function quoteNote(note: OwnerNote): string {
   const where = note.source === "terminal" ? "the terminal" : "GitHub";
   const lines = note.text.split("\n").slice(0, 12).map(line => `> ${line}`).join("\n");
