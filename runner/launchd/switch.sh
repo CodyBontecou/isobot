@@ -32,8 +32,10 @@ case "${1:-status}" in
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
     # bootout returns while the runner is still stopping (it hands the lead on and flushes its store first), and
     # `handback` refuses to run until the process holding the lock is gone.
+    # A zombie (exited, not yet reaped) no longer holds the lock, so it doesn't count as running.
+    alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) return 1 ;; esac; }
     i=0
-    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    while [ -n "$pid" ] && alive "$pid" && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
     rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
     # The killed builds keep their work on this Mac; another runner takes the issues over from GitHub.
     [ "$drained" = yes ] || runner handback

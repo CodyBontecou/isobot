@@ -21,9 +21,7 @@ esac`);
     stub("node", `echo "$2" >> "$ISOBOT_HOME/calls"
 case "$2" in
   drain) sleep 2 >/dev/null 2>&1 & echo $! > "$ISOBOT_HOME/runner.lock"; exit ${drainExit} ;;
-  handback) pid="$(cat "$ISOBOT_HOME/runner.lock")"
-    # A zombie (exited, not yet reaped; nothing reaps orphans in a container) is gone for this purpose.
-    if kill -0 "$pid" 2>/dev/null && case "$(ps -o stat= -p "$pid" 2>/dev/null)" in Z*) false ;; *) true ;; esac; then echo "already running" >&2; exit 1; fi ;;
+  handback) p="$(cat "$ISOBOT_HOME/runner.lock")"; if kill -0 "$p" 2>/dev/null && case "$(ps -o stat= -p "$p" 2>/dev/null)" in Z*) false ;; esac; then echo "already running" >&2; exit 1; fi ;;
 esac`);
     const result = spawnSync("/bin/sh", [SWITCH, "off", "1"], {
       encoding: "utf8",
