@@ -10,21 +10,32 @@
  *   lane on), waits up to STOP_GRACE_MS, then starts the deployed image. The Durable Object itself can still be the
  *   previous version for a while after a deploy, and that version starts the previous image: so it stops, resets
  *   itself, and the start comes from a fresh instance on the version deployed now.
+ * - `POST /mode/<token>?set=always|standby`: always on (the default), or a backup that runs only while no Mac leads.
+ *   Kept in the Durable Object, so deploys don't change it.
  * - `GET /status/<token>`: whether it runs, since when, and how often it has been started.
  * - `GET /logs/<token>?tail=200`: the runner's last lines (doctor's report first), which the Container keeps in
  *   memory, because its own output can't be read from outside.
  */
 import { DurableObject } from "cloudflare:workers";
 import { timingSafeEqual } from "node:crypto";
-import { decideStart, PLANNED_STOP, type RunnerState, started } from "./lifecycle.js";
+import { cloudHolder, decideStandby, decideStart, isMode, type Mode, PLANNED_STOP, runnerEnv, runnerFiles, type RunnerState, started, type Uncovered, watchdogToken } from "./lifecycle.js";
 
 interface Env {
   CONTROL: DurableObjectNamespace<ControlRunner>;
   CONTROL_API_TOKEN: string;
   RUNNER_ENV: string;
   RUNNER_FILES?: string;
+  /**
+   * Optional lines appended to RUNNER_ENV, and key files merged into RUNNER_FILES: any secret named RUNNER_ENV_<NAME>
+   * or RUNNER_FILES_<NAME> (RUNNER_ENV_EXTRA, RUNNER_ENV_GITHUB_APP, RUNNER_FILES_GITHUB_APP). A secret can't be read
+   * back, so adding to RUNNER_ENV means retyping all of it; these take keys on their own. Later names win.
+   */
+  [extra: `RUNNER_ENV_${string}` | `RUNNER_FILES_${string}`]: string | undefined;
   INSTANCE_TYPE?: string;
+  /** The watchdog Worker: who leads (in standby). */
+  WATCHDOG: Fetcher;
 }
+
 
 /** Long, because the cron keeps it up; the timeout only matters if the cron stops. */
 const INACTIVITY_MS = 15 * 60_000;
@@ -39,11 +50,20 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") return new Response("ok");
-    const match = /^\/(status|restart|logs)\/([^/]+)$/.exec(url.pathname);
+    const match = /^\/(status|restart|logs|mode)\/([^/]+)$/.exec(url.pathname);
     if (!match || !env.CONTROL_API_TOKEN || !sameSecret(match[2], env.CONTROL_API_TOKEN)) return new Response("not found", { status: 404 });
     const control = env.CONTROL.getByName("control");
     if (request.method === "GET" && match[1] === "status") return Response.json(await control.status());
     if (request.method === "POST" && match[1] === "restart") return Response.json(await restart(env));
+    if (request.method === "POST" && match[1] === "mode") {
+      const mode = url.searchParams.get("set");
+      if (!isMode(mode)) return new Response("set must be always or standby", { status: 400 });
+      const before = await control.status();
+      await control.setMode(mode);
+      // A running runner learns its mode when it starts; in standby it then finishes its work before it goes off.
+      const result = mode !== before.mode && before.running ? await restart(env) : (await control.ensure(), null);
+      return Response.json({ mode, before: before.mode, ...result, running: (await env.CONTROL.getByName("control").status()).running });
+    }
     if (request.method === "GET" && match[1] === "logs") {
       const tail = Math.min(Math.max(Number(url.searchParams.get("tail")) || 200, 1), 2000);
       return new Response(await control.logs(tail), { headers: { "content-type": "text/plain; charset=utf-8" } });
@@ -59,7 +79,10 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 /** Stop, reset the Durable Object onto the deployed version, start from there; reports which image runs. */
-async function restart(env: Env): Promise<{ restarted: boolean; graceful: boolean; image: string | null; deployedImage: string | null }> {
+async function restart(env: Env): Promise<{ restarted: boolean; standby?: boolean; graceful: boolean; image: string | null; deployedImage: string | null }> {
+  const before = await env.CONTROL.getByName("control").status();
+  // Off on standby: the next start uses the deployed image anyway.
+  if (!before.running && before.mode === "standby") return { restarted: false, standby: true, graceful: true, image: null, deployedImage: before.deployedImage };
   // stop() resets the instance as it returns, so its answer can be lost to the reset: that error means it worked.
   let graceful: boolean | null = null;
   try {
@@ -98,6 +121,12 @@ export class ControlRunner extends DurableObject<Env> {
 
   /** Starts the runner unless it's running (or was just started and is still coming up). */
   async ensure(): Promise<{ started: boolean; reason: string }> {
+    // A restart on purpose comes back up in either mode; the runner itself goes off once a Mac leads.
+    if (this.mode === "standby" && !this.container.running && this.state().lastExit !== PLANNED_STOP) {
+      const standby = decideStandby(this.ctx.storage.kv.get<Uncovered>("uncovered") ?? null, await this.leader(), Date.now());
+      this.ctx.storage.kv.put("uncovered", standby.uncovered);
+      if (!standby.start) return { started: false, reason: standby.reason };
+    }
     const decision = decideStart(this.state(), this.container.running, Date.now());
     if (!decision.start) {
       if (this.container.running) await this.container.setInactivityTimeout(INACTIVITY_MS);
@@ -107,11 +136,34 @@ export class ControlRunner extends DurableObject<Env> {
     return { started: true, reason: decision.reason };
   }
 
+  private get mode(): Mode {
+    return this.ctx.storage.kv.get<Mode>("mode") ?? "always";
+  }
+
+  async setMode(mode: Mode): Promise<void> {
+    this.ctx.storage.kv.put("mode", mode);
+    this.ctx.storage.kv.put("uncovered", null);
+  }
+
+  /** Who leads the cloud lane; null: nobody; undefined: the watchdog didn't say. */
+  private async leader(): Promise<string | null | undefined> {
+    try {
+      const token = watchdogToken(runnerEnv(this.env as unknown as Env & Record<string, unknown>));
+      if (!token) throw new Error("no ISOBOT_HEARTBEAT_URL in RUNNER_ENV");
+      const response = await this.env.WATCHDOG.fetch(`https://watchdog/status/${token}`, { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return cloudHolder(await response.json(), Date.now());
+    } catch (error) {
+      console.error(`[control] couldn't ask the watchdog who leads: ${(error as Error).message}`);
+      return undefined;
+    }
+  }
+
   /** Also which image runs and which one a start would use now: they differ until a restart after a deploy. */
-  async status(): Promise<RunnerState & { running: boolean; image: string | null; deployedImage: string | null; lastStopGraceful: boolean | null }> {
+  async status(): Promise<RunnerState & { mode: Mode; uncovered: Uncovered | null; running: boolean; image: string | null; deployedImage: string | null; lastStopGraceful: boolean | null }> {
     const info = this.container.running ? await this.container.inspect().catch(() => null) : null;
     return {
-      ...this.state(), running: this.container.running, image: info?.image ?? null, deployedImage: this.container.images.runner ?? null,
+      ...this.state(), mode: this.mode, uncovered: this.ctx.storage.kv.get<Uncovered>("uncovered") ?? null, running: this.container.running, image: info?.image ?? null, deployedImage: this.container.images.runner ?? null,
       lastStopGraceful: this.ctx.storage.kv.get<boolean>("lastStopGraceful") ?? null,
     };
   }
@@ -158,12 +210,14 @@ export class ControlRunner extends DurableObject<Env> {
 
   private async start(reason: string): Promise<void> {
     const state = this.state();
+    const files = runnerFiles(this.env as unknown as Env & Record<string, unknown>);
+    if (files.skipped.length) console.error(`[control] skipped key files that aren't a JSON object: ${files.skipped.join(", ")}`);
     this.container.start({
       image: this.container.images.runner,
       instance: (this.env.INSTANCE_TYPE ?? "standard-2") as ContainerStartupOptions["instance"],
       // The runner talks to GitHub, Discord, the Workers, IMAP (not HTTP) and the model APIs itself.
       enableInternet: true,
-      env: { RUNNER_ENV: this.env.RUNNER_ENV, ...(this.env.RUNNER_FILES ? { RUNNER_FILES: this.env.RUNNER_FILES } : {}) },
+      env: { RUNNER_ENV: runnerEnv(this.env as unknown as Env & Record<string, unknown>), ...(files.json ? { RUNNER_FILES: files.json } : {}), ...(this.mode === "standby" ? { ISOBOT_STANDBY: "1" } : {}) },
       labels: { app: "isobot", role: "control" },
     });
     await this.container.setInactivityTimeout(INACTIVITY_MS);

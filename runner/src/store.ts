@@ -87,6 +87,27 @@ export interface PeerHistoryRow extends HistoryRow {
 /** A job as any runner last saw it: `runner` is the peer it came from, or null for this Mac's own. */
 export type HistoryJob = Job & { runner: string | null };
 
+/**
+ * Queued work that idle-only duties (auto-retry, PR pursuit) should step aside for. A blocked job waits on its
+ * dependencies, and a queued one whose repository already builds a job of its kind waits on that build (cloud builds
+ * run one content and one issue job per repository): neither would start sooner, so neither keeps every other
+ * repository's retries and pursuits waiting. The same goes for a parity job on a runner already at `maxParityBuilds`
+ * (config.parity.maxBuilds). With `parityOnMacs` (config.parity.executor) no parity job counts: those wait for a
+ * Mac's own slot, which the cloud work these duties start doesn't take.
+ */
+export function pendingWork(store: { historyInState(...states: JobState[]): HistoryJob[] }, maxParityBuilds = Infinity, parityOnMacs = false): HistoryJob[] {
+  const lane = (job: HistoryJob) => `${job.owner}/${job.repo} ${job.kind === "content" ? "content" : "issue"}`.toLowerCase();
+  const active = store.historyInState("building");
+  const building = new Set(active.map(lane));
+  const parityFull = (runner: string | null) => active.filter(job => job.runner === runner && isParityJob(job)).length >= maxParityBuilds;
+  return store.historyInState("queued").filter(job => !building.has(lane(job)) && !(isParityJob(job) && (parityOnMacs || parityFull(job.runner))));
+}
+
+/** Whether a job builds an issue the parity audit opened, by the title it gives them (parity.ts `file`). */
+export function isParityJob(job: Pick<Job, "title">): boolean {
+  return /^(?:iOS|Android) parity: /.test(job.title);
+}
+
 /** The most recently updated copy of each job, newest first; this Mac's own wins a tie. */
 export function latestPerJob(jobs: HistoryJob[]): HistoryJob[] {
   const best = new Map<string, HistoryJob>();
@@ -196,6 +217,8 @@ export class Store {
     `);
     const eventColumns = (this.db.prepare("PRAGMA table_info(events)").all() as { name: string }[]).map(c => c.name);
     if (!eventColumns.includes("data")) this.db.exec("ALTER TABLE events ADD COLUMN data TEXT");
+    // The token budget reads its usage records by kind (eventsOfKind).
+    this.db.exec("CREATE INDEX IF NOT EXISTS events_kind ON events (kind, at)");
     const columns = (this.db.prepare("PRAGMA table_info(jobs)").all() as { name: string }[]).map(c => c.name);
     if (!columns.includes("not_before")) this.db.exec("ALTER TABLE jobs ADD COLUMN not_before TEXT");
     if (!columns.includes("revising")) this.db.exec("ALTER TABLE jobs ADD COLUMN revising INTEGER NOT NULL DEFAULT 0");
@@ -233,6 +256,7 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS peer_events_job ON peer_events (job_id, at);
       CREATE INDEX IF NOT EXISTS peer_events_at ON peer_events (at);
+      CREATE INDEX IF NOT EXISTS peer_events_kind ON peer_events (kind, at);
     `);
     // Store mirror (storeMirror.ts, docs/runner.md#store-mirror): while journaling is on, every write to a durable
     // table notes its primary key here, newest seq last, and the mirror sends the row's current value (or its
@@ -247,6 +271,17 @@ export class Store {
       );
       INSERT OR IGNORE INTO mirror_state (id, journaling) VALUES (1, 0);
       ${MIRROR_TABLES.map(mirrorTriggers).join("\n")}
+    `);
+    // Shadow answers from a decision model (decisions.ts, docs/runner.md#decision-model): one row per question set
+    // asked about a subject (a job's severity, a triage item, one auto-retry), with the decision isobot actually
+    // went by beside it (`baseline`). Kept on this Mac only: not mirrored, not shared, never sent to the board.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS decisions (
+        kind TEXT NOT NULL, subject TEXT NOT NULL, job_id TEXT, at TEXT NOT NULL,
+        model TEXT, answers TEXT, error TEXT, cost REAL, latency_ms INTEGER,
+        baseline TEXT, baseline_at TEXT,
+        PRIMARY KEY (kind, subject)
+      );
     `);
   }
 
@@ -572,7 +607,7 @@ export class Store {
     return [...local, ...peers].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
   }
 
-  /** One job's events on every runner, newest first, with their row ids and typed data (the queue's event inspector). */
+  /** One job's events on every runner, newest first, with their row ids and typed data (what an open event shows in the queue). */
   historyEventRecords(jobId: string, limit = 500): { id: number; at: string; kind: string; detail: string | null; data: EventData | null; runner: string | null }[] {
     const local = (this.db.prepare("SELECT id, at, kind, detail, data FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as { id: number; at: string; kind: string; detail: string | null; data: string | null }[])
       .map(row => ({ ...row, data: parseData(row.data), runner: null as string | null }));
@@ -586,16 +621,16 @@ export class Store {
   peerEventsSince(afterAt: string, options: { jobId?: string; limit?: number } = {}): (StoredEvent & { runner: string })[] {
     const rows = (options.jobId
       ? this.db.prepare("SELECT * FROM peer_events WHERE at > ? AND job_id = ? ORDER BY at LIMIT ?").all(afterAt, options.jobId, options.limit ?? 500)
-      : this.db.prepare("SELECT * FROM peer_events WHERE at > ? ORDER BY at LIMIT ?").all(afterAt, options.limit ?? 500)) as unknown as (EventRow & { runner: string })[];
+      : this.db.prepare("SELECT * FROM peer_events WHERE at > ? AND kind != 'usage' ORDER BY at LIMIT ?").all(afterAt, options.limit ?? 500)) as unknown as (EventRow & { runner: string })[];
     return rows.map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
   }
 
   /** Events of these kinds since `sinceIso` on every runner (this Mac's and its peers'), oldest first, with their typed data. */
   eventsOfKind(kinds: string[], sinceIso: string, limit = 5000): (StoredEvent & { runner: string | null })[] {
     const marks = kinds.map(() => "?").join(", ");
-    const local = (this.db.prepare(`SELECT * FROM events WHERE kind IN (${marks}) AND at >= ? ORDER BY at LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as EventRow[])
+    const local = (this.db.prepare(`SELECT * FROM events WHERE kind IN (${marks}) AND at >= ? ORDER BY at, id LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as EventRow[])
       .map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: null }));
-    const peers = (this.db.prepare(`SELECT * FROM peer_events WHERE kind IN (${marks}) AND at >= ? ORDER BY at LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as (EventRow & { runner: string })[])
+    const peers = (this.db.prepare(`SELECT * FROM peer_events WHERE kind IN (${marks}) AND at >= ? ORDER BY at, id LIMIT ?`).all(...kinds, sinceIso, limit) as unknown as (EventRow & { runner: string })[])
       .map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data), runner: row.runner }));
     return [...local, ...peers].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
   }
@@ -706,11 +741,14 @@ export class Store {
     return this.db.prepare("SELECT at, kind, detail FROM events WHERE job_id = ? ORDER BY id DESC LIMIT ?").all(jobId, limit) as never;
   }
 
-  /** Events after `afterId` (all jobs, or one), oldest first, with their typed data where they have it. */
+  /**
+   * Events after `afterId` (all jobs, or one), oldest first, with their typed data where they have it. Across all
+   * jobs it leaves out the per-call `usage` records (budget.ts): eventsOfKind reads those.
+   */
   eventsSince(afterId: number, options: { jobId?: string; limit?: number } = {}): StoredEvent[] {
     const rows = (options.jobId
       ? this.db.prepare("SELECT * FROM events WHERE id > ? AND job_id = ? ORDER BY id LIMIT ?").all(afterId, options.jobId, options.limit ?? 500)
-      : this.db.prepare("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?").all(afterId, options.limit ?? 500)) as unknown as EventRow[];
+      : this.db.prepare("SELECT * FROM events WHERE id > ? AND kind != 'usage' ORDER BY id LIMIT ?").all(afterId, options.limit ?? 500)) as unknown as EventRow[];
     return rows.map(row => ({ id: row.id, jobId: row.job_id, at: row.at, kind: row.kind, detail: row.detail, data: parseData(row.data) }));
   }
 
@@ -746,6 +784,28 @@ export class Store {
   clearFollowUp(jobId: string, kind?: string): void {
     if (kind) this.db.prepare("DELETE FROM followups WHERE job_id = ? AND kind = ?").run(jobId, kind);
     else this.db.prepare("DELETE FROM followups WHERE job_id = ?").run(jobId);
+  }
+
+  /**
+   * Makes another runner's copy of a job this runner's own (Pipeline.adoptAwayPrs), in `state`, updated now so it's
+   * the latest copy in the shared history. Replaces any older copy of its own.
+   */
+  adoptPeerJob(job: Job, state: JobState): Job {
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO jobs (id, owner, repo, number, title, state, branch, pr_number, session_id, attempts, last_error, not_before, revising, kind, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET title = excluded.title, state = excluded.state, branch = excluded.branch, pr_number = excluded.pr_number,
+        session_id = NULL, attempts = excluded.attempts, last_error = excluded.last_error, not_before = NULL, revising = 0, kind = excluded.kind,
+        created_at = excluded.created_at, updated_at = excluded.updated_at`)
+      .run(job.id, job.owner, job.repo, job.number, job.title, state, job.branch, job.prNumber, job.attempts, job.lastError, job.kind, job.createdAt, now);
+    return this.get(job.id)!;
+  }
+
+  /** Whether another runner took this job over from `runnerId` (its "took over from" claim event) at or after `sinceIso`. */
+  takenOverBy(jobId: string, runnerId: string, sinceIso: string): string | null {
+    const row = this.db.prepare("SELECT runner FROM peer_events WHERE job_id = ? AND kind = 'claim' AND detail = ? AND at >= ? ORDER BY at DESC LIMIT 1")
+      .get(jobId, `took over from ${runnerId}`, sinceIso) as { runner: string } | undefined;
+    return row?.runner ?? null;
   }
 
   /** Forgets a job that was never really ours (another runner won the claim). */
@@ -822,9 +882,63 @@ export class Store {
     return Boolean(this.db.prepare("SELECT 1 FROM seen WHERE source = ? AND item = ?").get(source, item));
   }
 
+  /** Stores a decision model's answers (or why there are none) about a subject; the baseline beside it is kept. */
+  recordDecision(kind: DecisionKind, subject: string, fields: { jobId?: string | null; model?: string | null; answers?: unknown; error?: string | null; cost?: number | null; latencyMs?: number | null }, now = new Date()): void {
+    this.db.prepare(`INSERT INTO decisions (kind, subject, job_id, at, model, answers, error, cost, latency_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (kind, subject) DO UPDATE SET job_id = coalesce(excluded.job_id, decisions.job_id), at = excluded.at, model = excluded.model,
+        answers = excluded.answers, error = excluded.error, cost = excluded.cost, latency_ms = excluded.latency_ms`)
+      .run(kind, subject, fields.jobId ?? null, now.toISOString(), fields.model ?? null, fields.answers === undefined || fields.answers === null ? null : JSON.stringify(fields.answers),
+        fields.error ? fields.error.slice(0, 500) : null, fields.cost ?? null, fields.latencyMs ?? null);
+  }
+
+  /** Stores what isobot actually decided about a subject (Claude's triage, Haiku's severity), beside the model's answers. */
+  recordDecisionBaseline(kind: DecisionKind, subject: string, baseline: unknown, jobId: string | null = null, now = new Date()): void {
+    this.db.prepare(`INSERT INTO decisions (kind, subject, job_id, at, baseline, baseline_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (kind, subject) DO UPDATE SET baseline = excluded.baseline, baseline_at = excluded.baseline_at, job_id = coalesce(excluded.job_id, decisions.job_id)`)
+      .run(kind, subject, jobId, now.toISOString(), JSON.stringify(baseline), now.toISOString());
+  }
+
+  /** Whether the model already answered about this subject (a failed attempt doesn't count). */
+  hasDecision(kind: DecisionKind, subject: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM decisions WHERE kind = ? AND subject = ? AND answers IS NOT NULL").get(kind, subject));
+  }
+
+  /** Stored decision rows of one kind, oldest first, optionally only those since `sinceIso`. */
+  decisionRows(kind: DecisionKind, sinceIso = ""): DecisionRow[] {
+    const rows = this.db.prepare("SELECT * FROM decisions WHERE kind = ? AND at >= ? ORDER BY at").all(kind, sinceIso) as {
+      kind: DecisionKind; subject: string; job_id: string | null; at: string; model: string | null; answers: string | null; error: string | null;
+      cost: number | null; latency_ms: number | null; baseline: string | null; baseline_at: string | null;
+    }[];
+    const parse = (text: string | null): unknown => {
+      if (text === null) return null;
+      try { return JSON.parse(text); } catch { return null; }
+    };
+    return rows.map(row => ({
+      kind: row.kind, subject: row.subject, jobId: row.job_id, at: row.at, model: row.model, answers: parse(row.answers),
+      error: row.error, cost: row.cost, latencyMs: row.latency_ms, baseline: parse(row.baseline), baselineAt: row.baseline_at,
+    }));
+  }
+
   close(): void {
     this.db.close();
   }
+}
+
+/** What a decision row is about: a job's severity, a triage item, or one automatic retry of a job. */
+export type DecisionKind = "severity" | "triage" | "retry";
+
+export interface DecisionRow {
+  kind: DecisionKind;
+  subject: string;
+  jobId: string | null;
+  at: string;
+  model: string | null;
+  answers: unknown;
+  error: string | null;
+  cost: number | null;
+  latencyMs: number | null;
+  baseline: unknown;
+  baselineAt: string | null;
 }
 
 export interface StoredEvent {

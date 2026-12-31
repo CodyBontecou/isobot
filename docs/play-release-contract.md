@@ -48,3 +48,20 @@ of this workflow: isobot does it through the Play API afterwards.
 - Existing release workflows keep working (tag-triggered paths, recovery paths, promote workflows). Add, don't break.
 - Follow the repo's AGENTS.md/CLAUDE.md, its workflow conventions (pinned action SHAs if the repo pins them,
   guard tests that check workflows, etc.). If the repo has tests over workflows (e.g. action pin tests), extend them.
+
+## Expo apps
+An Expo (React Native) app whose android/ is made by `expo prebuild` (in .gitignore) builds the same way, with these
+steps in place of a committed Gradle project's (step 4):
+- `npm ci` at the repo root (npm workspaces: the lockfile is there), then the app's source checks (step 3).
+- Put the inputs into the app's config before prebuild, so the generated `android/app/build.gradle` carries them:
+  `expo.version = version_name`, `expo.android.versionCode = version_code` in app.json (e.g. with `node -e`), or have
+  app.config.js read them from the environment. Don't commit that change; the playTrain's `bump.json` (optional) is
+  the way to commit the version.
+- `npx expo prebuild --platform android --no-install` in the app's folder, then `./gradlew :app:bundleRelease` in its
+  `android/`.
+- Signing: the generated `build.gradle` signs release builds with the debug keystore. Sign with the upload key from
+  the protected environment instead, through a config plugin that gives the release build type a `signingConfig`
+  read from Gradle properties or env, or with `jarsigner` on the AAB after the build (`apksigner` doesn't sign AABs).
+  Either way, check the AAB's signer (`keytool -printcert -jarfile`) before the upload, so a debug-signed bundle
+  never reaches Play.
+- `LANG`/`LC_ALL` set to a UTF-8 locale; Node and Java versions pinned as the repo's CI pins them.

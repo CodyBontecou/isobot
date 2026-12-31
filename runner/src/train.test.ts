@@ -8,12 +8,30 @@ import type { ReleaseNotes } from "./launch.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
-import { compareVersions, isBusy, nextVersion, publishCommand, ReleaseTrain, timestampBuildNumber, trainVersion, whatsNew, type AppStatus } from "./train.js";
+import { GateRunner, gateRecords } from "./gate.js";
+import { archiveTarget, compareVersions, isBusy, newestBuildVersion, nextVersion, publishCommand, ReleaseTrain, reservedVersion, shipSteps, stepDuration, testflightCommand, timestampBuildNumber, trainVersion, whatsNew, type AppStatus, type BetaBuild, type TrainDeps } from "./train.js";
 
 const REPO = "codybontecou/vox.md";
 const [OWNER, NAME] = REPO.split("/");
 
-function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUTION" }, runnerId?: string) {
+/** A fake App Store Connect for the App Store path's submission (phasedRelease.ts): its calls and phased release state. */
+function fakeConnect() {
+  const asc: string[][] = [];
+  const connect = { phased: false, phasedSticks: true, failing: new Set<string>() };
+  const fake = async (args: string[]) => {
+    asc.push(args);
+    const verb = args.slice(0, 3).join(" ");
+    if ([...connect.failing].some(f => verb.startsWith(f))) return { ok: false, stdout: "", output: "boom" };
+    if (verb.startsWith("builds list")) return { ok: true, stdout: JSON.stringify({ data: [{ id: "build-id-1" }] }), output: "" };
+    if (verb.startsWith("versions list")) return { ok: true, stdout: JSON.stringify({ data: [{ id: "version-id-1" }] }), output: "" };
+    if (verb === "versions phased-release view") return { ok: true, stdout: JSON.stringify({ data: { id: connect.phased ? "phased-1" : "" } }), output: "" };
+    if (verb === "versions phased-release create") { connect.phased = connect.phasedSticks; return { ok: true, stdout: "{}", output: "" }; }
+    return { ok: true, stdout: "{}", output: "" };
+  };
+  return { asc, connect, fake };
+}
+
+function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUTION" }, runnerId?: string, extra: Partial<TrainDeps> = {}) {
   const config: RunnerConfig = testConfig();
   config.repos = {
     [REPO]: { ownerAutonomy: "merge", checks: ["make test"], train: { appId: "6758967337", project: "Voxboard.xcodeproj", scheme: "Voxboard", everyHours: 24, holdMinutes: 60 } },
@@ -22,11 +40,16 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   const github = new FakeGitHub();
   let now = new Date("2026-11-16T12:00:00Z");
   const commands: string[] = [];
+  const calls: { cwd: string; command: string; env?: Record<string, string> }[] = [];
   const tags: string[] = [];
   const posted: string[] = [];
   let outcome = { ok: true, output: "uploaded" };
+  let failOn: RegExp | null = null;
+  let changed: string[] = [];
+  const diffs: string[] = [];
   const app = { status };
   let head = "abc123def4567890";
+  const { asc, connect, fake } = fakeConnect();
   const notifier = new Notifier({ webhookUrl: "https://discord.test/hook", fetcher: (async (_url: string, init: RequestInit) => {
     posted.push(JSON.parse(String(init.body)).content);
     return new Response(null, { status: 204 });
@@ -39,9 +62,16 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
       checkoutAt: async () => "/tmp/isobot-train-test",
       removeWorkspace: async () => {},
       pushTag: async (sha, tag) => { tags.push(`${tag}@${sha}`); },
+      changedFiles: async (from, to) => { diffs.push(`${from}..${to}`); return changed; },
     }),
-    run: async (_cwd, command) => { commands.push(command); return outcome; },
-    appStatus: async () => app.status,
+    ...extra,
+    run: async (cwd, command, _timeoutMs, env) => {
+      commands.push(command);
+      calls.push({ cwd, command, env });
+      return failOn?.test(command) ? { ok: false, output: `${command}: failed` } : outcome;
+    },
+    appStatus: extra.appStatus ?? (async () => app.status),
+    asc: fake,
   });
   const merged = (number: number, title: string) => {
     store.enqueue(OWNER, NAME, number, title);
@@ -50,9 +80,11 @@ function setup(status: AppStatus = { version: "3.0", state: "READY_FOR_DISTRIBUT
   };
   const run = async () => { for (const ship of await train.tick()) await ship; };
   return {
-    config, store, github, train, commands, tags, posted, app, merged, run,
+    config, store, github, train, commands, calls, tags, posted, app, merged, run, diffs, asc, connect,
+    change: (files: string[]) => { changed = files; },
     advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); },
     fail: (output: string) => { outcome = { ok: false, output }; },
+    failOn: (pattern: RegExp) => { failOn = pattern; },
     moveHead: (sha: string) => { head = sha; },
   };
 }
@@ -76,7 +108,74 @@ test("versions, build numbers and release notes", () => {
   const command = publishCommand({ appId: "1", project: "It's.xcodeproj", scheme: "App", everyHours: 24, holdMinutes: 60 }, "1.2.3", "202611160905", "/m");
   assert.match(command, /--project 'It'\\''s\.xcodeproj'/);
   assert.match(command, /--archive-xcodebuild-flag 'MARKETING_VERSION=1\.2\.3' --archive-xcodebuild-flag 'CURRENT_PROJECT_VERSION=202611160905'/);
-  assert.match(command, /--submit --confirm/);
+  assert.doesNotMatch(command, /--submit/, "submitted only after the phased release is confirmed");
+});
+
+test("a reserved version line (Health.md's family beta 4.90.x) is never the train's version", () => {
+  const beta = { testflight: { group: "Liquid Glass Beta" }, reservedVersions: ["^4\\.90\\."] };
+  // Health.md, 2026-12-27: the family beta's 4.90.1 was the newest build, so the train kept it and uploaded main as 4.90.1.
+  assert.equal(trainVersion({ testflight: beta.testflight }, { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.90.1" }), "4.90.1", "without the setting: the bug");
+  assert.equal(trainVersion(beta, { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.90.1" }), "4.1.6", "a reserved newest build is passed over");
+  assert.equal(trainVersion(beta, { version: "4.1.6", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.90.1" }), "4.1.7");
+  assert.equal(trainVersion(beta, { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: "4.2.0" }), "4.2.0", "an open beta of the train's own line is still kept");
+  assert.equal(trainVersion(beta, { version: "4.90.0", state: "READY_FOR_DISTRIBUTION", latestBuild: null }), "1.0.1", "a reserved App Store version isn't a base either");
+  const reserved = reservedVersion(beta.reservedVersions);
+  assert.equal(reserved("4.90.12"), true);
+  assert.equal(reserved("4.9.0"), false);
+  assert.equal(reserved("14.90.1"), false);
+  assert.equal(reservedVersion(undefined)("4.90.1"), false);
+  // `asc builds list --include preReleaseVersion --sort -uploadedDate --output json`, trimmed.
+  const list = JSON.stringify({
+    data: [
+      { attributes: { version: "202612271826", uploadedDate: "2026-12-27T10:36:19-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-490" } } } },
+      { attributes: { version: "202612261619", uploadedDate: "2026-12-26T16:55:12-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-490" } } } },
+      { attributes: { version: "202612251000", uploadedDate: "2026-12-25T10:00:00-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-415" } } } },
+      { attributes: { version: "202612261649", uploadedDate: "2026-12-26T09:17:44-08:00" }, relationships: { preReleaseVersion: { data: { type: "preReleaseVersions", id: "pv-416" } } } },
+    ],
+    included: [
+      { type: "preReleaseVersions", id: "pv-490", attributes: { version: "4.90.1" } },
+      { type: "preReleaseVersions", id: "pv-416", attributes: { version: "4.1.6" } },
+      { type: "preReleaseVersions", id: "pv-415", attributes: { version: "4.1.5" } },
+    ],
+  });
+  assert.equal(newestBuildVersion(list, reserved), "4.1.6", "the newest upload that isn't reserved, whatever the list's order");
+  assert.equal(newestBuildVersion(list, () => false), "4.90.1");
+  assert.equal(newestBuildVersion(list, () => true), null);
+});
+
+test("a TestFlight train with reservedVersions asks for the newest build off the reserved line, and re-versions a train announced on it", async () => {
+  const asked: boolean[] = [];
+  const t = setup({ version: "4.1.5", state: "READY_FOR_DISTRIBUTION" }, undefined, {
+    // What main.ts ascStatus returns: the family beta's 4.90.1 is the newest build; skipping it, 4.1.6.
+    appStatus: async (_app, _platform, skip) => {
+      asked.push(Boolean(skip));
+      return { version: "4.1.5", state: "READY_FOR_DISTRIBUTION", latestBuild: skip?.("4.90.1") ? "4.1.6" : "4.90.1" };
+    },
+    betaState: async () => "IN_BETA_TESTING",
+  });
+  const train = t.config.repos[REPO].train!;
+  train.testflight = { group: "Liquid Glass Beta" };
+  train.reservedVersions = ["^4\\.90\\."];
+  t.store.setCursor(`train:${REPO}:confirmed`.toLowerCase(), "1");
+  // A train announced on 4.90.1 before the setting existed (health-md#1033).
+  t.merged(85, "Bedtime averages");
+  t.github.add(OWNER, NAME, 1033, "Ship 4.90.1", []);
+  t.store.setCursor(`train:${REPO}:pending`.toLowerCase(), JSON.stringify({
+    issue: 1033, sha: "abc123def4567890", version: "4.90.1", jobs: [`${REPO}#85`], announcedAt: "2026-11-16T10:00:00Z", refreshedAt: "2026-11-16T11:59:00Z",
+  }));
+  await t.run();
+  assert.ok(asked.some(Boolean), "the version lookup passes the reserved line");
+  assert.equal(t.commands.length, 1);
+  assert.match(t.commands[0], /--version '4\.1\.6'/);
+  assert.doesNotMatch(t.commands.join("\n"), /4\.90/);
+  assert.equal(t.github.get(OWNER, NAME, 1033).title, "Ship 4.1.6");
+  assert.match(t.tags[0], /^testflight\/4\.1\.6-/);
+
+  t.merged(86, "Lock screen fix");
+  t.advance(25 * 60);
+  await t.run();
+  const next = [...t.github.issues.values()].filter(i => i.title.startsWith("Ship")).at(-1)!;
+  assert.equal(next.title, "Ship 4.1.6", "the next build stays on the train's own open version");
 });
 
 test("nothing merged, nothing announced", async () => {
@@ -93,7 +192,7 @@ test("merged website content never rides the release train", async () => {
   assert.equal(t.github.issues.size, 0);
 });
 
-test("the first train waits for the owner's ready label, then ships, tags and reports", async () => {
+test("the first train holds like any other, goes at once on the owner's ready label, then ships, tags and reports", async () => {
   const t = setup();
   t.merged(85, "Lock screen capture fix");
   t.merged(86, "One-tap recording");
@@ -101,12 +200,13 @@ test("the first train waits for the owner's ready label, then ships, tags and re
   const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
   assert.ok(ship, "a ship issue announces the version");
   assert.match(ship.body, /#85 Lock screen capture fix \(PR #185\)/);
-  assert.match(ship.body, /first release train, so it waits for you/);
-  assert.match(t.posted[0], /First train, so it waits for `isobot:ready`/);
+  assert.match(ship.body, /Ships 60 minutes after this issue was opened[\s\S]*`isobot:ready` to ship it right away/);
+  assert.doesNotMatch(ship.body, /waits for you/, "the first train doesn't wait for the owner");
+  assert.match(t.posted[0], /Ships in 60 min unless `isobot:stop`/);
 
-  t.advance(120);
+  t.advance(30);
   await t.run();
-  assert.equal(t.commands.length, 0, "no ship without the owner's approval on the first train");
+  assert.equal(t.commands.length, 0, "nothing ships during the hold");
 
   await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
   await t.run();
@@ -117,17 +217,19 @@ test("the first train waits for the owner's ready label, then ships, tags and re
   assert.equal(t.store.get(`${REPO}#85`)!.state, "shipped");
   assert.equal(t.github.get(OWNER, NAME, ship.number).state, "closed");
   assert.match(t.github.commentsFor(OWNER, NAME, 86).at(-1)!, /Submitted to App Review in 3\.0\.1/);
+  assert.equal(JSON.parse(t.store.cursor(`reporters-release:appstore:${REPO.toLowerCase()}/85`)!).version, "3.0.1", "straight to App Review: reporters hear once it's live");
   assert.match(t.posted.at(-1)!, /🚀 \*\*codybontecou\/vox.md 3\.0\.1\*\* submitted/);
 });
 
 test("a waiting train is brought up to date with main and new work before it ships", async () => {
   const t = setup();
+  t.config.repos[REPO].train!.holdMinutes = 24 * 60;
   t.merged(85, "Lock screen capture fix");
   await t.run();
   const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
   assert.match(ship.body, /from `abc123def456`/);
 
-  // Days pass waiting for approval; more work merges and main moves on.
+  // Time passes in a long hold; more work merges and main moves on.
   t.merged(86, "One-tap recording");
   t.moveHead("fedcba9876543210");
   t.app.status = { version: "3.0.1", state: "READY_FOR_DISTRIBUTION" };
@@ -141,7 +243,7 @@ test("a waiting train is brought up to date with main and new work before it shi
   assert.match(refreshed.body, /from `fedcba987654`/);
   assert.match(refreshed.body, /#85 Lock screen capture fix/);
   assert.match(refreshed.body, /#86 One-tap recording/);
-  assert.match(refreshed.body, /first release train, so it waits for you/);
+  assert.match(refreshed.body, /Ships 1440 minutes after this issue was opened/);
   assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /Brought up to date: 3\.0\.2 now ships `fedcba987654` with 2 changes \(1 merged since/);
 
   // Nothing new: no second rewrite.
@@ -156,26 +258,6 @@ test("a waiting train is brought up to date with main and new work before it shi
   assert.match(t.commands[0], /--version '3\.0\.2'/);
   assert.deepEqual(t.tags, ["v3.0.2@fedcba9876543210"], "ships the refreshed commit, not the announced one");
   assert.equal(t.store.get(`${REPO}#86`)!.state, "shipped");
-});
-
-test("a first train waiting for approval reminds the owner once a day", async () => {
-  const t = setup();
-  t.merged(85, "Lock screen capture fix");
-  await t.run();
-  const before = t.posted.length;
-  t.advance(23 * 60);
-  await t.run();
-  assert.equal(t.posted.length, before, "no reminder inside the first day");
-  t.advance(61);
-  await t.run();
-  assert.equal(t.posted.length, before + 1);
-  assert.match(t.posted.at(-1)!, /⏳ \*\*codybontecou\/vox.md 3\.0\.1\*\* has waited 1 day for you: .*`isobot:ready`/);
-  t.advance(60);
-  await t.run();
-  assert.equal(t.posted.length, before + 1, "at most one reminder a day");
-  t.advance(24 * 60);
-  await t.run();
-  assert.match(t.posted.at(-1)!, /has waited 2 days/);
 });
 
 test("later trains ship on their own after the hold, at most once per interval", async () => {
@@ -306,11 +388,14 @@ function launchSetup() {
     config, store, github, notifier,
     now: () => now,
     repo: () => ({ sync: async () => "abc123def4567890", checkoutAt: async () => "/tmp/isobot-train-test", removeWorkspace: async () => {}, pushTag: async () => {} }),
-    run: async (cwd, command) => {
-      if (command.startsWith("asc publish")) metadata.push(readFileSync(path.join(cwd, ".isobot-release/version/3.0.1/en-US.json"), "utf8"));
+    run: async (_cwd, command) => {
+      // The metadata sits outside the checkout (a gate may want a clean one), where --metadata-dir points.
+      const dir = /--metadata-dir '([^']+)'/.exec(command)?.[1];
+      if (command.startsWith("asc publish")) metadata.push(readFileSync(path.join(dir!, "version/3.0.1/en-US.json"), "utf8"));
       return { ok: true, output: "uploaded" };
     },
     appStatus: async () => app.status,
+    asc: fakeConnect().fake,
     notes: async input => {
       inputs.push(input);
       return { headline: "Recording is one tap away", items: [
@@ -602,6 +687,7 @@ function changelogSetup(opts: { text?: string; notes?: boolean; commitError?: Er
       return { ok: true, output: "uploaded" };
     },
     appStatus: async () => ({ version: "3.0", state: "READY_FOR_DISTRIBUTION" }),
+    asc: fakeConnect().fake,
     fileAt: async (_o, _r, _ref, file) => { assert.equal(file, CHANGELOG); return Buffer.from(state.main); },
     pullAuthor: async () => state.author,
     pullFiles: async () => state.files,
@@ -834,6 +920,28 @@ test("train.changelog must be a repo-relative Markdown path", async () => {
   validateConfig(config);
 });
 
+test("train.expo is validated, and stands in for project or workspace", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const train = { appId: "6826421489", scheme: "Thumble", everyHours: 24, holdMinutes: 60 };
+  const check = (t: object, error?: RegExp) => {
+    config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, ...t } };
+    if (error) assert.throws(() => validateConfig(config), error, JSON.stringify(t));
+    else validateConfig(config);
+  };
+  check({}, /exactly one of project or workspace \(or expo/);
+  check({ project: "a.xcodeproj", workspace: "a.xcworkspace" }, /exactly one of project or workspace/);
+  check({ expo: { dir: "apps/mobile" } });
+  check({ expo: {}, workspace: "ios/Thumble.xcworkspace" });
+  check({ expo: { dir: "../elsewhere" } }, /train.expo.dir must be a repo-relative folder/);
+  check({ expo: { dir: "/abs" } }, /train.expo.dir must be a repo-relative folder/);
+  check({ expo: { install: " " } }, /train.expo.install must be a command/);
+  check({ expo: { prebuild: "no" } }, /train.expo.prebuild must be true or false/);
+  check({ expo: { infoPlist: "ios/Info.txt" } }, /train.expo.infoPlist must be a repo-relative .plist file/);
+  check({ expo: {}, platform: "MAC_OS" }, /train.platform must be IOS/);
+  check({ expo: {}, prepare: "npm ci" }, /train.prepare must be a list of commands/);
+});
+
 // Fast lane: urgent fixes don't wait for the daily train.
 
 function fastSetup() {
@@ -981,4 +1089,231 @@ test("fast lane config is validated", async () => {
   assert.throws(() => validateConfig(config), /train.fastLane.holdMinutes/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], train: { ...train, fastLane: { releaseHoldMinutes: 5000 } } };
   assert.throws(() => validateConfig(config), /train.fastLane.releaseHoldMinutes/);
+});
+
+test("an Expo train installs, prebuilds, versions and installs pods as timed steps, then archives the prebuilt workspace", () => {
+  const expo = { appId: "6826421489", scheme: "Thumble", everyHours: 24, holdMinutes: 60, expo: { dir: "apps/mobile" } };
+  assert.equal(archiveTarget(expo), "--workspace 'apps/mobile/ios/Thumble.xcworkspace'");
+  assert.equal(archiveTarget({ ...expo, workspace: "ios/Other.xcworkspace" }), "--workspace 'ios/Other.xcworkspace'", "an explicit workspace wins");
+  assert.equal(archiveTarget({ scheme: "App", expo: {} }), "--workspace 'ios/App.xcworkspace'", "an Expo app at the repo root");
+  assert.match(testflightCommand({ ...expo, testflight: { group: "Beta" } }, "1.1.2", "202612210900", "notes"), /--workspace 'apps\/mobile\/ios\/Thumble\.xcworkspace' --scheme 'Thumble'/);
+
+  const steps = shipSteps({ ...expo, prepare: ["npm run mobile:check"] });
+  assert.deepEqual(steps.map(s => [s.name, s.dir]), [
+    ["install", "."], ["prepare", "."], ["prebuild", "apps/mobile"], ["version", "."], ["pods", "apps/mobile/ios"],
+  ], "prepare runs with node_modules installed, before the native project exists");
+  assert.equal(steps[0].command, "npm ci");
+  assert.match(steps[2].command, /LANG=en_US\.UTF-8 .*npx expo prebuild --platform ios --no-install$/);
+  assert.equal(steps[3].command, `plutil -replace CFBundleShortVersionString -string "$ISOBOT_VERSION" 'apps/mobile/ios/Thumble/Info.plist' && ` +
+    `plutil -replace CFBundleVersion -string "$ISOBOT_BUILD_NUMBER" 'apps/mobile/ios/Thumble/Info.plist'`);
+  assert.match(steps[4].command, /pod install$/);
+
+  const bare = shipSteps({ ...expo, expo: { dir: "app", prebuild: false, install: "pnpm install --frozen-lockfile", infoPlist: "app/ios/Main/Info.plist" } });
+  assert.deepEqual(bare.map(s => s.name), ["install", "version", "pods"], "committed native projects skip prebuild");
+  assert.equal(bare[0].command, "pnpm install --frozen-lockfile");
+  assert.match(bare[1].command, /'app\/ios\/Main\/Info\.plist'/);
+
+  assert.deepEqual(shipSteps({ ...expo, expo: undefined, project: "A.xcodeproj", prepare: ["make a", "make b"] }).map(s => s.name), ["prepare 1", "prepare 2"]);
+  assert.deepEqual(shipSteps({ ...expo, expo: undefined, project: "A.xcodeproj" }), []);
+  assert.equal(stepDuration(4_400), "4s");
+  assert.equal(stepDuration(92_000), "1m 32s");
+});
+
+test("an Expo ship runs each step in its folder with the version in the environment, and says where its time went", async () => {
+  const t = setup();
+  t.config.repos[REPO].train = { appId: "6758967337", scheme: "Voxboard", everyHours: 24, holdMinutes: 0, expo: { dir: "apps/mobile" } };
+  const steps: string[] = [];
+  const event = t.store.event.bind(t.store);
+  t.store.event = (jobId, kind, detail, data) => { if (data?.type === "train_step") steps.push(`${data.step}:${data.ok}`); event(jobId, kind, detail, data); };
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
+  await t.run();
+  assert.deepEqual(t.calls.map(c => path.relative("/tmp/isobot-train-test", c.cwd) || "."), [".", "apps/mobile", ".", "apps/mobile/ios", ".", ".", ".", "."]);
+  assert.match(t.commands[4], /^asc xcode archive --workspace 'apps\/mobile\/ios\/Voxboard\.xcworkspace' --scheme 'Voxboard' --configuration Release --archive-path '\/tmp\/isobot-train-test\.out\/Voxboard\.xcarchive'/);
+  assert.match(t.commands[4], /--xcodebuild-flag 'MARKETING_VERSION=3\.0\.1' --xcodebuild-flag 'CURRENT_PROJECT_VERSION=202611161200'/);
+  assert.match(t.commands[5], /CFBundleShortVersionString/);
+  assert.equal(t.commands[6], "asc xcode export --archive-path '/tmp/isobot-train-test.out/Voxboard.xcarchive' --ipa-path '/tmp/isobot-train-test.out/Voxboard.ipa' --overwrite --output json");
+  assert.match(t.commands[7], /^asc publish appstore --app '6758967337' --ipa '\/tmp\/isobot-train-test\.out\/Voxboard\.ipa' --platform IOS --version '3\.0\.1' --metadata-dir '\/tmp\/isobot-train-test\.out\/metadata' --wait/);
+  assert.doesNotMatch(t.commands[7], /--scheme|--archive-xcodebuild-flag/, "the IPA carries the version");
+  for (const call of t.calls) assert.deepEqual(call.env, { ISOBOT_VERSION: "3.0.1", ISOBOT_BUILD_NUMBER: "202611161200", ISOBOT_COMMIT: "abc123def4567890" });
+  assert.deepEqual(steps, ["install:true", "prebuild:true", "version:true", "pods:true", "archive:true", "verify archive:true", "export:true", "upload:true"]);
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).find(c => c.startsWith("🚀"))!,
+    /Steps: install \d+s · prebuild \d+s · version \d+s · pods \d+s · archive \d+s · verify archive \d+s · export \d+s · upload \d+s/);
+});
+
+test("a ship that fails at a step stops there and names the step", async () => {
+  const t = setup();
+  t.config.repos[REPO].train = { appId: "6758967337", scheme: "Voxboard", everyHours: 24, holdMinutes: 0, expo: {} };
+  t.failOn(/pod install/);
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:ready"]);
+  await t.run();
+  assert.ok(!t.commands.some(c => c.startsWith("asc publish")), "nothing is archived after a failed step");
+  assert.equal(t.tags.length, 0);
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /❌ Shipping 3\.0\.1 failed at \*\*pods\*\*[\s\S]*Steps: install \d+s · prebuild \d+s · version \d+s · pods \d+s/);
+  assert.notEqual(t.store.get(`${REPO}#85`)!.state, "shipped", "the change waits for the next train");
+});
+
+function gateSetup() {
+  const gateRuns: { cwd: string; command: string; env?: Record<string, string> }[] = [];
+  let gateOk = true;
+  const holder: { store?: Store } = {};
+  // The GateRunner needs the train's store and config; both come from setup, so it's built lazily around them.
+  const lazy = {
+    run: (...args: Parameters<GateRunner["run"]>) => new GateRunner({ config: t.config, store: holder.store!, outputDir: (_o, _r, label) => `/logs/${label}`,
+      run: async (cwd, command, _t, env) => { gateRuns.push({ cwd, command, env }); return { ok: gateOk, output: gateOk ? "smoke passed" : "launch pass 1 failed" }; } }).run(...args),
+  } as unknown as GateRunner;
+  const t = setup(undefined, undefined, { gate: lazy });
+  holder.store = t.store;
+  t.config.repos[REPO].train = { appId: "6758967337", scheme: "Voxboard", everyHours: 24, holdMinutes: 0, testflight: { group: "Beta" }, expo: { dir: "apps/mobile" },
+    gate: { command: "node tools/mobile/ios-smoke.mjs --device \"$ISOBOT_IOS_SIMULATOR\"", paths: ["apps/mobile/", "package-lock.json"] } };
+  const ship = async (number: number, title: string) => {
+    t.merged(number, title);
+    await t.run();
+    const issue = [...t.github.issues.values()].filter(i => i.title.startsWith("Ship ")).at(-1)!;
+    await t.github.addLabels(OWNER, NAME, issue.number, ["isobot:ready"]);
+    await t.run();
+    return issue;
+  };
+  const betas = () => JSON.parse(t.store.cursor(`train:${REPO}:betas`.toLowerCase()) || "[]") as BetaBuild[];
+  return { t, gateRuns, ship, betas, failGate: () => { gateOk = false; } };
+}
+
+test("the release gate runs after the archive check and before the export, on the archived app, and its pass covers the build", async () => {
+  const g = gateSetup();
+  const issue = await g.ship(85, "Pairing fix");
+  assert.equal(g.gateRuns.length, 1, "no pass on record: the gate runs");
+  assert.equal(g.gateRuns[0].cwd, "/tmp/isobot-train-test", "in the checkout");
+  assert.equal(g.gateRuns[0].env?.ISOBOT_COMMIT, "abc123def4567890");
+  assert.equal(g.gateRuns[0].env?.ISOBOT_GATE_OUTPUT, "/logs/3.0.1-202611161200");
+  const order = g.t.commands.slice(4).map(c => c.startsWith("app=") ? "verify archive" : c.split(" ").slice(0, 3).join(" "));
+  assert.deepEqual(order, ["asc xcode archive", "verify archive", "asc xcode export", "asc publish testflight"], "the gate runs between the check and the export");
+  assert.deepEqual(gateRecords(g.t.store, OWNER, NAME).map(r => [r.sha, r.ok, r.trigger, r.build]), [["abc123def4567890", true, "train", "202611161200"]]);
+  assert.deepEqual(g.betas().map(b => [b.sha, b.gate]), [["abc123def4567890", "abc123def4567890"]]);
+  assert.match(g.t.github.commentsFor(OWNER, NAME, issue.number).find(c => c.startsWith("🚀"))!, /verify archive \d+s · gate \d+s \(no gate pass on record\) · export/);
+});
+
+test("a build with no gated changes since the last pass skips the gate and is covered by that pass; a gated change runs it again", async () => {
+  const g = gateSetup();
+  await g.ship(85, "Pairing fix");
+  g.t.moveHead("bbb222");
+  g.t.change(["apps/website/index.html"]);
+  g.t.advance(25 * 60);
+  const second = await g.ship(86, "Website copy");
+  assert.equal(g.gateRuns.length, 1, "skipped");
+  assert.deepEqual(g.t.diffs, ["abc123def4567890..bbb222"]);
+  assert.match(g.t.github.commentsFor(OWNER, NAME, second.number).find(c => c.startsWith("🚀"))!, /gate skipped \(no gated files changed since the last pass at abc123def456\)/);
+  assert.deepEqual(g.betas().map(b => [b.sha, b.gate]), [["abc123def4567890", "abc123def4567890"], ["bbb222", "abc123def4567890"]]);
+
+  g.t.moveHead("ccc333");
+  g.t.change(["apps/mobile/src/App.tsx"]);
+  g.t.advance(25 * 60);
+  await g.ship(87, "Controller fix");
+  assert.equal(g.gateRuns.length, 2);
+  assert.deepEqual(g.betas().at(-1)!.gate, "ccc333");
+});
+
+test("a failing gate stops the ship before the export: nothing is uploaded or tagged, and the failure is on record", async () => {
+  const g = gateSetup();
+  g.failGate();
+  const issue = await g.ship(85, "Pairing fix");
+  assert.ok(!g.t.commands.some(c => c.startsWith("asc xcode export") || c.startsWith("asc publish")));
+  assert.equal(g.t.tags.length, 0);
+  assert.match(g.t.github.commentsFor(OWNER, NAME, issue.number).at(-1)!, /failed at \*\*gate\*\*[\s\S]*launch pass 1 failed/);
+  assert.deepEqual(gateRecords(g.t.store, OWNER, NAME).map(r => r.ok), [false]);
+  assert.deepEqual(g.betas(), []);
+});
+
+test("train.gate and expo.provenance are validated", async () => {
+  const { validateConfig } = await import("./config.js");
+  const config = testConfig();
+  const train = { appId: "6826421489", scheme: "Thumble", everyHours: 24, holdMinutes: 60, expo: {} };
+  const check = (t: object, devices?: object, error?: RegExp) => {
+    config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], ...(devices ? { devices } : {}), train: { ...train, ...t } } as typeof config.repos[string];
+    if (error) assert.throws(() => validateConfig(config), error, JSON.stringify(t));
+    else validateConfig(config);
+  };
+  const ios = { ios: { deviceType: "iPhone 17" } };
+  check({ gate: { command: "smoke", paths: ["apps/mobile/"], device: "ios", timeoutMinutes: 90 } }, ios);
+  check({ gate: {} }, ios, /train.gate needs a command/);
+  check({ gate: { command: "smoke", paths: [] } }, ios, /train.gate.paths must be repo-relative path prefixes/);
+  check({ gate: { command: "smoke", paths: ["/abs"] } }, ios, /train.gate.paths/);
+  check({ gate: { command: "smoke", device: "android" } }, ios, /train.gate.device must be "ios"/);
+  check({ gate: { command: "smoke", device: "ios" } }, undefined, /leases the repo's devices.ios, which isn't set/);
+  check({ gate: { command: "smoke", timeoutMinutes: 0 } }, ios, /timeoutMinutes must be 1–240/);
+  const provenance = { env: { commit: "THUMBLE_RELEASE_COMMIT", lock: "THUMBLE_RELEASE_LOCK_SHA256" }, plist: { commit: "ThumbleSourceCommit", lock: "ThumbleLockSHA256" } };
+  check({ expo: { provenance } });
+  check({ expo: { provenance: { ...provenance, plist: { commit: "ThumbleSourceCommit" } } } }, undefined, /same keys/);
+  check({ expo: { provenance: { env: { commit: "lower case" }, plist: { commit: "K" } } } }, undefined, /environment variable names/);
+  check({ expo: { provenance: { env: { sha: "X" }, plist: { sha: "K" } } } }, undefined, /environment variable names/);
+  check({ expo: { provenance: { ...provenance, lockfile: "../lock" } } }, undefined, /lockfile must be a repo-relative file/);
+});
+
+test("an App Store train turns on and confirms a 7-day phased release before it submits", async () => {
+  const t = setup();
+  t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(ship.body, /\*\*Phased release:\*\* 7 days, turned on and checked before it's submitted/);
+  t.advance(61);
+  await t.run();
+  const verbs = t.asc.map(a => a.slice(0, 3).join(" "));
+  assert.deepEqual(verbs, ["builds list --app", "versions list --app", "versions phased-release view", "versions phased-release create", "versions phased-release view", "review submit --app"]);
+  assert.ok(t.asc[0].includes(t.commands[0].match(/CURRENT_PROJECT_VERSION=(\d+)/)![1]), "the build the train just uploaded");
+  assert.deepEqual(t.tags, ["v3.0.1@abc123def4567890"]);
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /submitted for App Review \(7-day phased release phased-1\)/);
+});
+
+test("an App Store train never submits when the phased release can't be confirmed", async () => {
+  const t = setup();
+  t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+  t.connect.phasedSticks = false;
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  t.advance(61);
+  await t.run();
+  const verbs = t.asc.map(a => a.slice(0, 3).join(" "));
+  assert.ok(!verbs.includes("review submit --app"), "not submitted");
+  assert.deepEqual(t.tags, [], "not tagged");
+  assert.equal(t.store.get(`${REPO}#85`)!.state, "merged", "the work stays queued");
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /Uploaded, but not submitted: couldn't check phased release/);
+});
+
+test("an App Store train without asc refuses to ship rather than submit without a phased release", async () => {
+  const t = setup();
+  t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+  (t.train as unknown as { deps: { asc?: unknown } }).deps.asc = undefined;
+  t.merged(85, "Lock screen capture fix");
+  await t.run();
+  t.advance(61);
+  await t.run();
+  assert.equal(t.commands.length, 0, "nothing archived or uploaded");
+  const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+  assert.match(t.github.commentsFor(OWNER, NAME, ship.number).at(-1)!, /need the runner's asc to turn on and confirm the phased release/);
+});
+
+test("an urgent App Store train skips the phased release only on the owner's hotfix label", async () => {
+  for (const labeler of ["someone-else", "owner"]) {
+    const t = setup();
+    t.config.repos[REPO].train!.fastLane = {};
+    t.store.setCursor("train:codybontecou/vox.md:confirmed", "1");
+    t.merged(85, "Crash on launch");
+    await t.github.addLabels(OWNER, NAME, 85, ["isobot:hotfix"]);
+    await t.run();
+    const ship = [...t.github.issues.values()].find(i => i.title === "Ship 3.0.1")!;
+    assert.match(ship.body, /To release this urgent fix to everyone once approved, add `isobot:hotfix` to this issue/);
+    await t.github.addLabels(OWNER, NAME, ship.number, ["isobot:hotfix"]);
+    t.github.labelers.set(`${REPO}#${ship.number}:isobot:hotfix`, labeler);
+    t.advance(61);
+    await t.run();
+    const verbs = t.asc.map(a => a.slice(0, 3).join(" "));
+    assert.ok(verbs.includes("review submit --app"));
+    assert.equal(verbs.includes("versions phased-release create"), labeler !== "owner", `${labeler}'s label`);
+  }
 });

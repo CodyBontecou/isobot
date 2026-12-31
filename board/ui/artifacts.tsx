@@ -9,7 +9,7 @@ import type { Artifact, ArtifactList } from './types';
  */
 
 /** Projects isobot runs come first, in this order; the rest follow alphabetically, "Other" last. */
-const ORDER = ['Vox.md', 'Health.md', 'Whereday', 'GitSync.md', 'time.md', 'Instarep.ly', 'isobot'];
+const ORDER = ['Vox.md', 'Health.md', 'Whereday', 'GitSync.md', 'screentime.md', 'Instarep.ly', 'isobot'];
 
 export function Artifacts({ repo, q, setQ, signedOut }: { repo: string; q: string; setQ: (q: string) => void; signedOut: () => void }) {
   const [list, setList] = useState<(ArtifactList & { receivedAt: string }) | null | undefined>(undefined);

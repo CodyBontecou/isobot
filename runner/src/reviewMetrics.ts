@@ -85,7 +85,8 @@ export function reviewMetrics(store: Store, now = new Date()): ReviewMetrics {
     const d = e.data as EventData | null;
     if (!d) continue;
     const inWindow = e.at >= windowStart;
-    if (d.type === "review") pending.set(job, (pending.get(job) ?? 0) + 1);
+    // The final review after CI isn't a round: counting it would put every CI-gated build at two reviews or more.
+    if (d.type === "review") { if (!d.final) pending.set(job, (pending.get(job) ?? 0) + 1); }
     else if (d.type === "gate") {
       const reviews = pending.get(job) ?? 0;
       pending.delete(job);

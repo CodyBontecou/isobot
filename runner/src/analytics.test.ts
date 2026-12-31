@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { aggregate, AppAnalytics, conversion, dayLine, flags, mergeDay, paidSubscriptions, parseTsv, paywall, paywallText, weekText, type AppDay } from "./analytics.js";
+import { aggregate, AppAnalytics, conversion, dayLine, flags, mergeDay, paidSubscriptions, parseTsv, paywall, paywallText, purchasesText, weekText, type AppDay } from "./analytics.js";
 import { formatCheckIn, type NeedsMe } from "./chatTools.js";
 import { reportText } from "./aso.js";
 import { validateConfig } from "./config.js";
@@ -37,7 +37,7 @@ test("parseTsv reads Apple's tab-separated reports by column name", () => {
 
 test("aggregate sums each report per day, counting only what the metric means", () => {
   const d = aggregate("discovery", parseTsv(discovery("2026-11-17", 100, 8))).get("2026-11-17");
-  assert.deepEqual(d, { impressions: 100, pageViews: 8 });
+  assert.deepEqual(d, { impressions: 100, pageViews: 8, searchImpressions: 90, browseImpressions: 10, usSearchImpressions: 90 });
   const dl = aggregate("downloads", parseTsv(downloads([["2026-11-17", 5], ["2026-11-18", 7]])));
   assert.deepEqual(dl.get("2026-11-17"), { firstDownloads: 5, redownloads: 2 });
   assert.deepEqual(dl.get("2026-11-18"), { firstDownloads: 7, redownloads: 2 });
@@ -83,7 +83,7 @@ test("the check-in line gives the day's numbers against the week before", () => 
     firstDownloads: 15, impressions: 800, pageViews: 60, purchases: 6, proceeds: 65.38,
     subStates: { "Full price": 21, "Free trial": 22, "Voluntary churn": 19 }, subEvents: { "Offer start": 9, "Paid subscription from offer": 4, "Voluntary churn": 5, Renewal: 4 },
   } }, before);
-  assert.equal(line, "**Health.md** (Nov 17): 15 new downloads (7-day avg 10) · 800 impressions → 60 page views (25% downloaded) · 6 purchases, $65.38 · subs: 21 paid, 22 in trial; 9 offer starts, 4 converted, 5 churned");
+  assert.equal(line, "**Health.md** (Nov 17): 15 new downloads (7-day avg 10) · 800 impressions → 60 page views (25% downloaded) · 6 purchases incl. 6 free-trial starts, $65.38 · subs: 21 paid, 22 in trial; 9 offer starts, 4 converted, 5 churned");
   // An app without purchases or subscriptions says only what it has.
   assert.equal(dayLine("GitSync.md", { day: "2026-11-17", m: { firstDownloads: 3, impressions: 90, pageViews: 0 } }, []), "**GitSync.md** (Nov 17): 3 new downloads · 90 impressions → 0 page views");
 });
@@ -157,6 +157,11 @@ test("config: analytics needs appStore and only follows apps listed there", () =
 /** App Store Connect for one app: an ongoing request whose daily instances restate the days before. */
 class FakeAsc {
   calls: string[][] = [];
+  /** The app's report requests; tests of a new app empty it. */
+  requests: { id: string; attributes: { accessType: string; stoppedDueToInactivity: boolean } }[] = [
+    { id: "snap", attributes: { accessType: "ONE_TIME_SNAPSHOT", stoppedDueToInactivity: false } },
+    { id: "req1", attributes: { accessType: "ONGOING", stoppedDueToInactivity: false } },
+  ];
   files = new Map<string, string>();
   /** report name → instances. */
   reports = new Map<string, { id: string; date: string; urls: string[] }[]>();
@@ -169,10 +174,13 @@ class FakeAsc {
   async run(args: string[]) {
     this.calls.push(args);
     const ok = (data: unknown[]) => ({ ok: true, stderr: "", stdout: JSON.stringify({ data }) });
-    if (args[1] === "requests") return ok([
-      { id: "snap", attributes: { accessType: "ONE_TIME_SNAPSHOT", stoppedDueToInactivity: false } },
-      { id: "req1", attributes: { accessType: "ONGOING", stoppedDueToInactivity: false } },
-    ]);
+    if (args[1] === "requests") return ok(this.requests);
+    if (args[1] === "request") {
+      const made = { id: "req1", attributes: { accessType: "ONGOING", stoppedDueToInactivity: false } };
+      this.requests.push(made);
+      // What asc prints (checked 2026-12-21 against Thumble's request).
+      return { ok: true, stderr: "", stdout: JSON.stringify({ requestId: made.id, appId: args[3], accessType: "ONGOING", stoppedDueToInactivity: false, created: true }) };
+    }
     if (args[0] !== "api" || args[1] !== "GET") return { ok: false, stdout: "", stderr: `unexpected ${args.join(" ")}` };
     const path = args[2];
     if (this.fail && path.includes(this.fail.path)) return { ok: false, stdout: "", stderr: this.fail.error };
@@ -218,7 +226,7 @@ test("sync reads each instance once, newest first, sums its segments, and lets n
   assert.equal(await analytics.sync("6757763969"), 3);
   assert.deepEqual(analytics.days("6757763969").map(d => [d.day, d.m.firstDownloads]), [["2026-11-16", 4], ["2026-11-17", 34], ["2026-11-18", 9]]);
   assert.equal(analytics.name("6757763969"), "Health.md");
-  assert.deepEqual(analytics.latest("6757763969"), { day: "2026-11-18", m: { firstDownloads: 9, redownloads: 2, impressions: 400, pageViews: 30 } });
+  assert.deepEqual(analytics.latest("6757763969"), { day: "2026-11-18", m: { firstDownloads: 9, redownloads: 2, impressions: 400, pageViews: 30, searchImpressions: 390, browseImpressions: 10, usSearchImpressions: 390 } });
   const segments = asc.calls.filter(c => c[2]?.endsWith("/segments")).map(c => c[2].split("/")[3]);
   assert.equal(segments.at(-1), "d18", "the newest processing dates go first");
   // The next pass lists instances again but downloads nothing it has read.
@@ -228,7 +236,7 @@ test("sync reads each instance once, newest first, sums its segments, and lets n
   assert.equal(asc.calls.filter(c => c[1] === "requests").length, 1, "the request id is remembered");
   assert.equal(asc.calls.filter(c => c[2]?.endsWith("/reports")).length, 1, "report ids are remembered");
   assert.equal(store.cursor("analytics:6757763969:request"), "req1");
-  // Every App Store Connect call is a GET or a read command.
+  // An app with a request: every App Store Connect call is a GET or a read command.
   assert.ok(asc.calls.every(c => c[1] === "requests" || c[1] === "GET"));
 });
 
@@ -280,4 +288,44 @@ test("analytics is off without its config block", () => {
   const { config, analytics } = setup();
   delete config.analytics;
   assert.deepEqual(analytics.apps(), []);
+});
+
+test("Apple's $0 free-trial starts aren't read as paid purchases", () => {
+  assert.equal(purchasesText({ purchases: 3, proceeds: 24.51 }), "3 purchases, $24.51");
+  // Whereday, Dec 19: Apple's one purchase was a trial start.
+  assert.equal(purchasesText({ purchases: 1, proceeds: 0, subEvents: { "Offer start": 1, "Voluntary churn": 1 } }), "1 purchase, all free-trial starts ($0)");
+  assert.equal(purchasesText({ purchases: 9, proceeds: 45.5, subEvents: { "Offer start": 6, Renewal: 1 } }), "9 purchases incl. 6 free-trial starts, $45.50");
+});
+
+test("an app without a report request gets one, and the check-in says it has no numbers yet", async () => {
+  const { store, asc, analytics } = setup();
+  asc.requests = [{ id: "old", attributes: { accessType: "ONGOING", stoppedDueToInactivity: true } }];
+  assert.match(analytics.checkIn().lines[0], /^\*\*health-md\*\*: no App Store analytics yet \(no analytics report request in App Store Connect yet; the next pass creates one\)$/);
+  assert.equal(await analytics.sync("6757763969"), 0);
+  assert.deepEqual(asc.calls.find(c => c[1] === "request"), ["analytics", "request", "--app", "6757763969", "--access-type", "ONGOING", "--reuse-existing", "--output", "json"]);
+  assert.equal(store.cursor("analytics:6757763969:request"), "req1");
+  assert.match(analytics.checkIn().lines[0], /no App Store analytics yet \(report request created Nov 20; Apple's first daily reports take a day or two\)/);
+  // Created once: the next pass uses the remembered request.
+  await analytics.sync("6757763969");
+  assert.equal(asc.calls.filter(c => c[1] === "request").length, 1);
+});
+
+test("the weekly line splits impressions into search and browse once both weeks have the split", () => {
+  const a = days("2026-11-11", Array(7).fill({ impressions: 100, searchImpressions: 80, browseImpressions: 15, usSearchImpressions: 30, pageViews: 10, firstDownloads: 3 }));
+  const b = days("2026-11-04", Array(7).fill({ impressions: 200, searchImpressions: 80, browseImpressions: 110, usSearchImpressions: 30, pageViews: 10, firstDownloads: 3 }));
+  assert.match(weekText(a, b)!, /impressions 700 \(-50%\) \[search 560 \(\+0%\), browse 105 \(-86%\), US search 210 \(\+0%\)\] · page views/);
+  const old = days("2026-11-04", Array(7).fill({ impressions: 200, pageViews: 10, firstDownloads: 3 }));
+  assert.match(weekText(a, old)!, /impressions 700 \(-50%\) \[search 560, browse 105, US search 210\] ·/, "no comparison against days stored before the split");
+  assert.match(weekText(old, a)!, /impressions 1,400 \(\+100%\) · page views/, "no split for a week without it");
+});
+
+test("discovery instances read before the source split are read once more", async () => {
+  const { store, asc, analytics } = setup();
+  asc.add("2026-11-19", "App Store Discovery and Engagement Standard", "e19", discovery("2026-11-18", 400, 30));
+  asc.add("2026-11-19", "App Downloads Standard", "d19", downloads([["2026-11-18", 9]]));
+  // Both were read by a runner that didn't split impressions yet.
+  store.setCursor("analytics:6757763969:seen", JSON.stringify(["e19", "d19"]));
+  assert.equal(await analytics.sync("6757763969"), 1, "only the discovery instance");
+  assert.equal(analytics.days("6757763969").at(-1)!.m.searchImpressions, 390);
+  assert.equal(await analytics.sync("6757763969"), 0, "once");
 });

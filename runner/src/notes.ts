@@ -1,4 +1,5 @@
 import type { IssueComment } from "./github.js";
+import { stripHtmlComments } from "./htmlComments.js";
 
 /** Appended to every comment the runner writes, so its own words never read as owner notes. */
 export const RUNNER_MARKER = "<!-- isobot:runner -->";
@@ -9,6 +10,7 @@ export const COMMUNITY_MARKER = "<!-- isobot:from-discord -->";
 /** `runner say` from the terminal. */
 export const TERMINAL_MARKER = "<!-- isobot:terminal-note -->";
 const PROPOSAL_MARKER = "<!-- isobot:triage:";
+const REPORT_MARKER = "<!-- isobot:report:";
 /** On issues the staff chat opens for the owner, so the board can show where they came from. */
 export const CHAT_MARKER = "<!-- isobot:chat -->";
 
@@ -34,7 +36,7 @@ export function ownerNotes(comments: IssueComment[], trusted: string[], afterId:
   for (const comment of comments) {
     if (comment.id <= afterId) continue;
     const body = comment.body;
-    if (body.includes(RUNNER_MARKER) || body.includes(PROPOSAL_MARKER) || body.includes(COMMUNITY_MARKER)) continue;
+    if (body.includes(RUNNER_MARKER) || body.includes(PROPOSAL_MARKER) || body.includes(REPORT_MARKER) || body.includes(COMMUNITY_MARKER)) continue;
     if (!trust.has(comment.author.toLowerCase())) {
       if (body.includes(DISCORD_REPLY_MARKER)) relayedByUntrusted.push(comment.author);
       continue;
@@ -48,8 +50,7 @@ export function ownerNotes(comments: IssueComment[], trusted: string[], afterId:
 
 /** Strips the bridge's "_Sent from Discord…_" header line and every HTML comment. */
 export function cleanNote(body: string): string {
-  return body
-    .replace(/<!--[\s\S]*?-->/g, "")
+  return stripHtmlComments(body)
     .replace(/^_Sent from Discord by [^\n]*_[^\n]*\n?/m, "")
     .trim()
     .slice(0, 8000);
@@ -85,6 +86,19 @@ export function withNotes(task: string, all: OwnerNote[]): string {
   const notes = all.filter(n => !isBareRetry(n.text));
   if (!notes.length) return task;
   return `${task}\n\n## Follow-up notes from the owner (newest last; these take precedence)\n\n${notes.map(n => n.text).join("\n\n---\n\n")}`;
+}
+
+/** Notes older than this many, counted from the newest, are left out of `withEarlier`. */
+const MAX_EARLIER = 10;
+
+/**
+ * The task plus what the owner wrote on the issue before this runner first claimed it: a decision a proposal asked
+ * for, or notes on a build another runner made (each runner keeps its own claim cursor).
+ */
+export function withEarlier(task: string, earlier: OwnerNote[]): string {
+  const notes = earlier.filter(n => !isBareRetry(n.text)).slice(-MAX_EARLIER);
+  if (!notes.length) return task;
+  return `${task}\n\n## What the owner already wrote on the issue (newest last)\n\nDecisions and approvals here are the owner's; where two disagree, the newer one counts.\n\n${notes.map(n => n.text).join("\n\n---\n\n")}`;
 }
 
 export function quoteNote(note: OwnerNote): string {

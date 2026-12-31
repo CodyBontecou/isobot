@@ -1,14 +1,18 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { changelogDate, planChangelog } from "./changelog.js";
-import { policyFor, configuredRepos, type RunnerConfig, type TrainConfig } from "./config.js";
+import { policyFor, configuredRepos, type ProvenanceValue, type RunnerConfig, type TrainConfig } from "./config.js";
+import { gateDecision, gateRecords, type GateRunner } from "./gate.js";
 import { CRASH_MARKER } from "./crashes.js";
-import type { GitHubApi } from "./github.js";
+import { isOwnLogin, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
+import { ownerSkipsPhased, StepError, submitWithPhasedRelease, type Asc } from "./phasedRelease.js";
 import { strayPaths } from "./policy.js";
-import { cleanNotes, fallbackNotes, launchMessage, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { overviewMessage, type OtherApp } from "./overview.js";
+import { cleanNotes, fallbackNotes, launchMessage, launchCaptures, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
+import { recordRelease } from "./reporters.js";
 import { Store, type Job } from "./store.js";
 
 /**
@@ -16,7 +20,10 @@ import { Store, type Job } from "./store.js";
  *
  *   1. merged isobot jobs are waiting, the last train left `everyHours` ago, and nothing is in App Review
  *   2. a "ship" issue announces the version and its changes; `holdMinutes` later, unless it has the stop
- *      label or was closed, the runner archives, uploads and submits with `asc publish appstore`
+ *      label or was closed, the runner archives and uploads with `asc publish appstore`, which creates the version
+ *      and attaches the build; then it turns on a 7-day phased release, reads it back, and only then submits the
+ *      version for App Review (phasedRelease.ts). An urgent train skips the phased release only when the owner put
+ *      the hotfix label on its ship issue.
  *   3. the commit gets a `v<version>` tag, the jobs become shipped, and their issues hear about it
  *   4. with `launch` set, once the App Store has the version on sale, the app's public Discord channel
  *      gets a launch post: the user-facing notes and a capture from each change (launch.ts)
@@ -53,7 +60,10 @@ export interface AppStatus {
   version: string | null;
   /** Its App Store state (READY_FOR_DISTRIBUTION, IN_REVIEW, …). */
   state: string | null;
-  /** The marketing version of the newest uploaded build, which may be a beta ahead of the App Store. */
+  /**
+   * The marketing version of the newest uploaded build, which may be a beta ahead of the App Store. Asked with
+   * `skip`, the newest build whose version `skip` doesn't match (a reserved line's builds are passed over).
+   */
   latestBuild?: string | null;
 }
 
@@ -62,6 +72,8 @@ export interface TrainRepo {
   checkoutAt(sha: string, name: string): Promise<string>;
   removeWorkspace(name: string): Promise<void>;
   pushTag(sha: string, tag: string): Promise<void>;
+  /** The files that differ between two commits (git.ts Repo.changedFiles), for the release gate's paths. */
+  changedFiles?(from: string, to: string): Promise<string[]>;
   /** Commits one file's new text on `baseSha` and pushes it to `branch` (git.ts Repo.commitFile). */
   commitFile?(baseSha: string, branch: string, file: string, text: string, message: string): Promise<string>;
 }
@@ -98,8 +110,16 @@ export interface TrainDeps {
   notifier: Notifier;
   repo(owner: string, repo: string): TrainRepo;
   /** Runs a shell command unsandboxed (it signs and uploads), returning its outcome. */
-  run(cwd: string, command: string, timeoutMs: number): Promise<{ ok: boolean; output: string }>;
-  appStatus(appId: string, platform: string): Promise<AppStatus>;
+  run(cwd: string, command: string, timeoutMs: number, env?: Record<string, string>): Promise<{ ok: boolean; output: string }>;
+  /** Runs `train.gate` (gate.ts); without it a train with a gate fails at the gate. */
+  gate?: GateRunner;
+  /**
+   * Runs `asc` (it changes App Store Connect). A train that ships to the App Store itself (no `testflight`) needs it:
+   * the version is submitted only after its phased release is confirmed, and without `asc` it isn't submitted at all.
+   */
+  asc?: Asc;
+  /** `skip`: marketing versions to pass over for `latestBuild` (the train's `reservedVersions`). */
+  appStatus(appId: string, platform: string, skip?: (version: string) => boolean): Promise<AppStatus>;
   /** A TestFlight build's external state (WAITING_FOR_BETA_REVIEW, IN_BETA_TESTING, …), or null if it can't be found. */
   betaState?(appId: string, platform: string, buildNumber: string): Promise<string | null>;
   now?: () => Date;
@@ -132,7 +152,7 @@ interface Pending {
   notes?: ReleaseNotes;
   /** When the issue was last brought up to date with the default branch (refreshPending). */
   refreshedAt?: string;
-  /** When the owner was last reminded that a first train waits for approval. */
+  /** Old cursors only: first trains used to wait for approval and remind the owner. */
   remindedAt?: string;
   /** Issue numbers of the urgent fixes it carries: the train takes the fast lane. */
   hotfix?: number[];
@@ -173,7 +193,6 @@ const REFRESH_EVERY_MS = 60 * 60_000;
 const FAST_CHECK_MS = 5 * 60_000;
 const FAST_HOLD_MINUTES = 10;
 /** How often the owner hears that a first train still waits for `isobot:ready`. */
-const REMIND_EVERY_MS = 24 * 60 * 60_000;
 
 /** What a repo's last successful train shipped: its commit, and when it was announced (its commit is main then). */
 interface Shipped { sha: string; announcedAt: string }
@@ -189,6 +208,10 @@ export interface BetaBuild {
   jobs: { id: string; number: number; title: string; prNumber: number | null }[];
   /** Issue numbers of urgent fixes in this build: production.ts sends it to App Review without the beta soak. */
   hotfix?: number[];
+  /** The commit it was built from (builds recorded before this was added have none). */
+  sha?: string;
+  /** With `train.gate`: the commit whose gate pass covers this build. Unset: the gate never covered it (production.ts runs it). */
+  gate?: string;
 }
 
 /** Store key for a repo's train cursors; production.ts shares them. */
@@ -212,10 +235,40 @@ export function nextVersion(current: string | null): string {
  * The version a train ships. The App Store's with the patch bumped; on TestFlight, a beta version
  * already ahead of the App Store (an open 4.0.0 while 3.5.0 is live) is kept, so testers never get an older version.
  */
-export function trainVersion(train: Pick<TrainConfig, "testflight">, status: AppStatus): string {
-  const next = nextVersion(status.version);
-  if (!train.testflight || !status.latestBuild) return next;
+export function trainVersion(train: Pick<TrainConfig, "testflight" | "reservedVersions">, status: AppStatus): string {
+  const reserved = reservedVersion(train.reservedVersions);
+  const next = nextVersion(status.version && !reserved(status.version) ? status.version : null);
+  // A reserved line (another process's beta, e.g. Health.md's family beta 4.90.x) is never kept as the train's own.
+  if (!train.testflight || !status.latestBuild || reserved(status.latestBuild)) return next;
   return compareVersions(status.latestBuild, next) > 0 ? status.latestBuild : next;
+}
+
+/**
+ * The marketing version of the newest build in `asc builds list --include preReleaseVersion --sort -uploadedDate` JSON
+ * that `skip` passes, or null when every build is skipped.
+ */
+export function newestBuildVersion(json: string, skip: (version: string) => boolean): string | null {
+  const doc = JSON.parse(json) as {
+    data?: { attributes?: { uploadedDate?: string }; relationships?: { preReleaseVersion?: { data?: { id?: string } | null } } }[];
+    included?: { type?: string; id?: string; attributes?: { version?: string } }[];
+  };
+  const versions = new Map((doc.included ?? []).filter(i => i.type === "preReleaseVersions" && i.id).map(i => [i.id!, i.attributes?.version ?? null]));
+  const builds = [...(doc.data ?? [])].sort((a, b) => Date.parse(b.attributes?.uploadedDate ?? "") - Date.parse(a.attributes?.uploadedDate ?? ""));
+  for (const build of builds) {
+    const id = build.relationships?.preReleaseVersion?.data?.id;
+    const version = id ? versions.get(id) : null;
+    if (version && !skip(version)) return version;
+  }
+  return null;
+}
+
+/**
+ * Whether a marketing version is on a line another release process owns (`reservedVersions` of a train): the trains
+ * never base their next version on it and never adopt a build that carries it. Without patterns nothing is reserved.
+ */
+export function reservedVersion(patterns: string[] | undefined): (version: string) => boolean {
+  const res = (patterns ?? []).map(p => new RegExp(p));
+  return version => res.some(re => re.test(version));
 }
 
 export function timestampBuildNumber(at: Date): string {
@@ -241,35 +294,163 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-export function publishCommand(train: TrainConfig, version: string, buildNumber: string, metadataDir: string): string {
-  const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const target = train.workspace ? `--workspace ${q(train.workspace)}` : `--project ${q(train.project!)}`;
-  return [
-    "asc publish appstore", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
-    `--version ${q(version)}`, `--metadata-dir ${q(metadataDir)}`,
-    `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
-    "--wait --timeout 90m --submit --confirm --output json",
-  ].join(" ");
+const shq = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+/** An Expo app's folder (repo-relative, "." for the root). */
+export function expoDir(train: Pick<TrainConfig, "expo">): string {
+  return path.posix.normalize(train.expo?.dir ?? ".");
 }
 
-export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string, uploadOnly = false): string {
-  const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const target = train.workspace ? `--workspace ${q(train.workspace)}` : `--project ${q(train.project!)}`;
+/** What `asc publish` archives: the train's project or workspace, or for an Expo app the workspace prebuild makes. */
+export function archiveTarget(train: Pick<TrainConfig, "project" | "workspace" | "expo" | "scheme">): string {
+  if (train.workspace) return `--workspace ${shq(train.workspace)}`;
+  if (train.project) return `--project ${shq(train.project)}`;
+  return `--workspace ${shq(path.posix.join(expoDir(train), "ios", `${train.scheme}.xcworkspace`))}`;
+}
+
+/** One named, timed step of a ship: where it runs (repo-relative), what it runs and for how long at most. */
+export interface ShipStep {
+  name: string;
+  dir: string;
+  command: string;
+  timeoutMs: number;
+  /** The release gate (`train.gate`): run through gate.ts, only when needed. */
+  gate?: boolean;
+}
+
+const STEP_TIMEOUT_MS = 60 * 60_000;
+const UPLOAD_TIMEOUT_MS = 3 * 60 * 60_000;
+
+/** Shell that computes a provenance value in the checkout (any folder of it): the shipped commit, its tree, the lockfile's SHA-256. */
+function provenanceValue(value: ProvenanceValue, lockfile: string): string {
+  if (value === "commit") return `"$ISOBOT_COMMIT"`;
+  if (value === "tree") return `"$(git rev-parse 'HEAD^{tree}')"`;
+  return `"$(shasum -a 256 "$(git rev-parse --show-toplevel)"/${shq(lockfile)} | cut -d' ' -f1)"`;
+}
+
+/**
+ * The steps a ship runs in the checkout before the archive. Each is timed on its own (train_step events and the ship
+ * issue), so a slow train says where its time went.
+ *
+ * Without `expo` that's `prepare`, one step per command. With `expo` (a React Native app whose native projects
+ * `expo prebuild` makes): install the JavaScript dependencies at the repo root, `prepare`, `expo prebuild --platform
+ * ios` in the app's folder (skipped with `prebuild: false`, where ios/ is committed; with `provenance`, given the
+ * shipped commit, tree and lockfile hash for the app's config plugin), the release's version and build number into the
+ * generated Info.plist (prebuild writes app.json's literally, so the archive's MARKETING_VERSION and
+ * CURRENT_PROJECT_VERSION flags don't reach it), then `pod install`.
+ *
+ * Every step gets ISOBOT_VERSION, ISOBOT_BUILD_NUMBER and ISOBOT_COMMIT in its environment.
+ */
+export function shipSteps(train: TrainConfig): ShipStep[] {
+  const prepare = (train.prepare ?? []).map((command, i, all) =>
+    ({ name: all.length === 1 ? "prepare" : `prepare ${i + 1}`, dir: ".", command, timeoutMs: STEP_TIMEOUT_MS }));
+  const expo = train.expo;
+  if (!expo) return prepare;
+  const dir = expoDir(train);
+  const plist = expo.infoPlist ?? path.posix.join(dir, "ios", train.scheme, "Info.plist");
+  // Expo's CLI and CocoaPods both fail without a UTF-8 locale, which a LaunchAgent doesn't have.
+  const utf8 = "LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8";
+  const p = expo.provenance;
+  const provenance = p ? (Object.entries(p.env) as [ProvenanceValue, string][])
+    .map(([value, name]) => `${name}=${provenanceValue(value, p.lockfile ?? "package-lock.json")} `).join("") : "";
+  return [
+    { name: "install", dir: ".", command: expo.install ?? "npm ci", timeoutMs: STEP_TIMEOUT_MS },
+    ...prepare,
+    ...(expo.prebuild === false ? [] : [{ name: "prebuild", dir, command: `${utf8} ${provenance}npx expo prebuild --platform ios --no-install`, timeoutMs: STEP_TIMEOUT_MS }]),
+    { name: "version", dir: ".", timeoutMs: 60_000,
+      command: `plutil -replace CFBundleShortVersionString -string "$ISOBOT_VERSION" ${shq(plist)} && plutil -replace CFBundleVersion -string "$ISOBOT_BUILD_NUMBER" ${shq(plist)}` },
+    { name: "pods", dir: path.posix.join(dir, "ios"), command: `${utf8} pod install`, timeoutMs: STEP_TIMEOUT_MS },
+  ];
+}
+
+/**
+ * Checks the archived app before it goes anywhere: its version and build number are the release's and, with
+ * `expo.provenance`, its Info.plist carries the shipped commit, tree and lockfile hash, and the checkout is that commit.
+ */
+export function verifyArchiveCommand(train: TrainConfig, archive: string): string {
+  const p = train.expo?.provenance;
+  const lines = [
+    `app="$(ls -d ${shq(archive)}/Products/Applications/*.app 2>/dev/null | head -n 1)"`,
+    `[ -n "$app" ] || { echo "verify archive: no .app in ${archive.replaceAll('"', "")}"; exit 1; }`,
+    `v() { plutil -extract "$1" raw -o - "$app/Info.plist" 2>/dev/null; }`,
+    `same() { [ "$1" = "$2" ] || { echo "verify archive: $3 is '$1', expected '$2'"; exit 1; }; }`,
+    `same "$(v CFBundleShortVersionString)" "$ISOBOT_VERSION" CFBundleShortVersionString`,
+    `same "$(v CFBundleVersion)" "$ISOBOT_BUILD_NUMBER" CFBundleVersion`,
+  ];
+  if (p) {
+    lines.push(`same "$(git rev-parse HEAD)" "$ISOBOT_COMMIT" "the checkout's commit"`);
+    for (const [value, key] of Object.entries(p.plist) as [ProvenanceValue, string][]) {
+      lines.push(`same "$(v ${shq(key)})" ${provenanceValue(value, p.lockfile ?? "package-lock.json")} ${shq(key)}`);
+    }
+  }
+  lines.push(`echo "verify archive: ok ($app)"`);
+  return lines.join("\n");
+}
+
+/**
+ * The steps from the archive to the upload, with the gate (when the train has one) where it goes.
+ *
+ * Without `expo`: the gate, then `asc publish` archives and uploads in one step. With `expo`, the archive is its own
+ * step (`asc xcode archive` into `scratch`, outside the checkout), so the archived app is checked (verifyArchiveCommand)
+ * and the gate can test it (ISOBOT_ARCHIVE_APP) before `asc xcode export` makes the IPA and `asc publish` uploads it.
+ */
+export function archiveSteps(train: TrainConfig, scratch: string, version: string, buildNumber: string, upload: (ipa?: string) => string): ShipStep[] {
+  const gate: ShipStep[] = train.gate ? [{ name: "gate", dir: ".", command: train.gate.command, timeoutMs: (train.gate.timeoutMinutes ?? 60) * 60_000, gate: true }] : [];
+  if (!train.expo) return [...gate, { name: "archive and upload", dir: ".", command: upload(), timeoutMs: UPLOAD_TIMEOUT_MS }];
+  const archive = path.join(scratch, `${train.scheme}.xcarchive`);
+  const ipa = path.join(scratch, `${train.scheme}.ipa`);
+  return [
+    { name: "archive", dir: ".", timeoutMs: UPLOAD_TIMEOUT_MS, command: [
+      "asc xcode archive", archiveTarget(train), `--scheme ${shq(train.scheme)}`, "--configuration Release", `--archive-path ${shq(archive)}`, "--overwrite",
+      `--xcodebuild-flag ${shq(`MARKETING_VERSION=${version}`)}`, `--xcodebuild-flag ${shq(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`, "--output json",
+    ].join(" ") },
+    { name: "verify archive", dir: ".", timeoutMs: 60_000, command: verifyArchiveCommand(train, archive) },
+    ...gate,
+    { name: "export", dir: ".", timeoutMs: STEP_TIMEOUT_MS, command: `asc xcode export --archive-path ${shq(archive)} --ipa-path ${shq(ipa)} --overwrite --output json` },
+    { name: "upload", dir: ".", timeoutMs: UPLOAD_TIMEOUT_MS, command: upload(ipa) },
+  ];
+}
+
+/** "1m 05s" */
+export function stepDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+/** What `asc publish` uploads: an IPA the ship already built, or the project it archives itself with the release's version. */
+function publishSource(train: TrainConfig, version: string, buildNumber: string, ipa?: string): { target: string; flags: string } {
+  if (ipa) return { target: `--ipa ${shq(ipa)}`, flags: "" };
+  return {
+    target: `${archiveTarget(train)} --scheme ${shq(train.scheme)}`,
+    flags: `--archive-xcodebuild-flag ${shq(`MARKETING_VERSION=${version}`)} --archive-xcodebuild-flag ${shq(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+  };
+}
+
+export function publishCommand(train: TrainConfig, version: string, buildNumber: string, metadataDir: string, ipa?: string): string {
+  const { target, flags } = publishSource(train, version, buildNumber, ipa);
+  return [
+    "asc publish appstore", `--app ${shq(train.appId)}`, target, `--platform ${train.platform ?? "IOS"}`,
+    `--version ${shq(version)}`, `--metadata-dir ${shq(metadataDir)}`, flags,
+    // No --submit: the version is submitted after its phased release is confirmed (submitWithPhasedRelease).
+    "--wait --timeout 90m --output json",
+  ].filter(Boolean).join(" ");
+}
+
+export function testflightCommand(train: TrainConfig, version: string, buildNumber: string, testNotes: string, uploadOnly = false, ipa?: string): string {
+  const { target, flags } = publishSource(train, version, buildNumber, ipa);
   if (uploadOnly) {
     // The fast lane: processed and ready for App Review, never sent to Beta App Review (which would hold it).
     return [
-      "asc publish testflight", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
-      `--version ${q(version)}`,
-      `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+      "asc publish testflight", `--app ${shq(train.appId)}`, target, `--platform ${train.platform ?? "IOS"}`,
+      `--version ${shq(version)}`, flags,
       "--upload-only --wait --timeout 90m --output json",
-    ].join(" ");
+    ].filter(Boolean).join(" ");
   }
   return [
-    "asc publish testflight", `--app ${q(train.appId)}`, target, `--scheme ${q(train.scheme)}`, `--platform ${train.platform ?? "IOS"}`,
-    `--version ${q(version)}`, `--group ${q(train.testflight!.group)}`, `--test-notes ${q(testNotes.slice(0, 3900))}`, "--locale en-US",
-    `--archive-xcodebuild-flag ${q(`MARKETING_VERSION=${version}`)}`, `--archive-xcodebuild-flag ${q(`CURRENT_PROJECT_VERSION=${buildNumber}`)}`,
+    "asc publish testflight", `--app ${shq(train.appId)}`, target, `--platform ${train.platform ?? "IOS"}`,
+    `--version ${shq(version)}`, `--group ${shq(train.testflight!.group)}`, `--test-notes ${shq(testNotes.slice(0, 3900))}`, "--locale en-US", flags,
     "--wait --timeout 90m --submit --confirm --output json",
-  ].join(" ");
+  ].filter(Boolean).join(" ");
 }
 
 /** A fast-lane TestFlight build with a production release: uploaded for App Review only, without external testers. */
@@ -452,21 +633,20 @@ export class ReleaseTrain {
       if (jobs.length === 0) return null;
       const hotfix = train.fastLane ? await this.hotfixes(owner, repo, jobs, train) : [];
       if (!due && !hotfix.length) return null;
-      const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS");
+      const status = await this.deps.appStatus(train.appId, train.platform ?? "IOS", reservedVersion(train.reservedVersions));
       if (!uploadOnly(train, { hotfix }) && await this.busy(owner, repo, train, status)) return null;
       const version = trainVersion(train, status);
       const sha = await this.deps.repo(owner, repo).sync(await github.defaultBranch(owner, repo));
-      const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
       const notes = await this.notesFor(owner, repo, train, version, jobs);
       const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
       const next: Pending = { issue: 0, sha, version, jobs: jobs.map(job => job.id), announcedAt: now.toISOString(), notes, ...(hotfix.length ? { hotfix } : {}) };
-      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, next, changelog), []);
+      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, next, changelog), []);
       next.issue = issue.number;
       store.setCursor(pendingKey, JSON.stringify(next));
       store.event(null, "train", `${owner}/${repo} ${version} announced in #${issue.number}${hotfix.length ? " (fast lane)" : ""}`);
       const fast = hotfix.length ? `🚑 Fast lane for ${hotfix.map(n => `#${n}`).join(", ")}. ` : "";
       await this.deps.notifier.discord(`${hotfix.length ? "🚑" : "🚂"} **${owner}/${repo} ${version}** is next: ${jobs.length} change${jobs.length === 1 ? "" : "s"}. ${fast}` +
-        `${firstTrain ? `First train, so it waits for \`${labels.ready}\` on` : `Ships in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+        `Ships in ${this.holdMinutes(train, next)} min unless \`${labels.stop}\` lands on <${issue.url}>`);
       return null;
     }
 
@@ -478,18 +658,19 @@ export class ReleaseTrain {
       await this.deps.notifier.discord(`🛑 ${owner}/${repo} ${pending.version} held; the next train tries again in ${train.everyHours}h.`);
       return null;
     }
-    const firstTrain = !store.cursor(this.key(owner, repo, "confirmed"));
-    if (!this.shippingBy(owner, repo, now)) pending = await this.refreshPending(owner, repo, train, pending, firstTrain);
-    if (firstTrain) {
-      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
-        ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) {
-        await this.remind(owner, repo, pending);
-        return null;
-      }
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) {
+    // A train announced on a reserved version line (before `reservedVersions` was set) is brought up to date at once.
+    const reserved = reservedVersion(train.reservedVersions);
+    if (reserved(pending.version)) pending = { ...pending, refreshedAt: new Date(0).toISOString() };
+    if (!this.shippingBy(owner, repo, now)) pending = await this.refreshPending(owner, repo, train, pending);
+    if (reserved(pending.version)) {
+      console.warn(`[train] ${owner}/${repo}: ${pending.version} is a reserved version line; not shipping it`);
       return null;
     }
+    // No first-train approval: it ships after the hold, or at once when the owner adds the ready label.
+    const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
+      ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+    const goNow = by && await isOwnLogin(github, by);
+    if (!goNow && now.getTime() - Date.parse(pending.announcedAt) < this.holdMinutes(train, pending) * 60_000) return null;
     const shipping = this.shippingBy(owner, repo, now);
     if (shipping && shipping !== this.deps.runnerId) {
       console.log(`[train] ${owner}/${repo}: ${shipping} is shipping ${pending.version}; not starting it again here`);
@@ -509,7 +690,7 @@ export class ReleaseTrain {
   }
 
   /** The ship issue's text: what goes out, where, and when. */
-  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes, firstTrain: boolean,
+  private issueBody(repo: string, train: TrainConfig, version: string, sha: string, jobs: Job[], notes: ReleaseNotes,
     pending: Pick<Pending, "hotfix">, changelog = ""): string {
     const labels = this.deps.config.labels;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n");
@@ -519,16 +700,18 @@ export class ReleaseTrain {
         quote(launchMessage(appName(train), version, notes, storeUrl(train), beta))
       : "";
     const where = beta ? `TestFlight (external group **${beta.group}**, after Beta App Review)` : "App Review";
-    const when = firstTrain
-      ? `This is ${repo}'s first release train, so it waits for you: add \`${labels.ready}\` to this issue to ship it. Later trains go on their own.`
-      : `Ships ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it.`;
+    const when = `Ships ${this.holdMinutes(train, pending)} minutes after this issue was opened. Add \`${labels.stop}\` or close the issue to hold it, ` +
+      `or \`${labels.ready}\` to ship it right away.`;
     const fast = pending.hotfix?.length
       ? `🚑 **Fast lane** for ${pending.hotfix.map(n => `#${n}`).join(", ")} (\`${labels.hotfix}\`): this train didn't wait for the daily slot` +
         `${beta && train.production ? ", and its build goes to App Review as soon as App Store Connect has processed it, without the beta soak. " +
           "It's uploaded for App Review only: external testers get the fix with the next regular train" : ""}.\n\n`
       : "";
+    const phased = beta ? ""
+      : `\n\n**Phased release:** 7 days, turned on and checked before it's submitted. It only slows automatic updates.` +
+        (pending.hotfix?.length ? ` To release this urgent fix to everyone once approved, add \`${labels.hotfix}\` to this issue before it ships.` : "");
     return `## isobot release train\n\n${fast}Version **${version}** from \`${sha.slice(0, 12)}\` goes to ${where} with:\n\n${list}\n\n` +
-      `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}\n\n${when}`;
+      `**${beta ? "What to Test" : "What's New"}**\n\n${quote(notes.whatsNew)}${changelog}${preview}${phased}\n\n${when}`;
   }
 
   /**
@@ -536,7 +719,7 @@ export class ReleaseTrain {
    * merged since it was announced, the pending train takes the new commit, every shippable job, the version due now
    * and fresh notes, and the issue is rewritten to match. The hold timer and any approval on the issue stay.
    */
-  private async refreshPending(owner: string, repo: string, train: TrainConfig, pending: Pending, firstTrain: boolean): Promise<Pending> {
+  private async refreshPending(owner: string, repo: string, train: TrainConfig, pending: Pending): Promise<Pending> {
     const { store, github } = this.deps;
     const now = this.now();
     // A train with a fast lane looks more often, so an urgent fix that merges (or is marked) while it waits hurries it.
@@ -557,14 +740,14 @@ export class ReleaseTrain {
         store.event(null, "train", `${owner}/${repo} ${pending.version} takes the fast lane for ${added.map(n => `#${n}`).join(", ")}`);
       }
     }
-    if (sha !== pending.sha || !sameJobs) {
+    if (sha !== pending.sha || !sameJobs || reservedVersion(train.reservedVersions)(pending.version)) {
       // Nothing left to ship (another runner's train carried it all): keep the announced train as it was.
       if (jobs.length) {
-        const version = trainVersion(train, await this.deps.appStatus(train.appId, train.platform ?? "IOS"));
+        const version = trainVersion(train, await this.deps.appStatus(train.appId, train.platform ?? "IOS", reservedVersion(train.reservedVersions)));
         const notes = await this.notesFor(owner, repo, train, version, jobs);
         next = { ...next, sha, version, jobs: ids, notes };
         const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
-        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, firstTrain, next, changelog));
+        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, next, changelog));
         const added = ids.filter(id => !pending.jobs.includes(id)).length;
         await github.comment(owner, repo, pending.issue,
           `🔄 Brought up to date: ${version} now ships \`${sha.slice(0, 12)}\` with ${jobs.length} change${jobs.length === 1 ? "" : "s"}` +
@@ -576,17 +759,6 @@ export class ReleaseTrain {
     return next;
   }
 
-  /** Reminds the owner, at most once a day, that a first train still waits for their approval. */
-  private async remind(owner: string, repo: string, pending: Pending): Promise<Pending> {
-    const now = this.now();
-    if (now.getTime() - Date.parse(pending.remindedAt ?? pending.announcedAt) < REMIND_EVERY_MS) return pending;
-    const days = Math.floor((now.getTime() - Date.parse(pending.announcedAt)) / 86_400_000);
-    const next: Pending = { ...pending, remindedAt: now.toISOString() };
-    this.deps.store.setCursor(this.key(owner, repo, "pending"), JSON.stringify(next));
-    await this.deps.notifier.discord(`⏳ **${owner}/${repo} ${pending.version}** has waited ${days} day${days === 1 ? "" : "s"} for you: ` +
-      `it's the first release train, so add \`${this.deps.config.labels.ready}\` to <https://github.com/${owner}/${repo}/issues/${pending.issue}> to ship it, or close it to drop it.`);
-    return next;
-  }
 
   /**
    * Which runner is shipping this repo's release, if another one may still be at it: a ship takes well under
@@ -787,7 +959,7 @@ export class ReleaseTrain {
     // Checked on GitHub right before merging: who opened it, and every file it changes.
     if (!this.deps.pullAuthor || !this.deps.pullFiles) return land("this runner can't check its author and files");
     const author = await this.deps.pullAuthor(owner, repo, entry.number);
-    if (author.toLowerCase() !== (await github.viewer()).toLowerCase()) return land(`it was opened by @${author}, not the runner`);
+    if (!(await isOwnLogin(github, author))) return land(`it was opened by @${author}, not the runner`);
     const files = await this.deps.pullFiles(owner, repo, entry.number);
     if (files.length !== 1 || files[0] !== train.changelog) {
       return land(`it changes ${files.length === 1 ? `\`${files[0]}\`` : `${files.length} files`}, not only \`${train.changelog}\``);
@@ -845,8 +1017,9 @@ export class ReleaseTrain {
     }
     const app = appName(train);
     const beta = launch.build ? train.testflight ?? {} : undefined;
+    let files: UploadFile[] = [];
     try {
-      const files = await this.launchMedia(owner, repo, launch);
+      files = await this.launchMedia(owner, repo, launch);
       await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
     } catch (error) {
       const failures = (launch.failures ?? 0) + 1;
@@ -859,12 +1032,38 @@ export class ReleaseTrain {
       return;
     }
     store.setCursor(key, "");
+    if (!beta) await this.updateOverview(owner, repo, train, launch.version, files);
     store.event(null, "train", `${name} ${launch.version} launch posted`);
     await notifier.discord(`📣 **${app} ${launch.version}** is ${beta ? `on TestFlight for external testers (build ${launch.build})` : "live on the App Store"}; ` +
       `the launch post is in <#${train.launch.channelId}>.`);
   }
 
-  /** One capture per change (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
+  /**
+   * Edits the app's overview message for a live version (posting it the first time) with the version, links, the
+   * sibling apps and the release's captures. Best effort: the launch is already out, so a failure only warns.
+   */
+  private async updateOverview(owner: string, repo: string, train: TrainConfig, version: string, files: UploadFile[]): Promise<void> {
+    const overview = train.overview;
+    const { store, notifier } = this.deps;
+    if (!overview) return;
+    const key = this.key(owner, repo, "overview");
+    const self = `${owner}/${repo}`;
+    const others: OtherApp[] = [];
+    for (const other of configuredRepos(this.deps.config)) {
+      if (`${other.owner}/${other.repo}` === self) continue;
+      const t = policyFor(this.deps.config, `${other.owner}/${other.repo}`).train;
+      if (t?.launch) others.push({ name: appName(t), url: storeUrl(t) });
+    }
+    try {
+      const text = overviewMessage({ name: appName(train), version, description: overview.description, storeUrl: storeUrl(train), links: overview.links }, others);
+      const id = await notifier.upsert(overview.channelId, text, files, store.cursor(key) || undefined);
+      if (id) store.setCursor(key, id);
+    } catch (error) {
+      console.warn(`[train] ${self}: overview update skipped: ${(error as Error).message}`);
+    }
+  }
+
+  /** One capture per change, or a Before / After pair for UI changes (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */
   private async launchMedia(owner: string, repo: string, launch: Launch): Promise<UploadFile[]> {
     const { pullBody, fileAt } = this.deps;
     if (!pullBody || !fileAt) return [];
@@ -874,13 +1073,19 @@ export class ReleaseTrain {
       if (!job.prNumber || files.length >= 10) continue;
       try {
         const refs = mediaRefs(await pullBody(owner, repo, job.prNumber), owner, repo);
-        for (const ref of refs) {
+        const captures = launchCaptures(refs);
+        // A Before / After pair goes out together or not at all; alone, "After" is today's single capture.
+        const loaded: UploadFile[] = [];
+        let size = 0;
+        for (const { ref, label } of captures) {
           const data = await fileAt(owner, repo, ref.ref, ref.path);
-          if (data.length > DISCORD_MAX_BYTES || total + data.length > LAUNCH_MAX_BYTES) continue;
-          files.push({ name: `${job.number}-${ref.name}`, data, description: captionFor(ref.name) });
-          total += data.length;
-          break;
+          loaded.push({ name: `${job.number}${label ? `-${label.toLowerCase()}` : ""}-${ref.name}`, data, description: label ? `${label}: ${captionFor(ref.name)}` : captionFor(ref.name) });
+          size += data.length;
         }
+        let kept = loaded;
+        if (loaded.length === 2 && (loaded.some(f => f.data.length > DISCORD_MAX_BYTES) || total + size > LAUNCH_MAX_BYTES || files.length + 2 > 10)) kept = loaded.slice(1);
+        kept = kept.filter(f => f.data.length <= DISCORD_MAX_BYTES && total + f.data.length <= LAUNCH_MAX_BYTES && files.length < 10);
+        for (const file of kept) { files.push(file); total += file.data.length; }
       } catch (error) {
         console.warn(`[train] ${owner}/${repo}#${job.number}: launch capture skipped: ${(error as Error).message}`);
       }
@@ -915,6 +1120,28 @@ export class ReleaseTrain {
     console.log(`[train] ${name}: waiting, App Store version ${status.version} is ${status.state}`);
   }
 
+  /**
+   * The App Store path's submission, after `asc publish appstore` uploaded the build and attached it: a 7-day phased
+   * release created and confirmed, then App Review. Without the phased release nothing is submitted, unless the train
+   * carries urgent fixes and the owner added the hotfix label to its ship issue.
+   */
+  private async submitPhased(owner: string, repo: string, train: TrainConfig, pending: Pending, buildNumber: string): Promise<{ ok: boolean; output: string }> {
+    const { github } = this.deps;
+    const log: string[] = [];
+    try {
+      const issue = await github.issue(owner, repo, pending.issue);
+      const skip = await ownerSkipsPhased(github, owner, repo, pending.issue, issue.labels, this.deps.config.labels.hotfix, Boolean(pending.hotfix?.length));
+      const { phasedId } = await submitWithPhasedRelease(this.deps.asc!, {
+        appId: train.appId, platform: train.platform ?? "IOS", version: pending.version, buildNumber, phased: !skip,
+      }, log);
+      return { ok: true, output: phasedId ? `7-day phased release ${phasedId}` : "no phased release (urgent fix; the owner added the hotfix label)" };
+    } catch (error) {
+      const step = error instanceof StepError ? error.step : "submit for review";
+      const detail = error instanceof StepError ? error.detail : (error as Error).message;
+      return { ok: false, output: `Uploaded, but not submitted: couldn't ${step}. The version may be left in App Store Connect with its build attached.\n${[...log, detail].join("\n")}` };
+    }
+  }
+
   private async ship(owner: string, repo: string, train: TrainConfig, pending: Pending): Promise<void> {
     const { store, github } = this.deps;
     const name = `${owner}/${repo}`;
@@ -935,8 +1162,17 @@ export class ReleaseTrain {
     let result: { ok: boolean; output: string };
     /** The changelog entry this ship wrote and the file's new text, when it wrote one. */
     let changelog: { entry: string; text: string } | null = null;
+    /** Each step's name and time ("pods 1m 32s"), for the ship issue; the failing step's name, if one failed. */
+    const timings: string[] = [];
+    let failedStep = "";
+    /** The commit whose gate pass covers this build (it ran here, or nothing gated changed since), when the train has a gate. */
+    let gateCover: string | undefined;
+    // The train's own files (metadata, archive, IPA) stay outside the checkout, so a gate that wants a clean source has one.
+    const scratch = `${dir}.out`;
     try {
-      const metadata = path.join(dir, ".isobot-release");
+      rmSync(scratch, { recursive: true, force: true });
+      mkdirSync(scratch, { recursive: true });
+      const metadata = path.join(scratch, "metadata");
       rmSync(metadata, { recursive: true, force: true });
       mkdirSync(path.join(metadata, "version", pending.version), { recursive: true });
       writeFileSync(path.join(metadata, "version", pending.version, "en-US.json"), JSON.stringify({ whatsNew: pending.notes?.whatsNew ?? whatsNew(jobs) }, null, 2));
@@ -949,18 +1185,51 @@ export class ReleaseTrain {
           await github.comment(owner, repo, pending.issue, `⚠️ Couldn't add the ${pending.version} entry to \`${train.changelog}\`: ${message}`).catch(() => undefined);
         }
       }
-      result = { ok: true, output: "" };
-      for (const command of train.prepare ?? []) {
-        result = await this.deps.run(dir, command, 60 * 60_000);
-        if (!result.ok) break;
-      }
       const notes = pending.notes?.whatsNew ?? whatsNew(jobs);
-      const command = fast ? testflightCommand(train, pending.version, buildNumber, notes, true)
-        : beta ? testflightCommand(train, pending.version, buildNumber, notes) : publishCommand(train, pending.version, buildNumber, metadata);
-      if (result.ok) result = await this.deps.run(dir, command, 3 * 60 * 60_000);
+      const upload = (ipa?: string) => fast ? testflightCommand(train, pending.version, buildNumber, notes, true, ipa)
+        : beta ? testflightCommand(train, pending.version, buildNumber, notes, false, ipa) : publishCommand(train, pending.version, buildNumber, metadata, ipa);
+      const env = { ISOBOT_VERSION: pending.version, ISOBOT_BUILD_NUMBER: buildNumber, ISOBOT_COMMIT: pending.sha };
+      const appStore = !fast && !beta;
+      result = { ok: true, output: "" };
+      // Refused before anything is archived: without asc the version couldn't get its phased release.
+      if (appStore && !this.deps.asc) result = { ok: false, output: "Not shipped: App Store submissions need the runner's asc to turn on and confirm the phased release first." };
+      for (const step of result.ok ? [...shipSteps(train), ...archiveSteps(train, scratch, pending.version, buildNumber, upload)] : []) {
+        const started = Date.now();
+        let note = "";
+        if (step.gate) {
+          const decision = await gateDecision(train.gate!, gateRecords(store, owner, repo), pending.sha,
+            git.changedFiles ? (from, to) => git.changedFiles!(from, to) : undefined);
+          if (!decision.run) {
+            gateCover = decision.coveredBy;
+            timings.push(`gate skipped (${decision.reason})`);
+            store.event(null, "train_step", `${name} ${pending.version} gate skipped: ${decision.reason}`,
+              { type: "train_step", v: 1, repo: name, version: pending.version, build: buildNumber, step: "gate", ok: true, ms: 0, skipped: decision.reason });
+            continue;
+          }
+          note = ` (${decision.reason})`;
+          result = this.deps.gate
+            ? await this.deps.gate.run(owner, repo, train.gate!, { sha: pending.sha, dir, trigger: "train", version: pending.version, build: buildNumber, env,
+              ...(train.expo ? { archive: path.join(scratch, `${train.scheme}.xcarchive`) } : {}) })
+            : { ok: false, output: "this runner has no gate runner, so the release gate can't run" };
+          if (result.ok) gateCover = pending.sha;
+        } else {
+          result = await this.deps.run(path.join(dir, step.dir), step.command, step.timeoutMs, env);
+        }
+        const took = Date.now() - started;
+        timings.push(`${step.name} ${stepDuration(took)}${note}`);
+        store.event(null, "train_step", `${name} ${pending.version} ${step.name} ${result.ok ? "ok" : "failed"} in ${stepDuration(took)}`,
+          { type: "train_step", v: 1, repo: name, version: pending.version, build: buildNumber, step: step.name, ok: result.ok, ms: took });
+        console.log(`[train] ${name} ${pending.version}: ${step.name} ${result.ok ? "ok" : "failed"} in ${stepDuration(took)}`);
+        if (!result.ok) {
+          failedStep = step.name;
+          break;
+        }
+      }
+      if (result.ok && appStore) result = await this.submitPhased(owner, repo, train, pending, buildNumber);
       if (result.ok) await git.pushTag(pending.sha, tag);
     } finally {
       await git.removeWorkspace(workspace).catch(() => undefined);
+      rmSync(scratch, { recursive: true, force: true });
     }
     if (this.deps.stopping?.()) return;
     store.setCursor(this.key(owner, repo, "pending"), "");
@@ -968,7 +1237,8 @@ export class ReleaseTrain {
     const tail = result.output.trim().slice(-3500);
     if (!result.ok) {
       store.event(null, "train", `${name} ${pending.version} failed`);
-      await github.comment(owner, repo, pending.issue, `❌ Shipping ${pending.version} failed; the changes stay queued for the next train.\n\n\`\`\`\n${tail}\n\`\`\``);
+      await github.comment(owner, repo, pending.issue, `❌ Shipping ${pending.version} failed${failedStep ? ` at **${failedStep}**` : ""}; the changes stay queued for the next train.` +
+        `${timings.length ? `\n\nSteps: ${timings.join(" · ")}` : ""}\n\n\`\`\`\n${tail}\n\`\`\``);
       await this.deps.notifier.discord(`❌ **${name} ${pending.version}** failed to ship. Details: <https://github.com/${name}/issues/${pending.issue}>`);
       return;
     }
@@ -978,7 +1248,8 @@ export class ReleaseTrain {
     if (beta) store.setCursor(this.key(owner, repo, "beta"), buildNumber);
     if (train.testflight) {
       const history = JSON.parse(store.cursor(this.key(owner, repo, "betas")) || "[]") as BetaBuild[];
-      history.push({ version: pending.version, build: buildNumber, at: this.now().toISOString(),
+      history.push({ version: pending.version, build: buildNumber, at: this.now().toISOString(), sha: pending.sha,
+        ...(train.gate && gateCover ? { gate: gateCover } : {}),
         jobs: jobs.map(job => ({ id: job.id, number: job.number, title: job.title, prNumber: job.prNumber })),
         ...(pending.hotfix?.length && train.fastLane ? { hotfix: pending.hotfix } : {}) });
       store.setCursor(this.key(owner, repo, "betas"), JSON.stringify(history.slice(-MAX_BETA_HISTORY)));
@@ -990,14 +1261,22 @@ export class ReleaseTrain {
       };
       store.setCursor(this.key(owner, repo, "launch"), JSON.stringify(launch));
     }
+    // A train that goes straight to App Review: its reporters hear once the version is live (reporters.ts).
+    if (this.deps.config.reporters && !beta && !fast) {
+      recordRelease(store, owner, repo, jobs.map(job => job.number), {
+        store: "appstore", version: pending.version, app: appName(train), url: storeUrl(train), appId: train.appId, platform: train.platform ?? "IOS",
+      }, this.now());
+    }
     for (const job of jobs) {
       store.update(job.id, { state: "shipped" });
       const where = fast ? `App Store Connect in ${pending.version} (build ${buildNumber}), on its way to App Review in the fast lane`
         : beta ? `TestFlight in ${pending.version} (build ${buildNumber}, external testers after Beta App Review)` : `App Review in ${pending.version}`;
       await github.comment(owner, repo, job.number, `🚀 Submitted to ${where} (#${pending.issue}).`).catch(() => undefined);
     }
-    const review = fast ? "processed, and goes to App Review next (fast lane)" : beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review` : "submitted for App Review";
-    await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.`);
+    const review = fast ? "processed, and goes to App Review next (fast lane)" : beta ? `added to the TestFlight group ${beta.group} and submitted for Beta App Review`
+      : `submitted for App Review (${result.output})`;
+    await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${buildNumber}) is uploaded and ${review}, tagged \`${tag}\`.` +
+      `${timings.length ? `\n\nSteps: ${timings.join(" · ")}` : ""}`);
     if (changelog) {
       // What shipped is the train's entry now: a later build of this version adds to it unless someone edits it.
       store.setCursor(this.key(owner, repo, `changelog:${pending.version}`), changelog.entry);

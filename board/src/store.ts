@@ -20,7 +20,8 @@ export const CALENDAR_MAX_DAYS = 43;
  * trains, ASO, content and crash audit did. Errors (`*_error`) are matched separately.
  */
 export const HIGHLIGHT_KINDS = ["state:merged", "state:shipped", "state:failed", "train", "aso_applied", "aso_live",
-  "aso_proposed", "content_proposed", "content_dropped", "crash_issue", "pr_sweep_closed", "dropped", "already_done"];
+  "aso_proposed", "content_proposed", "content_dropped", "crash_issue", "security_issue", "parity_issue", "growth_issue", "pr_sweep_closed", "dropped", "already_done",
+  "duplicate", "issue_sweep", "triage_joined"];
 const HIGHLIGHT_LIMIT = 800;
 /** How far back a runner snapshot lists closed issues and PRs (CLOSED_DAYS in runner/src/dashboard.ts). */
 const ITEM_WINDOW_DAYS = 14;
@@ -38,8 +39,17 @@ export interface BoardActionRow extends QueuedAction {
   doneAt: string | null;
 }
 
-export const ACTION_KINDS = ["approve", "stop", "retry", "dismiss"] as const;
+export const ACTION_KINDS = ["approve", "stop", "retry", "dismiss", "claude"] as const;
 export type ActionKind = typeof ACTION_KINDS[number];
+/**
+ * Actions only a Mac can do: "claude" opens the job in Claude Code in a Rex tab on the owner's Mac
+ * (runner/src/claudeTab.ts). They're handed out only to `GET /api/ingest/actions?for=mac`, which the Mac runner
+ * leading the handoff duty polls, never with a push's answer: the leader that pushes may be the control container.
+ */
+export const MAC_ACTION_KINDS: readonly ActionKind[] = ["claude"];
+export type ActionLane = "runner" | "mac";
+/** Opening a tab long after the click would surprise you, so a Mac action is given up sooner. */
+const MAC_ACTION_EXPIRE_MS = 3 * 60_000;
 /** A click the runner hasn't answered in this long is given up (it may still be applied if the runner comes back). */
 const ACTION_EXPIRE_MS = 15 * 60_000;
 /** Finished actions stay this long, so the task shows how its last click went. */
@@ -55,6 +65,7 @@ export class BoardStore {
     sql.exec(`CREATE TABLE IF NOT EXISTS runners (id TEXT PRIMARY KEY, at TEXT NOT NULL, snapshot TEXT NOT NULL, last_event_id INTEGER NOT NULL DEFAULT 0)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS github (id INTEGER PRIMARY KEY CHECK (id = 1), at TEXT NOT NULL, data TEXT NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS metrics (id INTEGER PRIMARY KEY CHECK (id = 1), at TEXT NOT NULL, data TEXT NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS vox (id INTEGER PRIMARY KEY CHECK (id = 1), at TEXT NOT NULL, data TEXT NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS events (runner TEXT NOT NULL, id INTEGER NOT NULL, job_id TEXT, at TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (runner, id))`);
     sql.exec(`CREATE INDEX IF NOT EXISTS events_at ON events (at)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS events_job ON events (job_id, at)`);
@@ -95,17 +106,19 @@ export class BoardStore {
     if (!repo) throw new BadAction("not one of the runner's repositories");
     const number = input.number as number;
     this.expireActions(now);
-    this.sql.exec("DELETE FROM actions WHERE repo = ? AND number = ? AND state = 'pending'", repo, number);
+    // A click replaces a waiting one of the same lane only: opening Claude Code doesn't withdraw an approval.
+    const mac = MAC_ACTION_KINDS.includes(kind);
+    this.sql.exec(`DELETE FROM actions WHERE repo = ? AND number = ? AND state = 'pending' AND kind ${mac ? "IN" : "NOT IN"} (${macKinds()})`, repo, number);
     const id = crypto.randomUUID();
     const at = now.toISOString();
     this.sql.exec("INSERT INTO actions (id, at, kind, repo, number, by, state) VALUES (?, ?, ?, ?, ?, ?, 'pending')", id, at, kind, repo, number, input.by);
     return { id, at, kind, repo, number, by: input.by, state: "pending", result: null, doneAt: null };
   }
 
-  /** What the runner should apply now, oldest first. */
-  pendingActions(now = new Date()): QueuedAction[] {
+  /** What the runner (or, for the "mac" lane, the Mac runner) should apply now, oldest first. */
+  pendingActions(now = new Date(), lane: ActionLane = "runner"): QueuedAction[] {
     this.expireActions(now);
-    return this.sql.exec("SELECT id, kind, repo, number, by FROM actions WHERE state = 'pending' ORDER BY at LIMIT 20").toArray()
+    return this.sql.exec(`SELECT id, kind, repo, number, by FROM actions WHERE state = 'pending' AND kind ${lane === "mac" ? "IN" : "NOT IN"} (${macKinds()}) ORDER BY at LIMIT 20`).toArray()
       .map(row => ({ id: String(row.id), kind: String(row.kind) as ActionKind, repo: String(row.repo), number: Number(row.number), by: String(row.by) }));
   }
 
@@ -119,7 +132,27 @@ export class BoardStore {
     }));
   }
 
+  /** Results the Mac runner reports for its actions (`POST /api/ingest/actions`); the rest come with a push. */
+  reportActions(raw: unknown, now = new Date()): { ok: true; updated: number } {
+    const results = (raw as { results?: unknown })?.results;
+    if (!Array.isArray(results) || results.length > 50) throw new BadSnapshot("results must be a list of at most 50");
+    return { ok: true, updated: this.applyResults(results, now) };
+  }
+
+  private applyResults(results: { id: unknown; ok: unknown; text?: unknown }[], now: Date): number {
+    let updated = 0;
+    for (const r of results) {
+      if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.ok !== "boolean") continue;
+      this.sql.exec("UPDATE actions SET state = ?, result = ?, done_at = ? WHERE id = ?",
+        r.ok ? "done" : "failed", typeof r.text === "string" ? r.text.slice(0, ACTION_RESULT_LIMIT) : null, now.toISOString(), r.id);
+      updated++;
+    }
+    return updated;
+  }
+
   private expireActions(now: Date): void {
+    this.sql.exec(`UPDATE actions SET state = 'failed', result = 'No Mac runner picked it up; is the Mac on and its runner running?', done_at = ? WHERE state = 'pending' AND kind IN (${macKinds()}) AND at < ?`,
+      now.toISOString(), new Date(now.getTime() - MAC_ACTION_EXPIRE_MS).toISOString());
     this.sql.exec("UPDATE actions SET state = 'failed', result = 'The runner didn''t pick it up; is it running?', done_at = ? WHERE state = 'pending' AND at < ?",
       now.toISOString(), new Date(now.getTime() - ACTION_EXPIRE_MS).toISOString());
     this.sql.exec("DELETE FROM actions WHERE state != 'pending' AND done_at < ?", new Date(now.getTime() - ACTION_KEEP_MS).toISOString());
@@ -152,7 +185,7 @@ export class BoardStore {
         runner, e.id, e.jobId, e.at, e.kind, e.text);
     }
     if (newest !== null && newest > last) last = newest;
-    const { events: _events, github, metrics, actionResults: _results, ...rest } = snapshot;
+    const { events: _events, github, metrics, vox, actionResults: _results, ...rest } = snapshot;
     this.sql.exec(`INSERT INTO runners (id, at, snapshot, last_event_id) VALUES (?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET at = excluded.at, snapshot = excluded.snapshot, last_event_id = excluded.last_event_id`,
       runner, now.toISOString(), JSON.stringify(rest), last);
@@ -177,11 +210,11 @@ export class BoardStore {
       this.sql.exec(`INSERT INTO metrics (id, at, data) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at, data = excluded.data`,
         metrics.at, JSON.stringify(metrics));
     }
-    for (const r of snapshot.actionResults ?? []) {
-      if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.ok !== "boolean") continue;
-      this.sql.exec("UPDATE actions SET state = ?, result = ?, done_at = ? WHERE id = ?",
-        r.ok ? "done" : "failed", typeof r.text === "string" ? r.text.slice(0, ACTION_RESULT_LIMIT) : null, now.toISOString(), r.id);
+    if (vox) {
+      this.sql.exec(`INSERT INTO vox (id, at, data) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET at = excluded.at, data = excluded.data`,
+        vox.at, JSON.stringify(vox));
     }
+    this.applyResults(snapshot.actionResults ?? [], now);
     const cutoff = new Date(now.getTime() - KEEP_EVENTS_DAYS * 86_400_000).toISOString();
     this.sql.exec("DELETE FROM events WHERE at < ?", cutoff);
     return { ok: true, lastEventId: last, actions: this.pendingActions(now) };
@@ -198,6 +231,12 @@ export class BoardStore {
   /** The Growth view's series from the newest runner push that carried them (runner/src/metrics.ts), or null. */
   metrics(): unknown {
     const row = this.sql.exec("SELECT data FROM metrics WHERE id = 1").toArray()[0];
+    return row ? JSON.parse(String(row.data)) : null;
+  }
+
+  /** The Vox view's notebook from the newest runner push that carried it (runner/src/voxNotebook.ts), or null. */
+  vox(): unknown {
+    const row = this.sql.exec("SELECT data FROM vox WHERE id = 1").toArray()[0];
     return row ? JSON.parse(String(row.data)) : null;
   }
 
@@ -281,6 +320,8 @@ interface CheckedSnapshot {
   github: { at: string } & Record<string, unknown> | null;
   /** Absent from runners that predate the Growth view, and null when unchanged since their last push. */
   metrics?: { at: string } & Record<string, unknown> | null;
+  /** The Vox notebook; absent from older runners, null when unchanged. */
+  vox?: { at: string } & Record<string, unknown> | null;
   /** How the actions from the board's last answer went (runners from before task actions don't send it). */
   actionResults?: { id: unknown; ok: unknown; text?: unknown }[];
   [key: string]: unknown;
@@ -313,6 +354,11 @@ function checkSnapshot(raw: unknown): CheckedSnapshot {
     const m = s.metrics as Record<string, unknown>;
     if (!m || typeof m !== "object" || Array.isArray(m) || typeof m.at !== "string" || Number.isNaN(Date.parse(m.at))
       || !Array.isArray(m.apps) || !Array.isArray(m.sites) || !m.credits || typeof m.credits !== "object") fail("bad metrics");
+  }
+  if (s.vox !== undefined && s.vox !== null) {
+    const v = s.vox as Record<string, unknown>;
+    if (!v || typeof v !== "object" || Array.isArray(v) || typeof v.at !== "string" || Number.isNaN(Date.parse(v.at))
+      || !Array.isArray(v.notes) || !Array.isArray(v.actions) || !Array.isArray(v.themes) || !Array.isArray(v.review)) fail("bad vox");
   }
   return s as unknown as CheckedSnapshot;
 }
@@ -362,4 +408,9 @@ function checkArtifacts(raw: unknown): ArtifactList {
     };
   });
   return { v: 1, at: new Date(Date.parse(body.at as string)).toISOString(), artifacts };
+}
+
+/** The Mac-only kinds as an SQL list (constants, so quoting them inline is safe). */
+function macKinds(): string {
+  return MAC_ACTION_KINDS.map(k => `'${k}'`).join(", ");
 }

@@ -1,6 +1,7 @@
-import type { AgentRun, Builder, ConcernVerdict, ReviewInput, ReviseInput, SecurityReview, SecurityReviewInput, TriageInput, VerifyInput } from "./builder.js";
+import type { IssueMatch, MatchInput } from "./issueHygiene.js";
+import type { AgentRun, Builder, ConcernVerdict, FollowUpInput, FollowUpVerdict, ReviewInput, ReviseInput, SecurityReview, SecurityReviewInput, TriageInput, VerifyInput } from "./builder.js";
 import { UsageLimitError } from "./errors.js";
-import type { ReleaseNotes, ReleaseNotesInput } from "./launch.js";
+import type { ReleaseNotes, ReleaseNotesInput, WhatsNewTranslationInput } from "./launch.js";
 import type { Review, TriageResult } from "./builder.js";
 
 /**
@@ -14,7 +15,7 @@ export const ENGINE_NAMES: EngineName[] = ["claude", "codex"];
 export interface EngineChoice {
   /** implement and revise */
   build: EngineName;
-  /** review, verify and the security pass */
+  /** review, verify, the security pass and judging follow-ups */
   review: EngineName;
 }
 
@@ -104,11 +105,23 @@ export class RoutedBuilder implements Builder {
     return this.route("review", b => b.securityReview?.(input));
   }
 
+  judgeFollowUps(input: FollowUpInput): Promise<FollowUpVerdict[]> {
+    return this.route("review", b => b.judgeFollowUps?.(input));
+  }
+
   triage(input: TriageInput): Promise<TriageResult> {
     return this.route("build", b => b.triage(input));
   }
 
+  matchIssues(input: MatchInput): Promise<IssueMatch[]> {
+    return this.route("build", async b => b.matchIssues ? b.matchIssues(input) : []);
+  }
+
   releaseNotes(input: ReleaseNotesInput): Promise<ReleaseNotes> {
     return this.route("build", b => b.releaseNotes?.(input));
+  }
+
+  translateWhatsNew(input: WhatsNewTranslationInput): Promise<Record<string, string>> {
+    return this.route("build", b => b.translateWhatsNew?.(input));
   }
 }

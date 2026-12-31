@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { asoApps, validateConfig, type AsoAppConfig } from "./config.js";
-import { applyHint, AsoTrain, boardCells, brandOf, brandWarnings, changedFields, editableAppInfo, failureNotice, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, TRANSIENT_ASC, type AsoClient, type Listing } from "./aso.js";
+import { applyHint, AsoTrain, boardCells, draftProblems, withLastMeasured, brandOf, brandWarnings, changedFields, editableAppInfo, failureNotice, movers, parseProposal, pickVersions, reportText, snapshotsByDay, splitMessage, TRANSIENT_ASC, type AsoClient, type Listing } from "./aso.js";
 import type { AgentJsonInput } from "./builder.js";
 import { Store } from "./store.js";
 import { FakeGitHub, FakeRepo, testConfig } from "./testing.js";
@@ -21,6 +21,8 @@ class FakeTracker implements AsoClient {
   listings: unknown = [{ locale: "en-US", name: CURRENT.name, subtitle: CURRENT.subtitle, keywords: CURRENT.keywords, promotional_text: CURRENT.promotionalText, fetched_at: "2026-11-20T00:00:00Z" }];
   options: unknown[] = [];
   fail: Record<string, string> = {};
+  /** What the `health` tool answers (all well by default). */
+  health: unknown = { at: "", stores: {}, apps: [], databaseBytes: 0, warnings: [] };
   /** Board rows the tracker has after a keywords_import (it measures what it imports). */
   imported: Row[] = [];
   async call(tool: string, args: Record<string, unknown>, options: { wait?: boolean } = {}) {
@@ -28,6 +30,7 @@ class FakeTracker implements AsoClient {
     if (tool === "keywords_import" && this.imported.length) this.board.concepts[0].cells.push(...board(this.imported).concepts[0].cells);
     if (this.fail[tool]) throw new Error(this.fail[tool]);
     if (tool === "board_get") return this.board;
+    if (tool === "health") return this.health;
     if (tool === "listing_get") return this.listings;
     if (tool === "audit_get") return { options: this.options };
     if (tool === "audit.option.add") {
@@ -46,6 +49,8 @@ class FakeAsc {
   /** The live version: 3.0.1 until a test releases the next one. */
   liveVersion = "3.0.1";
   fail: string | null = null;
+  versionLocales = ["en-US"];
+  infoLocales = ["en-US"];
   async run(args: string[]) {
     this.calls.push(args);
     if (this.fail && args.join(" ").includes(this.fail)) return { ok: false, stdout: "", stderr: "Forbidden" };
@@ -57,6 +62,14 @@ class FakeAsc {
         ...(this.editable ? [{ id: "v310", attributes: attrs("3.1.0", "PREPARE_FOR_SUBMISSION", "2026-11-25T11:00:00Z") }] : []),
       ] }) };
     }
+    if (args[0] === "localizations" && args[1] === "list") {
+      return { ok: true, stderr: "", stdout: JSON.stringify({ data: this.versionLocales.map(locale => ({ id: `vl-${locale}`, attributes: { locale, description: `${locale} description`, supportUrl: "https://gitsync.md/support" } })) }) };
+    }
+    if (args[0] === "localizations" && args[1] === "create") this.versionLocales.push(args[args.indexOf("--locale") + 1]);
+    if (args[0] === "api" && args[1] === "GET") {
+      return { ok: true, stderr: "", stdout: JSON.stringify({ data: this.infoLocales.map(locale => ({ id: `il-${locale}`, attributes: { locale, name: "GitSync.md: Git Client", privacyPolicyUrl: "https://gitsync.md/privacy" } })) }) };
+    }
+    if (args[0] === "api" && args[1] === "POST") return { ok: true, stderr: "", stdout: "{}" };
     if (args[0] === "apps") {
       return { ok: true, stderr: "", stdout: JSON.stringify({ data: [
         { id: "info-live", attributes: { state: "READY_FOR_DISTRIBUTION" } }, ...(this.editable ? [{ id: "info-next", attributes: { state: "PREPARE_FOR_SUBMISSION" } }] : []),
@@ -64,7 +77,7 @@ class FakeAsc {
     }
     return { ok: true, stderr: "", stdout: "{}" };
   }
-  writes() { return this.calls.filter(c => c[0] === "localizations").map(c => c.slice(0, -2).join(" ")); }
+  writes() { return this.calls.filter(c => (c[0] === "localizations" && c[1] !== "list") || (c[0] === "api" && c[1] !== "GET")).map(c => c.slice(0, -2).join(" ")); }
 }
 
 function setup(aso: Partial<AsoAppConfig> = {}, at = "2026-11-23T09:00:00") {
@@ -182,9 +195,20 @@ test("parseProposal keeps the brand and Apple's limits, falling back field by fi
   assert.equal(same.action, "skip");
 });
 
+test("parseProposal keeps a field whose rewrite drops one of the app's mustKeep phrases", () => {
+  const live = { ...CURRENT, promotionalText: "Now on Apple Watch: sync from your wrist." };
+  const p = parseProposal({ action: "propose", reason: "", rationale: "r", ...live, keywords: "git,notes", promotionalText: "Sync your notes everywhere.", newPhrases: [] }, live, ["Apple Watch"]);
+  assert.equal(p.promotionalText, live.promotionalText);
+  assert.equal(p.keywords, "git,notes", "other fields still change");
+  assert.match(p.dropped?.join("\n") ?? "", /drops "Apple Watch"/);
+  const free = parseProposal({ action: "propose", reason: "", rationale: "r", ...live, promotionalText: "Sync your notes everywhere.", newPhrases: [] }, live);
+  assert.equal(free.promotionalText, "Sync your notes everywhere.", "without mustKeep nothing is held on the App Store");
+});
+
 test("research measures the draft and new phrases in the tracker and posts the diff to the staff channel only", async () => {
   const { train, tracker, posts, agents, app, store, setOutput, repo } = setup({ notes: "Keep it about notes." });
   store.setCursor("aso:6758960270:report", "2026-11-23");
+  store.setCursor(`content:${app.owner}/${app.repo}:ai:aso`.toLowerCase(), JSON.stringify({ day: "2026-11-23", hints: "AI answers call it a Git client for Obsidian." }));
   tracker.board = board([{ text: "github", rank: 30, volume: 88, inListing: true, checkedAt: "2026-11-23T07:00:00" }]);
   setOutput({
     action: "propose", reason: "", rationale: "Trade low-demand words for git notes.",
@@ -202,6 +226,7 @@ test("research measures the draft and new phrases in the tracker and posts the d
   assert.equal(agents[0].tools, "Read,Grep,Glob");
   assert.match(agents[0].system, /Keep it about notes/);
   assert.match(agents[0].prompt, /github \| #30 \| 88 \| 40 \| in listing/);
+  assert.match(agents[0].prompt, /2026-11-23 AI visibility audit[\s\S]*Git client for Obsidian/);
   assert.ok(repo.calls.some(c => c.startsWith("remove aso__research-")), "the checkout is removed");
   assert.equal(result.proposal.keywords, "github,markdown,vault", "the tracker's fitted keyword field");
   const text = posts.join("\n");
@@ -406,10 +431,52 @@ test("on its own (apply), a proposal is applied without reactions, replaces one 
   t.asc.liveVersion = "3.1.0";
   await t.train.poll();
   assert.ok(t.train.history(t.app)[0].liveAt, "noticed the version going live");
-  t.setNow("2026-12-14T09:00:00");
-  t.store.setCursor("aso:6758960270:report", "2026-12-14");
+  t.setNow("2026-12-15T09:00:00");
+  assert.equal(t.train.researchDue(t.app), false, "two weeks live is still being measured");
+  t.setNow("2026-12-19T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true, "18 days live is enough to judge");
   await t.train.maybeResearch(t.app);
   assert.match(t.agents.at(-1)!.prompt, /Listing changes isobot made.*\n- 2026-11-30: name, keywords, promotionalText .*live since 2026-12-01; 2026-11-29 → 2026-12-14: ranked 1→1, top 10 0→1.*Up: git notes #80→#9/s);
+});
+
+test("researchFrom holds listing research until its day", () => {
+  const t = setup({ autonomy: "apply", researchFrom: "2026-11-25" }, "2026-11-24T09:00:00");
+  assert.equal(t.train.researchDue(t.app), false);
+  t.setNow("2026-11-25T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true);
+});
+
+test("the measuring window counts searched fields only, bounds an unreleased version, and can be turned off", () => {
+  const t = setup({ autonomy: "apply" }, "2026-11-24T09:00:00");
+  const history = (e: object) => t.store.setCursor("aso:6758960270:history", JSON.stringify([{ at: "2026-11-20T09:00:00", draft: DRAFT, ...e }]));
+  history({ fields: ["promotionalText"] });
+  assert.equal(t.train.researchDue(t.app), true, "promotional text isn't searched");
+  history({ fields: ["keywords"], version: "3.1.0" });
+  assert.equal(t.train.researchDue(t.app), false, "staged but not live yet");
+  t.setNow("2026-12-09T09:00:00");
+  assert.equal(t.train.researchDue(t.app), true, "a version that never went live doesn't block for good");
+  history({ fields: ["keywords"], version: "3.1.0", liveAt: "2026-12-01T09:00:00" });
+  assert.equal(t.train.researchDue(t.app), false);
+  t.config.aso!.measureDays = 0;
+  assert.equal(t.train.researchDue(t.app), true, "off");
+});
+
+test("the weekly App Store release takes the approved keywords and name onto the version it just staged", async () => {
+  const t = setup({ autonomy: "apply" });
+  t.store.setCursor("aso:6758960270:report", "2026-11-23");
+  t.setOutput(DRAFT);
+  await t.train.maybeResearch(t.app);
+  assert.equal(t.train.pending(t.app)!.state, "approved", "promotional text live, the rest waits for a version");
+  const [owner, repo] = REPO.split("/");
+  assert.equal(await t.train.applyToStagedVersion("someone", "else"), null, "a repo without ASO has nothing");
+
+  // The release staged its version: the draft goes onto it before submission.
+  t.asc.editable = true;
+  const line = await t.train.applyToStagedVersion(owner.toUpperCase(), repo);
+  assert.match(line!, /set on 3\.1\.0/);
+  assert.ok(t.asc.writes().some(w => w.includes("--keywords")));
+  assert.equal(t.train.pending(t.app)!.state, "done");
+  assert.equal(await t.train.applyToStagedVersion(owner, repo), null, "once applied, the next release has nothing to add");
 });
 
 test("a proposal never adds other companies' names, but keeps ones the live listing already has", () => {
@@ -435,4 +502,80 @@ test("an apply failure with no answer from App Store Connect is posted only when
   const real = "asc localizations update failed: Forbidden";
   assert.equal(failureNotice({}, real).quiet, false, "a real error is posted the first time");
   assert.equal(failureNotice({ lastError: real }, real).quiet, true);
+});
+
+test("an owner's draft: checked, approved at once, kept from research, and put on the version the release train stages, extra locale included", async () => {
+  const t = setup({ autonomy: "apply" });
+  assert.deepEqual(draftProblems({ subtitle: "x".repeat(31), keywords: "a, b", extraLocales: { "Spanish": {} } }), [
+    "subtitle is 31 characters (at most 30)", "keywords have spaces after commas, which waste characters", "Spanish isn't an App Store locale code (like es-MX)",
+  ]);
+  await assert.rejects(t.train.setDraft(t.app, { keywords: "a, b" }, "cli"), /doesn't fit/);
+  await assert.rejects(t.train.setDraft(t.app, { subtitle: CURRENT.subtitle }, "cli"), /same as the live listing/);
+
+  await t.train.setDraft(t.app, { subtitle: "New subtitle here", keywords: "word,another", note: "Search is flat; browse fell.",
+    extraLocales: { "es-MX": { subtitle: "Second subtitle", keywords: "more,words,here" } } }, "cli");
+  const p = t.train.pending(t.app)!;
+  assert.equal(p.state, "approved");
+  assert.deepEqual(p.draft, { ...CURRENT, subtitle: "New subtitle here", keywords: "word,another" }, "fields left out stay as they are live");
+  assert.match(t.posts.at(-2)!, /the owner's draft\. Search is flat; browse fell\.\n- Subtitle: Git sync for notes → New subtitle here[\s\S]*- es-MX: subtitle Second subtitle · keywords more,words,here/);
+  assert.match(t.posts.at(-1)!, /The subtitle, keywords and es-MX listing wait for the next App Store version/);
+  assert.equal(JSON.parse(t.store.cursor("aso:6758960270:proposal")!).reason, "Search is flat; browse fell.", "the next research sees why");
+  t.store.setCursor("aso:6758960270:report", "2026-11-23");
+  assert.equal(t.train.researchDue(t.app), false, "research doesn't draft over the owner's draft, even on its own");
+
+  assert.equal(await t.train.applyToStagedVersion("someone", "else"), null, "another app");
+  // The release train stages 3.1.0: the version and a new app info are editable, as App Store Connect has them.
+  t.asc.editable = true;
+  const done = await t.train.applyToStagedVersion("codybontecou", "GitSync.md");
+  assert.match(done!, /The subtitle, keywords and es-MX listing are set on 3\.1\.0 \(prepare for submission\)/);
+  assert.deepEqual(t.asc.writes(), [
+    "localizations update --version v310 --locale en-US --keywords word,another",
+    "localizations update --type app-info --app 6758960270 --app-info info-next --locale en-US --subtitle New subtitle here",
+    "localizations create --version v310 --locale es-MX --description en-US description --if-exists update --keywords more,words,here --support-url https://gitsync.md/support",
+    `api POST /v1/appInfoLocalizations --confirm --body ${JSON.stringify({ data: { type: "appInfoLocalizations", attributes: { locale: "es-MX", name: "GitSync.md: Git Client", subtitle: "Second subtitle", privacyPolicyUrl: "https://gitsync.md/privacy" }, relationships: { appInfo: { data: { type: "appInfos", id: "info-next" } } } } })}`,
+  ]);
+  assert.equal(t.train.pending(t.app)!.state, "done");
+  assert.deepEqual(t.train.history(t.app).map(e => e.version), ["3.1.0"]);
+  assert.equal(await t.train.applyToStagedVersion("codybontecou", "GitSync.md"), null, "done is done");
+});
+
+test("research reads the last measured rank, dated, when the tracker's latest check failed", () => {
+  const cells = boardCells(board([
+    { text: "git sync", rank: 3, checkedAt: "2026-12-20T10:00:00" },
+    { text: "git client", rank: null, checkedAt: "2026-12-20T10:00:00", error: "Not attempted: Apple rate limit" },
+    { text: "never measured", rank: null, checkedAt: "2026-12-20T10:00:00", error: "Not attempted: Apple rate limit" },
+  ]));
+  const last = new Map([["us|git client", { day: "2026-12-15", rank: 11, volume: 68 }]]);
+  const r = withLastMeasured(cells, last);
+  assert.equal(r.stale, 1);
+  assert.equal(r.failure, "Not attempted: Apple rate limit");
+  assert.deepEqual(r.cells.map(c => [c.text, c.rank, c.measuredOn ?? null]), [["git sync", 3, null], ["git client", 11, "2026-12-15"]]);
+});
+
+test("each pass reads the tracker's health: a stall is posted once, kept in a shared cursor, and told to research", async () => {
+  const t = setup({ autonomy: "apply" }, "2026-12-21T10:00:00");
+  const health = {
+    at: "2026-12-21T10:00:00Z",
+    stores: { appstore: { pausedUntil: null, blockStreak: 2, lastSuccessAt: "2026-12-14T23:10:00Z", lastFailure: { at: "2026-12-21T09:00:00Z", error: "The App Store is rate-limiting this computer." }, last24h: { ok: 0, failed: 384, skipped: 1000 } } },
+    apps: [], databaseBytes: 1, warnings: [],
+  };
+  t.tracker.health = health;
+  await t.train.checkTracker();
+  assert.equal(t.posts.filter(p => /ASO Tracker/.test(p)).length, 1);
+  assert.match(t.posts.at(-1)!, /App Store searches haven't gone through since 2026-12-14 23:10 UTC/);
+  assert.ok(t.store.cursor("aso:tracker:health"), "kept for the board and the other runners");
+  assert.match(t.train.trackerLine(), /^tracker ⚠️ App Store searches/);
+  await t.train.checkTracker();
+  assert.equal(t.posts.filter(p => /ASO Tracker/.test(p)).length, 1, "not again within the day");
+
+  t.store.setCursor("aso:6758960270:report", "2026-12-21");
+  t.setOutput(DRAFT);
+  await t.train.maybeResearch(t.app);
+  assert.match(t.agents.at(-1)!.prompt, /ASO Tracker problems right now \(ranks below may be days old[\s\S]*- App Store searches haven't gone through/);
+
+  // A tracker too old to have the tool: the pass goes on, and it counts as a failed read.
+  t.tracker.health = { ok: true };
+  await t.train.checkTracker();
+  assert.equal(t.train.trackerState()!.failures, 1);
+  assert.match(t.train.trackerState()!.lastError!, /older than its health tool/);
 });

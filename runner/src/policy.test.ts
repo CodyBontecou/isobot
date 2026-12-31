@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import path from "node:path";
-import { loadConfig, type RepoPolicy } from "./config.js";
+import type { RepoPolicy } from "./config.js";
 import { evaluateGate, matchesGlob, reviewStopReason, skipMarkers, type GateInput } from "./policy.js";
 import type { Review } from "./builder.js";
+import { loadSetup } from "./testing.js";
 
 const policy: RepoPolicy = {
   autonomy: "merge", checks: ["npm test"], protectedPaths: [".github/**", "**/*auth*/**", "**/Info.plist"],
@@ -69,7 +70,7 @@ test("adding tests is not treated as weakening them", () => {
 });
 
 test("the default protected paths cover only agent instructions and tooling config", () => {
-  const globs = loadConfig(path.join(import.meta.dirname, "..", "config", "isobot.json")).defaults.protectedPaths;
+  const globs = loadSetup(path.join(import.meta.dirname, "..", "config", "isobot.json")).defaults.protectedPaths;
   const isProtected = (file: string) => globs.some(glob => matchesGlob(file, glob));
   for (const file of [
     ".claude/settings.json", "CLAUDE.md", "apps/web/AGENTS.md", "REVIEW.md", ".mcp.json", ".gitmodules", ".husky/pre-commit",

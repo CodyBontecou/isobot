@@ -47,6 +47,8 @@ export interface Heartbeat {
   lastCycleError: string | null;
   /** The load governor's last decision (governor.ts), when it's on. */
   governor?: { mode: string; limit: number; ceiling: number; paused: boolean; why: string };
+  /** Set when this is another Mac's runner, read from the watchdog (shownHeartbeat): the runner that leads. */
+  runner?: string;
 }
 
 export function writeHeartbeat(home: string, beat: Heartbeat): void {
@@ -57,6 +59,28 @@ export function writeHeartbeat(home: string, beat: Heartbeat): void {
 
 export function readHeartbeat(home: string): Heartbeat | null {
   try { return JSON.parse(readFileSync(path.join(home, "heartbeat.json"), "utf8")) as Heartbeat; } catch { return null; }
+}
+
+/**
+ * The heartbeat a Mac shows (status, queue): its own runner's while that one is fresh. Otherwise, when the watchdog is
+ * set, the leader's last healthy ping (only a healthy leader pings), so a Mac whose own runner is off, e.g. the
+ * MacBook, still sees the runner that leads instead of its own old heartbeat.json. Never throws.
+ */
+export async function shownHeartbeat(local: Heartbeat | null, aliveMs: number,
+  watchdog: (() => Promise<{ lastPing?: number | null; lease?: { holder: string } | null }>) | null,
+  now = Date.now()): Promise<Heartbeat | null> {
+  const age = heartbeatAge(local, now);
+  if (!watchdog || (age !== null && age < aliveMs)) return local;
+  try {
+    const { lastPing, lease } = await watchdog();
+    if (!lastPing || (local && Date.parse(local.at) >= lastPing)) return local;
+    return {
+      at: new Date(lastPing).toISOString(), pid: 0, activeJobs: [], queued: 0, buildsPausedUntil: null,
+      manuallyPaused: false, lastTriageAt: null, lastCycleError: null, runner: lease?.holder ?? "leader",
+    };
+  } catch {
+    return local;
+  }
 }
 
 /** Whether a heartbeat is recent enough to believe the runner is alive and cycling. */

@@ -13,7 +13,7 @@ Only prices move. Which products exist, trials, offers and the paywall stay the 
    options. The first snapshot is the baseline. The price isobot first sees is each product's **anchor**, and the
    bounds are relative to it. A price someone changes by hand (App Store Connect, Play Console) is recorded as an
    outside change and posted, so no measurement window ever straddles one.
-2. **Measure.** The measure is **value per first download**: lifetime proceeds, plus each new paid subscription's
+2. **Measure.** The measure is **value per first download**: lifetime proceeds (and an upfront price, while an app had one), plus each new paid subscription's
    first payment × the paid periods a subscriber is expected to stay (`expectedPeriods`, default week 8, month 5,
    year 1.5), after the store's fee (`fee`, 15%). A free trial's conversion counts on the day the trial started,
    because that day's price is what it converts at. The App Store side uses Apple's Sales and Trends and subscription
@@ -59,6 +59,10 @@ Enforced by the runner, whatever the decision says:
   don't block it.
 - **Price points:** App Store prices are checked against Apple's price points before anything is written (a dry run
   for subscriptions, the price point list for in-app purchases).
+
+The [growth loop](growth.md) measures product changes on the same number. While one of its proceeds bets is live and
+unjudged on a store, that app's price decisions wait; after its verdict the pricing train goes first. The decision run
+also reads the growth review's note for it, when there is one.
 
 ## Stopping it
 

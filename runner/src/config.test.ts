@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applyLiveConfig, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, validateConfig, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, areaOn, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, SWITCHABLE, validateConfig, type RunnerConfig } from "./config.js";
+import { exampleConfig } from "./testing.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
   const config = loadConfig();
@@ -8,10 +9,25 @@ test("the shipped config is valid and lets every app repo merge behind its check
   assert.ok(repos.length >= 7);
   for (const { owner, repo } of repos) {
     const policy = policyFor(config, `${owner}/${repo}`);
+    assert.ok(policy.checks.length > 0);
+    // Tether has no tests and no GitHub CI: the runner's build checks are its only gate, so it merges only the
+    // owner's own work and never anyone else's.
+    if (`${owner}/${repo}` === "isolated-tech/tether") {
+      assert.equal(policy.autonomy, "pr");
+      assert.equal(policy.ownerAutonomy, "merge");
+      assert.equal(policy.requireCi, false);
+      continue;
+    }
+    // An app the owner merges themselves: every app added in `runner managed` starts here (Loupecut too). Promote one
+    // once its isobot PRs need no changes.
+    if (repo !== "isobot" && policy.autonomy === "pr") {
+      assert.equal(policy.ownerAutonomy ?? policy.autonomy, "pr");
+      assert.ok(policy.requireCi);
+      continue;
+    }
     // isobot itself merges only the owner's own work (isobot:auto added by the owner); anything else waits for them.
     assert.equal(policy.autonomy, repo === "isobot" ? "pr" : "merge");
     if (repo === "isobot") assert.equal(policy.ownerAutonomy, "merge");
-    assert.ok(policy.checks.length > 0);
     assert.ok(policy.requireCi);
   }
   assert.equal(config.discordCategories["gitsync.md"], "codybontecou/GitSync.md");
@@ -19,7 +35,7 @@ test("the shipped config is valid and lets every app repo merge behind its check
 });
 
 test("repos not listed in the config are off", () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   assert.equal(policyFor(config, "someone/else").autonomy, "off");
   assert.equal(policyFor(config, "CODYBONTECOU/TIME.MD").autonomy, "merge");
 });
@@ -42,15 +58,15 @@ test("merge autonomy without checks is rejected", () => {
 });
 
 test("beta post settings are checked", () => {
-  const config: RunnerConfig = loadConfig();
+  const config: RunnerConfig = exampleConfig();
   config.betas = { everyMinutes: 1 };
   assert.throws(() => validateConfig(config), /betas\.everyMinutes/);
   config.betas = {};
-  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "general" };
+  config.repos["codybontecou/time.md"].betas = { channelId: "general" };
   assert.throws(() => validateConfig(config), /betas\.channelId must be a Discord channel id/);
-  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "1498086728475480226", appId: "6754865693", packageName: "not a package" };
+  config.repos["codybontecou/time.md"].betas = { channelId: "1498086728475480226", appId: "6754865693", packageName: "not a package" };
   assert.throws(() => validateConfig(config), /betas\.packageName/);
-  config.repos["codybontecou/Instarep.ly"].betas = { channelId: "1498086728475480226", appId: "6754865693", joinUrl: "https://testflight.apple.com/join/abc" };
+  config.repos["codybontecou/time.md"].betas = { channelId: "1498086728475480226", appId: "6754865693", joinUrl: "https://testflight.apple.com/join/abc" };
   assert.doesNotThrow(() => validateConfig(config));
 });
 
@@ -107,7 +123,8 @@ test("vox config is validated", () => {
 test("App Store config is validated", () => {
   const config = loadConfig();
   assert.equal(config.appStore?.apps["6758960270"], "codybontecou/GitSync.md");
-  const ok = { ...config, appStore: { apps: { "123456": "codybontecou/vox.md" }, countries: ["us"] } } as RunnerConfig;
+  // appleAds names apps of the shipped list, which this replaces.
+  const ok = { ...config, appleAds: undefined, appStore: { apps: { "123456": "codybontecou/vox.md" }, countries: ["us"] } } as RunnerConfig;
   assert.doesNotThrow(() => validateConfig(ok));
   assert.throws(() => validateConfig({ ...ok, appStore: { apps: {}, countries: ["us"] } }), /at least one app/);
   assert.throws(() => validateConfig({ ...ok, appStore: { apps: { "vox": "codybontecou/vox.md" }, countries: ["us"] } }), /numeric App Store id/);
@@ -210,10 +227,60 @@ test("the control role leads with the watchdog's lease and builds only when told
   const base = { ISOBOT_GITHUB_TOKEN: "t", ISOBOT_HEARTBEAT_URL: "https://w.example/ping/abc" };
   const control = loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control" });
   assert.equal(control.role, "control");
-  assert.equal(control.builds, false);
-  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control", ISOBOT_BUILDS: "on" }).builds, true);
-  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto" }).builds, true);
-  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "off" }).builds, false);
+  assert.equal(control.builds, "off");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "control", ISOBOT_BUILDS: "on" }).builds, "on");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto" }).builds, "on");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "off" }).builds, "off");
+  assert.equal(loadEnvironment({ ...base, ISOBOT_RUNNER_ROLE: "auto", ISOBOT_BUILDS: "parity" }).builds, "parity");
   assert.throws(() => loadEnvironment({ ...base, ISOBOT_BUILDS: "sometimes" }), /ISOBOT_BUILDS/);
   assert.throws(() => loadEnvironment({ ISOBOT_GITHUB_TOKEN: "t", ISOBOT_RUNNER_ROLE: "control" }), /needs ISOBOT_HEARTBEAT_URL/);
+});
+
+test("time.md is retired: its Discord tickets go to screentime.md, which replaced it", () => {
+  const config = loadConfig();
+  assert.equal(policyFor(config, "codybontecou/time.md").autonomy, "off");
+  assert.equal(config.discordCategories["time.md"], "codybontecou/screentime.md");
+});
+
+test("every job device has a command that installs the app (screentime.md had none for iOS, so its tests failed at launch)", () => {
+  const missing = Object.entries(loadConfig().repos).flatMap(([name, policy]) =>
+    (["ios", "android"] as const).filter(p => policy.devices?.[p] && !policy.devices[p]!.install).map(p => `${name.toLowerCase()} ${p}`));
+  assert.deepEqual(missing, []);
+});
+
+test("devices.<platform>.builds is checked", () => {
+  const withBuilds = (builds: unknown) => {
+    const config = loadConfig();
+    config.repos["codybontecou/screentime.md"].devices!.ios!.builds = builds as never;
+    return () => validateConfig(config);
+  };
+  assert.doesNotThrow(withBuilds([{ tests: ["a"], install: "make a" }]));
+  assert.throws(withBuilds([{ tests: [], install: "make a" }]), /builds needs tests/);
+  assert.throws(withBuilds([{ tests: ["a.yaml"], install: "make a" }]), /builds needs tests/);
+  assert.throws(withBuilds([{ tests: ["a"], install: " " }]), /builds needs install/);
+  assert.throws(withBuilds([{ tests: ["a"], install: "x" }, { tests: ["a"], install: "y" }]), /names a twice/);
+});
+
+test("a switched-off area stops acting but keeps its setup", () => {
+  const config = loadConfig();
+  const name = "codybontecou/health-md";
+  delete config.repos[name].off;
+  delete config.repos[name].watch;
+  const before = structuredClone(config.repos[name]);
+  config.repos[name].off = [...SWITCHABLE];
+  validateConfig(config);
+  const policy = policyFor(config, name);
+  for (const key of ["train", "playTrain", "siteAudit", "growth", "parity"] as const) assert.equal(policy[key], undefined, key);
+  assert.equal(policy.content!.perWeek, 0, "no new pieces, but filed ones still have their content policy");
+  assert.deepEqual([policy.aso!.autonomy, policy.aso!.play!.autonomy, policy.pricing!.autonomy], ["report", "report", "report"], "numbers are still read");
+  assert.equal(policy.autonomy, "merge", "builds go on");
+  assert.equal(areaOn(config, "CODYBONTECOU/health-md", "security"), false);
+  delete config.repos[name].off;
+  assert.deepEqual(config.repos[name], before);
+  config.repos[name].off = ["seo"];
+  config.repos[name].watch = ["seo"];
+  assert.throws(() => validateConfig(config), /watch must list areas/);
+  delete config.repos[name].watch;
+  config.repos[name].off = ["builds" as never];
+  assert.throws(() => validateConfig(config), /off must list areas/);
 });

@@ -7,6 +7,12 @@ test("model failures are classified by cause", () => {
   assert.ok(classifyModelFailure("You've hit your limit · resets 3pm") instanceof UsageLimitError);
   assert.ok(classifyModelFailure("API Error: 529 overloaded") instanceof TransientError);
   assert.ok(classifyModelFailure("Invalid API key · Please run /login") instanceof TransientError);
+  // A session id with "4529" in it is not an Anthropic 529 (vox.md#394 retried this as "Claude unavailable" for hours).
+  const lostSession = classifyModelFailure("Claude Code exited 1 without a result: Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted.\nNo conversation found with session ID: 7660c51f-25c9-4529-a76d-59fd7ee06b05");
+  assert.ok(!(lostSession instanceof TransientError));
+  assert.match(lostSession.message, /No conversation found/);
+  assert.ok(classifyModelFailure("API Error: 529 {\"type\":\"error\"}") instanceof TransientError);
+  assert.ok(classifyModelFailure("status 529") instanceof TransientError);
   const plain = classifyModelFailure("The task is ambiguous");
   assert.ok(!(plain instanceof TransientError));
 });

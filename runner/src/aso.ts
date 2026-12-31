@@ -1,9 +1,12 @@
-import { asoApps, type AsoAppConfig, type AsoLimits, type RunnerConfig } from "./config.js";
+import { growthBrief } from "./growth.js";
+import { areaOn, asoApps, type AsoAppConfig, type AsoLimits, type AsoPlayConfig, type RunnerConfig } from "./config.js";
 import type { AgentJsonInput } from "./builder.js";
 import { localDay, type ContentRepoOps } from "./content.js";
 import type { GitHubApi } from "./github.js";
 import type { AnalyticsView } from "./analytics.js";
 import { PLAY_FIELDS, type PlayField, type PlayListing, type PlayPublisher } from "./google.js";
+import { lostPhrases, mustKeepList, mustKeepRule } from "./listingKeep.js";
+import { nextTrackerState, trackerLine, type TrackerHealth, type TrackerState } from "./asoHealth.js";
 import { parsePlayProposal, playChanged, playFieldName, playProposalMessage, playRules, PLAY_PROPOSAL_SCHEMA, type PlayProposal } from "./play.js";
 import type { PlayAnalytics } from "./playAnalytics.js";
 import type { Store } from "./store.js";
@@ -67,6 +70,8 @@ export interface AsoDeps {
   agent(input: AgentJsonInput): Promise<{ output: unknown }>;
   /** Apple's App Store analytics (analytics.ts): the report's and research's conversion numbers. */
   analytics?: Pick<AnalyticsView, "weekLine"> & Partial<Pick<AnalyticsView, "changeLine">>;
+  /** Apple Ads (appleAds.ts): each App Store app's ads week, posted after its weekly report. */
+  appleAds?: { weekLine(appId: string): string | null };
   /** Google Play listings (Android Publisher), for Play apps. */
   play?: Pick<PlayPublisher, "listings" | "update">;
   /** Play Console's numbers (playAnalytics.ts), for Play apps. */
@@ -74,7 +79,7 @@ export interface AsoDeps {
   now?(): Date;
 }
 
-type App = { owner: string; repo: string; aso: AsoAppConfig; store?: "appstore" | "play" };
+type App = { owner: string; repo: string; aso: AsoAppConfig; store?: "appstore" | "play"; repoListing?: AsoPlayConfig["repoListing"] };
 const isPlay = (app: App) => app.store === "play";
 
 export interface Cell {
@@ -90,6 +95,8 @@ export interface Cell {
   inListing: boolean;
   checkedAt: string | null;
   error: string | null;
+  /** Set when the rank and demand are the last ones measured (isobot's day snapshots), from that local day. */
+  measuredOn?: string;
 }
 
 /** A day's measured ranks: `storefront|text` → [rank, volume]. */
@@ -123,6 +130,25 @@ export function snapshotsByDay(cells: Cell[]): Map<string, DaySnapshot> {
     days.set(day, snap);
   }
   return days;
+}
+
+/**
+ * The board's cells with a measurement: those checked fine as they are, and those whose latest check failed (or
+ * never ran) with the last rank and demand measured, when isobot's snapshots have one. `stale` counts the latter.
+ */
+export function withLastMeasured(cells: Cell[], last: Map<string, { day: string; rank: number | null; volume: number | null }>): { cells: Cell[]; stale: number; failure: string | null } {
+  const out: Cell[] = [];
+  let stale = 0;
+  let failure: string | null = null;
+  for (const c of cells) {
+    if (c.checkedAt && !c.error) { out.push(c); continue; }
+    failure ??= c.error;
+    const seen = last.get(cellKey(c.storefront, c.text));
+    if (!seen) continue;
+    stale++;
+    out.push({ ...c, rank: seen.rank, volume: c.volume ?? seen.volume, measuredOn: seen.day });
+  }
+  return { cells: out, stale, failure };
 }
 
 export interface Move { key: string; text: string; storefront: string; from: number | null; to: number | null; volume: number | null }
@@ -208,6 +234,8 @@ export interface Proposal extends Listing {
   reason: string;
   rationale: string;
   newPhrases: { text: string; concept: string }[];
+  /** Fields that fell back to the live text, and why (shown in the staff message). */
+  dropped?: string[];
 }
 
 const PROPOSAL_SCHEMA = {
@@ -236,7 +264,7 @@ const chars = (s: string) => [...s].length;
  * The model's proposal, made safe to measure: fields over Apple's limits or a name without the brand fall
  * back to the current value, so a bad field can't take the rest of the proposal with it.
  */
-export function parseProposal(value: unknown, current: Listing): Proposal {
+export function parseProposal(value: unknown, current: Listing, mustKeep: string[] = []): Proposal {
   const v = (value ?? {}) as Record<string, unknown>;
   const field = (key: keyof Listing) => {
     const text = String(v[key] ?? "").replace(/\s+/g, key === "keywords" ? "" : " ").trim();
@@ -267,10 +295,32 @@ export function parseProposal(value: unknown, current: Listing): Proposal {
     rationale: String(v.rationale ?? "").trim().slice(0, 3000),
     name, subtitle: noNewBrands("subtitle"), keywords: keywords || current.keywords, promotionalText: field("promotionalText"), newPhrases,
   };
+  const dropped = keepRequired(proposal, current, mustKeep);
+  if (dropped.length) proposal.dropped = dropped;
   if (proposal.action === "propose" && (["name", "subtitle", "keywords", "promotionalText"] as const).every(k => proposal[k] === current[k])) {
     return { ...proposal, action: "skip", reason: proposal.reason || "the proposal matched the current listing" };
   }
   return proposal;
+}
+
+const LISTING_FIELDS = ["name", "subtitle", "keywords", "promotionalText"] as const;
+
+/**
+ * Puts back the live text of every field that lost one of the app's must-keep phrases (`aso.mustKeep`,
+ * listingKeep.ts), judged on the whole draft so a phrase moved between fields still counts. Returns what it kept.
+ */
+export function keepRequired(draft: Listing, current: Listing, mustKeep: string[]): string[] {
+  const phrases = mustKeepList(mustKeep);
+  const out: string[] = [];
+  if (!phrases.length) return out;
+  for (const key of LISTING_FIELDS) {
+    const lost = lostPhrases(current[key], LISTING_FIELDS.map(k => draft[k]).join("\n"), phrases);
+    if (draft[key] !== current[key] && lost.length) {
+      out.push(`${FIELD_NAMES[key]} kept: it drops ${lost.map(p => `"${p}"`).join(", ")}, which the listing must keep`);
+      draft[key] = current[key];
+    }
+  }
+  return out;
 }
 
 /** The listing for one locale from a `listing_get` result. */
@@ -306,14 +356,15 @@ export function measuredOption(audit: unknown, draft: Pick<Listing, "name" | "su
   };
 }
 
-function proposalRules(app: string, notes: string | undefined): string {
+function proposalRules(app: string, notes: string | undefined, mustKeep: string[] = []): string {
   return `You are isobot's App Store optimization strategist for ${app}. Draft the next App Store listing text for one locale, to win App Store search placement that brings qualified downloads.
 How App Store search works, and the rules you must follow:
 - Apple indexes the app name (30 characters), the subtitle (30) and the keyword field (100 characters, comma-separated, no spaces needed). Words already in the name or subtitle gain nothing in the keyword field; don't repeat them, don't use plurals of words already present, and never use "app", category names or competitors' brand names (App Review guideline 2.3.7).
 - Promotional text (170 characters) is not indexed for search; it is the first thing a visitor reads, so write it for conversion. It is the only field that changes without a new app version.
 - Keep the brand at the start of the name exactly as it is now. Name and subtitle must read naturally to a person: no keyword lists.
 - Every claim must be true of the app. Check what the app actually does in this checkout (its source, README and existing App Store text); when you can't verify a capability, leave it out.
-How to read the data in the prompt: rank is the app's position in App Store search for that phrase (1 is the top; "—" means outside the first 200). Demand is ASO Tracker's 0-100 estimate from Apple's autocomplete and result relevance, not Apple's search volume. Difficulty is 0-100, from how established the top apps are. Phrases "in listing" are already covered by the current text.
+${mustKeepRule(mustKeepList(mustKeep))}
+How to read the data in the prompt: rank is the app's position in App Store search for that phrase (1 is the top; "—" means outside the first 200). Demand is ASO Tracker's 0-100 estimate: how many of the top 50 results use the phrase in their name or subtitle, plus a boost when Apple's autocomplete suggests it (often missing). It shows how many apps target the phrase, not how many people search for it, so never pick a phrase on it alone: a high number over results with almost no ratings usually means copycat apps. Weigh relevance, attainable rank and the app's own search impressions and installs first. Difficulty is 0-100, from how established the top apps are. Phrases "in listing" are already covered by the current text.
 Aim for phrases with real demand where the app is relevant and the difficulty is attainable. Free up keyword-field space held by words that rank nowhere and have little demand. Keep what already ranks well unless a clearly better phrase needs the room.
 List up to 20 newPhrases you want measured that aren't tracked yet (search phrases a person would type, lower case), each with a short concept label.
 In rationale, say what changes and why, per field, citing the measurements. Return action "skip" with the reason when the current listing is already the best you can justify.
@@ -324,6 +375,20 @@ export const APPROVE = "✅";
 export const REJECT = "🛑";
 /** An unanswered proposal expires after this many days. */
 const OPEN_DAYS = 14;
+
+/** The repo copy of a Play listing change (queueRepoSync): todo, then a PR (open), then done. */
+interface RepoSync {
+  state: "todo" | "open" | "done";
+  locale: string;
+  listing: PlayListing;
+  at: string;
+  /** An unmerged sync PR this one supersedes; closed before the new one opens. */
+  replaces?: number;
+  pr?: number;
+  sha?: string;
+  openedAt?: string;
+  lastError?: string;
+}
 
 /** A proposal on its way to App Store Connect: `aso:<appId>:apply`. */
 export interface PendingListing {
@@ -346,6 +411,50 @@ export interface PendingListing {
   lastError?: string;
   /** A transient error seen once and not reported yet: it's only posted if the next try fails the same way. */
   failing?: string;
+  /**
+   * More locales written onto the same version as the draft (only in an owner's draft, `aso <repo> set`). A
+   * storefront can index more than one locale (the US store also reads es-MX, for example), so a second locale
+   * holds words the main one has no room for. A missing locale is created, copying the description and URLs.
+   */
+  extraLocales?: Record<string, LocaleListing>;
+}
+
+/** Another locale's name, subtitle and keyword field; unset fields are left as they are (or copied when created). */
+export interface LocaleListing {
+  name?: string;
+  subtitle?: string;
+  keywords?: string;
+  /** The description for a locale that doesn't exist yet; without it, the description of `copyFrom` is used. */
+  description?: string;
+  /** The locale a new localization copies its description, URLs and (app info) name from. Default: the draft's locale. */
+  copyFrom?: string;
+}
+
+/** An owner's draft for `aso <repo> set`: the fields to change (the rest stay as they are live) and any extra locales. */
+export interface OwnerDraft extends Partial<Listing> {
+  extraLocales?: Record<string, LocaleListing>;
+  /** Why: posted with the draft and shown to the next research run. */
+  note?: string;
+}
+
+/** Problems with an owner's draft: App Store length limits and keyword fields with spaces after commas. */
+export function draftProblems(draft: OwnerDraft): string[] {
+  const out: string[] = [];
+  const check = (where: string, fields: Partial<Listing>) => {
+    for (const key of Object.keys(LIMITS) as (keyof Listing)[]) {
+      const value = fields[key];
+      if (typeof value !== "string") continue;
+      const length = [...value].length;
+      if (length > LIMITS[key]) out.push(`${where}${FIELD_NAMES[key].toLocaleLowerCase()} is ${length} characters (at most ${LIMITS[key]})`);
+      if (key === "keywords" && /,\s/.test(value)) out.push(`${where}keywords have spaces after commas, which waste characters`);
+    }
+  };
+  check("", draft);
+  for (const [locale, l] of Object.entries(draft.extraLocales ?? {})) {
+    if (!/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(locale)) out.push(`${locale} isn't an App Store locale code (like es-MX)`);
+    check(`${locale} `, l);
+  }
+  return out;
 }
 
 /** A Play proposal on its way to Google Play: `aso:<package>:apply`. */
@@ -427,10 +536,12 @@ export function editableAppInfo(json: unknown): string | null {
 }
 
 const DEFAULTS: Required<Omit<AsoLimits, "cli" | "appBinary" | "appPath" | "reportWeekday" | "googleKey" | "playReportsBucket">> & { reportWeekday: number | null } = {
-  reportWeekday: 1, researchEveryDays: 7, hours: [8, 22],
+  reportWeekday: 1, researchEveryDays: 7, measureDays: 18, hours: [8, 22],
 };
 /** Snapshots older than this are dropped. */
 const KEEP_DAYS = 120;
+/** The ASO Tracker's last health check (asoHealth.ts). */
+const TRACKER_KEY = "aso:tracker:health";
 
 export class AsoTrain {
   constructor(private deps: AsoDeps) {}
@@ -444,8 +555,13 @@ export class AsoTrain {
     return hour >= this.limits.hours[0] && hour < this.limits.hours[1];
   }
 
-  /** One pass: every app's snapshot and weekly report, then at most one research run. */
+  /** One pass: the tracker's health, every app's snapshot and weekly report, then at most one research run. */
   async tick(): Promise<void> {
+    try {
+      await this.checkTracker();
+    } catch (error) {
+      console.warn(`[aso] tracker health: ${(error as Error).message}`);
+    }
     let researched = false;
     for (const app of asoApps(this.deps.config)) {
       let cells: Cell[] | undefined;
@@ -460,6 +576,49 @@ export class AsoTrain {
         }
       }
     }
+  }
+
+  /** The last tracker health check (a shared cursor, so every runner's board can show it). */
+  trackerState(): TrackerState | null {
+    const raw = this.deps.store.cursor(TRACKER_KEY);
+    return raw ? JSON.parse(raw) as TrackerState : null;
+  }
+
+  /** One line on the tracker for the board's schedule. */
+  trackerLine(): string {
+    return trackerLine(this.trackerState());
+  }
+
+  /**
+   * Reads the tracker's `health` and tells the owner when ranks stop arriving (asoHealth.ts): once when a problem
+   * starts or changes, daily while it lasts, and once when it clears.
+   */
+  async checkTracker(): Promise<TrackerState> {
+    const watched = asoApps(this.deps.config).map(a => ({ id: a.aso.appId, store: a.store }));
+    let read: { health: TrackerHealth } | { error: string };
+    try {
+      const health = await this.deps.tracker.call("health", {}, { timeoutMs: 60_000 }) as TrackerHealth;
+      read = health && typeof health === "object" && health.stores && Array.isArray(health.apps)
+        ? { health }
+        : { error: "the tracker's health answer has no stores (is the tracker older than its health tool?)" };
+    } catch (error) {
+      read = { error: (error as Error).message };
+    }
+    const { state, post } = nextTrackerState(this.trackerState(), read, this.now(), watched);
+    this.deps.store.setCursor(TRACKER_KEY, JSON.stringify(state));
+    if (post) {
+      this.deps.store.event(null, "aso_tracker", post.replace(/\*\*/g, "").slice(0, 1000));
+      await this.deps.notifier.discord(post);
+    }
+    return state;
+  }
+
+  /** For research: what's wrong with the tracker's numbers right now, or "". */
+  private trackerCaveat(): string {
+    const problems = this.trackerState()?.problems ?? [];
+    return problems.length
+      ? `ASO Tracker problems right now (ranks below may be days old; say so, and don't read a missing rank as a lost one):\n${problems.map(p => `- ${p.text}`).join("\n")}`
+      : "";
   }
 
   /** Copies the tracker's latest measured ranks into the runner's daily snapshots; returns the board's cells. */
@@ -507,8 +666,22 @@ export class AsoTrain {
       movers: usable && latest ? movers(usable.snap, latest.snap) : null, analytics: this.analyticsLine(app), store: app.store,
     });
     store.setCursor(key, today);
-    await this.deps.notifier.discord(text);
-    return text;
+    // Switched off, the ranks are still kept (crashes and growth use them) but nobody is told.
+    if (force || areaOn(this.deps.config, `${app.owner}/${app.repo}`, "aso")) await this.deps.notifier.discord(text);
+    // The app's Apple Ads week goes right after, as its own message so neither is clipped.
+    const ads = isPlay(app) ? null : this.adsLine(app);
+    if (ads) await this.deps.notifier.discord(ads);
+    return ads ? `${text}\n\n${ads}` : text;
+  }
+
+  /** The app's Apple Ads week, or null without it. */
+  private adsLine(app: App): string | null {
+    try {
+      return this.deps.appleAds?.weekLine(app.aso.appId) ?? null;
+    } catch (error) {
+      console.warn(`[aso] ${this.name(app)} Apple Ads: ${(error as Error).message}`);
+      return null;
+    }
   }
 
   /** The app's store week from Apple's or Play Console's numbers, or null without them. */
@@ -521,15 +694,31 @@ export class AsoTrain {
     }
   }
 
+  /**
+   * When the app's last App Store change to a searched field (name, subtitle, keywords) has been live for
+   * `measureDays`, or null once it has. A new draft before then would replace a change nobody could judge yet.
+   * A change on a version that isn't live yet counts from its draft, so a version that never ships can't block for good.
+   */
+  measuringUntil(app: App): Date | null {
+    if (isPlay(app)) return null;
+    const since = this.history(app).filter(e => e.version && e.fields.some(f => f !== "promotionalText")).map(e => Date.parse(e.liveAt ?? e.at));
+    if (!since.length) return null;
+    const until = Math.max(...since) + this.limits.measureDays * 86_400_000;
+    return this.now().getTime() < until ? new Date(until) : null;
+  }
+
   /** Whether an app's next listing research is due. */
   researchDue(app: App): boolean {
     const mode = app.aso.autonomy ?? "propose";
     if ((mode !== "propose" && mode !== "apply") || !this.inHours()) return false;
     // The report goes first on its day, so research reads the same week's picture.
     if (this.limits.reportWeekday !== null && this.now().getDay() === this.limits.reportWeekday && this.deps.store.cursor(this.key(app, "report")) !== localDay(this.now())) return false;
-    // An owner-approved proposal still waiting for a version would be drafted over; wait for it to land.
-    // On its own (apply), a newer draft simply replaces one that isn't live yet.
-    if (mode === "propose" && this.pending(app)?.state === "approved") return false;
+    // An owner-approved proposal (or an owner's own draft) still waiting for a version would be drafted over; wait
+    // for it to land. On its own (apply), a newer draft simply replaces one of isobot's own that isn't live yet.
+    const waiting = this.pending(app);
+    if (waiting?.state === "approved" && (mode === "propose" || waiting.approvedBy !== "auto")) return false;
+    if (app.aso.researchFrom && localDay(this.now()) < app.aso.researchFrom) return false;
+    if (this.measuringUntil(app)) return false;
     const last = this.deps.store.cursor(this.key(app, "research"));
     return !last || this.now().getTime() - Date.parse(last) >= this.limits.researchEveryDays * 86_400_000 - 3_600_000;
   }
@@ -572,6 +761,20 @@ export class AsoTrain {
     return result as { proposal: Proposal; message: string; base: Listing };
   }
 
+  /** The newest snapshot of each phrase in a storefront: `storefront|text` → day, rank and demand. */
+  private lastMeasured(app: App, storefront: string): Map<string, { day: string; rank: number | null; volume: number | null }> {
+    const prefix = this.key(app, "day:");
+    const out = new Map<string, { day: string; rank: number | null; volume: number | null }>();
+    const days = this.deps.store.cursorsWithPrefix(prefix).sort((a, b) => b.key.localeCompare(a.key));
+    for (const { key, value } of days) {
+      const day = key.slice(prefix.length);
+      for (const [k, [rank, volume]] of Object.entries(JSON.parse(value) as DaySnapshot)) {
+        if (k.startsWith(`${storefront}|`) && !out.has(k)) out.set(k, { day, rank, volume });
+      }
+    }
+    return out;
+  }
+
   /** Listing changes isobot made, newest last: `aso:<appId>:history`. */
   history(app: App): Applied[] {
     const raw = this.deps.store.cursor(this.key(app, "history"));
@@ -605,6 +808,21 @@ export class AsoTrain {
   }
 
   /** What the last changes did to ranks, for the research prompt. */
+  /**
+   * How AI answers describe the app's category, from the content train's weekly AI visibility audit of the same
+   * repo's site (content.ts aiVisibility): wording worth weighing for the name and subtitle, never a competitor's name.
+   */
+  private aiHints(app: App): string {
+    const stored = this.deps.store.cursor(`content:${app.owner}/${app.repo}:ai:aso`.toLowerCase());
+    if (!stored) return "";
+    try {
+      const { day, hints } = JSON.parse(stored) as { day: string; hints: string };
+      return hints ? `How AI answers (ChatGPT, Gemini, Google AI Mode) describe this kind of app, from the ${day} AI visibility audit of the app's website. Weigh this wording for the name and subtitle where it also has App Store demand; it is not a measurement of App Store search:\n${String(hints).slice(0, 1000)}` : "";
+    } catch {
+      return "";
+    }
+  }
+
   private outcomes(app: App): string {
     if (isPlay(app)) return this.playOutcomes(app);
     const lines = this.history(app).slice(-3).map(e => {
@@ -661,6 +879,8 @@ export class AsoTrain {
   /** Every few minutes: owners' reactions on open proposals, and approved ones waiting for a version. */
   async poll(): Promise<void> {
     for (const app of asoApps(this.deps.config)) {
+      // Switched off: an approved proposal still waiting for a version isn't written either.
+      if (!areaOn(this.deps.config, `${app.owner}/${app.repo}`, "aso")) continue;
       try {
         await this.pollApp(app);
       } catch (error) {
@@ -670,6 +890,10 @@ export class AsoTrain {
   }
 
   private async pollApp(app: App): Promise<void> {
+    await this.followRepoSync(app).catch(error => {
+      console.warn(`[aso] ${this.name(app)} repo sync: ${(error as Error).message}`);
+      this.deps.store.event(null, "aso_error", `${this.name(app)} repo sync: ${(error as Error).message.slice(0, 400)}`);
+    });
     await this.trackLive(app);
     const p = this.pending(app);
     if (!p) return;
@@ -693,6 +917,20 @@ export class AsoTrain {
       return;
     }
     if (p.state === "approved") await this.apply(app);
+  }
+
+  /**
+   * For the weekly App Store release (production.ts): applies the repo's approved listing draft to the version it just
+   * staged, so keywords, name and subtitle ride that release instead of waiting for a version left open. Null when
+   * there's nothing approved that still needs a version.
+   */
+  async applyToStagedVersion(owner: string, repo: string): Promise<string | null> {
+    const app = asoApps(this.deps.config).find(a => a.store !== "play" && a.owner.toLowerCase() === owner.toLowerCase() && a.repo.toLowerCase() === repo.toLowerCase());
+    if (!app) return null;
+    const p = this.pending(app);
+    if (!p || p.state !== "approved" || p.listingDoneOn) return null;
+    if (!changedFields(p).some(k => k !== "promotionalText") && !Object.keys(p.extraLocales ?? {}).length) return null;
+    return this.apply(app);
   }
 
   /** An owner's approval (a Discord user id, or "cli"); applies what can be applied now. */
@@ -735,11 +973,12 @@ export class AsoTrain {
     const appId = app.aso.appId;
     const platform = app.aso.platform ?? "IOS";
     const fields = changedFields(p);
+    const extras = Object.entries(p.extraLocales ?? {});
     const lines: string[] = [];
     const json = async (args: string[]) => {
       const r = await asc([...args, "--output", "json"]);
       if (!r.ok) throw new Error(`asc ${args.slice(0, 2).join(" ")} failed: ${(r.stderr || r.stdout).trim().slice(-300)}`);
-      return JSON.parse(r.stdout) as unknown;
+      return r.stdout.trim() ? JSON.parse(r.stdout) as unknown : null;
     };
     try {
       const { live, editable } = pickVersions(await json(["versions", "list", "--app", appId, "--platform", platform, "--limit", "20"]));
@@ -753,26 +992,33 @@ export class AsoTrain {
         lines.push(`Promotional text is live${live ? ` on ${live.version}` : ""}${editable ? ` and set on ${editable.version}` : ""}.`);
       }
       const versioned = fields.filter(k => k !== "promotionalText");
-      if (versioned.length && !p.listingDoneOn) {
+      const what = joinWords([...versioned.map(k => FIELD_NAMES[k].toLocaleLowerCase()), ...(extras.length ? [`${extras.map(([l]) => l).join(", ")} listing`] : [])]);
+      if ((versioned.length || extras.length) && !p.listingDoneOn) {
         if (!editable) {
-          if (!p.waitNoted) lines.push(`The ${joinWords(versioned.map(k => FIELD_NAMES[k].toLocaleLowerCase()))} wait for the next App Store version: they go onto it as soon as it's in Prepare for Submission (or run \`aso ${this.name(app)} apply\` after creating it).`);
+          if (!p.waitNoted) lines.push(`The ${what} wait for the next App Store version: they go onto it as soon as it's in Prepare for Submission, or as the release train stages it (or run \`aso ${this.name(app)} apply\` after creating it).`);
           p = { ...p, waitNoted: true };
         } else {
           if (versioned.includes("keywords")) {
             await json(["localizations", "update", "--version", editable.id, "--locale", p.locale, "--keywords", p.draft.keywords]);
           }
           const info = versioned.filter(k => k === "name" || k === "subtitle");
+          let infoId: string | null = null;
+          const appInfo = async (): Promise<string> => {
+            const id = infoId ?? editableAppInfo(await json(["apps", "info", "list", "--app", appId]));
+            if (!id) throw new Error(`no editable app info for ${editable.version} (name and subtitle can't change yet)`);
+            infoId = id;
+            return id;
+          };
           if (info.length) {
-            const infoId = editableAppInfo(await json(["apps", "info", "list", "--app", appId]));
-            if (!infoId) throw new Error(`no editable app info for ${editable.version} (name and subtitle can't change yet)`);
-            await json(["localizations", "update", "--type", "app-info", "--app", appId, "--app-info", infoId, "--locale", p.locale,
+            await json(["localizations", "update", "--type", "app-info", "--app", appId, "--app-info", await appInfo(), "--locale", p.locale,
               ...(info.includes("name") ? ["--name", p.draft.name] : []), ...(info.includes("subtitle") ? ["--subtitle", p.draft.subtitle] : [])]);
           }
+          for (const [locale, l] of extras) await this.writeLocale(json, editable.id, appInfo, locale, l, l.copyFrom ?? p.locale);
           p = { ...p, listingDoneOn: editable.version };
-          lines.push(`The ${joinWords(versioned.map(k => FIELD_NAMES[k].toLocaleLowerCase()))} are set on ${editable.version} (${editable.state.toLocaleLowerCase().replaceAll("_", " ")}); they go live when that version does.`);
+          lines.push(`The ${what} are set on ${editable.version} (${editable.state.toLocaleLowerCase().replaceAll("_", " ")}); they go live when that version does.`);
         }
       }
-      const done = (!fields.includes("promotionalText") || p.promoDone) && (!versioned.length || p.listingDoneOn);
+      const done = (!fields.includes("promotionalText") || p.promoDone) && ((!versioned.length && !extras.length) || p.listingDoneOn);
       p = { ...p, state: done ? "done" : "approved", lastError: undefined, failing: undefined };
       this.savePending(app, p);
       if (done) {
@@ -792,6 +1038,86 @@ export class AsoTrain {
     const text = `${APPROVE} **${this.name(app)}** listing${who}: ${lines.join(" ")}`;
     await this.deps.notifier.discord(text);
     return text;
+  }
+
+  /**
+   * One extra locale onto a version: its version localization (keyword field; created from `copyFrom` with the
+   * description and URLs when missing) and its app info localization (name, subtitle; likewise).
+   */
+  private async writeLocale(json: (args: string[]) => Promise<unknown>, versionId: string, appInfo: () => Promise<string>, locale: string, l: LocaleListing, copyFrom: string): Promise<void> {
+    type Row = { id: string; attributes?: Record<string, unknown> };
+    const rows = (value: unknown) => ((value as { data?: Row[] } | null)?.data ?? []);
+    const at = (list: Row[], code: string) => list.find(r => String(r.attributes?.locale ?? "") === code);
+    const text = (row: Row | undefined, key: string) => typeof row?.attributes?.[key] === "string" ? row.attributes[key] as string : "";
+
+    const versionLocs = rows(await json(["localizations", "list", "--version", versionId]));
+    const mine = at(versionLocs, locale);
+    if (mine) {
+      if (l.keywords !== undefined || l.description !== undefined) {
+        await json(["localizations", "update", "--id", mine.id, ...(l.keywords !== undefined ? ["--keywords", l.keywords] : []), ...(l.description ? ["--description", l.description] : [])]);
+      }
+    } else {
+      const source = at(versionLocs, copyFrom);
+      const description = l.description ?? text(source, "description");
+      if (!description) throw new Error(`can't create ${locale}: no description given and ${copyFrom} has none on this version`);
+      const support = text(source, "supportUrl"), marketing = text(source, "marketingUrl");
+      await json(["localizations", "create", "--version", versionId, "--locale", locale, "--description", description, "--if-exists", "update",
+        ...(l.keywords ? ["--keywords", l.keywords] : []), ...(support ? ["--support-url", support] : []), ...(marketing ? ["--marketing-url", marketing] : [])]);
+    }
+
+    if (l.name === undefined && l.subtitle === undefined && mine) return;
+    const infoId = await appInfo();
+    const infoLocs = rows(await json(["api", "GET", `/v1/appInfos/${infoId}/appInfoLocalizations`, "--paginate"]));
+    const info = at(infoLocs, locale);
+    if (info) {
+      if (l.name !== undefined || l.subtitle !== undefined) {
+        await json(["localizations", "update", "--type", "app-info", "--id", info.id, ...(l.name ? ["--name", l.name] : []), ...(l.subtitle ? ["--subtitle", l.subtitle] : [])]);
+      }
+      return;
+    }
+    // App Store Connect needs a name for a new locale; the source locale's (the brand) unless the draft names one.
+    const source = at(infoLocs, copyFrom);
+    const attributes: Record<string, string> = { locale, name: l.name ?? text(source, "name") };
+    if (!attributes.name) throw new Error(`can't create the ${locale} app info: no name given and ${copyFrom} has none`);
+    if (l.subtitle) attributes.subtitle = l.subtitle;
+    for (const key of ["privacyPolicyUrl", "privacyChoicesUrl"]) if (text(source, key)) attributes[key] = text(source, key);
+    await json(["api", "POST", "/v1/appInfoLocalizations", "--confirm", "--body", JSON.stringify({
+      data: { type: "appInfoLocalizations", attributes, relationships: { appInfo: { data: { type: "appInfos", id: infoId } } } },
+    })]);
+  }
+
+  /**
+   * An owner's own draft (`aso <repo> set`): approved at once, applied like an approved proposal, and kept until
+   * it's live (research doesn't draft over it). Fields it leaves out stay as they are live.
+   */
+  async setDraft(app: App, input: OwnerDraft, by: string): Promise<string> {
+    if (isPlay(app)) throw new Error("owner drafts are for App Store apps");
+    const problems = draftProblems(input);
+    if (problems.length) throw new Error(`the draft doesn't fit: ${problems.join("; ")}`);
+    const locale = app.aso.locale ?? "en-US";
+    const base = listingFor(await this.deps.tracker.call("listing_get", { appId: app.aso.appId }), locale);
+    if (!base) throw new Error(`ASO Tracker has no ${locale} listing for ${app.aso.appId}`);
+    const current: Listing = { name: base.name, subtitle: base.subtitle, keywords: base.keywords, promotionalText: base.promotionalText };
+    const draft: Listing = { ...current };
+    for (const key of Object.keys(LIMITS) as (keyof Listing)[]) if (typeof input[key] === "string") draft[key] = input[key]!;
+    const old = this.pending(app);
+    if (old?.state === "open" || old?.state === "approved") this.savePending(app, { ...old, state: "superseded" });
+    const pending: PendingListing = {
+      at: this.now().toISOString(), locale, ref: null, base: current, draft, state: "approved", approvedBy: by,
+      ...(input.extraLocales && Object.keys(input.extraLocales).length ? { extraLocales: input.extraLocales } : {}),
+    };
+    if (!changedFields(pending).length && !pending.extraLocales) throw new Error("the draft is the same as the live listing");
+    this.savePending(app, pending);
+    // The next research run sees it as the previous proposal, with the reason.
+    this.deps.store.setCursor(this.key(app, "proposal"), JSON.stringify({
+      at: pending.at, action: "propose", by: "owner", reason: input.note ?? "The owner's own draft.", rationale: input.note ?? "", ...draft,
+      ...(pending.extraLocales ? { extraLocales: pending.extraLocales } : {}), newPhrases: [],
+    }));
+    this.deps.store.event(null, "aso_approved", `${this.name(app)}: owner draft (${[...changedFields(pending), ...Object.keys(pending.extraLocales ?? {})].join(", ")})`);
+    const diff = changedFields(pending).map(k => `${FIELD_NAMES[k]}: ${current[k] || "(empty)"} → ${draft[k] || "(empty)"}`);
+    const extra = Object.entries(pending.extraLocales ?? {}).map(([l, x]) => `${l}: ${[x.name && `name ${x.name}`, x.subtitle && `subtitle ${x.subtitle}`, x.keywords && `keywords ${x.keywords}`].filter(Boolean).join(" · ")}`);
+    await this.deps.notifier.discord(`📝 **${this.name(app)}** listing: the owner's draft${input.note ? `. ${input.note}` : ""}\n${[...diff, ...extra].map(s => `- ${s}`).join("\n")}`);
+    return this.apply(app, by);
   }
 
   /**
@@ -819,6 +1145,7 @@ export class AsoTrain {
       }
       const result = await play.update(pkg, p.locale, Object.fromEntries(fields.map(f => [f, p.draft[f]])) as Partial<PlayListing>);
       this.savePending(app, { ...p, state: "done", lastError: undefined, failing: undefined });
+      this.queueRepoSync(app, p.locale, { ...live, ...Object.fromEntries(fields.map(f => [f, p.draft[f]])) } as PlayListing);
       this.deps.store.event(null, "aso_applied", `${this.name(app)}: ${fields.join(", ")}`);
       this.record(app, { at: p.at, fields, draft: p.draft, liveAt: this.now().toISOString(), ...(result.notSentForReview ? { notSentForReview: true } : {}) });
       const who = p.approvedBy === "auto" ? " (on its own)" : by && by !== "cli" ? ` (approved by <@${by}>)` : "";
@@ -836,6 +1163,77 @@ export class AsoTrain {
       if (!quiet) await this.deps.notifier.discord(`❌ **${this.name(app)}** listing update failed: ${message}\nIt's retried every few minutes.`);
       throw error;
     }
+  }
+
+  /**
+   * After a Play listing change, the repository's copy of the listing is behind Play. Release workflows upload the
+   * repo's text, so a stale copy would undo the change; isobot opens a PR with the live text (repoListing).
+   */
+  private queueRepoSync(app: App, locale: string, listing: PlayListing): void {
+    if (!app.repoListing) return;
+    const key = this.key(app, "repoSync");
+    const prior = this.deps.store.cursor(key);
+    const old = prior ? JSON.parse(prior) as RepoSync : null;
+    // A newer change replaces a sync PR that hasn't merged yet; followRepoSync closes it.
+    const sync: RepoSync = { state: "todo", locale, listing, at: this.now().toISOString(), ...(old?.state === "open" ? { replaces: old.pr } : {}) };
+    this.deps.store.setCursor(key, JSON.stringify(sync));
+  }
+
+  /** Opens the sync PR, then merges it once CI passes (poll). Failures are reported once and retried. */
+  private async followRepoSync(app: App): Promise<void> {
+    if (!app.repoListing) return;
+    const key = this.key(app, "repoSync");
+    const raw = this.deps.store.cursor(key);
+    if (!raw) return;
+    const sync = JSON.parse(raw) as RepoSync;
+    const save = (next: RepoSync) => this.deps.store.setCursor(key, JSON.stringify(next));
+    const { github } = this.deps;
+    const { owner, repo } = app;
+    if (sync.state === "todo") {
+      if (!github.fileAt || !github.commitFiles || !github.compare) throw new Error("this GitHub client can't write files");
+      if (sync.replaces) await github.closePull(owner, repo, sync.replaces).catch(() => undefined);
+      const branch = await github.defaultBranch(owner, repo);
+      const base = (await github.compare(owner, repo, branch, branch)).head;
+      const files: { path: string; content: string }[] = [];
+      for (const field of PLAY_FIELDS) {
+        const path = app.repoListing[field].replaceAll("{locale}", sync.locale);
+        const current = await github.fileAt(owner, repo, base, path).then(b => b.toString("utf8"), () => null);
+        const content = `${sync.listing[field].replace(/\s+$/, "")}\n`;
+        if (current?.replace(/\r\n/g, "\n").replace(/\s+$/, "") !== content.trimEnd()) files.push({ path, content });
+      }
+      if (!files.length) {
+        save({ ...sync, state: "done", replaces: undefined });
+        return;
+      }
+      const name = this.name(app);
+      const title = `${name}: copy the live ${sync.locale} Play listing into the repo`;
+      const head = `isobot/play-listing-${sync.locale}-${sync.at.slice(0, 16).replace(/[^0-9]/g, "")}`;
+      const sha = await github.commitFiles(owner, repo, head, base, `${title}\n\nisobot changed the listing on Google Play on ${sync.at.slice(0, 10)}.`, files);
+      const pull = await github.createPull(owner, repo, { head, base: branch, title,
+        body: `isobot's ASO train changed the ${sync.locale} listing on Google Play on ${sync.at.slice(0, 10)}. ` +
+          `This copies the live text into ${files.map(f => `\`${f.path}\``).join(", ")}, so a release that uploads the repo's listing keeps it.\n\n` +
+          `isobot merges this once CI passes. Close it to keep the repo's text; the next release would then put that text back on Play.` });
+      save({ ...sync, state: "open", replaces: undefined, pr: pull.number, sha, openedAt: this.now().toISOString(), lastError: undefined });
+      return;
+    }
+    if (sync.state !== "open" || !sync.pr || !sync.sha) return;
+    const pull = await github.pull(owner, repo, sync.pr);
+    if (pull.merged || pull.state === "closed") {
+      save({ ...sync, state: "done" });
+      return;
+    }
+    const ci = await github.ciState(owner, repo, sync.sha);
+    if (ci === "pending") return;
+    if (ci === "failure") {
+      if (sync.lastError !== "ci") {
+        save({ ...sync, lastError: "ci" });
+        await this.deps.notifier.discord(`❌ **${this.name(app)}**: CI failed on the PR that copies the live Play listing into the repo (${pull.url}). It stays open until it passes, merges or is closed.`);
+      }
+      return;
+    }
+    await github.merge(owner, repo, sync.pr, sync.sha, `${this.name(app)}: copy the live ${sync.locale} Play listing into the repo (#${sync.pr})`);
+    save({ ...sync, state: "done", lastError: undefined });
+    this.deps.store.event(null, "aso_repo_synced", `${this.name(app)}: #${sync.pr}`);
   }
 
   /**
@@ -901,9 +1299,11 @@ export class AsoTrain {
       `Current Google Play listing (JSON):\n${JSON.stringify(current, null, 1)}`,
       `Other languages on Play: ${Object.keys(listings).filter(l => l !== language).join(", ") || "none"} (not part of this draft)`,
       `Measured phrases on Google Play (${cells.length} tracked in ${storefront}${seeded ? `; ${seeded} were just seeded from the App Store app's phrases with the most demand` : ""}). phrase | Play rank | results shown | App Store demand:\n${table.join("\n") || "(none measured yet)"}`,
+      this.trackerCaveat(),
+      growthBrief(this.deps.store, `${app.owner}/${app.repo}`, "listing"),
       previous ? `Your previous Play proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 6000)}` : "No previous Play proposal.",
       this.outcomes(app),
-      ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
+      ((line) => line ? `How the Play listing converts, from Play Console (listing visitors → installs from the listing; "from search" is Google Play search; when Play files traffic under "Other" the search share is unknown, not zero, so don't read it as no search traffic):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
       "The app's repository (main branch) is the current directory, read-only.",
     ].filter(Boolean).join("\n\n");
     const repo = this.deps.repo(app.owner, app.repo);
@@ -912,13 +1312,13 @@ export class AsoTrain {
     let output: unknown;
     try {
       ({ output } = await this.deps.agent({
-        cwd: dir, prompt, system: playRules(app.repo, app.aso.notes), schema: PLAY_PROPOSAL_SCHEMA,
+        cwd: dir, prompt, system: playRules(app.repo, app.aso.notes, app.aso.mustKeep), schema: PLAY_PROPOSAL_SCHEMA,
         tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 30 * 60_000,
       }));
     } finally {
       await repo.removeWorkspace(name).catch(() => undefined);
     }
-    const proposal = parsePlayProposal(output, current);
+    const proposal = parsePlayProposal(output, current, app.aso.mustKeep);
     const tracked = new Set(cells.map(c => c.text.toLocaleLowerCase()));
     const fresh = proposal.newPhrases.filter(p => !tracked.has(p.text));
     let importNote = "";
@@ -956,17 +1356,24 @@ export class AsoTrain {
     }
     const current = listingFor(await tracker.call("listing_get", { appId }), locale);
     if (!current) throw new Error(`ASO Tracker has no ${locale} listing for ${appId}`);
-    const cells = boardCells(await tracker.call("board_get", { appId }, { timeoutMs: 180_000 }))
-      .filter(c => c.storefront === storefront && !c.error && c.checkedAt);
+    const board = boardCells(await tracker.call("board_get", { appId }, { timeoutMs: 180_000 })).filter(c => c.storefront === storefront);
+    // A failed check (Apple's rate limit, above all) leaves the tracker's cell empty: use the last rank measured.
+    const { cells, stale, failure } = withLastMeasured(board, this.lastMeasured(app, storefront));
     const table = [...cells].sort((a, b) => (b.volume ?? -1) - (a.volume ?? -1)).slice(0, 150)
-      .map(c => `${c.text} | ${place(c.rank)} | ${c.volume ?? "?"} | ${c.difficulty ?? "?"} | ${c.inListing ? "in listing" : ""}`);
+      .map(c => `${c.text} | ${place(c.rank)}${c.measuredOn ? ` (last measured ${c.measuredOn})` : ""} | ${c.volume ?? "?"} | ${c.difficulty ?? "?"} | ${c.inListing ? "in listing" : ""}`);
+    const freshness = stale
+      ? `; the latest check failed for ${stale}${failure ? ` (${failure.slice(0, 120)})` : ""}, so their rank is the last one measured, dated. Tracked isn't the same as measured: don't read missing checks as missing phrases`
+      : "";
     const previous = this.deps.store.cursor(this.key(app, "proposal"));
     const prompt = [
       `App: ${this.name(app)} (App Store id ${appId})`, `Locale: ${locale} · storefront: ${storefront}`, `Today: ${localDay(this.now())}`,
       `Current listing${refresh}:\n${JSON.stringify({ name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, null, 1)}`,
-      `Measured phrases (${cells.length} tracked in ${storefront}; up to 150 with the highest demand). phrase | rank | demand | difficulty | coverage:\n${table.join("\n") || "(none measured yet)"}`,
+      `Measured phrases (${board.length} tracked in ${storefront}, ${cells.length} with a measurement${freshness}; up to 150 with the highest demand). phrase | rank | demand | difficulty | coverage:\n${table.join("\n") || "(none measured yet)"}`,
+      this.trackerCaveat(),
       previous ? `Your previous proposal (JSON; whether it's live shows in the current listing):\n${previous.slice(0, 4000)}` : "No previous proposal.",
       this.outcomes(app),
+      this.aiHints(app),
+      growthBrief(this.deps.store, `${app.owner}/${app.repo}`, "listing"),
       ((line) => line ? `How the App Store listing converts, from Apple's analytics (impressions and product page views are App Store visits; page → download is first-time downloads per product page view; the promotional text, screenshots and subtitle are what a visitor reads):\n${line.replace(/\*\*/g, "")}` : "")(this.analyticsLine(app)),
       "The app's repository (main branch) is the current directory, read-only.",
     ].filter(Boolean).join("\n\n");
@@ -976,17 +1383,17 @@ export class AsoTrain {
     let output: unknown;
     try {
       ({ output } = await this.deps.agent({
-        cwd: dir, prompt, system: proposalRules(this.name(app), app.aso.notes), schema: PROPOSAL_SCHEMA,
+        cwd: dir, prompt, system: proposalRules(this.name(app), app.aso.notes, app.aso.mustKeep), schema: PROPOSAL_SCHEMA,
         tools: "Read,Grep,Glob", allowedTools: ["Read", "Grep", "Glob"], timeoutMs: 30 * 60_000,
       }));
     } finally {
       await repo.removeWorkspace(name).catch(() => undefined);
     }
-    const proposal = parseProposal(output, current);
+    const proposal = parseProposal(output, current, app.aso.mustKeep);
     if (proposal.action === "skip") {
       return { proposal, base: current, message: `🔎 **${this.name(app)}** listing research (${locale}): no change proposed. ${proposal.reason}` };
     }
-    const tracked = new Set(cells.map(c => c.text.toLocaleLowerCase()));
+    const tracked = new Set(board.map(c => c.text.toLocaleLowerCase()));
     const fresh = proposal.newPhrases.filter(p => !tracked.has(p.text));
     let importError = "";
     if (fresh.length) {
@@ -1013,6 +1420,10 @@ export class AsoTrain {
     }
     // The tracker fits the keyword field (dedupes words already in the name and subtitle, trims to 100).
     if (measured?.keywords) proposal.keywords = measured.keywords;
+    // The fitted keyword field can lose a must-keep phrase the model's draft still had.
+    const refit = keepRequired(proposal, current, app.aso.mustKeep ?? []);
+    if (refit.length) proposal.dropped = [...(proposal.dropped ?? []), ...refit];
+    const keptNote = proposal.dropped?.length ? `\n⚠️ ${proposal.dropped.join("\n⚠️ ")}` : "";
     const newCells = fresh.length
       ? boardCells(await tracker.call("board_get", { appId }, { timeoutMs: 180_000 }))
         .filter(c => c.storefront === storefront && c.checkedAt && !c.error && fresh.some(p => p.text === c.text.toLocaleLowerCase()))
@@ -1020,7 +1431,7 @@ export class AsoTrain {
     const unmeasured = fresh.length - newCells.length;
     const newNote = fresh.length && unmeasured
       ? `\n⚠️ ${unmeasured} of ${fresh.length} new phrases weren't measured${importError ? `: ${importError.slice(0, 200)}` : ""}` : "";
-    return { proposal, base: { name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, message: proposalMessage({ app: this.name(app), locale, current, proposal, measured, newCells, notes: `${newNote}${draftNote}`, auto: app.aso.autonomy === "apply" }) };
+    return { proposal, base: { name: current.name, subtitle: current.subtitle, keywords: current.keywords, promotionalText: current.promotionalText }, message: proposalMessage({ app: this.name(app), locale, current, proposal, measured, newCells, notes: `${keptNote}${newNote}${draftNote}`, auto: app.aso.autonomy === "apply" }) };
   }
 }
 

@@ -6,10 +6,10 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseRelayCheck, relayChecks, relayTools, type SandboxApi } from "./cloud.js";
-import type { DeviceLease, Devices } from "./devices.js";
+import type { DeviceLease, DeviceSpec, Devices } from "./devices.js";
 import { Repo } from "./git.js";
 import { sh } from "./proc.js";
-import { RelayAgent, relayCaps, type RelayResult, type RelaySocket, type RelayTask } from "./relayAgent.js";
+import { RelayAgent, relayAndroidTemplates, relayCaps, type RelayResult, type RelaySocket, type RelayTask } from "./relayAgent.js";
 
 const GIT_ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_CONFIG_NOSYSTEM: "1" };
 Object.assign(process.env, GIT_ENV);
@@ -30,7 +30,7 @@ const mcpPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), ".
 const mcp = () => import(pathToFileURL(mcpPath).href) as Promise<McpModule>;
 
 /** "GitHub" with one commit, a sandbox workspace cloned from it (its base file too), and a Mac agent. */
-function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
+function fixture(options: { allowed?: boolean; devices?: Devices; spec?: DeviceSpec } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "isobot-relay-"));
   const origin = path.join(root, "origin.git");
   const work = path.join(root, "workspace");
@@ -49,7 +49,7 @@ function fixture(options: { allowed?: boolean; devices?: Devices } = {}) {
   const agent = new RelayAgent({
     url: "wss://relay.invalid/relay/agent", token: "t", id: "mini", slots: 1, caps: ["xcode"], devices: options.devices,
     repoFor: async name => options.allowed === false || name !== "codybontecou/app" ? null
-      : { repo: new Repo(path.join(root, "home"), "codybontecou", "app", "token", origin), defaultBranch: "main", devices: options.devices ? { ios: { deviceType: "iPhone 17" } } : undefined },
+      : { repo: new Repo(path.join(root, "home"), "codybontecou", "app", "token", origin), defaultBranch: "main", devices: options.devices ? options.spec ?? { ios: { deviceType: "iPhone 17" } } : undefined },
     download: async (job, head) => {
       const bundle = bundles.get(`${job}/${head}`);
       if (!bundle) throw new Error("no such bundle");
@@ -152,8 +152,33 @@ test("device requests and device commands use one lease per job, held while a co
   assert.deepEqual(calls, ["ensure ios", "ensure ios", "hold ios", "release hold"]);
   await f.agent.end("job-1");
   assert.equal(calls.at(-1), "release");
-  assert.deepEqual(relayCaps(devices), ["xcode", "ios", "android"]);
-  assert.deepEqual(relayCaps({ ...devices, boots: p => p === "ios" }), ["xcode", "ios"]);
+  assert.deepEqual(relayCaps(devices).caps, ["xcode", "ios", "android"]);
+  assert.deepEqual(relayCaps({ ...devices, boots: p => p === "ios" }).caps, ["xcode", "ios"]);
+});
+
+test("once a job has devices, a command that names none still holds them and gets their ids", async () => {
+  const calls: string[] = [];
+  const lease: DeviceLease = {
+    env: { ANDROID_SERIAL: "emulator-5602" }, platforms: ["android"], describe: () => "Android emulator emulator-5602",
+    ensure: async platforms => { calls.push(`ensure ${platforms}`); return []; },
+    hold: platforms => { calls.push(`hold ${platforms}`); return () => calls.push("release hold"); },
+    use: async (_p, fn) => fn(), release: async () => {},
+  };
+  let leases = 0;
+  const devices: Devices = { lease: async () => { leases++; return lease; }, cleanupStale: async () => {} };
+  const f = fixture({ devices, spec: { android: { avd: "isobot-api35" } } });
+  const { Relay } = await mcp();
+  const relay = new Relay({ cwd: f.work, relayUrl: "https://relay.test", baseFile: f.baseFile, devices: ["android"] }, f.fetcher, async () => {});
+  // Before the job has a device, a plain build leases nothing.
+  await relay.shell({ command: "echo build" });
+  assert.equal(leases, 0);
+  await relay.device({ platform: "android" });
+  calls.length = 0;
+  // A Gradle build names no device, but the emulator it's about to install on must not count as idle meanwhile.
+  const build = await relay.shell({ command: "env | grep ^ANDROID_" });
+  assert.match(build.output, /=emulator-5602/);
+  assert.deepEqual(calls, ["hold android", "release hold"]);
+  assert.equal(leases, 1);
 });
 
 test("over the socket: hello says what's running and tasks are answered", async () => {
@@ -182,6 +207,53 @@ test("over the socket: hello says what's running and tasks are answered", async 
   await agent.stop();
 });
 
+test("relayCaps offers android only when every template AVD the repositories name exists here", () => {
+  const avds = new Set(["isobot-api35"]);
+  const devices = { lease: async () => { throw new Error("unused"); }, cleanupStale: async () => {}, hasAvd: (name: string) => avds.has(name) } as Devices;
+  assert.deepEqual(relayCaps(devices, ["isobot-api35"]), { caps: ["xcode", "ios", "android"] });
+  const missing = relayCaps(devices, ["isobot-api35", "pixel-tablet"]);
+  assert.deepEqual(missing.caps, ["xcode", "ios"]);
+  assert.match(missing.why!, /template AVD pixel-tablet doesn't exist on this Mac/);
+  avds.clear();
+  assert.deepEqual(relayCaps(devices, ["isobot-api35"]).caps, ["xcode", "ios"]);
+  assert.deepEqual(relayAndroidTemplates([{ macRelay: true, devices: { android: { avd: "a" } } }, { macRelay: false, devices: { android: { avd: "b" } } }, { macRelay: true }]), ["a"]);
+  assert.deepEqual(relayAndroidTemplates([]), ["isobot-api35"]);
+  // A Devices without the check (tests, older fakes) keeps offering android.
+  assert.deepEqual(relayCaps({ ...devices, hasAvd: undefined }, ["isobot-api35"]).caps, ["xcode", "ios", "android"]);
+});
+
+test("the agent advertises what it can do now: a template AVD going or coming back reconnects with new caps", async () => {
+  const urls: string[] = [];
+  const logs: string[] = [];
+  const sockets: RelaySocket[] = [];
+  let caps = { caps: ["xcode", "ios", "android"] } as { caps: string[]; why?: string };
+  const agent = new RelayAgent({
+    url: "wss://relay.invalid/relay/agent", token: "t", id: "MacBook-Pro", slots: 1, caps: () => caps,
+    repoFor: async () => null, download: async () => Buffer.alloc(0), run: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+    log: line => logs.push(line),
+    socket: url => {
+      urls.push(new URL(url).searchParams.get("caps")!);
+      const socket: RelaySocket = { send: () => undefined, close: () => socket.onclose?.(), onopen: null, onmessage: null, onclose: null, onerror: null };
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  agent.start();
+  sockets[0].onopen!();
+  assert.equal(agent.recheckCaps(), false, "nothing changed");
+  caps = { caps: ["xcode", "ios"], why: "not offering android: the template AVD isobot-api35 doesn't exist on this Mac" };
+  assert.equal(agent.recheckCaps(), true);
+  assert.ok(logs.some(l => /capabilities changed \(-android\): not offering android/.test(l)));
+  for (let i = 0; i < 200 && urls.length < 2; i++) await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(urls, ["xcode,ios,android", "xcode,ios"]);
+  sockets[1].onopen!();
+  assert.ok(logs.some(l => /connected as MacBook-Pro \(xcode, ios, 1 at once\)/.test(l)));
+  caps = { caps: ["xcode", "ios", "android"] };
+  assert.equal(agent.recheckCaps(), true);
+  assert.ok(logs.some(l => /capabilities changed \(\+android\)/.test(l)));
+  await agent.stop();
+});
+
 test("cloud builders of macRelay repositories get the relay MCP server, configured in their Container", async () => {
   const files = new Map<string, string>();
   const api = {
@@ -195,7 +267,22 @@ test("cloud builders of macRelay repositories get the relay MCP server, configur
   assert.match(session!.rules, /mcp__isobot__shell/);
   assert.match(session!.rules, /\(ios\)/);
   assert.deepEqual(JSON.parse(files.get("/isobot/mcp/app-job/relay.json")!), {
-    cwd: "/workspace/app-job", relayUrl: "https://isobot-sandbox.example.workers.dev", baseFile: "/isobot/base/app-job", devices: ["ios"],
+    cwd: "/workspace/app-job", relayUrl: "https://isobot-sandbox.example.workers.dev", baseFile: "/isobot/base/app-job", devices: ["ios"], mac: true, grants: false,
+  });
+  assert.doesNotMatch(session!.rules, /request_files/);
+});
+
+test("ownerGrants gives a cloud builder request_files, with or without the Mac tools", async () => {
+  const files = new Map<string, string>();
+  const api = {
+    status: async () => ({ running: true, repo: "codybontecou/site" }),
+    writeFile: async (_name: string, file: string, data: Buffer | string) => { files.set(file, String(data)); },
+  } as unknown as SandboxApi;
+  const session = await relayTools(api, "https://relay.example", () => ({ ownerGrants: true, platforms: ["ios"] }))("/workspace/site-job");
+  assert.match(session!.rules, /mcp__isobot__request_files/);
+  assert.doesNotMatch(session!.rules, /mcp__isobot__shell/);
+  assert.deepEqual(JSON.parse(files.get("/isobot/mcp/site-job/relay.json")!), {
+    cwd: "/workspace/site-job", relayUrl: "https://relay.example", baseFile: "/isobot/base/site-job", devices: [], mac: false, grants: true,
   });
 });
 
@@ -230,6 +317,11 @@ test("checksOn mac: each runner check goes through the relay script in the job's
   assert.equal(report.results[1].output, "(waited for a Mac)\n** TEST FAILED **");
   assert.deepEqual(started[0].argv, ["node", "/usr/local/lib/isobot/relay-mcp.mjs", "check", "/isobot/mcp/app-job/relay.json", "./contracts.sh", "60000"]);
 
+  // Devices the runner names go along (a script that uses $ANDROID_SERIAL inside), only ones the job has.
+  started.length = 0;
+  await checks("/workspace/app-job", ["./contracts.sh"], { checksOn: "mac", timeoutMs: 60_000, platforms: ["ios", "android"] });
+  assert.deepEqual(started[0].argv.slice(-2), ["60000", "ios"]);
+
   // Without checksOn mac (a content job, or the default), checks run in the sandbox itself.
   started.length = 0;
   await checks("/workspace/app-job", ["npm test"], {});
@@ -243,6 +335,23 @@ test("relay script check mode: the command runs on a Mac with up to 90 minutes",
   const relay = { shell: async (args: unknown, max: number) => { calls.push([args, max]); return { exitCode: 0, timedOut: false, output: "" }; } };
   await check(relay, "xcodebuild test", 80 * 60_000);
   assert.deepEqual(calls, [[{ command: "xcodebuild test", timeoutMinutes: 80 }, 90]]);
+});
+
+test("relay script check mode: named devices boot along with the ones the command implies", async () => {
+  const { check, parsePlatforms } = await mcp() as unknown as {
+    check: (relay: unknown, command: string, timeoutMs: number, platforms?: string[]) => Promise<RelayResult>;
+    parsePlatforms: (arg?: string) => string[];
+  };
+  const calls: unknown[] = [];
+  const relay = { shell: async (args: unknown) => { calls.push(args); return { exitCode: 0, timedOut: false, output: "" }; } };
+  await check(relay, "bash scripts/ci/android.sh", 60_000, parsePlatforms("android"));
+  await check(relay, "xcodebuild -destination id=$ISOBOT_IOS_SIMULATOR", 60_000, parsePlatforms("android,watchos"));
+  await check(relay, "make", 60_000, parsePlatforms(undefined));
+  assert.deepEqual(calls, [
+    { command: "bash scripts/ci/android.sh", timeoutMinutes: 1, devices: ["android"] },
+    { command: "xcodebuild -destination id=$ISOBOT_IOS_SIMULATOR", timeoutMinutes: 1, devices: ["android", "ios"] },
+    { command: "make", timeoutMinutes: 1 },
+  ]);
 });
 
 test("checksOn mac needs the relay; content jobs keep their checks in the sandbox", async () => {

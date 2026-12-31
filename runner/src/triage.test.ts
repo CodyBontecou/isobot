@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadConfig, type RunnerConfig } from "./config.js";
-import type { TriageDecision, TriageItem } from "./builder.js";
+import type { RunnerConfig } from "./config.js";
+import { triagePrompt, type TriageDecision, type TriageItem } from "./builder.js";
 import { Notifier } from "./notify.js";
 import { Store } from "./store.js";
-import { AppStoreSource, autoApproves, DiscordSource, GitHubSource, triage, VoxSource } from "./triage.js";
-import { FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
+import { simpleParser } from "mailparser";
+import { chooseProposals, AppStoreSource, autoApproves, clearIssueCache, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
+import { exampleConfig, FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
+import { reportersOf } from "./reporters.js";
 
 const channels = [
   { id: "1000000000000000001", name: "TIME.MD", type: 4, parentId: null },
@@ -63,6 +65,139 @@ test("Discord source maps categories to repos, starts at now, then returns only 
   assert.deepEqual((await source.collect(store)).items, [], "nothing new on the next pass");
 });
 
+test("a Discord report spread over a video and short follow-ups reaches triage as one item, with its thread's context", async () => {
+  const store = new Store(":memory:");
+  const thread = "1000000000000000006";
+  const at = (minutes: number) => new Date(Date.UTC(2026, 11, 7, 6, minutes)).toISOString();
+  const tester = (id: string, content: string, minutes: number, attachments: { filename: string; contentType: string }[] = []) =>
+    ({ ...message(id, thread, content, "tester"), author: { id: "7", username: "tester", displayName: "Tester" }, createdAt: at(minutes), attachments });
+  const owner = { ...message("2000000000000000010", thread, "Thanks, looking into it <@7>", "cody"), author: { id: "1", username: "cody", displayName: "Cody" }, createdAt: at(1) };
+  const pages: Record<string, unknown[]> = { [thread]: [owner] };
+  const fetcher = (async (url: string) => {
+    const parsed = new URL(url);
+    if (parsed.pathname.endsWith("/channels")) return Response.json({ channels });
+    return Response.json({ messages: pages[parsed.searchParams.get("channelId")!] ?? [] });
+  }) as typeof fetch;
+  const source = new DiscordSource("https://pi.test", "token", { "time.md": "codybontecou/time.md" }, fetcher, async () => new Set(["1"]));
+  for (const [key, value] of Object.entries((await source.collect(store)).cursors)) store.setCursor(key, value);
+
+  pages[thread] = [
+    tester("2000000000000000013", "So right now it's unusable", 5),
+    tester("2000000000000000012", "This happened for the first time with the latest TestFlight", 3),
+    tester("2000000000000000011", "", 2, [{ filename: "RPReplay.mov", contentType: "video/quicktime" }]),
+    owner,
+  ];
+  const { items } = await source.collect(store);
+  assert.equal(items.length, 1, "one person's run of messages is one item");
+  const [item] = items;
+  assert.equal(item.id, "discord:2000000000000000011");
+  assert.deepEqual(item.seenIds, ["discord:2000000000000000012", "discord:2000000000000000013"]);
+  assert.equal(item.text, '[thread "a thread" in #general] [attached video: RPReplay.mov]\nThis happened for the first time with the latest TestFlight\nSo right now it\'s unusable');
+  assert.equal(item.context, "Cody (developer): Thanks, looking into it @member");
+  assert.equal(item.thread, thread);
+  assert.equal(item.filedIssue, undefined);
+  assert.doesNotMatch(triagePrompt({ items, repos: [], maxProposals: 1 }), /seenIds|"thread"/, "bookkeeping never reaches the model");
+
+  store.setCursor(`triage:discord-issue:${thread}`, "https://github.com/codybontecou/time.md/issues/9");
+  store.setCursor(`discord:${thread}`, "2000000000000000013");
+  pages[thread] = [tester("2000000000000000014", "any news?", 9), ...pages[thread]];
+  const again = await source.collect(store);
+  assert.equal(again.items[0].filedIssue, "https://github.com/codybontecou/time.md/issues/9", "follow-ups know the issue already filed from their thread");
+  assert.match(again.items[0].context!, /Tester: \[attached video: RPReplay\.mov\]/);
+});
+
+test("triage marks every folded message seen, remembers the issue a thread produced, and lists who waits on a reply", async () => {
+  const config = { ...exampleConfig(), autoApprove: undefined };
+  const store = new Store(":memory:");
+  const github = new FakeGitHub();
+  const builder = new FakeBuilder();
+  builder.triageResult = {
+    digest: "",
+    decisions: [{ id: "discord:5", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "small", title: "UI unresponsive since the latest TestFlight", spec: "Steps…", confidence: 0.8, reason: "video plus follow-ups" }],
+    waiting: [
+      { id: "discord:5", note: "UI unusable since the latest TestFlight, asked twice" },
+      { id: "email:1", note: "emails are answered elsewhere" },
+    ],
+  };
+  const posted: string[] = [];
+  const notifier = new Notifier({ webhookUrl: "https://discord.test/webhook", fetcher: (async (_url: string, init: RequestInit) => {
+    posted.push(JSON.parse(String(init.body)).content);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch });
+  const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
+    { id: "discord:5", source: "discord" as const, repo: "codybontecou/time.md", author: "fan", url: "https://discord.com/channels/1/6/5", text: "[attached video: a.mov]", seenIds: ["discord:7"], thread: "6" },
+    { id: "email:1", source: "email" as const, repo: null, author: "a", url: null, text: "question" },
+  ] }) }];
+
+  await triage({ config, store, github, builder, notifier, sources });
+  assert.ok(store.isSeen("triage", "discord:5") && store.isSeen("triage", "discord:7"));
+  assert.equal(store.cursor("triage:discord-issue:6"), "https://github.com/codybontecou/time.md/issues/1");
+  assert.match(posted[0], /🙋 \*\*Waiting on you\*\*/);
+  assert.match(posted[0], /• codybontecou\/time\.md: UI unusable since the latest TestFlight, asked twice <https:\/\/discord\.com\/channels\/1\/6\/5> \(filed: <https:\/\/github\.com\/codybontecou\/time\.md\/issues\/1>\)/);
+  assert.doesNotMatch(posted[0], /emails are answered elsewhere/);
+});
+
+function manyTriage(decisions: (Partial<TriageDecision> & { id: string; title: string })[], items: TriageItem[], over: Partial<RunnerConfig> = {}) {
+  clearIssueCache();
+  const config: RunnerConfig = { ...exampleConfig(), autoApprove: undefined, reporters: {}, ...over };
+  const store = new Store(":memory:");
+  const github = new FakeGitHub();
+  const builder = new FakeBuilder();
+  builder.triageResult = { digest: "", decisions: decisions.map(d => ({ action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", spec: "Spec", confidence: 0.8, reason: "r", sameAs: null, ...d })) };
+  const posted: string[] = [];
+  const notifier = new Notifier({ webhookUrl: "https://discord.test/webhook", fetcher: (async (_url: string, init: RequestInit) => {
+    posted.push(JSON.parse(String(init.body)).content);
+    return new Response(null, { status: 204 });
+  }) as typeof fetch });
+  return { store, github, posted, run: () => triage({ config, store, github, builder, notifier, sources: [{ name: "fake", collect: async () => ({ cursors: {}, items }) }] }) };
+}
+const fromDiscord = (n: number, extra: Partial<TriageItem> = {}): TriageItem =>
+  ({ id: `discord:${n}`, source: "discord", repo: "codybontecou/time.md", author: "fan", url: `https://discord.com/channels/1/6/${n}`, text: "report", ...extra });
+
+test("one Discord message with several problems becomes one issue each, all remembered for its thread and reporter", async () => {
+  const { store, github, run } = manyTriage([
+    { id: "discord:5", title: "Show progress while resolving", scope: "small", confidence: 0.9 },
+    { id: "discord:5", title: "Merge loops after resolving", confidence: 0.85 },
+    { id: "discord:5", title: "Settings menus overlap", kind: "feature", confidence: 0.7 },
+    { id: "discord:8", title: "Widget is blank", confidence: 0.6 },
+  ], [fromDiscord(5, { thread: "6" }), fromDiscord(8)], { autoApprove: { sources: ["discord"], kinds: ["bug"], minConfidence: 0.8 } });
+  const report = await run();
+  assert.deepEqual(report.proposals.map(p => [p.title, p.approved]), [
+    ["Show progress while resolving", true], ["Widget is blank", false], ["Merge loops after resolving", false], ["Settings menus overlap", false],
+  ], "every item's best comes before anyone's second, and each has its own scope");
+  assert.equal(store.cursor("triage:discord-issue:6"), [1, 3, 4].map(n => `https://github.com/codybontecou/time.md/issues/${n}`).join(" "));
+  assert.equal(github.get("codybontecou", "time.md", 3).title, "Merge loops after resolving");
+  assert.equal(reportersOf(store, "codybontecou", "time.md", 3)!.reporters[0].about, "Merge loops after resolving");
+  assert.equal(reportersOf(store, "codybontecou", "time.md", 2)!.reporters[0].about, undefined, "a single report needs no naming");
+});
+
+test("proposals over the item's or the pass's limit are named in the digest, and don't crowd out other reports", async () => {
+  const items = [fromDiscord(5), fromDiscord(8)];
+  const { run, posted } = manyTriage([
+    ...[1, 2, 3, 4].map(n => ({ id: "discord:5", title: `Point ${n}`, confidence: 0.95 - n / 100 })),
+    { id: "discord:8", title: "Someone else", confidence: 0.5 },
+  ], items, { maxProposalsPerItem: 3, maxProposalsPerTriage: 3 });
+  const report = await run();
+  assert.deepEqual(report.proposals.map(p => p.title), ["Point 1", "Someone else", "Point 2"]);
+  assert.match(posted[0], /not filed/);
+  assert.match(posted[0], /Point 3 \(from <https:\/\/discord\.com\/channels\/1\/6\/5>\)/);
+  assert.match(posted[0], /Point 4/);
+});
+
+test("a GitHub issue stays one proposal, and two points on the same existing issue join it once", () => {
+  const decide = (id: string, title: string, sameAs: number | null = null): TriageDecision =>
+    ({ id, action: "propose", repo: "o/r", kind: "bug", scope: "small", title, spec: "s", confidence: 0.9, reason: "", sameAs });
+  const items = new Map<string, TriageItem>([
+    ["github:o/r#1", { id: "github:o/r#1", source: "github", repo: "o/r", author: "a", url: null, text: "" }],
+    ["discord:1", { id: "discord:1", source: "discord", repo: "o/r", author: "a", url: null, text: "" }],
+  ]);
+  const { chosen, over } = chooseProposals([
+    decide("github:o/r#1", "A"), decide("github:o/r#1", "B"), decide("discord:1", "C", 7), decide("discord:1", "D", 7), decide("discord:1", "E"),
+  ], items, {});
+  assert.deepEqual(chosen.map(d => d.title), ["A", "C", "E"]);
+  assert.deepEqual(over.map(d => d.title), ["B"]);
+});
+
 test("GitHub source returns untriaged issues once", async () => {
   const store = new Store(":memory:");
   const github = new FakeGitHub();
@@ -79,7 +214,7 @@ test("GitHub source returns untriaged issues once", async () => {
 });
 
 test("triage turns proposals into labelled issues that wait for approval", async () => {
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
@@ -124,7 +259,7 @@ test("triage turns proposals into labelled issues that wait for approval", async
 });
 
 test("a failed triage pass keeps cursors so the items come back next time", async () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   const store = new Store(":memory:");
   const builder = new FakeBuilder();
   builder.triage = async () => { throw new Error("model timeout"); };
@@ -137,7 +272,7 @@ test("a failed triage pass keeps cursors so the items come back next time", asyn
 });
 
 test("proposals in public repos omit who said it and never link email", async () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   github.publicRepos.add("codybontecou/time.md");
@@ -164,7 +299,7 @@ test("proposals in public repos omit who said it and never link email", async ()
 });
 
 test("triage can't move an item to a different repository", async () => {
-  const config = loadConfig();
+  const config = exampleConfig();
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
@@ -233,7 +368,7 @@ test("a Vox note that can't be read fails the source so its cursor stays put", a
 });
 
 function voxTriage(decisions: { id: string; repo: string; title: string; confidence: number; scope?: "small" | "major" }[], voxConfig?: object, autoApprove?: RunnerConfig["autoApprove"]) {
-  const config = { ...loadConfig(), vox: { conversation: "isobot", autoApprove: true, ...voxConfig }, autoApprove };
+  const config = { ...exampleConfig(), vox: { conversation: "isobot", autoApprove: true, ...voxConfig }, autoApprove };
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
   builder.triageResult = {
@@ -365,7 +500,7 @@ test("autoApprove respects its sources, kinds and confidence", () => {
 });
 
 function botTriage(titles: string[], digest = "") {
-  const config = { ...loadConfig(), autoApprove: undefined };
+  const config = { ...exampleConfig(), autoApprove: undefined };
   const github = new FakeGitHub();
   const builder = new FakeBuilder();
   builder.triageResult = {
@@ -400,4 +535,85 @@ test("several proposals each get a message of their own to react on", async () =
   assert.equal(posts.length, 3);
   assert.match(posts[1], /🗳 \*\*First\*\* <https:\/\/github.com\/codybontecou\/time.md\/issues\/1>/);
   assert.deepEqual(reacted(discord), ["1001 ✅", "1001 🧹", "1004 ✅", "1004 🧹"]);
+});
+
+test("triage records who reported each issue, folds same-batch reports in, and adds repeat reports to the existing issue", async () => {
+  const config: RunnerConfig = { ...exampleConfig(), autoApprove: undefined, reporters: {} };
+  const store = new Store(":memory:");
+  clearIssueCache();
+  const github = new FakeGitHub();
+  github.add("codybontecou", "time.md", 1, "Export crashes on iPad", []);
+  const builder = new FakeBuilder();
+  builder.triage = async () => ({
+    digest: "",
+    decisions: [
+      { id: "discord:5", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", title: "Fix sync", spec: "…", confidence: 0.9, reason: "", sameAs: null, alsoFrom: ["discord:6"] },
+      { id: "email:me@gmail.com:7:42", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", title: "Export crash", spec: "iPad again", confidence: 0.9, reason: "", sameAs: 1 },
+    ],
+  });
+  const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
+    { id: "discord:5", source: "discord" as const, repo: "codybontecou/time.md", author: "fan", url: "https://discord.com/channels/1/2/5", text: "sync broke" },
+    { id: "discord:6", source: "discord" as const, repo: "codybontecou/time.md", author: "fan2", url: "https://discord.com/channels/1/2/6", text: "sync broke for me too" },
+    { id: "email:me@gmail.com:7:42", source: "email" as const, repo: null, author: "Ann <ann@example.com>", url: null, text: "export crashes" },
+  ] }) }];
+
+  await triage({ config, store, github, builder, notifier: new Notifier(), sources });
+  const filed = reportersOf(store, "codybontecou", "time.md", 2);
+  assert.deepEqual(filed?.reporters.map(r => r.item), ["discord:5", "discord:6"]);
+  assert.deepEqual(reportersOf(store, "codybontecou", "time.md", 1)?.reporters.map(r => r.item), ["email:me@gmail.com:7:42"]);
+  const comments = github.commentsFor("codybontecou", "time.md", 1).join("\n");
+  assert.match(comments, /Another report of this problem/);
+  assert.match(comments, /<!-- isobot:report:email:/);
+  assert.doesNotMatch(comments, /<!-- isobot:triage:email:/, "a joined report is never marked as a proposal");
+  assert.doesNotMatch(comments, /isobot:reporter|uidvalidity/i, "the reporter record itself never goes in the issue");
+  assert.ok(store.isSeen("triage", "email:me@gmail.com:7:42"));
+});
+
+test("a report on a closed issue is recorded too, marked as coming after the close", async () => {
+  const config: RunnerConfig = { ...exampleConfig(), autoApprove: undefined, reporters: {} };
+  const store = new Store(":memory:");
+  clearIssueCache();
+  const github = new FakeGitHub();
+  github.add("codybontecou", "time.md", 1, "Export crashes on iPad", []);
+  await github.closeIssue("codybontecou", "time.md", 1);
+  const builder = new FakeBuilder();
+  builder.triage = async () => ({
+    digest: "",
+    decisions: [{ id: "discord:8", action: "propose", repo: "codybontecou/time.md", kind: "bug", scope: "major", title: "Export crash", spec: "still", confidence: 0.9, reason: "", sameAs: 1 }],
+  });
+  const sources = [{ name: "fake", collect: async () => ({ cursors: {}, items: [
+    { id: "discord:8", source: "discord" as const, repo: "codybontecou/time.md", author: "fan", url: "https://discord.com/channels/1/2/8", text: "export crashes on my iPad" },
+  ] }) }];
+  await triage({ config, store, github, builder, notifier: new Notifier(), sources });
+  // Its fix may not be out yet; the reporters duty decides whether they hear (they don't if it was already live).
+  assert.deepEqual(reportersOf(store, "codybontecou", "time.md", 1)?.reporters.map(r => [r.item, r.afterClose]), [["discord:8", true]]);
+});
+
+// The shape Apple Mail sends when forwarding a receipt: multipart/alternative holding only an HTML part
+// (with inline images), no text/plain. Triage once saw such a support request as an empty email.
+const HTML_ONLY_EMAIL = [
+  "From: Customer <customer@example.com>", "To: support@example.com", "Subject: App Feedback", "MIME-Version: 1.0",
+  'Content-Type: multipart/alternative; boundary="alt"', "",
+  "--alt", 'Content-Type: multipart/related; boundary="rel"', "",
+  "--rel", "Content-Type: text/html; charset=utf-8", "",
+  '<html><body><div>Hi,</div><div>I can&#8217;t restore my purchase.</div><img src="cid:logo"><div><a href="https://example.com/report">Report a Problem</a></div>',
+  "<table><tr><td>Unlimited</td><td>9,99 &euro;</td></tr></table><div>App: Example 1.0</div></body></html>",
+  "--rel", "Content-Type: image/png", "Content-ID: <logo>", "Content-Disposition: inline", "Content-Transfer-Encoding: base64", "",
+  "iVBORw0KGgo=", "--rel--", "--alt--", "",
+].join("\r\n");
+
+test("an HTML-only email reaches triage as text, without links or images", async () => {
+  const parsed = await simpleParser(Buffer.from(HTML_ONLY_EMAIL));
+  assert.ok(!parsed.text?.trim(), "mailparser gives no plain text for it");
+  const body = emailBody(parsed);
+  assert.match(body, /I can\u2019t restore my purchase\./);
+  assert.match(body, /Unlimited/);
+  assert.match(body, /App: Example 1\.0/);
+  assert.ok(!body.includes("https://"), "link targets are left out");
+  assert.ok(!body.includes("cid:"), "and images");
+});
+
+test("an email's plain-text part wins over its HTML", () => {
+  assert.equal(emailBody({ text: "  plain words \n", html: "<p>html words</p>" }), "plain words");
+  assert.equal(emailBody({ text: undefined, html: false }), "");
 });

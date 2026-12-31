@@ -9,7 +9,7 @@ import { asoApps, validateConfig } from "./config.js";
 import { AsoTrain, reportText, type AsoClient } from "./aso.js";
 import { GoogleAuth, PlayPublisher, type Fetch, type PlayListing } from "./google.js";
 import { parsePlayProposal, promoProblems, stuffedWords } from "./play.js";
-import { decodeReport, parseCsv, parseInstalls, parseRatings, parseSales, parseStorePerformance, parseSubscriptions, PlayAnalytics, playRatings, playSales, playWeekText, ratingsText, unzip, type PlayDay } from "./playAnalytics.js";
+import { decodeReport, parseCsv, parseInstalls, parseRatings, parseSales, parseStorePerformance, parseSubscriptions, PlayAnalytics, playRatings, playSales, playWeekText, ratingsText, searchText, sumPlay, unzip, type PlayDay } from "./playAnalytics.js";
 import { formatCheckIn, type NeedsMe } from "./chatTools.js";
 import { buildMetrics } from "./metrics.js";
 import { beforeAfterText } from "./analytics.js";
@@ -61,7 +61,7 @@ test("promotional words, emoji, shouting and keyword stuffing are caught", () =>
 });
 
 test("config: a Play app is a second app of the train, named by its package", () => {
-  assert.equal(asoApps(testConfig()).filter(a => a.store === "play").length, 4, "the runner config follows the four Play apps");
+  assert.equal(asoApps(testConfig()).filter(a => a.store === "play").length, 5, "the runner config follows the five Play apps");
   const config = testConfig();
   const key = Object.keys(config.repos).find(k => config.repos[k].aso)!;
   const playOf = () => asoApps(config).find(a => a.store === "play" && `${a.owner}/${a.repo}` === key);
@@ -198,15 +198,16 @@ function playSetup(autonomy: "apply" | "propose" = "apply") {
     title: "Vox.md - Voice to Markdown", shortDescription: LIVE.shortDescription, fullDescription: LIVE.fullDescription,
     newPhrases: [{ text: "voice to text notes", concept: "transcription" }],
   };
+  const github = new FakeGitHub();
   const train = new AsoTrain({
-    config, store, github: new FakeGitHub() as never, tracker, repo: () => new FakeRepo(),
+    config, store, github: github as never, tracker, repo: () => new FakeRepo(),
     notifier: { discord: async (text: string) => { posts.push(text); return { channelId: "staff", messageId: `m${posts.length}` }; } },
     play: new PlayPublisher(new GoogleAuth(KEY, google.fetch)),
     agent: async input => { prompts.push(input.prompt); return { output }; },
     now: () => new Date("2026-11-24T09:00:00"),
   });
   const app = asoApps(config).find(a => a.store === "play")!;
-  return { train, app, google, tracker, posts, prompts, store, setOutput: (o: unknown) => { output = o; } };
+  return { train, app, google, tracker, posts, prompts, store, github, config, setOutput: (o: unknown) => { output = o; } };
 }
 
 test("Play research seeds phrases from the App Store app, drafts the listing, and applies it on its own", async () => {
@@ -390,6 +391,23 @@ test("Play analytics: a 403 is kept and shown, not thrown; readable reports make
   assert.match(pa.changeLine("md.vox.android", "2026-11-08")!, /per day 2 → 3 installs.*inconclusive/);
 });
 
+test("traffic Play files under \"Other\" (its privacy threshold) leaves the search share unknown, not zero", () => {
+  // What Play writes for these apps: every column "Other", the totals real.
+  const other = "Date,Package name,Traffic source,Search term,UTM source,UTM campaign,Store listing acquisitions,Store listing visitors,Store listing conversion rate\n"
+    + "2026-12-12,com.healthmd.android,Other,Other,Other,Other,13,31,0.419\n2026-12-13,com.healthmd.android,Other,Other,Other,Other,6,24,0.25";
+  const days = parseStorePerformance(parseCsv(other));
+  assert.deepEqual(days.get("2026-12-12"), { visitors: 31, acquisitions: 13, otherVisitors: 31, otherAcquisitions: 13 });
+  const week = Array.from({ length: 7 }, (_, i) => ({ day: `2026-12-${String(8 + i).padStart(2, "0")}`, m: days.get("2026-12-12")! }));
+  const line = playWeekText(week, [])!;
+  assert.doesNotMatch(line, /from search 0%/);
+  assert.match(line, /traffic source split unavailable \(Play files all 217 visitors under "Other", below its privacy threshold; search share unknown, not zero\)/);
+  assert.match(line, /installs from the listing 91 · visitor → install 41\.9%/, "the totals still count");
+  // Partly attributed: the share is over the visitors Play attributed.
+  const mixed = sumPlay([{ day: "2026-12-01", m: { visitors: 50, acquisitions: 10, searchVisitors: 20, searchAcquisitions: 4, otherVisitors: 10, otherAcquisitions: 2 } }]);
+  assert.equal(searchText(mixed), 'from search 50% of the 40 visitors Play attributed (10 more under "Other"), 4 installs');
+  assert.equal(searchText(sumPlay([{ day: "2026-12-01", m: { visitors: 40, searchVisitors: 10, searchAcquisitions: 1 } }])), "from search 25% of visitors, 1 installs");
+});
+
 test("the weekly Play line needs a whole week, and before/after calls thin samples inconclusive", () => {
   assert.equal(playWeekText([{ day: "2026-11-01", m: { visitors: 1 } }], []), null);
   assert.match(beforeAfterText({ visits: 700, installs: 140, paid: 7, days: 28 }, { visits: 700, installs: 210, paid: 14, days: 28 }), /^per day 5 → 7.5 installs, 25 → 25 page visits, conversion 20% → 30%, paid 0.3 → 0.5 \(28 days before, 28 after\)$/);
@@ -463,4 +481,112 @@ test("Play analytics: every sales month in the bucket is read once, and again wh
   google.objects["sales/salesreport_202605.zip"].generation = "2";
   await pa.sync();
   assert.equal(reads(), before + 1);
+});
+
+test("parsePlayProposal keeps the live text of a field whose rewrite drops a must-keep phrase (Wear OS by default)", () => {
+  const live: PlayListing = {
+    ...LIVE,
+    fullDescription: `${LIVE.fullDescription}\n\nON YOUR WEAR OS WATCH\nRecord from your wrist and add the Vox.md complication to your watch face.`,
+  };
+  const rewrite = "Vox.md turns your voice into Markdown notes, transcribed privately on your phone.\n\nRecord, transcribe and save to any folder.";
+  const lost = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: "Record voice notes and save them as Markdown files.", fullDescription: rewrite, newPhrases: [] }, live);
+  assert.equal(lost.fullDescription, live.fullDescription, "the description that drops the Wear OS section is refused");
+  assert.equal(lost.shortDescription, "Record voice notes and save them as Markdown files.", "other fields still change");
+  assert.match(lost.dropped.join("\n"), /Full description kept: it drops "Wear OS", "complication"/);
+
+  const kept = `${rewrite}\n\nOn your Wear OS watch: record from your wrist, with complications for your watch face.`;
+  const ok = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: LIVE.shortDescription, fullDescription: kept, newPhrases: [] }, live);
+  assert.equal(ok.fullDescription, kept, "a rewrite that keeps them (a plural counts) is applied");
+  assert.deepEqual(ok.dropped, []);
+
+  const moved = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: "Voice notes to Markdown, on your phone and Wear OS.", fullDescription: `${rewrite}\n\nAdd the complication to your watch face.`, newPhrases: [] }, live);
+  assert.notEqual(moved.fullDescription, live.fullDescription, "a phrase moved to another field still counts as kept");
+
+  const none = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: LIVE.shortDescription, fullDescription: rewrite, newPhrases: [] }, LIVE);
+  assert.equal(none.fullDescription, rewrite, "an app whose listing never mentioned a watch is not held back");
+
+  const own = parsePlayProposal({ action: "propose", reason: "", rationale: "r", title: LIVE.title, shortDescription: LIVE.shortDescription, fullDescription: "Vox.md: voice notes.", newPhrases: [] }, LIVE, ["on device"]);
+  assert.equal(own.fullDescription, LIVE.fullDescription, "the app's own mustKeep phrases are enforced too");
+  assert.equal(own.action, "skip", "nothing left to change");
+});
+
+test("asoApps gives the Play app the App Store's mustKeep plus its own", () => {
+  const config = testConfig();
+  config.aso = { cli: "aso" } as typeof config.aso;
+  config.repos = { "o/app": { aso: { appId: "1", mustKeep: ["Apple Watch"], play: { packageName: "p.app", mustKeep: ["Wear OS"] } } } } as typeof config.repos;
+  const apps = asoApps(config);
+  assert.deepEqual(apps.find(a => a.store === "appstore")?.aso.mustKeep, ["Apple Watch"]);
+  assert.deepEqual(apps.find(a => a.store === "play")?.aso.mustKeep, ["Apple Watch", "Wear OS"]);
+});
+
+test("after a Play listing change, isobot opens a PR with the live text in the repo and merges it once CI passes", async () => {
+  const { train, google, github, config, posts, store } = playSetup();
+  config.repos["codybontecou/vox.md"].aso!.play!.repoListing = {
+    title: "apps/android/listing/{locale}/title.txt",
+    shortDescription: "apps/android/listing/{locale}/short-description.txt",
+    fullDescription: "apps/android/listing/{locale}/full-description.txt",
+  };
+  const app = asoApps(config).find(a => a.store === "play")!;
+  github.files.set("apps/android/listing/en-US/title.txt", `${LIVE.title}\n`);
+  github.files.set("apps/android/listing/en-US/short-description.txt", `${LIVE.shortDescription}\n`);
+  github.files.set("apps/android/listing/en-US/full-description.txt", `${LIVE.fullDescription}\n`);
+  await train.maybeResearch(app, true);
+  assert.equal(google.live["en-US"].title, "Vox.md - Voice to Markdown", "applied on its own");
+  assert.equal(github.fileCommits.length, 0, "the PR opens on the next poll, apart from the apply");
+
+  github.ci = "pending";
+  await train.poll();
+  assert.equal(github.fileCommits.length, 1);
+  assert.deepEqual(github.fileCommits[0].files, [{ path: "apps/android/listing/en-US/title.txt", content: "Vox.md - Voice to Markdown\n" }], "only the changed field's file");
+  const pull = [...github.pulls.values()].at(-1)!;
+  assert.match(pull.branch, /^isobot\/play-listing-en-US-\d{12}$/);
+  assert.match(pull.body, /isobot merges this once CI passes/);
+  await train.poll();
+  assert.deepEqual(github.merged, [], "waits for CI");
+
+  github.ci = "failure";
+  await train.poll();
+  await train.poll();
+  assert.equal(posts.filter(p => /CI failed on the PR that copies the live Play listing/.test(p)).length, 1, "reported once");
+
+  github.ci = "success";
+  await train.poll();
+  assert.deepEqual(github.merged, [pull.number]);
+  assert.equal(JSON.parse(store.cursor(`aso:${PLAY_PACKAGE}:repoSync`)!).state, "done");
+  await train.poll();
+  assert.equal(github.fileCommits.length, 1, "nothing more to do");
+});
+
+test("a newer Play listing change replaces an unmerged sync PR, and a repo that already has the text gets no PR", async () => {
+  const { train, google, github, config, setOutput, store } = playSetup();
+  config.repos["codybontecou/vox.md"].aso!.play!.repoListing = { title: "l/{locale}/t.txt", shortDescription: "l/{locale}/s.txt", fullDescription: "l/{locale}/f.txt" };
+  const app = asoApps(config).find(a => a.store === "play")!;
+  await train.maybeResearch(app, true);
+  github.ci = "pending";
+  await train.poll();
+  const first = [...github.pulls.values()].at(-1)!;
+  assert.equal(github.fileCommits[0].files.length, 3, "files the repo doesn't have yet are written");
+
+  setOutput({ action: "propose", reason: "", rationale: "", title: "Vox.md - Voice Notes", shortDescription: LIVE.shortDescription, fullDescription: LIVE.fullDescription, newPhrases: [] });
+  await train.maybeResearch(app, true);
+  assert.equal(google.live["en-US"].title, "Vox.md - Voice Notes");
+  await train.poll();
+  assert.equal(github.pulls.get(first.number)!.state, "closed", "the stale PR is closed");
+  assert.equal(github.fileCommits.at(-1)!.files.find(f => f.path === "l/en-US/t.txt")!.content, "Vox.md - Voice Notes\n");
+
+  for (const [field, file] of [["title", "t"], ["shortDescription", "s"], ["fullDescription", "f"]] as const) github.files.set(`l/en-US/${file}.txt`, `${google.live["en-US"][field]}\r\n`);
+  store.setCursor(`aso:${PLAY_PACKAGE}:repoSync`, JSON.stringify({ state: "todo", locale: "en-US", listing: google.live["en-US"], at: "2026-11-24T09:00:00.000Z" }));
+  const commits = github.fileCommits.length;
+  await train.poll();
+  assert.equal(github.fileCommits.length, commits, "no PR when the repo already matches");
+  assert.equal(JSON.parse(store.cursor(`aso:${PLAY_PACKAGE}:repoSync`)!).state, "done");
+});
+
+test("config: aso.play.repoListing must name paths inside the repository", () => {
+  const config = testConfig();
+  const key = Object.keys(config.repos).find(k => config.repos[k].aso)!;
+  config.repos[key].aso!.play = { packageName: "com.example.notes", repoListing: { title: "../t.txt", shortDescription: "s.txt", fullDescription: "f.txt" } };
+  assert.throws(() => validateConfig(config), /aso.play.repoListing.title must be a path in the repository/);
+  config.repos[key].aso!.play!.repoListing = { title: "t.txt", shortDescription: "s.txt" } as never;
+  assert.throws(() => validateConfig(config), /repoListing.fullDescription/);
 });

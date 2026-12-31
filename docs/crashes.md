@@ -21,7 +21,11 @@ Play apps are the repos with `aso.play`; App Store apps are `appStore.apps`.
   links to Play Console. At most `issuesPerPass` (default 3) per app and pass, biggest first; the rest follow on
   later passes. An open issue that already names the crashing method counts as filed. Each TestFlight crash
   signature (the first app frame of the crashed thread) is one issue too; the first pass files only the last
-  7 days' submissions. Obfuscated groups are never filed: upload the R8 mapping file to Play to make them readable.
+  7 days' submissions. A TestFlight crash whose log isn't there yet is read again each pass for up to 24 hours
+  (Apple can attach it late). Past that it's filed on its own as "no crash log", saying what would make it
+  fixable (a symbolicated crash from Xcode Organizer, the tester's steps, an earlier build), and always as a
+  proposal, even with `autoApprove`: a builder with no stack can only guess (vox.md#457 failed four builds that
+  way). Obfuscated groups are never filed: upload the R8 mapping file to Play to make them readable.
   With `autoApprove: true` (isobot's config has it on) each issue is opened approved (`isobot:ready` +
   `isobot:auto`, as triage does for small work), so isobot builds, reviews, merges and ships the fix under the
   repo's `ownerAutonomy` without waiting; the staff channel gets a 💥 message listing them, and `isobot:stop`
@@ -43,6 +47,8 @@ signal to pause the rollout.
 ## Privacy
 
 Tester emails and names are never requested. A tester's note goes into the issue only when the repo is private;
+otherwise the runner keeps it and gives it to the builder privately, with the device context the submission
+carries (battery, free disk, connection, screen, locale, time zone, uptime), which never goes on the issue.
 crash log excerpts keep the exception and the crashed thread, not device identifiers. Play stack traces carry no
 user data.
 

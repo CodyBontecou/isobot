@@ -5,8 +5,9 @@
 #
 #   sudo runner/launchd/isobot-account.sh create   # the account, auto-login, shared Android SDK (asks for a password)
 #   runner/launchd/isobot-account.sh drain         # as the owner: stop taking new work, wait for running jobs, stop
-#   sudo runner/launchd/isobot-account.sh copy     # runner.env (Mac-only keys), store, keys, tools → /Users/isobot
+#   sudo runner/launchd/isobot-account.sh copy     # runner.env, store, keys, tools → /Users/isobot
 #   sudo runner/launchd/isobot-account.sh setup    # as isobot: clone, build, Claude Code, LaunchAgent
+#   sudo runner/launchd/isobot-account.sh check    # as isobot: everything the runner needs is there; stop here if it isn't
 #   runner/launchd/isobot-account.sh retire        # as the owner: remove the owner's runner LaunchAgent
 # Then reboot: isobot logs in by itself and its runner starts. Every step can be run again.
 set -eu
@@ -18,15 +19,12 @@ OWNER_HOME=$(dscl . -read "/Users/$OWNER" NFSHomeDirectory | awk '{print $2}')
 OWNER_STATE="$OWNER_HOME/Library/Application Support/isobot"
 NEW_STATE="$NEW_HOME/Library/Application Support/isobot"
 SHARED_SDK=/Users/Shared/android-sdk
-REPO_URL=https://github.com/CodyBontecou/isobot.git
-# The keys a Mac runner still needs once the control container leads every other duty (docs/control.md):
-# GitHub, Discord job cards, Pi (Scrawl), the watchdog, the build sandbox and relay, the board, Claude, its own limits.
-# Not copied: IMAP passwords, Search Console owner, the chat channel, the App Store vendor number.
-KEEP='^(ISOBOT_GITHUB_TOKEN|ISOBOT_PI_URL|ISOBOT_PI_TOKEN|ISOBOT_DISCORD_WEBHOOK_URL|ISOBOT_DISCORD_BOT_TOKEN|ISOBOT_DISCORD_CHANNEL_ID|ISOBOT_HEARTBEAT_URL|ISOBOT_SANDBOX_URL|ISOBOT_SANDBOX_TOKEN|ISOBOT_BOARD_URL|ISOBOT_BOARD_TOKEN|ISOBOT_RUNNER_ID|ISOBOT_RUNNER_ROLE|ISOBOT_LEADER_PREFERRED|CLAUDE_CODE_OAUTH_TOKEN|ISOBOT_MAX_CONCURRENT_JOBS|ISOBOT_RELAY_AGENT_TOKEN|ISOBOT_RELAY_SLOTS|ISOBOT_DEVICES_IOS|ISOBOT_DEVICES_ANDROID|ISOBOT_PAUSE_ON_BATTERY|ISOBOT_BUILDS)='
+REPO_URL=https://github.com/isolated-tech/isobot.git
 
-say() { print -P "%B==>%b $*"; }
+say() { print -r -- $'\e[1m==>\e[0m '"$*"; }
 need_root() { [ "$(id -u)" = 0 ] || { echo "run this step with sudo" >&2; exit 1; }; }
-as_isobot() { sudo -u "$ACCOUNT" -H env -i HOME="$NEW_HOME" USER="$ACCOUNT" PATH="$NEW_HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
+# From /: isobot can't read the folder this is run from.
+as_isobot() { cd / && sudo -u "$ACCOUNT" -H env -i HOME="$NEW_HOME" USER="$ACCOUNT" PATH="$NEW_HOME/.local/bin:$NEW_HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
 
 create() {
   need_root
@@ -70,8 +68,19 @@ copy() {
     echo "the owner's runner is still running: run drain first (or launchctl bootout gui/$(id -u "$OWNER")/tech.isolated.isobot-runner)" >&2; exit 1
   fi
   install -d -o "$ACCOUNT" -m 700 "$NEW_STATE" "$NEW_STATE/logs" "$NEW_HOME/.asc" "$NEW_HOME/.asc/keys" "$NEW_HOME/.config" "$NEW_HOME/.config/isobot" "$NEW_HOME/.local" "$NEW_HOME/.local/bin" "$NEW_HOME/dev" "$NEW_HOME/.android" "$NEW_HOME/.android/avd"
-  say "runner.env: Mac-only keys"
-  { grep -E "$KEEP" "$OWNER_STATE/runner.env"; echo "ASC_BYPASS_KEYCHAIN=1"; echo "ANDROID_HOME=$SHARED_SDK"; } > "$NEW_STATE/runner.env"
+  say "runner.env: every key, because this Mac leads every duty while the control container is off (docs/control.md)"
+  { grep -vE '^(ASC_BYPASS_KEYCHAIN|ANDROID_HOME)=' "$OWNER_STATE/runner.env"; echo "ASC_BYPASS_KEYCHAIN=1"; echo "ANDROID_HOME=$SHARED_SDK"; } > "$NEW_STATE/runner.env"
+  # Two keys name files in places isobot can't read: copy the files and point the keys at the copies.
+  APP_DIR=$(sed -n 's/^ISOBOT_GITHUB_APP_DIR=//p' "$OWNER_STATE/runner.env"); APP_DIR=${APP_DIR/#\~/$OWNER_HOME}
+  if [ -n "$APP_DIR" ]; then
+    rsync -a --delete "$APP_DIR/" "$NEW_HOME/.config/isobot/github-app/"
+    sed -i '' "s#^ISOBOT_GITHUB_APP_DIR=.*#ISOBOT_GITHUB_APP_DIR=$NEW_HOME/.config/isobot/github-app#" "$NEW_STATE/runner.env"
+  fi
+  ADS_KEY=$(sed -n 's/^ISOBOT_APPLE_ADS_KEY=//p' "$OWNER_STATE/runner.env"); ADS_KEY=${ADS_KEY/#\~/$OWNER_HOME}
+  if [ -n "$ADS_KEY" ]; then
+    cp "$ADS_KEY" "$NEW_HOME/.config/isobot/apple-ads.pem"
+    sed -i '' "s#^ISOBOT_APPLE_ADS_KEY=.*#ISOBOT_APPLE_ADS_KEY=$NEW_HOME/.config/isobot/apple-ads.pem#" "$NEW_STATE/runner.env"
+  fi
   say "store: a consistent copy of runner.sqlite (same runner id, so its leases and jobs carry on)"
   [ -f "$NEW_STATE/runner.sqlite" ] || sqlite3 "$OWNER_STATE/runner.sqlite" ".backup '$NEW_STATE/runner.sqlite'"
   for f in queue-origins.json heartbeat.json; do [ -f "$OWNER_STATE/$f" ] && cp "$OWNER_STATE/$f" "$NEW_STATE/"; done
@@ -82,8 +91,25 @@ copy() {
   jq --arg k "$NEW_HOME/.asc/keys/AuthKey.p8" '.private_key_path = $k | .keys |= map(.private_key_path = $k)' "$ASC_TMP/config.json" > "$NEW_HOME/.asc/config.json"
   rm -rf "$ASC_TMP"
   cp "$OWNER_HOME/.config/isobot/play-isobot-aso.json" "$NEW_HOME/.config/isobot/"
-  say "tools: scrawl, the ASO tracker, the isobot-api35 AVD template"
-  [ -x "$OWNER_HOME/.local/bin/scrawl" ] && cp -L "$OWNER_HOME/.local/bin/scrawl" "$NEW_HOME/.local/bin/scrawl"
+  say "tools: asc, scrawl, rg, the Rust toolchain, provisioning profiles, the ASO tracker, the isobot-api35 AVD template"
+  for t in asc scrawl rg; do
+    found=$(sudo -u "$OWNER" -i zsh -lc "whence -p $t" 2>/dev/null) || true
+    [ -n "$found" ] || found="$OWNER_HOME/.local/bin/$t"
+    if [ -x "$found" ]; then cp -L "$found" "$NEW_HOME/.local/bin/$t"; fi
+  done
+  if [ -d "$OWNER_HOME/.rustup" ]; then
+    install -d "$NEW_HOME/.cargo"
+    rsync -a "$OWNER_HOME/.rustup/" "$NEW_HOME/.rustup/"
+    rsync -a "$OWNER_HOME/.cargo/bin" "$NEW_HOME/.cargo/"
+    if [ -f "$OWNER_HOME/.cargo/config.toml" ]; then cp "$OWNER_HOME/.cargo/config.toml" "$NEW_HOME/.cargo/"; fi
+    chown -R "$ACCOUNT" "$NEW_HOME/.rustup" "$NEW_HOME/.cargo"
+  fi
+  PROFILES="Library/Developer/Xcode/UserData/Provisioning Profiles"
+  if [ -d "$OWNER_HOME/$PROFILES" ]; then
+    as_isobot mkdir -p "$NEW_HOME/$PROFILES"
+    rsync -a "$OWNER_HOME/$PROFILES/" "$NEW_HOME/$PROFILES/"
+    chown -R "$ACCOUNT" "$NEW_HOME/$PROFILES"
+  fi
   [ -d "$OWNER_HOME/dev/aso-tool" ] && rsync -a --delete --exclude node_modules/.cache "$OWNER_HOME/dev/aso-tool/" "$NEW_HOME/dev/aso-tool/"
   if [ -f "$OWNER_HOME/.android/avd/isobot-api35.ini" ]; then
     rsync -a "$OWNER_HOME/.android/avd/isobot-api35.avd/config.ini" "$NEW_HOME/.android/avd/isobot-api35.avd/"
@@ -104,7 +130,25 @@ setup() {
   say "build and write the LaunchAgent; it starts at isobot's next login"
   as_isobot sh -c "cd '$NEW_HOME/dev/isobot/runner' && ISOBOT_LAUNCHD_NO_START=1 ./launchd/install.sh"
   as_isobot node "$NEW_HOME/dev/isobot/runner/dist/main.js" doctor || true
-  say "set up. Next: $0 retire (as $OWNER), then reboot"
+  say "set up. Next: import the signing certificates (docs/mac-account.md), then sudo $0 check"
+}
+
+check() {
+  need_root
+  MISSING=0
+  need() { if "${@:2}" >/dev/null 2>&1; then echo "ok       $1"; else echo "MISSING  $1"; MISSING=1; fi; }
+  for t in node git jq rg cargo claude asc scrawl argent; do need "$t" as_isobot sh -c "command -v $t"; done
+  need "runner.env" as_isobot test -r "$NEW_STATE/runner.env"
+  need "store" as_isobot sqlite3 "$NEW_STATE/runner.sqlite" "select 1"
+  need "GitHub App key" as_isobot test -r "$NEW_HOME/.config/isobot/github-app/private-key.pem"
+  need "App Store Connect login" as_isobot env ASC_BYPASS_KEYCHAIN=1 asc apps list --limit 1
+  need "Android SDK" as_isobot test -x "$SHARED_SDK/platform-tools/adb"
+  need "LaunchAgent" as_isobot test -f "$NEW_HOME/Library/LaunchAgents/tech.isolated.isobot-runner.plist"
+  need "distribution certificate" as_isobot sh -c "security find-identity -v -p codesigning | grep -q Distribution"
+  need "development certificate" as_isobot sh -c "security find-identity -v -p codesigning | grep -q 'Apple Development'"
+  if as_isobot test -r "$OWNER_HOME/dev"; then echo "OPEN     isobot can read $OWNER_HOME/dev"; MISSING=1; else echo "ok       your home is private"; fi
+  [ "$MISSING" = 0 ] || { echo "Not ready: fix the lines above and run check again. Your own runner can still be started: runner/launchd/install.sh" >&2; exit 4; }
+  say "ready. Next: $0 retire (as $OWNER), then reboot"
 }
 
 retire() {
@@ -114,6 +158,6 @@ retire() {
 }
 
 case "${1:-}" in
-  create|drain|copy|setup|retire) "$1" ;;
-  *) sed -n 2,12p "$0"; exit 1 ;;
+  create|drain|copy|setup|check|retire) "$1" ;;
+  *) sed -n 2,13p "$0"; exit 1 ;;
 esac

@@ -220,7 +220,34 @@ export class Notifier {
     await this.upload(channelId, content, files.slice(0, 10));
   }
 
-  private async upload(channelId: string, content: string, files: UploadFile[]): Promise<void> {
+  /**
+   * Edits the bot's message `messageId` in the channel, or posts a new one when there is none (or it was deleted).
+   * Files, when given, replace the message's attachments; without them the old ones stay. Returns the message's id.
+   */
+  async upsert(channelId: string, content: string, files: UploadFile[], messageId?: string): Promise<string | null> {
+    if (!this.options.bot) return null;
+    const list = files.slice(0, 10);
+    if (messageId) {
+      const form = new FormData();
+      form.append("payload_json", JSON.stringify({
+        ...message(content),
+        ...(list.length ? { attachments: list.map((f, i) => ({ id: i, filename: f.name, description: f.description.slice(0, 1024) })) } : {}),
+      }));
+      list.forEach((f, i) => form.append(`files[${i}]`, new Blob([f.data]), f.name));
+      const response = await this.fetcher(`${API}/channels/${channelId}/messages/${messageId}`, {
+        method: "PATCH",
+        headers: { Authorization: `Bot ${this.options.bot.token}`, "User-Agent": "isobot-runner (https://github.com, 0.1)" },
+        body: form,
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (response.ok) { await response.body?.cancel(); return messageId; }
+      if (response.status !== 404) throw new Error(`Discord edit returned HTTP ${response.status}: ${(await response.text().catch(() => "")).slice(0, 200)}`);
+      await response.body?.cancel();
+    }
+    return this.upload(channelId, content, list);
+  }
+
+  private async upload(channelId: string, content: string, files: UploadFile[]): Promise<string | null> {
     const form = new FormData();
     form.append("payload_json", JSON.stringify({
       ...message(content),
@@ -234,7 +261,8 @@ export class Notifier {
       signal: AbortSignal.timeout(120_000),
     });
     if (!response.ok) throw new Error(`Discord upload returned HTTP ${response.status}: ${(await response.text().catch(() => "")).slice(0, 200)}`);
-    await response.body?.cancel();
+    const id = ((await response.json().catch(() => null)) as { id?: unknown } | null)?.id;
+    return typeof id === "string" ? id : null;
   }
 
   /** Forgets a job's card, so the next update starts a new card and thread (a fresh approval). */

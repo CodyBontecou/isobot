@@ -61,6 +61,8 @@ test("metrics read the analytics, Play, ASO and content cursors into series", ()
   const dropped = store.enqueue("o", "app", 9, "Never shipped", "content")!;
   store.setCursor(`content:published:${dropped.id}`, "not live");
   store.setCursor("content:o/app:search:2026-11-16", JSON.stringify({ last7: { clicks: 4, impressions: 90, ctr: 0.04, position: 20 }, previous7: null }));
+  store.setCursor("content:o/app:ai:2026-11-16", JSON.stringify({ runId: "r1", engines: [{ engine: "chatgpt", answered: 12, mentioned: 3, cited: 2 }], topCompetitor: "Rival" }));
+  store.setCursor("content:o/app:ai:gaps", JSON.stringify({ day: "2026-11-16", gaps: [] }));
   store.setCursor("content:credits:2026-11-20", "120");
   store.setCursor("content:credits:balance", "900");
 
@@ -77,6 +79,7 @@ test("metrics read the analytics, Play, ASO and content cursors into series", ()
     repo: "o/app", site: "app.example",
     published: [{ at: "2026-11-19T10:00:00.000Z", number: 7, title: "Export guide", prNumber: 8 }],
     search: [{ day: "2026-11-16", last7: { clicks: 4, impressions: 90, ctr: 0.04, position: 20 }, previous7: null }],
+    ai: [{ day: "2026-11-16", runId: "r1", engines: [{ engine: "chatgpt", answered: 12, mentioned: 3, cited: 2 }], topCompetitor: "Rival" }],
   }]);
   assert.deepEqual(m.credits, { days: [{ day: "2026-11-20", spent: 120 }], balance: 900 });
 });

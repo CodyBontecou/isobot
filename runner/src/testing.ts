@@ -1,7 +1,8 @@
+import type { RelatedIssue } from "./issueHygiene.js";
 import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { AgentRun, Builder, ConcernVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
+import type { AgentRun, Builder, ConcernVerdict, FollowUpInput, FollowUpVerdict, JobDevices, PreviousReview, Review, ReviewInput, SecurityReview, SecurityReviewInput, TriageItem, TriageResult, VerifyInput } from "./builder.js";
 import { loadConfig, type Labels, type RunnerConfig } from "./config.js";
 import type { DiffStat } from "./git.js";
 import type { CiState, GitHubApi, Issue, IssueComment, PullRequest, SecretAlert, MergedPull, Comparison, WorkflowRun } from "./github.js";
@@ -19,8 +20,28 @@ import type { RepoOps } from "./pipeline.js";
 export const canSandbox = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")
   && spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/usr/bin/true"]).status === 0;
 
+/**
+ * The shipped config plus the repo the tests use as their example. time.md itself is retired and no longer in the
+ * live config, so tests don't depend on a real app staying there.
+ */
+/**
+ * The shipped config with nothing switched off. Tests use its apps as fixtures, and an area the owner turns off in
+ * `runner managed` mustn't fail them: that change merges only when they pass.
+ */
+export function loadSetup(file?: string): RunnerConfig {
+  const config = loadConfig(file);
+  for (const policy of Object.values(config.repos)) { delete policy.off; delete policy.watch; }
+  return config;
+}
+
+export function exampleConfig(): RunnerConfig {
+  const config = loadSetup();
+  config.repos["codybontecou/time.md"] = { checks: ["make test"] };
+  return config;
+}
+
 export function testConfig(): RunnerConfig {
-  const config = loadConfig();
+  const config = exampleConfig();
   config.defaults.autonomy = "pr";
   // Tests' confidence scenarios (0.82 "below the bar", 0.9 "above") are written against this bar, not the live one.
   config.defaults.minReviewConfidence = 0.85;
@@ -52,6 +73,8 @@ export class FakeGitHub implements GitHubApi {
   merged: number[] = [];
   ci: CiState = "success";
   login = "owner";
+  /** Set to act as a GitHub App: `login` is then the app's bot and this the owner it works for. */
+  ownerLogin: string | undefined;
   /** Who added each label, by `owner/repo#n:label`; unset means the token owner. */
   labelers = new Map<string, string>();
   publicRepos = new Set<string>();
@@ -82,10 +105,17 @@ export class FakeGitHub implements GitHubApi {
   }
 
   async viewer(): Promise<string> { return this.login; }
+  async identities(): Promise<string[]> { return this.ownerLogin ? [this.ownerLogin, this.login] : [this.login]; }
   async labeledBy(owner: string, repo: string, number: number, label: string): Promise<string | null> {
     const issue = this.issues.get(`${owner}/${repo}#${number}`);
     if (!issue?.labels.includes(label)) return null;
     return this.labelers.get(`${owner}/${repo}#${number}:${label}`) ?? this.login;
+  }
+  /** Event ids of approvals, by `owner/repo#n:label`; an approval without one is event 1. */
+  labelEvents = new Map<string, number>();
+  async labeled(owner: string, repo: string, number: number, label: string): Promise<{ by: string | null; event: number } | null> {
+    const by = await this.labeledBy(owner, repo, number, label);
+    return by === null ? null : { by, event: this.labelEvents.get(`${owner}/${repo}#${number}:${label}`) ?? 1 };
   }
   async isPublic(owner: string, repo: string): Promise<boolean> { return this.publicRepos.has(`${owner}/${repo}`); }
   secretAlerts = new Map<string, SecretAlert[]>();
@@ -123,7 +153,14 @@ export class FakeGitHub implements GitHubApi {
   async openIssues(owner: string, repo: string): Promise<Issue[]> {
     return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && i.state === "open");
   }
-  async issue(owner: string, repo: string, number: number): Promise<Issue> { return structuredClone(this.get(owner, repo, number)); }
+  async recentIssues(owner: string, repo: string, since: string): Promise<Issue[]> {
+    return [...this.issues.values()].filter(i => i.owner === owner && i.repo === repo && !this.prIssues.has(`${owner}/${repo}#${i.number}`)
+      && (i.closedAt ?? i.createdAt ?? since) >= since).reverse();
+  }
+  async issue(owner: string, repo: string, number: number): Promise<Issue> {
+    const issue = structuredClone(this.get(owner, repo, number));
+    return this.prIssues.has(`${owner}/${repo}#${number}`) ? { ...issue, pullRequest: true } : issue;
+  }
   async addLabels(owner: string, repo: string, number: number, labels: string[]): Promise<void> {
     const issue = this.get(owner, repo, number);
     for (const label of labels) if (!issue.labels.includes(label)) issue.labels.push(label);
@@ -145,7 +182,10 @@ export class FakeGitHub implements GitHubApi {
   }
   closedAs = new Map<string, string>();
   async closeIssue(owner: string, repo: string, number: number, reason = "completed"): Promise<void> {
-    this.get(owner, repo, number).state = "closed";
+    const issue = this.get(owner, repo, number);
+    issue.state = "closed";
+    issue.stateReason = reason;
+    issue.closedAt ??= new Date().toISOString();
     this.closedAs.set(`${owner}/${repo}#${number}`, reason);
   }
   async editIssue(owner: string, repo: string, number: number, title: string, body: string): Promise<void> {
@@ -176,11 +216,25 @@ export class FakeGitHub implements GitHubApi {
   async updatePull(_owner: string, _repo: string, number: number, body: string): Promise<void> { this.pulls.get(number)!.body = body; }
   async closePull(_owner: string, _repo: string, number: number): Promise<void> { this.pulls.get(number)!.state = "closed"; }
   async ciState(): Promise<CiState> { return this.ci; }
+  /** The jobs ciJobs reports (the final review's evidence). */
+  ciJobList: { name: string; conclusion: string }[] = [{ name: "E2E Tests", conclusion: "success" }];
+  /** Unset, as in a GitHub without them: failing CI then goes straight to the gate. */
+  ciFailures?: GitHubApi["ciFailures"];
+  runFailures?: GitHubApi["runFailures"];
+  rerunFailed?: GitHubApi["rerunFailed"];
+  async ciJobs(): Promise<{ name: string; conclusion: string }[]> { return this.ciJobList; }
   async merge(_owner: string, _repo: string, number: number): Promise<string> {
     const pull = this.pulls.get(number)!;
     Object.assign(pull, { state: "closed", merged: true, mergeCommitSha: `merge-${number}` });
     this.merged.push(number);
     return `merge-${number}`;
+  }
+  /** PRs brought up to date with their base (updateBranch). */
+  updatedBranches: number[] = [];
+  async updateBranch(_owner: string, _repo: string, number: number): Promise<void> {
+    const pull = this.pulls.get(number)!;
+    this.updatedBranches.push(number);
+    Object.assign(pull, { headSha: `${pull.headSha}+main`, mergeableState: "blocked" });
   }
   async ensureLabels(_owner: string, _repo: string, _labels: Labels): Promise<void> {}
   /** Newest successful deploy per repo, and which commit each deployed commit contains (by default only itself). */
@@ -204,6 +258,11 @@ export class FakeGitHub implements GitHubApi {
     const to = this.history.findIndex(c => c.sha === tip);
     const commits = base === "main" ? [] : this.history.slice(from + 1, to + 1);
     return { head: tip, commits: commits.map(({ sha, message }) => ({ sha, message })), files: [...new Set(commits.flatMap(c => c.files))] };
+  }
+  /** Tags for tagCommits(): name → commit. */
+  tags = new Map<string, string>();
+  async tagCommits(_owner: string, _repo: string, prefix: string): Promise<{ name: string; sha: string }[]> {
+    return [...this.tags].filter(([name]) => name.startsWith(prefix)).map(([name, sha]) => ({ name, sha }));
   }
   /** Files each PR changed, for pullFiles(). */
   prFiles = new Map<number, string[]>();
@@ -286,7 +345,7 @@ export class FakeRepo implements RepoOps {
   calls: string[] = [];
   changes = true;
   commits = 0;
-  diff_: DiffStat = { files: [{ path: "src/feature.ts", added: 20, removed: 3, binary: false }], changedLines: 23 };
+  diff_: DiffStat = { files: [{ path: "src/feature.ts", added: 20, removed: 3, binary: false }], changedLines: 23, tripwires: [] };
 
   async sync(): Promise<string> { this.calls.push("sync"); return "base"; }
   async createWorkspace(branch: string): Promise<string> { this.calls.push(`workspace ${branch}`); return `/tmp/wt/${branch}`; }
@@ -295,7 +354,15 @@ export class FakeRepo implements RepoOps {
   leftBehind = new Set<string>();
   hasWorkspace(name: string): boolean { return this.leftBehind.has(name); }
   workspacePath(name: string): string { return `/tmp/wt/${name}`; }
+  /** Evidence files put in each workspace (evidence.ts). */
+  evidence: string[] = [];
+  async putEvidence(dir: string, files: { name: string; data: Buffer }[]): Promise<void> { this.evidence.push(...files.map(f => `${dir}: ${f.name}`)); }
+  /** The builder's PR description file in each workspace (prDescription.ts), by workspace path. */
+  descriptions = new Map<string, string>();
+  async prDescription(dir: string): Promise<string | null> { return this.descriptions.get(dir) ?? null; }
+  async putPrDescription(dir: string, text: string): Promise<void> { this.calls.push(`put description ${dir}`); this.descriptions.set(dir, text); }
   async commitPending(dir: string, message = ""): Promise<void> { this.calls.push(message.startsWith("WIP") ? `wip ${dir}` : "commit"); }
+  async discard(dir: string, sha: string): Promise<void> { this.calls.push(`discard ${sha}`); }
   async capture(): Promise<string> { this.commits++; return `sha${this.commits}`; }
   async ahead(): Promise<number> { return this.changes ? 1 : 0; }
   async diffStat(): Promise<DiffStat> { return this.diff_; }
@@ -308,6 +375,7 @@ export class FakeRepo implements RepoOps {
   async push(sha: string, branch: string): Promise<void> { this.calls.push(`push ${sha} ${branch}`); }
   async fetchBranch(branch: string): Promise<string> { this.calls.push(`fetch ${branch}`); return `pr-head-${branch}`; }
   async mergeBase(a: string, b: string): Promise<string> { this.calls.push(`merge-base ${a} ${b}`); return "base"; }
+  hasCommit?: (sha: string) => Promise<boolean>;
   /** Files `mergeMain` reports as conflicting (none: a clean merge). */
   mainConflicts: string[] = [];
   async mergeMain(_dir: string, sha: string): Promise<string[]> { this.calls.push(`merge-main ${sha}`); return this.mainConflicts; }
@@ -343,8 +411,14 @@ export class FakeBuilder implements Builder {
 
   /** The timeoutMinutes override each implement/revise call got (undefined: builder.timeoutMinutes). */
   timeouts: (number | undefined)[] = [];
-  async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number }): Promise<AgentRun> {
+  /** The history brief each implement/revise call got ("" for none), in call order. */
+  histories: string[] = [];
+  /** The task each implement call got. */
+  implementTasks: string[] = [];
+  async implement(input: { cwd: string; task: string; devices?: JobDevices; media?: string; sessionId?: string; timeoutMinutes?: number; history?: string }): Promise<AgentRun> {
     this.implementCalls++;
+    this.implementTasks.push(input.task);
+    this.histories.push(input.history ?? "");
     this.timeouts.push(input.timeoutMinutes);
     this.implementSessions.push(input.sessionId);
     this.during?.();
@@ -357,8 +431,9 @@ export class FakeBuilder implements Builder {
   reviseResumed: boolean[] = [];
   /** Runs before implement/revise return, e.g. to simulate a shutdown mid-run. */
   during?: () => void;
-  async revise(input: { feedback: string; sessionId: string | null; devices?: JobDevices; resumed?: boolean; timeoutMinutes?: number }): Promise<AgentRun> {
+  async revise(input: { feedback: string; sessionId: string | null; devices?: JobDevices; resumed?: boolean; timeoutMinutes?: number; history?: string }): Promise<AgentRun> {
     this.during?.();
+    this.histories.push(input.history ?? "");
     this.timeouts.push(input.timeoutMinutes);
     this.reviseResumed.push(Boolean(input.resumed));
     this.deviceEnvs.push(input.devices?.env);
@@ -372,6 +447,7 @@ export class FakeBuilder implements Builder {
   reviewInputs: ReviewInput[] = [];
   /** Set to give the fake verifiers and a security pass (Builder.verify / securityReview are optional). */
   verify?: (input: VerifyInput) => Promise<ConcernVerdict[]>;
+  judgeFollowUps?: (input: FollowUpInput) => Promise<FollowUpVerdict[]>;
   securityReview?: (input: SecurityReviewInput) => Promise<SecurityReview>;
   async review(input: ReviewInput): Promise<Review> {
     this.reviewInputs.push(input);
@@ -381,8 +457,10 @@ export class FakeBuilder implements Builder {
     this.reviewMedia.push(input.media);
     return this.reviews.shift() ?? { verdict: "approve", confidence: 0.95, risk: "low", summary: "Looks right.", concerns: [] };
   }
-  async triage(input: { items: TriageItem[] }): Promise<TriageResult> {
+  triageIssues: Record<string, RelatedIssue[]> | undefined;
+  async triage(input: { items: TriageItem[]; issues?: Record<string, RelatedIssue[]> }): Promise<TriageResult> {
     this.triageItems = input.items;
+    this.triageIssues = input.issues;
     return this.triageResult;
   }
 }

@@ -1,9 +1,12 @@
 import { configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, type TrainConfig } from "./config.js";
-import type { GitHubApi } from "./github.js";
-import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
+import { isOwnLogin, type GitHubApi } from "./github.js";
+import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput, type WhatsNewTranslationInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
+import { recordRelease } from "./reporters.js";
 import type { Store } from "./store.js";
-import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, type AppStatus, type BetaBuild } from "./train.js";
+import type { GateRunner } from "./gate.js";
+import { ensurePhasedRelease, ownerSkipsPhased, StepError, type AscResult } from "./phasedRelease.js";
+import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, reservedVersion, trainKey, type AppStatus, type BetaBuild, type TrainRepo } from "./train.js";
 
 /**
  * The weekly production release: the TestFlight train's builds go to the App Store once a week.
@@ -16,8 +19,8 @@ import { BETA_DEAD_STATES, BETA_LIVE_STATES, compareVersions, isBusy, trainKey, 
  *      submits it for App Review, releasing automatically once approved.
  *   3. With the train's `launch` set (and `announce` not off), the launch post goes out once the version is live.
  *
- * No build is made: the binary is the one testers had. A repo's first production release waits for the
- * owner's ready label, like a first train. A missed week (runner down, a version already in review)
+ * No build is made: the binary is the one testers had. Every release goes on its own after the hold; the owner's
+ * ready label on the issue sends it at once, and the stop label (or closing the issue) skips it. A missed week (runner down, a version already in review)
  * catches up as soon as it can; a week with nothing soaked says so once and waits for the next.
  *
  * Fast lane (the train's `fastLane`): a TestFlight build the train marked as carrying urgent fixes doesn't wait for
@@ -31,13 +34,11 @@ const DEFAULTS: Required<ProductionConfig> = { weekday: 2, hour: 10, minBetaHour
 const FAST_RELEASE_HOLD_MINUTES = 30;
 /** A fast-lane build App Store Connect still can't find this long after upload is given up on (it waits for the week). */
 const FAST_MISSING_HOURS = 6;
+/** Locales per What's New translation call: a 39-locale app takes three calls, side by side. */
+const LOCALES_PER_TRANSLATION = 13;
 const EXPEDITE_URL = "https://developer.apple.com/contact/app-store/?topic=expedite";
 
-export interface AscResult {
-  ok: boolean;
-  stdout: string;
-  output: string;
-}
+export type { AscResult } from "./phasedRelease.js";
 
 export interface ProductionDeps {
   config: RunnerConfig;
@@ -49,9 +50,23 @@ export interface ProductionDeps {
   /** Runs `asc` with these arguments (it changes App Store Connect). */
   asc(args: string[]): Promise<AscResult>;
   notes?(input: ReleaseNotesInput): Promise<ReleaseNotes>;
+  /** What's New for the version's other locales. Without it, or for a locale it leaves out, that locale gets English. */
+  translate?(input: WhatsNewTranslationInput): Promise<Record<string, string>>;
   pullBody?(owner: string, repo: string, number: number): Promise<string>;
   now?: () => Date;
   stopping?: () => boolean;
+  /**
+   * Puts the app's approved ASO listing draft (keywords, name, subtitle, extra locales; aso.ts) onto the version just staged, before
+   * it's submitted: once submitted the version can't change, and staging copies the old listing. Returns a line for
+   * the release log, or null with nothing to apply. A failure doesn't stop the release.
+   */
+  listing?(owner: string, repo: string): Promise<string | null>;
+  /**
+   * With `train.gate`: runs it on the release's build commit when a TestFlight build the release covers was never
+   * gated (built before the gate was configured), in a checkout from `repo`. Without them such a release fails.
+   */
+  gate?: GateRunner;
+  repo?(owner: string, repo: string): TrainRepo;
 }
 
 interface PendingRelease {
@@ -162,11 +177,14 @@ export class ProductionRelease {
         markHandled();
         return null;
       }
-      const history = this.history(owner, repo, status.version);
+      const reserved = reservedVersion(train.reservedVersions);
+      const history = this.history(owner, repo, status.version, reserved);
       const cutoff = now.getTime() - settings.minBetaHours * 3_600_000;
       let pick: BetaBuild | null = null;
       for (const entry of [...history].reverse()) {
-        if (Date.parse(entry.at) > cutoff) continue;
+        // A build on a reserved line (one the train took before `reservedVersions` was set) never goes to the App Store;
+        // its changes are in the later builds, so they're listed with the one picked after it.
+        if (Date.parse(entry.at) > cutoff || reserved(entry.version)) continue;
         const state = await this.deps.betaState(train.appId, platform, entry.build);
         if (state && BETA_LIVE_STATES.has(state)) { pick = entry; break; }
       }
@@ -181,12 +199,10 @@ export class ProductionRelease {
       const covered = history.filter(entry => Date.parse(entry.at) <= Date.parse(pick!.at));
       const jobs = dedupe(covered.flatMap(entry => entry.jobs));
       const notes = await this.notesFor(owner, repo, train, pick.version, jobs);
-      const firstRelease = !store.cursor(trainKey(owner, repo, "production-confirmed"));
       const list = jobs.length ? jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n") : "- (no tracked changes)";
       const soaked = Math.floor((now.getTime() - Date.parse(pick.at)) / 3_600_000);
-      const when = firstRelease
-        ? `This is ${repo}'s first weekly App Store release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to submit it. Later ones go on their own.`
-        : `Submits ${settings.holdHours} h after this issue was opened. Add \`${labels.stop}\` or close the issue to skip this week.`;
+      const when = `Submits ${settings.holdHours} h after this issue was opened. Add \`${labels.stop}\` or close the issue to skip this week, ` +
+        `or \`${labels.ready}\` to submit it right away.`;
       const issue = await github.createIssue(owner, repo, `Release ${pick.version} to the App Store`,
         `## isobot weekly App Store release\n\n` +
         `TestFlight build **${pick.version} (${pick.build})**, with external testers for ${soaked} h, goes to App Review and is released ` +
@@ -198,7 +214,7 @@ export class ProductionRelease {
       store.setCursor(pendingKey, JSON.stringify(next));
       store.event(null, "production", `${name} ${pick.version} (build ${pick.build}) announced in #${issue.number}`);
       await this.deps.notifier.discord(`📦 **${name} ${pick.version}** (build ${pick.build}) is this week's App Store release: ${jobs.length} change${jobs.length === 1 ? "" : "s"}. ` +
-        `${firstRelease ? `First one, so it waits for \`${labels.ready}\` on` : `Goes to App Review in ${settings.holdHours} h unless \`${labels.stop}\` lands on`} <${issue.url}>`);
+        `Goes to App Review in ${settings.holdHours} h unless \`${labels.stop}\` lands on <${issue.url}>`);
       return null;
     }
 
@@ -211,13 +227,11 @@ export class ProductionRelease {
       await this.deps.notifier.discord(`🛑 ${name} ${pending.version} ${pending.fast ? "fast-lane" : ""} App Store release skipped; ${pending.fast ? "the weekly release" : "next week's"} picks up the changes.`.replace("  ", " "));
       return null;
     }
-    if (!store.cursor(trainKey(owner, repo, "production-confirmed"))) {
-      const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
-        ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
-      if (!by || by.toLowerCase() !== (await github.viewer()).toLowerCase()) return null;
-    } else if (now.getTime() - Date.parse(pending.announcedAt) < this.holdMs(train, pending)) {
-      return null;
-    }
+    // No first-release approval: it goes after the hold, or at once when the owner adds the ready label.
+    const by = issue.labels.some(l => l.toLowerCase() === labels.ready.toLowerCase())
+      ? await github.labeledBy(owner, repo, pending.issue, labels.ready) : null;
+    const goNow = by && await isOwnLogin(github, by);
+    if (!goNow && now.getTime() - Date.parse(pending.announcedAt) < this.holdMs(train, pending)) return null;
     const status = await this.deps.appStatus(train.appId, platform);
     if (isBusy(status)) {
       this.busyNote(name, status);
@@ -229,7 +243,8 @@ export class ProductionRelease {
       await github.closeIssue(owner, repo, pending.issue, "not_planned").catch(() => undefined);
       return null;
     }
-    const everyone = Boolean(pending.fast) && issue.labels.some(l => l.toLowerCase() === labels.hotfix.toLowerCase());
+    // Only an urgent (fast-lane) release, and only on the owner's own hotfix label (phasedRelease.ts).
+    const everyone = await ownerSkipsPhased(github, owner, repo, pending.issue, issue.labels, labels.hotfix, Boolean(pending.fast));
     return () => this.submit(owner, repo, train, pending, !everyone);
   }
 
@@ -256,8 +271,9 @@ export class ProductionRelease {
       this.busyNote(name, status);
       return true;
     }
-    const history = this.history(owner, repo, status.version);
-    const pick = [...history].reverse().find(entry => entry.hotfix?.length);
+    const reserved = reservedVersion(train.reservedVersions);
+    const history = this.history(owner, repo, status.version, reserved);
+    const pick = [...history].reverse().find(entry => entry.hotfix?.length && !reserved(entry.version));
     if (!pick) return false;
     const now = this.now();
     const state = await this.deps.betaState(train.appId, platform, pick.build);
@@ -275,12 +291,10 @@ export class ProductionRelease {
     const jobs = dedupe(covered.flatMap(entry => entry.jobs));
     const fixes = dedupeNumbers(covered.flatMap(entry => entry.hotfix ?? []));
     const notes = await this.notesFor(owner, repo, train, pick.version, jobs);
-    const firstRelease = !store.cursor(trainKey(owner, repo, "production-confirmed"));
     const holdMinutes = train.fastLane?.releaseHoldMinutes ?? FAST_RELEASE_HOLD_MINUTES;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}${fixes.includes(job.number) ? " 🚑" : ""}`).join("\n");
-    const when = firstRelease
-      ? `This is ${repo}'s first App Store release from isobot, so it waits for you: add \`${labels.ready}\` to this issue to submit it. Later ones go on their own.`
-      : `Submits ${holdMinutes} min after this issue was opened. Add \`${labels.stop}\` or close the issue to leave it for the weekly release.`;
+    const when = `Submits ${holdMinutes} min after this issue was opened. Add \`${labels.stop}\` or close the issue to leave it for the weekly release, ` +
+      `or \`${labels.ready}\` to submit it right away.`;
     const issue = await github.createIssue(owner, repo, `Release ${pick.version} to the App Store`,
       `## isobot fast-lane App Store release 🚑\n\n` +
       `TestFlight build **${pick.version} (${pick.build})** carries urgent fixes (${fixes.map(n => `#${n}`).join(", ")}), so it goes to App Review now: ` +
@@ -296,7 +310,7 @@ export class ProductionRelease {
     store.setCursor(trainKey(owner, repo, "production-pending"), JSON.stringify(next));
     store.event(null, "production", `${name} ${pick.version} (build ${pick.build}) announced in #${issue.number} (fast lane)`);
     await this.deps.notifier.discord(`🚑 **${name} ${pick.version}** (build ${pick.build}) takes the fast lane to the App Store for ${fixes.map(n => `#${n}`).join(", ")}. ` +
-      `${firstRelease ? `First release, so it waits for \`${labels.ready}\` on` : `Goes to App Review in ${holdMinutes} min with a 7-day phased release unless \`${labels.stop}\` lands on`} <${issue.url}>. ` +
+      `Goes to App Review in ${holdMinutes} min with a 7-day phased release unless \`${labels.stop}\` lands on <${issue.url}>. ` +
       `Skip the phased release? Add \`${labels.hotfix}\` to that issue.`);
     return true;
   }
@@ -314,11 +328,16 @@ export class ProductionRelease {
     })));
   }
 
-  /** TestFlight builds not yet on the App Store, oldest first. Builds at or below the App Store version are dropped. */
-  private history(owner: string, repo: string, appStoreVersion: string | null): BetaBuild[] {
+  /**
+   * TestFlight builds not yet on the App Store, oldest first. Builds at or below the App Store version are dropped, and
+   * so is a build on a reserved line uploaded before the newest of those (a release after it carried its changes).
+   */
+  private history(owner: string, repo: string, appStoreVersion: string | null, reserved: (version: string) => boolean = () => false): BetaBuild[] {
     const key = trainKey(owner, repo, "betas");
     const all = JSON.parse(this.deps.store.cursor(key) || "[]") as BetaBuild[];
-    const ahead = all.filter(entry => !appStoreVersion || compareVersions(entry.version, appStoreVersion) > 0);
+    const released = (entry: BetaBuild) => !reserved(entry.version) && Boolean(appStoreVersion) && compareVersions(entry.version, appStoreVersion!) <= 0;
+    const releasedUntil = Math.max(-Infinity, ...all.filter(released).map(entry => Date.parse(entry.at)));
+    const ahead = all.filter(entry => reserved(entry.version) ? Date.parse(entry.at) > releasedUntil : !released(entry));
     if (ahead.length !== all.length) this.deps.store.setCursor(key, JSON.stringify(ahead));
     return ahead.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   }
@@ -335,6 +354,33 @@ export class ProductionRelease {
       console.warn(`[production] ${owner}/${repo} ${version}: release notes fell back to job titles: ${(error as Error).message}`);
       return fallbackNotes(jobs);
     }
+  }
+
+  /**
+   * What's New for each locale that isn't English, a few locales per model call. It never holds a release: a batch
+   * that fails, or a locale the model skips, keeps the English text.
+   */
+  private async translations(name: string, train: TrainConfig, pending: PendingRelease, text: string, locales: string[], log: string[]): Promise<Record<string, string>> {
+    const translate = this.deps.translate;
+    const wanted = [...new Set(locales)].filter(locale => locale && !/^en(-|$)/.test(locale));
+    if (!translate || !wanted.length) return {};
+    const started = Date.now();
+    const batches: string[][] = [];
+    for (let i = 0; i < wanted.length; i += LOCALES_PER_TRANSLATION) batches.push(wanted.slice(i, i + LOCALES_PER_TRANSLATION));
+    const results = await Promise.all(batches.map(async batch => {
+      try {
+        return await translate({ app: train.launch?.name ?? train.scheme, text, locales: batch });
+      } catch (error) {
+        console.warn(`[production] ${name} ${pending.version}: What's New stays English for ${batch.join(", ")}: ${(error as Error).message}`);
+        return {};
+      }
+    }));
+    const out: Record<string, string> = Object.assign({}, ...results);
+    const missing = wanted.filter(locale => !out[locale]);
+    const line = `What's New translated for ${wanted.length - missing.length} of ${wanted.length} locales in ${Math.round((Date.now() - started) / 1000)} s${missing.length ? ` (English for ${missing.join(", ")})` : ""}`;
+    log.push(line);
+    this.deps.store.event(null, "production", `${name} ${pending.version}: ${line}`);
+    return out;
   }
 
   /** Stage, phased release, submit. Any failed step stops it; the work waits for next week. */
@@ -355,6 +401,7 @@ export class ProductionRelease {
     await github.comment(owner, repo, pending.issue, `🏗 Staging ${pending.version} from TestFlight build ${pending.build}${phased ? ", with a 7-day phased release," : " (no phased release)"} and submitting it for App Review.`);
     store.event(null, "production", `${name} ${pending.version} submitting`);
     try {
+      if (train.gate) await this.ensureGate(owner, repo, train, pending, log);
       const builds = json(await call("find the build", ["builds", "list", "--app", train.appId, "--build-number", pending.build, "--platform", platform, "--output", "json"]));
       const buildId = builds?.data?.[0]?.id as string | undefined;
       if (!buildId) throw new StepError("find the build", `App Store Connect has no build ${pending.build}`);
@@ -364,17 +411,27 @@ export class ProductionRelease {
       const versions = json(await call("find the version", ["versions", "list", "--app", train.appId, "--platform", platform, "--version", pending.version, "--output", "json"]));
       const versionId = versions?.data?.[0]?.id as string | undefined;
       if (!versionId) throw new StepError("find the version", `App Store Connect has no ${platform} version ${pending.version}`);
+      // Before What's New, so a locale the listing adds (es-MX, say) gets What's New too.
+      if (this.deps.listing) {
+        try {
+          const line = await this.deps.listing(owner, repo);
+          if (line) log.push(`listing: ${line.slice(0, 300)}`);
+        } catch (error) {
+          log.push(`listing not applied: ${(error as Error).message.slice(0, 300)}`);
+          store.event(null, "production", `${name} ${pending.version}: ASO listing not applied: ${(error as Error).message.slice(0, 200)}`);
+        }
+      }
       const locales = json(await call("read localizations", ["localizations", "list", "--version", versionId, "--output", "json"]));
-      for (const loc of (locales?.data ?? []) as { id: string }[]) {
-        await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", pending.notes.whatsNew.slice(0, 4000), "--output", "json"]);
+      const rows = (locales?.data ?? []) as { id: string; attributes?: { locale?: string } }[];
+      const english = pending.notes.whatsNew.slice(0, 4000);
+      const translated = await this.translations(name, train, pending, english, rows.map(loc => loc.attributes?.locale ?? ""), log);
+      for (const loc of rows) {
+        const text = translated[loc.attributes?.locale ?? ""] ?? english;
+        await call("set What's New", ["localizations", "update", "--id", loc.id, "--whats-new", text, "--output", "json"]);
       }
       await call("release after approval", ["versions", "update", "--version-id", versionId, "--release-type", "AFTER_APPROVAL", "--output", "json"]);
-      const phasedId = async () => json(await call("check phased release", ["versions", "phased-release", "view", "--version-id", versionId, "--output", "json"]).catch(() => "{}"))?.data?.id as string | undefined;
-      if (phased && !(await phasedId())) {
-        await call("turn on phased release", ["versions", "phased-release", "create", "--version-id", versionId, "--output", "json"]);
-        // Never submit without it: once released, a version can't get a phased release.
-        if (!(await phasedId())) throw new StepError("check phased release", "the phased release didn't show up after creating it");
-      }
+      // Created and read back, or nothing is submitted (phasedRelease.ts).
+      if (phased) await ensurePhasedRelease(asc, versionId, log);
       await call("submit for review", ["review", "submit", "--app", train.appId, "--version-id", versionId, "--build-id", buildId, "--platform", platform, "--confirm", "--output", "json"]);
     } catch (error) {
       if (this.deps.stopping?.()) return;
@@ -405,6 +462,12 @@ export class ProductionRelease {
     for (const job of pending.jobs) {
       await github.comment(owner, repo, job.number, `🚀 In App Review for the App Store in ${pending.version} (#${pending.issue})${rollout}.`).catch(() => undefined);
     }
+    if (this.deps.config.reporters) {
+      recordRelease(store, owner, repo, pending.jobs.map(job => job.number), {
+        store: "appstore", version: pending.version, app: train.launch?.name ?? train.scheme,
+        url: train.launch?.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`, appId: train.appId, platform, gradual: phased,
+      }, this.now());
+    }
     const preview = train.launch && productionSettings(train).announce ? `\n\nThe launch post goes out when it's live:\n\n${quote(launchMessage(train.launch.name ?? train.scheme, pending.version, pending.notes, train.launch.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`))}` : "";
     const expedite = pending.fast ? `\n\nTo ask Apple for an expedited review: ${EXPEDITE_URL}` : "";
     await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${pending.build}) is submitted for App Review${rollout}; it releases once approved.${preview}${expedite}`);
@@ -412,6 +475,45 @@ export class ProductionRelease {
     store.event(null, "production", `${name} ${pending.version} submitted for App Review (build ${pending.build})`);
     await this.deps.notifier.discord(`${pending.fast ? "🚑" : "🚀"} **${name} ${pending.version}** (build ${pending.build}) submitted for App Review${rollout}; ` +
       `${pending.jobs.length} change${pending.jobs.length === 1 ? "" : "s"}. Check crashes on days 1–2.`);
+  }
+
+  /**
+   * The gate before App Review: every TestFlight build the release covers must have passed it or been covered by a pass
+   * (train.ts records which). Otherwise it runs now on the release's build commit; a failure stops the release.
+   */
+  private async ensureGate(owner: string, repo: string, train: TrainConfig, pending: PendingRelease, log: string[]): Promise<void> {
+    const { store } = this.deps;
+    const key = trainKey(owner, repo, "betas");
+    const history = JSON.parse(store.cursor(key) || "[]") as BetaBuild[];
+    const through = history.find(entry => entry.build === pending.through);
+    const cutoff = through ? Date.parse(through.at) : Infinity;
+    const covered = history.filter(entry => Date.parse(entry.at) <= cutoff);
+    const ungated = covered.filter(entry => !entry.gate);
+    if (!ungated.length) {
+      log.push(`gate: every build is covered (${[...new Set(covered.map(entry => entry.gate!.slice(0, 12)))].join(", ") || "none"})`);
+      return;
+    }
+    const build = history.find(entry => entry.build === pending.build);
+    if (!build?.sha) throw new StepError("pass the release gate", `build ${pending.build} has no recorded commit, so the gate can't run on it; ship a new TestFlight build`);
+    if (!this.deps.gate || !this.deps.repo) throw new StepError("pass the release gate", "this runner can't run the release gate");
+    const git = this.deps.repo(owner, repo);
+    const workspace = `gate__${pending.version}-${pending.build}`;
+    const started = Date.now();
+    let result: { ok: boolean; output: string };
+    try {
+      const dir = await git.checkoutAt(build.sha, workspace);
+      result = await this.deps.gate.run(owner, repo, train.gate!, { sha: build.sha, dir, trigger: "production", version: pending.version, build: pending.build,
+        env: { ISOBOT_VERSION: pending.version, ISOBOT_BUILD_NUMBER: pending.build, ISOBOT_COMMIT: build.sha } });
+    } finally {
+      await git.removeWorkspace(workspace).catch(() => undefined);
+    }
+    const took = Date.now() - started;
+    const name = `${owner}/${repo}`;
+    store.event(null, "train_step", `${name} ${pending.version} production gate ${result.ok ? "ok" : "failed"} in ${Math.round(took / 1000)}s`,
+      { type: "train_step", v: 1, repo: name, version: pending.version, build: pending.build, step: "production gate", ok: result.ok, ms: took });
+    log.push(`gate: ran at ${build.sha.slice(0, 12)} for ${ungated.map(entry => entry.build).join(", ")}: ${result.ok ? "passed" : "failed"} in ${Math.round(took / 1000)}s`);
+    if (!result.ok) throw new StepError("pass the release gate", result.output.trim().slice(-2500));
+    store.setCursor(key, JSON.stringify(history.map(entry => Date.parse(entry.at) <= cutoff && !entry.gate ? { ...entry, gate: build.sha } : entry)));
   }
 
   private busyNote(name: string, status: AppStatus): void {
@@ -422,11 +524,6 @@ export class ProductionRelease {
   }
 }
 
-class StepError extends Error {
-  constructor(readonly step: string, readonly detail: string) {
-    super(`${step}: ${detail}`);
-  }
-}
 
 function json(text: string): any {
   try {

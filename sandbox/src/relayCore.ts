@@ -36,6 +36,8 @@ export interface TaskResult {
   notes?: string[];
   /** Set when the Mac couldn't run the task at all (checkout failed, no such device). */
   error?: string;
+  /** Time the Mac spent on the checkout and on waiting for and booting devices before the command ran. */
+  setupMs?: number;
 }
 
 export type TaskState =
@@ -65,6 +67,8 @@ export const MAX_TIMEOUT_MS = 90 * 60_000;
 export const DEFAULT_TIMEOUT_MS = 20 * 60_000;
 /** How long a task may wait for a Mac before it fails (a device slot can take a while, a Mac may be asleep). */
 export const QUEUE_LIMIT_MS = 30 * 60_000;
+/** The most setup time one task can report (a device slot waits at most this long). */
+export const MAX_SETUP_MS = 2 * 60 * 60_000;
 /** Dispatched tasks lost with their Mac go back to the queue this many times. */
 export const MAX_ATTEMPTS = 2;
 /** Results are kept this long for a poller that comes back late. */
@@ -137,10 +141,65 @@ export function parseFromAgent(raw: string): FromAgent | null {
         output: typeof r.output === "string" ? r.output.slice(-20_000) : "",
         ...(Array.isArray(r.notes) ? { notes: r.notes.filter((n): n is string => typeof n === "string").slice(0, 20) } : {}),
         ...(typeof r.error === "string" ? { error: r.error.slice(0, 2000) } : {}),
+        ...(typeof r.setupMs === "number" && Number.isFinite(r.setupMs) && r.setupMs > 0 ? { setupMs: Math.min(Math.round(r.setupMs), MAX_SETUP_MS) } : {}),
       },
     };
   }
   return null;
+}
+
+/**
+ * Owner grants (docs/owner-helper.md): a builder asks for a path on the owner's Mac; the owner's helper asks the
+ * owner, and on approval uploads a filtered, read-only copy for that one job. Nothing here reads the owner's files.
+ */
+export type GrantState = "pending" | "approved" | "denied" | "expired";
+
+export interface GrantRequest {
+  /** A path under the owner's home, written as ~/… */
+  path: string;
+  /** Why the job needs it, in the builder's words (shown to the owner, never acted on). */
+  reason: string;
+}
+
+export interface Grant extends GrantRequest {
+  id: string;
+  job: string;
+  repo: string;
+  state: GrantState;
+  created: number;
+  decided: number | null;
+  /** Approved after it expired: the job had moved on, so the runner revises it with the files (consumed once it has). */
+  late: boolean;
+  consumed: boolean;
+  /** The owner's helper's note: what was shared, or why not. */
+  note: string | null;
+  bytes: number | null;
+}
+
+/** How long a builder waits for the owner before it moves on (the request can still be approved later). */
+export const GRANT_WAIT_MS = 30 * 60_000;
+/** How long requests and approved copies are kept: a late approval revives the job within this window. */
+export const GRANT_KEEP_MS = 7 * 24 * 60 * 60_000;
+/** Largest copy the owner's helper may upload for one grant. */
+export const MAX_GRANT_BYTES = 200 * 1024 * 1024;
+/** Requests one job may make. */
+export const MAX_GRANTS_PER_JOB = 10;
+
+/** Validates a builder's request; throws a message meant for the builder. */
+export function parseGrantRequest(raw: unknown): GrantRequest {
+  const body = (raw ?? {}) as Record<string, unknown>;
+  const p = typeof body.path === "string" ? body.path.trim() : "";
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+  if (!p.startsWith("~/") || p.length < 3) throw new Error("path must be under the owner's home, written ~/…");
+  if (p.length > 300 || /[\0\n\r]/.test(p)) throw new Error("path is too long or has control characters");
+  if (p.split("/").some(part => part === "..")) throw new Error("path may not contain ..");
+  if (!reason) throw new Error("reason is required: say what you need from it and why");
+  return { path: p, reason: reason.slice(0, 500) };
+}
+
+/** R2 key of a grant's copy. */
+export function grantKey(job: string, id: string): string {
+  return `grants/${job}/${id}.tgz`;
 }
 
 /** R2 key of a workspace snapshot. */
@@ -149,11 +208,13 @@ export function bundleKey(job: string, head: string): string {
 }
 
 /**
- * Who a /relay path is for: "agent" (a Mac, RELAY_AGENT_TOKEN: the WebSocket and snapshot downloads) or "runner"
- * (SANDBOX_API_TOKEN: /relay/agents, /relay/jobs/...). Exact segments: /relay/agents is the runner's.
+ * Who a /relay path is for: "agent" (a Mac, RELAY_AGENT_TOKEN: the WebSocket and snapshot downloads), "owner"
+ * (the owner's helper, RELAY_OWNER_TOKEN: grants) or "runner" (SANDBOX_API_TOKEN: /relay/agents, /relay/jobs/...).
+ * Exact segments: /relay/agents is the runner's.
  */
-export function relayRoute(pathname: string): "agent" | "runner" | null {
+export function relayRoute(pathname: string): "agent" | "owner" | "runner" | null {
   if (pathname === "/relay/agent" || pathname.startsWith("/relay/agent/")) return "agent";
+  if (pathname === "/relay/owner" || pathname.startsWith("/relay/owner/")) return "owner";
   if (pathname.startsWith("/relay/")) return "runner";
   return null;
 }

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { CheckInAnalytics } from "./analytics.js";
-import type { RunnerConfig, SearchConsoleSite } from "./config.js";
+import { areaOn, type RunnerConfig, type SearchConsoleSite } from "./config.js";
 import type { GoogleJson } from "./crashes.js";
 import type { GitHubApi } from "./github.js";
 import { GoogleApiError, SITE_VERIFICATION_SCOPE, WEBMASTERS_SCOPE, type Fetch } from "./google.js";
@@ -74,7 +74,7 @@ export class SearchConsole {
   }
 
   private now(): Date { return this.deps.now?.() ?? new Date(); }
-  private get sites(): SearchConsoleSite[] { return this.deps.config.searchConsole?.sites ?? []; }
+  private get sites(): SearchConsoleSite[] { return (this.deps.config.searchConsole?.sites ?? []).filter(s => areaOn(this.deps.config, s.repo, "seo")); }
   private get removals() { return this.deps.config.searchConsole?.removeSitemaps ?? []; }
 
   enabled(): boolean {

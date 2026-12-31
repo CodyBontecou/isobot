@@ -40,6 +40,36 @@ export interface PlayRolloutDeps {
   now?(): Date;
 }
 
+/**
+ * The newest production release that is past Google's review (PUBLISHED), for reporter updates (reporterDiscovery.ts):
+ * its version name, and whether it's still a staged rollout. Null when none is.
+ */
+export async function liveProductionRelease(google: GoogleJson, pkg: string): Promise<{ version: string; gradual: boolean } | null> {
+  const r = await google.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/tracks/production/releases`) as
+    { releases?: { releaseName?: string; activeArtifacts?: { versionCode?: number | string }[]; releaseLifecycleState?: string }[] } | null;
+  let best: { version: string; code: number } | null = null;
+  for (const release of r?.releases ?? []) {
+    if (release.releaseLifecycleState !== "RELEASE_LIFECYCLE_STATE_PUBLISHED") continue;
+    const version = /(\d+)\.(\d+)\.(\d+)/.exec(release.releaseName ?? "")?.[0];
+    const code = Math.max(0, ...(release.activeArtifacts ?? []).map(a => Number(a.versionCode)).filter(Number.isFinite));
+    if (version && (!best || code > best.code)) best = { version, code };
+  }
+  if (!best) return null;
+  // Only the track says whether it's a staged rollout; read inside a throwaway edit (deleted, never committed).
+  const edit = await google.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits`, { method: "POST", body: {} }) as { id?: string };
+  let gradual = false;
+  if (edit?.id) {
+    try {
+      const t = await google.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}/tracks/production`) as { releases?: TrackRelease[] } | null;
+      const release = t?.releases?.find(x => x.versionCodes?.includes(String(best!.code)));
+      gradual = release?.status === "inProgress" || release?.status === "halted";
+    } finally {
+      await google.json(PUBLISHER_SCOPE, `${PUBLISHER}/${pkg}/edits/${edit.id}`, { method: "DELETE" }).catch(() => undefined);
+    }
+  }
+  return { version: best.version, gradual };
+}
+
 /** A release on the production track, as an edit returns it. */
 export interface TrackRelease {
   name?: string;
@@ -51,6 +81,16 @@ export interface TrackRelease {
 }
 
 interface Seen { code: string; fraction: number; since: string }
+
+/**
+ * The production track after changing one release. Play allows only one completed release on a track, so when the
+ * change completes this one (100%), the completed release it replaces is dropped rather than kept beside it.
+ */
+export function withChange(releases: TrackRelease[], code: string, change: (r: TrackRelease) => TrackRelease): TrackRelease[] {
+  const changed = releases.map(r => r.versionCodes?.includes(code) ? change(r) : r);
+  const completes = changed.some(r => r.versionCodes?.includes(code) && r.status === "completed");
+  return completes ? changed.filter(r => r.versionCodes?.includes(code) || r.status !== "completed") : changed;
+}
 
 export type RolloutPlan =
   | { action: "none"; why: string }
@@ -248,7 +288,7 @@ export class PlayRollout {
       if (!releases.some(r => r.versionCodes?.includes(code))) throw new Error(`version ${code} is no longer on the production track`);
       await g.json(PUBLISHER_SCOPE, `${url}/tracks/production`, {
         method: "PUT",
-        body: { track: "production", releases: releases.map(r => r.versionCodes?.includes(code) ? change(r) : r) },
+        body: { track: "production", releases: withChange(releases, code, change) },
       });
       try {
         await g.json(PUBLISHER_SCOPE, `${url}:commit`, { method: "POST" });

@@ -1,5 +1,6 @@
 import { brandsIn } from "./aso.js";
 import { PLAY_FIELDS, PLAY_LIMITS, type PlayField, type PlayListing } from "./google.js";
+import { lostPhrases, mustKeepList, mustKeepRule, PLAY_MUST_KEEP } from "./listingKeep.js";
 
 /**
  * Google Play listings for the ASO train (aso.ts): the proposal a research run returns, the checks that keep it
@@ -79,10 +80,12 @@ export function playBrand(title: string): string {
 
 /**
  * The model's proposal, made safe to apply: a field over Play's limit, a title without the brand, new competitor
- * names, promotional claims in the title or short description, or a stuffed description each fall back to the live
- * text, so one bad field can't take the rest of the proposal with it.
+ * names, promotional claims in the title or short description, a stuffed description, or a field that loses a
+ * must-keep phrase (listingKeep.ts: PLAY_MUST_KEEP plus the app's `mustKeep`) each fall back to the live text, so
+ * one bad field can't take the rest of the proposal with it.
  */
-export function parsePlayProposal(value: unknown, current: PlayListing): PlayProposal {
+export function parsePlayProposal(value: unknown, current: PlayListing, mustKeep: string[] = []): PlayProposal {
+  const keepPhrases = mustKeepList(PLAY_MUST_KEEP, mustKeep);
   const v = (value ?? {}) as Record<string, unknown>;
   const dropped: string[] = [];
   const brand = playBrand(current.title);
@@ -105,6 +108,16 @@ export function parsePlayProposal(value: unknown, current: PlayListing): PlayPro
     }
     return text;
   };
+  const drafted = { title: field("title"), shortDescription: field("shortDescription"), fullDescription: field("fullDescription") };
+  // Must-keep phrases are judged on the whole draft, so moving one between fields is fine.
+  const all = () => PLAY_FIELDS.map(k => drafted[k]).join("\n");
+  for (const key of PLAY_FIELDS) {
+    const lost = lostPhrases(current[key], all(), keepPhrases);
+    if (drafted[key] !== current[key] && lost.length) {
+      dropped.push(`${FIELD_LABEL[key]} kept: it drops ${lost.map(p => `"${p}"`).join(", ")}, which the listing must keep`);
+      drafted[key] = current[key];
+    }
+  }
   const seen = new Set<string>();
   const newPhrases = (Array.isArray(v.newPhrases) ? v.newPhrases : []).flatMap(raw => {
     const p = raw as Record<string, unknown>;
@@ -117,7 +130,7 @@ export function parsePlayProposal(value: unknown, current: PlayListing): PlayPro
     action: v.action === "propose" ? "propose" : "skip",
     reason: String(v.reason ?? "").trim().slice(0, 1000),
     rationale: String(v.rationale ?? "").trim().slice(0, 3000),
-    title: field("title"), shortDescription: field("shortDescription"), fullDescription: field("fullDescription"),
+    ...drafted,
     newPhrases, dropped,
   };
   if (proposal.action === "propose" && PLAY_FIELDS.every(k => proposal[k] === current[k])) {
@@ -131,13 +144,14 @@ export function playChanged(base: PlayListing | null, draft: PlayListing): PlayF
   return PLAY_FIELDS.filter(k => base ? draft[k] !== base[k] : Boolean(draft[k]));
 }
 
-export function playRules(app: string, notes: string | undefined): string {
+export function playRules(app: string, notes: string | undefined, mustKeep: string[] = []): string {
   return `You are isobot's Google Play store optimization strategist for ${app}. Draft the next Google Play store listing text for one language, to win Google Play search placement that brings qualified installs.
 How Google Play search works, and the rules you must follow:
 - Play indexes the title (30 characters), the short description (80) and the full description (4000). There is no keyword field. The title weighs most, then the short description; the full description counts too, through natural use of the phrases people search.
 - Play's metadata policy: no keyword stuffing or repeated keyword lists; no rankings, awards or performance claims ("#1", "best", "top", "number one"); no price or promotion words ("free", "sale", "discount") and no calls to action ("download now", "install now") in the title or short description; no emoji or ALL CAPS for emphasis; no other apps' or companies' names except to state a true integration in the full description (never in the title or short description). Violations get the listing rejected.
 - Keep the brand at the start of the title exactly as it is now. Title and short description must read naturally to a person: no keyword lists.
 - The full description is plain text with line breaks; keep its structure (an opening paragraph that works without expanding, then features), and keep what is true and useful from the current one. Mention the phrases you target where they fit naturally, a few times at most.
+${mustKeepRule(mustKeepList(PLAY_MUST_KEEP, mustKeep))}
 - Every claim must be true of the Android app. Check what the app actually does in this checkout (its Android source under the android directory, README and existing store text); when you can't verify a capability on Android, leave it out. The iOS app may do things the Android app doesn't.
 How to read the data in the prompt: rank is the app's position in Google Play's web search for that phrase (1 is the top). Play's search page shows at most about 30 apps, so "—" means not among the results shown (depth is how many there were). Play publishes no search volume: the App Store demand figures for the same phrases, when given, are only a hint of what people search.
 Aim for phrases where the app is relevant and close to the top of Play's results. Keep what already ranks.
