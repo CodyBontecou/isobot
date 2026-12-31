@@ -640,7 +640,7 @@ export interface TranslateInput {
 export interface I18nDeps {
   config: { i18n?: I18nLimits; labels: { ready: string; auto?: string }; repos?: RunnerConfig["repos"] };
   github: Pick<GitHubApi, "defaultBranch" | "createPull" | "merge" | "ciState" | "closePull" | "createIssue" | "openIssues"> & Required<Pick<GitHubApi, "fileAt" | "commitFiles" | "compare" | "treePaths">> & Partial<Pick<GitHubApi, "comment">>;
-  store: Pick<Store, "cursor" | "setCursor" | "deleteCursor" | "event">;
+  store: Pick<Store, "cursor" | "cursorsWithPrefix" | "setCursor" | "deleteCursor" | "event">;
   repos(): string[];
   translate(input: TranslateInput): Promise<Translation[]>;
   notify(text: string): Promise<void>;
@@ -1002,9 +1002,14 @@ export class I18nTrain {
     await this.deps.notify(`🌐 **i18n** ${owner}/${repo}: opened #${issue.number} ${title}`).catch(() => undefined);
   }
 
-  /** Lets a paused repository run again. */
+  /**
+   * Lets a paused repository run again. Its source ledgers go too: they date from before the pause, and translations
+   * fixed by hand since would be overwritten as stale. The next PR starts them anew; missing strings are found without them.
+   */
   resume(repo: string): void {
-    this.deps.store.deleteCursor(this.key(repo, "fails"));
+    const { store } = this.deps;
+    store.deleteCursor(this.key(repo, "fails"));
+    for (const { key } of store.cursorsWithPrefix("i18n:ledger:")) if (key.endsWith(`:${repo.toLowerCase()}`)) store.deleteCursor(key);
   }
 
   private saveReport(repo: string, r: { missing: number; translated: number; dropped: number; pr: number | null }): void {

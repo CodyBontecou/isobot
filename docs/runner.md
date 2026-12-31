@@ -1700,6 +1700,7 @@ At night (`i18n.hours`, default 0–6), every 15 minutes the lead runner (duty `
    the key or are appended to the one named like its source, JSON keeps English's key order. One commit, one PR (`isobot/i18n-<day>-<hash>`).
 6. It follows the PR: merges it when CI is green, retries a merge race, closes it when CI fails or hasn't finished in
    6 hours. After 2 failed PRs in a row a repository is paused, with a Discord note, until `runner i18n resume owner/repo`.
+   Resuming also forgets which English strings had changed, so translations fixed by hand during the pause stay.
 
 What it leaves to builders, as `isobot:ready` + `isobot:auto` issues filed once each:
 

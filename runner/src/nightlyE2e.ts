@@ -6,7 +6,7 @@ import { localDay } from "./content.js";
 import { changedTests, DEVICE_ENV, DEVICE_TEST_TIMEOUT_MS, runDeviceTests, testPlatform, type DeviceRun } from "./deviceChecks.js";
 import { platformLabel, PLATFORMS, type DeviceSpec, type Devices, type Platform } from "./devices.js";
 import type { GitHubApi } from "./github.js";
-import type { CheckReport } from "./policy.js";
+import { matchesGlob, type CheckReport } from "./policy.js";
 import type { Store } from "./store.js";
 
 /**
@@ -51,6 +51,7 @@ export interface NightlyE2eSettings {
   maxMs: number;
   deviceWaitMs: number;
   setup: Partial<Record<Platform, string[]>>;
+  skip: string[];
 }
 
 /** A repository's settings with defaults filled in: platforms default to every platform its `devices` has. */
@@ -63,6 +64,7 @@ export function nightlySettings(config: NightlyE2eConfig, devices: DeviceSpec | 
     maxMs: (config.maxMinutes ?? DEFAULT_MAX_MINUTES) * 60_000,
     deviceWaitMs: (config.deviceWaitMinutes ?? DEFAULT_DEVICE_WAIT_MINUTES) * 60_000,
     setup: config.setup ?? {},
+    skip: config.skip ?? [],
   };
 }
 
@@ -217,6 +219,7 @@ export class NightlyE2e {
       const read = (test: string) => this.deps.read ? this.deps.read(dir, test) : readFileSync(path.join(dir, test), "utf8");
       const byPlatform = new Map<Platform, { test: string; text: string }[]>();
       for (const test of (this.deps.listTests ?? listTests)(dir)) {
+        if (settings.skip.some(glob => matchesGlob(path.basename(test, ".yaml"), glob))) continue;
         let text: string;
         try { text = read(test); } catch { continue; }
         // Tests for other targets (chromium, macos) and platforms this run doesn't cover are left out, not refused.
