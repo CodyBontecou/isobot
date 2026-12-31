@@ -302,6 +302,11 @@ export interface NightlyE2eConfig {
    * every test fails at its launch step.
    */
   setup?: Partial<Record<"ios" | "android", string[]>>;
+  /**
+   * Tests to leave out, by file name without `.yaml` (`*` matches any part): the ones a fresh simulator or emulator
+   * can never pass, such as those that need a physical phone or a paired Mac.
+   */
+  skip?: string[];
 }
 
 /** Runner-wide settings for the pricing train (pricing.ts). */
@@ -1648,6 +1653,7 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(n.testTimeoutMinutes, 1, 60)) fail(`${name}: e2eNightly.testTimeoutMinutes must be 1-60`);
     if (!whole(n.maxMinutes, 10, 600)) fail(`${name}: e2eNightly.maxMinutes must be 10-600`);
     if (!whole(n.deviceWaitMinutes, 0, 240)) fail(`${name}: e2eNightly.deviceWaitMinutes must be 0-240`);
+    if (n.skip !== undefined && !(Array.isArray(n.skip) && n.skip.every(t => typeof t === "string" && /^[\w*-]+$/.test(t)))) fail(`${name}: e2eNightly.skip must list test names without .yaml (* matches any part)`);
     if (n.setup !== undefined) {
       if (typeof n.setup !== "object" || n.setup === null || Array.isArray(n.setup)) fail(`${name}: e2eNightly.setup must map ios/android to lists of commands`);
       for (const [p, commands] of Object.entries(n.setup)) {

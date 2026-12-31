@@ -199,7 +199,8 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
    `requires:` names one of the run's platforms, each on its own, exactly as a PR's: `argent e2e run <test>
    --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` under the check sandbox, with the same refusals (`script:` steps,
    `run:` fragments, `e2e-execute`, device ids). A refused test is listed, not failed. Tests for other targets
-   (chromium, macos) are left out. Each test gets `testTimeoutMinutes` (10); tests not reached within `maxMinutes`
+   (chromium, macos) are left out, and so are those named in `skip` (file names without `.yaml`, `*` matches any part):
+   the ones a fresh simulator can never pass, such as those that need a physical phone or a paired Mac. Each test gets `testTimeoutMinutes` (10); tests not reached within `maxMinutes`
    (180, setup included) are listed as not run.
 5. **Results.** A night with failures opens one issue per repository labelled `e2e-nightly` (or updates the open one:
    new title and body, plus a comment when the set of failing tests changed). It lists each failure with its output

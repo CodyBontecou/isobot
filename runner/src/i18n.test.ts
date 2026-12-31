@@ -182,7 +182,7 @@ function fakes(files: Record<string, string>, translate: (input: TranslateInput)
   const train = new I18nTrain({
     config: { i18n: { languages: ["de", "ja"], chunkSize: 2, ...limits }, labels: { ready: "isobot:ready", auto: "isobot:auto" } },
     github: github as unknown as I18nDeps["github"],
-    store: { cursor: k => cursors.get(k) ?? null, setCursor: (k, v) => { cursors.set(k, v); }, deleteCursor: k => { cursors.delete(k); }, event: () => undefined } as I18nDeps["store"],
+    store: { cursor: k => cursors.get(k) ?? null, setCursor: (k, v) => { cursors.set(k, v); }, deleteCursor: k => { cursors.delete(k); }, cursorsWithPrefix: p => [...cursors].filter(([key]) => key.startsWith(p)).map(([key, value]) => ({ key, value })), event: () => undefined } as I18nDeps["store"],
     repos: () => ["me/app"],
     translate: async input => { calls.push(input); return translate(input); },
     notify: async () => undefined,
@@ -235,7 +235,11 @@ test("the train closes a PR whose CI fails, and files a setup issue for a repo w
   assert.equal(f.train.paused("me/app"), true, "two in a row: paused");
   f.cursors.delete("i18n:day:me/app");
   assert.deepEqual(await f.train.tick(), { repo: null, pr: null });
-  f.train.resume("me/app");
+  f.cursors.set("i18n:ledger:site/locales/en.json:me/other-app", "{}");
+  assert.ok(f.cursors.has("i18n:ledger:site/locales/en.json:me/app"));
+  f.train.resume("me/App");
+  assert.deepEqual([...f.cursors.keys()].filter(k => k.startsWith("i18n:ledger:")), ["i18n:ledger:site/locales/en.json:me/other-app"],
+    "translations fixed by hand during the pause aren't overwritten as stale");
   assert.equal(f.train.paused("me/app"), false);
   const g = fakes({ "src/App.tsx": "x" }, () => []);
   await g.train.tick();

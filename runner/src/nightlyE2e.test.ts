@@ -171,6 +171,16 @@ test("a failing night opens one labelled issue with the output tail and the repr
   assert.match(t.posted[0], /❌ \*\*Nightly e2e\*\* · codybontecou\/health-md at cccccccc: 1 of 2 tests passed; 1 refused/);
 });
 
+test("tests named in skip are left out", async () => {
+  const t = setup({ failing: new Set(["sync.yaml"]) });
+  t.config.repos[REPO].e2eNightly!.skip = ["sy*"];
+  const report = await t.nightly.tick();
+  assert.equal(report?.status, "green");
+  assert.ok(!report?.runs.some(r => r.test.includes("sync")));
+  t.config.repos[REPO].e2eNightly!.skip = ["a/b.yaml"];
+  assert.throws(() => validateConfig(t.config), /e2eNightly\.skip must list test names/);
+});
+
 test("once a night: the next look in the window does nothing; the next night updates the same issue", async () => {
   const t = setup({ failing: new Set(["sync.yaml"]) });
   await t.nightly.tick();
