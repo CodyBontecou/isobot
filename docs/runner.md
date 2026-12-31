@@ -1505,6 +1505,9 @@ as a staged rollout (`runner/src/playTrain.ts`).
    out for `minInternalHours` (default 48) gets a **Release Android x.y.z to Google Play** issue. `holdHours` later
    (default 4) the runner puts it on production as a staged rollout at `userFraction` (default 20%). It sits beside
    the completed release and replaces any older staged one. The [Play rollout train](#play-rollouts) then moves it on.
+   With `wearCodeOffset` (Vox.md: `1000000`), the Wear OS build with the phone's code plus that offset moves from
+   `wear:internal` to `wear:production` in the same edit, for everyone: Google also rejects the phone release while an
+   old watch build that breaks a policy is still active. If that build is missing, the phone build goes alone, with a warning.
 3. **Fast lane** (with `fastLane`). This works as on the App Store (see
    [Fast lane for urgent fixes](#fast-lane-for-urgent-fixes)), and crash-audit issues from Google Play count. A fix
    builds without waiting for the daily slot. Once it's on the internal track it's promoted after
