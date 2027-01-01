@@ -6,7 +6,13 @@
 export type EventData =
   | { type: "state"; v: 1; from: string | null; to: string }
   | { type: "builder"; v: 1; round: string; ok: boolean }
-  | { type: "checks"; v: 1; passed: boolean; failed: string[] }
+  // `error`, `output` and `cause` (checkTriage.ts) were added later: the failed check's telling line, the end of its
+  // output, and "setup" when it reads as the devices or the Mac rather than the change.
+  | { type: "checks"; v: 1; passed: boolean; failed: string[]; error?: string; output?: string; cause?: "setup" }
+  // A check that failed on its setup went back to the queue for fresh devices, without a builder round.
+  | { type: "check_retry"; v: 1; attempt: number; reason: string }
+  // A fix round changed nothing and met the same error, so the fix rounds ended.
+  | { type: "check_stuck"; v: 1; round: number; reason: string }
   // concerns and blockers were added later, so older review events lack them.
   // nits, preExisting and incremental came later still (docs/review.md).
   | { type: "review"; v: 1; round: number; verdict: "approve" | "request_changes"; confidence: number; risk: string; concerns?: string[]; blockers?: string[]; nits?: string[]; preExisting?: string[]; incremental?: boolean; deviceChecks?: number; final?: boolean }
@@ -64,7 +70,9 @@ export function describeEvent(kind: string, detail: string | null, data: EventDa
   switch (data.type) {
     case "state": return `${data.from ?? "new"} → ${data.to}${detail ? ` (${firstLine(detail)})` : ""}`;
     case "builder": return `builder ${data.round}${data.ok ? "" : " (did not finish cleanly)"}`;
-    case "checks": return data.passed ? "checks passed" : `checks failed: ${data.failed.join(", ") || "(unknown)"}`;
+    case "checks": return data.passed ? "checks passed" : `checks failed${data.cause ? ` on their ${data.cause}` : ""}: ${data.failed.join(", ") || "(unknown)"}${data.error ? ` (${data.error})` : ""}`;
+    case "check_retry": return `🔁 check retry ${data.attempt} on fresh devices: ${firstLine(data.reason)}`;
+    case "check_stuck": return `fix rounds ended after round ${data.round}: nothing changed and the same error came back (${firstLine(data.reason)})`;
     case "review": return `review ${data.final ? "after CI" : data.round}: ${data.verdict} · confidence ${data.confidence.toFixed(2)} · risk ${data.risk}${data.blockers?.length ? ` · ${data.blockers.length} for you` : ""}`;
     case "finding": return `${data.source} finding (${data.severity}) in ${data.repo}: ${data.files.slice(0, 3).join(", ")}`;
     case "device_tests": return `device tests: ${data.passed} passed${data.failed.length ? `, failed ${data.failed.join(", ")}` : ""}${data.refused.length ? `, refused ${data.refused.join(", ")}` : ""}`;

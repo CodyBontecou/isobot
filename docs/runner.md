@@ -17,7 +17,7 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    clone and commits. Its rules (`BUILDER_RULES`, builder.ts) include measuring first: a task about speed is timed
    before and after the change, and both numbers go in its summary and so in the PR.
 4. The runner runs the repo's `checks`. Failures go back to the builder
-   (up to `maxFixRounds`).
+   (up to `maxFixRounds`; setup failures retry on fresh devices first, see [review](review.md#one-build)).
 5. A separate read-only Claude Code reviewer judges the diff, following the repo's
    `REVIEW.md`. Its Important concerns are checked by a verifier, then go back to the
    builder (up to `maxReviewRounds`); nits and pre-existing problems never cost a round.
