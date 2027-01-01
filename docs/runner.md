@@ -17,7 +17,7 @@ new Discord, GitHub, email and App Store review activity into proposals. Design:
    clone and commits. Its rules (`BUILDER_RULES`, builder.ts) include measuring first: a task about speed is timed
    before and after the change, and both numbers go in its summary and so in the PR.
 4. The runner runs the repo's `checks`. Failures go back to the builder
-   (up to `maxFixRounds`).
+   (up to `maxFixRounds`; setup failures retry on fresh devices first, see [review](review.md#one-build)).
 5. A separate read-only Claude Code reviewer judges the diff, following the repo's
    `REVIEW.md`. Its Important concerns are checked by a verifier, then go back to the
    builder (up to `maxReviewRounds`); nits and pre-existing problems never cost a round.
@@ -202,7 +202,7 @@ when it's on disk and nothing is building in it, else `~/dev/<repo>`, else `~/de
 your own Claude sign-in and none of the runner's tokens. `--print` shows the command and prompt instead of opening it.
 
 Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox`, `app store`, `scrawl`, `tree` and
-`chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `site audit`, `seo`, `content`,
+`chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `failure review`, `site audit`, `seo`, `content`,
 `pricing` and `release` for what isobot's own audits and trains filed; `github` for an issue opened on GitHub by the
 owner (or a Claude session on their account), and `@login` for anyone else's. It's read from the issue once
 ([origin.ts](../runner/src/origin.ts)) and kept in `queue-origins.json` beside the runner's state.
@@ -1691,6 +1691,53 @@ week per repository, the new commits on other nights). New findings become `secu
 built straight away with `autoApprove`; on a public repository a code finding's details stay off the issue and
 go to the builder privately. Leaked keys to rotate show in the check-in's **Security** section. See
 [Security audit](security.md).
+
+## Failure review
+
+With a `failureReview` block, the lead runner (duty `failure-review`, [failureReview.ts](../runner/src/failureReview.ts))
+looks once a night for checks that keep failing across jobs, on every runner, and fixes the cause once. Nothing in it
+waits for you:
+
+1. **Group.** Failed checks of the last `days` days, by repository, command and error. Failures recorded before the error
+   was kept can't be grouped; the report counts them.
+2. **Pick.** Commands whose errors hit `minJobs` different jobs, costliest first. The cost is the builder's fix rounds
+   after those failures, at API prices. The agents aren't asked again until an error is new or hits another job.
+3. **Explain.** A read-only agent reads the repository and says which errors share a cause. The runner counts the jobs
+   behind each answer itself.
+4. **Check.** A second agent tries to refute each answer. One it doubts, or that could weaken a check, is dropped.
+5. **Act.** See the table.
+6. **Measure.** Each fix and lesson gets 14 days.
+
+| Kind | What was wrong | What happens |
+| --- | --- | --- |
+| `setup` | The runner, its devices or the machine | An approved issue in `runnerRepo` (in the failing repository when it's private and `runnerRepo` is public) |
+| `repo` | A broken default branch, a fragile check, a flaky test | An approved issue in the failing repository |
+| `lesson` | A mistake builders keep making | One or two sentences added to every later build task of that repository |
+
+**Fixes** are issues with `isobot:ready` and `isobot:auto`: built, reviewed and merged under the repository's own gates,
+so a repository that leaves merges to you still does. If the errors are back once the issue is closed and the 14 days are
+over, isobot tries something else once. After two tries it tells you and stops.
+
+**Lessons** are kept in the runner's store, at most 10 per repository, not in `AGENTS.md`: that stays a protected path.
+After 14 days and 10 jobs (or 45 days), a lesson stays only if its errors hit a job at most half as often as before. Otherwise
+it's removed. `failure-review forget <id>` removes one yourself.
+
+**Outside work.** A build's output can carry text from someone else's issue. A fix whose evidence includes such a job
+merges only through the [outside-change checks](review.md), and a lesson needs `minJobs` jobs that came from you.
+Issues carry each error's one telling line, never the raw output.
+
+`failure-review` prints the repeated failures, and for each fix and lesson how many jobs its errors hit before and since,
+without a model call. `failure-review sync [owner/repo]` runs one now.
+
+| `failureReview` | Default | |
+| --- | --- | --- |
+| `days` | 7 | How far back failures are grouped |
+| `minJobs` | 3 | Different jobs one cause must have hit |
+| `minConfidence` | 0.7 | Causes the agent is less sure of are dropped |
+| `issuesPerPass` | 3 | Fixes and lessons per repository and night |
+| `hours` | `[1, 7]` | Local hours it runs in |
+| `runnerRepo` | | isobot's own repository, for setup problems |
+| `repos` | all | Repositories to review |
 
 ## i18n train
 

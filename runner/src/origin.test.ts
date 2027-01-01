@@ -19,6 +19,7 @@ test("issueOrigin reads isobot's markers, labels and titles, then the author", (
     [{ labels: ["from-discord-dm"] }, "discord dm"],
     [{ title: "Pre-existing problems noticed while reviewing #23" }, "isobot"],
     [{ body: "<!-- isobot:site-audit:7dd3e5e561f8c8a2 -->" }, "site audit"],
+    [{ body: "<!-- isobot:failure-review:lesson:7dd3e5e561f8 -->" }, "failure review"],
     [{ body: "<!-- isobot:scrawl 55cb5f1b -->\nScrawl capture" }, "scrawl"],
     [{ body: "<!-- isobot:tree t/n base=main -->" }, "tree"],
     [{ title: "SEO: noindex sample data files (Search Console duplicate canonical)" }, "seo"],
