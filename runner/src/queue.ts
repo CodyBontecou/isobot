@@ -151,7 +151,7 @@ export function queueSnapshot(input: QueueInputs): QueueSnapshot {
     const severity = input.facts?.(job.id)?.severity ?? "medium";
     return input.budget?.mode === "reserving" && !input.budget.open[severity] ? `held by the token budget (${severity} waits for more urgent work)` : null;
   };
-  // The order the runner starts them in (priority.ts): revisions, then severity, then the oldest.
+  // The order the runner starts them in (priority.ts): revisions (critical ones first), then severity, then the oldest.
   const ready = startOrder(queued.filter(job => !job.notBefore || job.notBefore <= nowIso).sort(byCreated),
     job => input.facts?.(job.id)?.severity ?? null, now);
   const later = queued.filter(job => job.notBefore && job.notBefore > nowIso)

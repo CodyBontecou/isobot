@@ -15,6 +15,8 @@ const job = (id: string, fields: { createdAt?: string; revising?: boolean } = {}
 
 test("startRank: revisions first, then severity, unrated as medium, a level up per day waited", () => {
   assert.equal(startRank(job("a", { revising: true }), "low", NOW), -1);
+  assert.equal(startRank(job("a", { revising: true }), "critical", NOW), -2, "a critical revision before the others");
+  assert.equal(startRank(job("a", { revising: true }), null, NOW), -1);
   assert.equal(startRank(job("a"), "critical", NOW), 0);
   assert.equal(startRank(job("a"), "low", NOW), 3);
   assert.equal(startRank(job("a"), null, NOW), 2, "not rated yet counts as medium");
@@ -30,6 +32,23 @@ test("startOrder sorts by rank, then the oldest", () => {
     job("rev", { revising: true }), job("old", { createdAt: "2026-12-04T09:00:00Z" }),
   ];
   assert.deepEqual(startOrder(jobs, j => sev[j.id], NOW).map(j => j.id), ["rev", "crit", "old", "high", "none", "low"]);
+});
+
+test("an urgent fix's revision takes its repository's one cloud build before an older PR's revision", async () => {
+  const config = testConfig();
+  config.repos["me/app"] = { ...config.defaults, executor: "cloudflare" } as unknown as typeof config.repos[string];
+  const store = new Store(":memory:");
+  const cloud = {} as unknown as NonNullable<ConstructorParameters<typeof Pipeline>[0]["cloud"]>;
+  const severity = (j: Job): Severity => j.number === 2 ? "critical" : "high";
+  const pipeline = new Pipeline({ config, env: { home: "/tmp/isobot-test" }, store, cloud, startOrder: (jobs: Job[]) => startOrder(jobs, severity) } as unknown as ConstructorParameters<typeof Pipeline>[0]);
+  store.enqueue("me", "app", 1, "An older PR, behind main");
+  await new Promise(resolve => setTimeout(resolve, 5));
+  store.enqueue("me", "app", 2, "The hotfix, behind main");
+  for (const n of [1, 2]) store.update(`me/app#${n}`, { revising: true });
+  const started: number[] = [];
+  (pipeline as unknown as { build: (job: Job) => Promise<void> }).build = async j => { started.push(j.number); await new Promise(() => {}); };
+  pipeline.startQueued();
+  assert.deepEqual(started, [2]);
 });
 
 test("Priorities rates runnable jobs within its budget, once, and orders by what it knows", async () => {
