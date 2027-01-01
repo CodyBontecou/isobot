@@ -271,6 +271,9 @@ test("a setup problem goes to isobot's repository, but never from a private repo
 test("text from check output can't carry tokens, paths, markers or mentions onto an issue", () => {
   const out = scrub(`/Users/someone/dev/x ghp_${"a".repeat(36)} me@example.com <!-- isobot:security:dep:1 --> hi @octocat @types/node`, 500);
   assert.doesNotMatch(out, /someone|ghp_|example\.com|<!--|@octocat|@types/);
+  for (const nested of ["<!<!----", "<<!--!--", "<!-<!---- isobot:security:dep:1 --!>", "<!--<!--"]) {
+    assert.doesNotMatch(scrub(nested, 500), /<!/, nested);
+  }
   const [p] = parsePatterns({ patterns: [pattern(["a", "a"], { title: "x\ny" }), { kind: "other" }, null] });
   assert.equal(p.title, "x y");
   assert.deepEqual(p.errors, ["a"]);

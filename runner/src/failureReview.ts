@@ -67,7 +67,8 @@ export function scrub(text: string, max: number): string {
   return redact(text)
     .replace(/\/(Users|home)\/[^/\s"']+/g, "~")
     .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "[email]")
-    .replace(/<!--|-->/g, "")
+    // Split, not removed: removing one could join the text around it into another.
+    .replace(/<!/g, "< !")
     .replace(/(^|[^\w`/])@(?=\w)/g, "$1@\u200b")
     .trim().slice(0, max);
 }
