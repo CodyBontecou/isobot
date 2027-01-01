@@ -8,6 +8,7 @@
     "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
     "experiments", "growth"
   ],
+  "handoff": { "enabled": false },
   "deviceBudget": {
     "ios": 1,
     "android": 1,

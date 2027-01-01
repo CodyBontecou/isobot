@@ -41,6 +41,13 @@ sed -e "s#__NODE__#$NODE#g" -e "s#__RUNNER__#$RUNNER#g" -e "s#__PATH__#$TOOL_PAT
   "$RUNNER/launchd/$LABEL.plist" > "$PLIST"
 plutil -lint "$PLIST" >/dev/null
 
+# ISOBOT_LAUNCHD_NO_START=1: write the plist only; launchd loads it at the user's next login (isobot-account.sh setup,
+# run before the isobot account has a session).
+if [ "${ISOBOT_LAUNCHD_NO_START:-}" = "1" ]; then
+  echo "Wrote $PLIST; it starts at the next login. Logs: $ISOBOT_HOME/logs/runner.log"
+  exit 0
+fi
+
 # bootout returns before the old instance has fully stopped; bootstrap then fails with error 5.
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 i=0
