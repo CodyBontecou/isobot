@@ -578,6 +578,12 @@ export interface SecurityLimits {
   gitleaks?: string;
 }
 
+/** The nightly app scan (appRescan.ts). It only suggests areas: leave the block out to turn it off. */
+export interface AppScanConfig {
+  /** Local hours [from, to) the scan starts in. Default [1, 7]. */
+  hours?: [number, number];
+}
+
 /** The nightly failure review (failureReview.ts). What it finds is fixed without the owner: leave the block out to turn it off. */
 export interface FailureReviewLimits {
   /** How far back failures are grouped. Default 7. */
@@ -1095,6 +1101,8 @@ export interface RunnerConfig {
   crashes?: CrashLimits;
   /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
   security?: SecurityLimits;
+  /** The nightly scan of every app for areas it could add (appRescan.ts). Off without this block. */
+  appScan?: AppScanConfig;
   /** The nightly review of repeated check failures (failureReview.ts). Off without this block. */
   failureReview?: FailureReviewLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
@@ -1606,6 +1614,8 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("security.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]) fail(`security.repos: ${r} isn't in repos`);
   }
+  const scanHours = config.appScan?.hours;
+  if (scanHours !== undefined && !(Array.isArray(scanHours) && scanHours.length === 2 && scanHours.every(h => Number.isInteger(h) && h >= 0 && h <= 24) && scanHours[0] < scanHours[1])) fail("appScan.hours must be [from, to], hours 0-24");
   if (config.failureReview) {
     const c = config.failureReview;
     const int = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);

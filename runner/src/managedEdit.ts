@@ -30,6 +30,8 @@ export interface FillEdit {
   /** Its App Store id, for appStore.apps (crashes and store numbers read that). */
   appStoreId?: string;
   modes: Partial<Record<SwitchArea, AreaMode>>;
+  /** One area the owner picked from what the nightly scan found (appRescan.ts), rather than everything a scan offers. */
+  picked?: true;
 }
 export type ManagedEdit =
   | { kind: "set"; repo: string; area: SwitchArea; mode: AreaMode }

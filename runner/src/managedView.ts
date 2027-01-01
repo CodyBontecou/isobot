@@ -2,7 +2,10 @@ import type { AppWeek } from "./appleAds.js";
 import type { TrackerState } from "./asoHealth.js";
 import { whyFailed } from "./checks.js";
 import { asoApps, configuredRepos, contentRepos, policyFor, WATCHABLE, type RunnerConfig, type SwitchArea } from "./config.js";
+import { candidates, factsKey, type Found } from "./appRescan.js";
+import type { AppFacts } from "./appScan.js";
 import { betaApps } from "./betas.js";
+import { START } from "./appFill.js";
 import type { AiWeek } from "./content.js";
 import { nextDailyAt, nextWeeklyAt, WEEKDAYS } from "./dashboard.js";
 import { doneKey, failedKey, LAYOUT_KEY, readKey, type DiscordDone, type DiscordLayout, type DiscordRead } from "./discordRecords.js";
@@ -109,6 +112,8 @@ export interface ManagedThing {
   modes: Partial<Record<AreaId, { now: AreaMode; can: AreaMode[] }>>;
   /** What's already known for setting an area up, to start the answer with. */
   hints: Partial<Record<AreaId, string>>;
+  /** Areas not managed here that the nightly scan found something for. */
+  found: Partial<Record<SwitchArea, Found>>;
 }
 
 export interface ManagedSnapshot {
@@ -514,7 +519,16 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       const why = !cells[id] && isSwitchable(id) ? whyNever(policy, id) : null;
       if (why) never[id] = why;
     }
-    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never, hints };
+    const found: ManagedThing["found"] = {};
+    const facts = config.appScan && json<AppFacts>(factsKey(repo));
+    if (facts) {
+      for (const [area, f] of Object.entries(candidates({ ...facts, repo }, live)) as [SwitchArea, Found][]) {
+        if (!cells[area] && !never[area]) found[area] = { ...f, why: line(f.why, 120), ...(f.text ? { text: line(f.text, 120) } : {}) };
+      }
+      // One setup (the content block) covers both.
+      if (found.seo) delete found.aeo;
+    }
+    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never, hints, found };
   });
 
   // The most managed first, so the apps that matter most are at the top.
@@ -637,9 +651,10 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
       const cells = areas.map((a, i) => {
         row.push({ from: 2 + nameWidth + i * col, pick: { repo: t.repo, area: a.id } });
         const cell = t.cells[a.id as AreaId];
-        const text = !cell ? (t.never[a.id as AreaId] ? "-" : `${STATES.off.icon} off`) : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
+        const text = !cell ? (t.never[a.id as AreaId] ? "-" : t.found[a.id as SwitchArea] ? "+ add" : `${STATES.off.icon} off`) : cell.staged ? `→ ${cell.staged}` : `${STATES[cell.state].icon} ${cell.state === "off" ? "off" : cell.settingUp ? "add" : cell.last ? ago(cell.last, now).replace("today", "0d") : "–"}`;
         if (here && a.id === state.area) return `${c("7", pad(text, col - 1))} `;
         if (cell?.staged) return pad(c("1;35", text), col);
+        if (!cell && text.startsWith("+")) return pad(c("36", text), col);
         return pad(cell ? `${c(STATES[cell.state].color, text.slice(0, 1))}${c("2", text.slice(1))}` : c("2", text), col);
       });
       hits.set(lines.length, row);
@@ -681,6 +696,11 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   if (!cell) {
     const never = thing.never[area.id as AreaId];
     if (never) return [head, ...wrap(`- Can't be turned on here: ${never}. ${area.name}: ${area.what}.`, Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
+    const found = thing.found[area.id as SwitchArea];
+    if (found) {
+      const how = found.fill ? "Space adds it" : `Space has isobot set it up: it needs ${NEEDS[area.id as SwitchArea]}`;
+      return [head, ...wrap(`+ Found ${found.why}. ${area.name}: ${area.what}. ${how}.`, Math.max(20, o.width - 2)).map(l => c("36", l))].map(l => clip(l, o.width));
+    }
     const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `Space has isobot set it up: it needs ${NEEDS[area.id]}.`) : area.id === "discord" ? "Ask isobot in the staff chat to create its category." : "";
     return [head, ...wrap(`○ Off: not set up yet. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
   }
@@ -720,8 +740,10 @@ export function managedHeader(snap: ManagedSnapshot, color: boolean, width = Inf
   const parts = [`${snap.things.length} apps and sites`, `${snap.areas.length} areas`, n("running") ? `${n("running")} running` : ""].filter(Boolean).join(" · ");
   const you = n("you") ? c("33", ` · ${n("you")} need you`) : "";
   const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} failed`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
+  const found = snap.things.reduce((sum, t) => sum + Object.keys(t.found).filter(a => !t.cells[a as AreaId]).length, 0);
+  const add = found ? c("36", ` · ${found} to add`) : "";
   if (width < NARROW) return `${c("1", "Managed")}${you}${stopped}`;
-  return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}`;
+  return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}${add}`;
 }
 
 /** Everything as plain lines, for a pipe or a quick look without the full-screen view. */
@@ -732,7 +754,7 @@ export function managedText(snap: ManagedSnapshot, o: { width: number; color: bo
     ...managedView(snap, { ...none, mode: "areas" }, { ...o, width }).lines, "", legend(o.color)].join("\n");
 }
 
-const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  - can't be on here; times are since its last run";
+const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  + found, Space adds it  - can't be on here; times are since its last run";
 const SHORT: Record<CellState, string> = { on: "on", running: "busy", watch: "watch", you: "you", stopped: "failed", new: "new", off: "off" };
 const shortLegend = () => (Object.keys(STATES) as CellState[]).map(k => `\x1b[${STATES[k].color}m${STATES[k].icon}\x1b[0m ${SHORT[k]}`).join(" ");
 
@@ -821,14 +843,14 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
   }
   for (const e of edits) {
     if (e.kind === "add") {
-      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, hints: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
+      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, hints: {}, found: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
       continue;
     }
     const thing = things.find(t => t.repo.toLowerCase() === e.repo.toLowerCase());
     if (!thing) continue;
     if (e.kind === "fill") {
       for (const [area, mode] of Object.entries(e.modes) as [SwitchArea, AreaMode][]) {
-        thing.cells[area] = { ...(thing.cells[area] ?? blank(mode === "off" ? "its setup is written; Space switches it on" : "starts at its next scheduled run")), target: "found by the scan", staged: mode };
+        thing.cells[area] = { ...(thing.cells[area] ?? blank(mode === "off" ? "its setup is written; Space switches it on" : "starts at its next scheduled run")), target: thing.found[area]?.why ?? "found by the scan", staged: mode };
       }
       continue;
     }
@@ -851,9 +873,12 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
   const keep = (message: string) => ({ edits: [...edits], message });
   const thing = snap.things.find(t => t.repo === repo);
   const name = AREAS.find(a => a.id === area)?.name ?? area;
-  const fill = edits.find((e): e is FillEdit => e.kind === "fill" && e.repo.toLowerCase() === repo.toLowerCase());
+  const fill = edits.find((e): e is FillEdit => e.kind === "fill" && e.repo.toLowerCase() === repo.toLowerCase() && Boolean(e.modes[area as SwitchArea]));
   if (fill && isSwitchable(area) && fill.modes[area]) {
     const can: AreaMode[] = (WATCHABLE as readonly string[]).includes(area) ? ["on", "watch", "off"] : ["on", "off"];
+    // A picked one goes back to being a suggestion after off, which writes its setup without starting it.
+    if (fill.picked && fill.modes[area] === "off") return { edits: edits.filter(e => e !== fill), message: `${repo.split("/")[1]} ${name}: not added` };
+    if (fill.picked) can.sort((a, b) => Number(b === START[area]) - Number(a === START[area]));
     const mode = can[(can.indexOf(fill.modes[area]!) + 1) % can.length];
     return { edits: edits.map(e => e === fill ? { ...fill, modes: { ...fill.modes, [area]: mode } } : e), message: `${repo.split("/")[1]} ${name}: ${MODE_TEXT[mode]}; s saves, Space goes on` };
   }
@@ -872,7 +897,10 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
     if (thing.never[area]) return keep(`${name} can't be turned on for ${thing.name}: ${thing.never[area]}`);
     if (thing.canAdd.includes(area)) return { edits: [...rest, { kind: "set", repo, area, mode: "on" }], message: `${thing.name} ${name}: on; s saves` };
     if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return keep(`isobot is already setting up ${name} for ${thing.name}; Enter opens the task`);
-    return { ...keep(""), ask: { repo, area, ...(thing.hints[area] ? { text: thing.hints[area] } : {}), label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
+    const found = thing.found[area];
+    if (found?.fill) return { edits: [...edits, found.fill], message: `${thing.name} ${name}: ${MODE_TEXT[found.fill.modes[area]!]}; s saves, Space goes on` };
+    const text = thing.hints[area] ?? found?.text;
+    return { ...keep(""), ask: { repo, area, ...(text ? { text } : {}), label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
   }
   if (onNeedsSetup(area, modes)) {
     // On comes last, so leaving its question unanswered is back at the saved mode.

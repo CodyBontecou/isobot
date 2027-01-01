@@ -56,7 +56,7 @@ export const DUTY_CLASS: Record<Duty, BudgetClass> = {
   security: "high", "site-audit": "low", i18n: "low", "job-review": "low", outcomes: "medium", artifacts: "owner",
   "play-rollout": "high", "search-console": "high", betas: "low", pricing: "medium", "pr-sweep": "high",
   "auto-retry": "high", tree: "owner", experiments: "low", "apple-ads": "medium", "pr-pursuit": "high", "issue-sweep": "low",
-  parity: "low", "failure-review": "low", growth: "medium", reporters: "high", "e2e-nightly": "high",
+  parity: "low", "failure-review": "low", growth: "medium", reporters: "high", "e2e-nightly": "high", "app-scan": "high",
 };
 
 // ---- one call's usage ----------------------------------------------------------------------------------------
