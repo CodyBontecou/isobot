@@ -406,7 +406,7 @@ function runtime(): Runtime {
     download: (url, maxBytes) => downloadCapped(url, maxBytes),
     frames: ffmpegFrames,
   };
-  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence, builds: buildsNow, mac: process.platform === "darwin",
+  const pipeline: Pipeline = new Pipeline({ config, env, store, github, builder, notifier, repo: repoFor, checks, devices, runnerId: env.runnerId, role: env.role, evidence, builds: buildsNow, buildsSettled: () => auto?.settled(leadership?.holderOf("cloud") ?? null) ?? true, mac: process.platform === "darwin",
     slots: governor ? (local: number): number => governor.slots(local) : undefined,
     startOrder: jobs => priorities.order(jobs),
     budget: {

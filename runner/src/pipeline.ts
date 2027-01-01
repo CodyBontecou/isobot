@@ -128,6 +128,8 @@ export interface PipelineDeps {
   keepSession?(job: Job, cwd: string, sessionId: string | null, remote: boolean): Promise<string | null>;
   /** ISOBOT_BUILDS (config.ts); default "on". */
   builds?: Builds | (() => Builds);
+  /** False while `builds` is a guess that may change in minutes (AutoBuilds.settled): no job is handed off on it. */
+  buildsSettled?: () => boolean;
   /** This runner is a Mac, so it can take the builds `parity.executor: "mac"` keeps there. */
   mac?: boolean;
   /** Cloud builds (cloud.ts), for repos and content sites with `executor: "cloudflare"`. */
@@ -794,11 +796,18 @@ export class Pipeline {
             else pr = null;
           }
           const minutes = Math.max(1, Math.round((this.now().getTime() - Date.parse(last.until)) / 60_000));
-          const text = `♻️ isobot's runner \`${last.runner}\` stopped renewing its claim on this ${minutes} min ago (its Mac is asleep, offline or switched off), ` +
-            `so \`${this.runnerId}\` is taking it over${pr ? `, continuing PR #${pr.number} from its pushed branch` : " and building it again from the start"}. ` +
+          // Its own claim: it offered the job to another runner (handOffQueued) and nobody took it.
+          const own = last.runner === this.runnerId;
+          const next = pr ? `continuing PR #${pr.number} from its pushed branch` : "building it again from the start";
+          const text = (own ? `🤖 isobot has this and is ${pr ? next : "building it"}. `
+            : `♻️ isobot's runner \`${last.runner}\` stopped renewing its claim on this ${minutes} min ago (its Mac is asleep, offline or switched off), ` +
+              `so \`${this.runnerId}\` is taking it over${pr ? "," : " and"} ${next}. `) +
             `Add the \`${this.labels.stop}\` label at any time to stop.`;
           if (!(await this.claim(store.get(job.id)!, maxCommentId(comments), text))) continue;
           store.event(job.id, "claim", `took over from ${last.runner}`, { type: "claim", v: 1, runner: this.runnerId, outcome: "adopted", holder: last.runner });
+          // The new claim replaces this runner's old one, so the issue doesn't collect them. A new comment, not an edit:
+          // claim() settles races by which comment came first.
+          if (own) await github.deleteComment(owner, repo, last.id).catch(error => console.warn(`[adopt] ${job.id}: couldn't remove the old claim: ${(error as Error).message}`));
           // Notes the last runner never acted on (a PR pursuit round it was queued for) are still to do here.
           const position = notesRead(comments.find(c => c.id === last.id)?.body ?? "");
           if (position && store.cursor(`notes-since:${job.id}`) === null) store.setCursor(`notes-since:${job.id}`, position.since);
@@ -922,6 +931,9 @@ export class Pipeline {
     let waiting = this.macParityHeld((job) => job.state !== "queued" || !this.fresh(job));
     for (const job of store.inState("queued")) {
       if (this.running.has(job.id) || store.cursor(handOffKey(job.id))) continue;
+      // Right after a restart nobody may be building these: handed off then, the whole queue came back minutes later
+      // with a new comment on every issue (454 comments on 127 issues, 2026-12-27 to 2027-01-01).
+      if (!this.onMac(job) && !this.takes(job) && this.deps.buildsSettled?.() === false) continue;
       if (this.takes(job) && !(this.onMac(job) && battery)) {
         if (!this.onMac(job) || !this.fresh(job)) continue;
         // One the token budget holds goes back too, so it doesn't keep this Mac from work that may start.

@@ -153,6 +153,7 @@ export interface GitHubApi {
   comment(owner: string, repo: string, number: number, body: string): Promise<number>;
   /** Rewrites a runner comment (claim lease renewals). */
   updateComment(owner: string, repo: string, commentId: number, body: string): Promise<void>;
+  deleteComment(owner: string, repo: string, commentId: number): Promise<void>;
   createIssue(owner: string, repo: string, title: string, body: string, labels: string[]): Promise<Issue>;
   closeIssue(owner: string, repo: string, number: number, reason?: CloseReason): Promise<void>;
   /** Rewrites an issue's title and body. */
@@ -611,6 +612,10 @@ export class GitHub implements GitHubApi {
 
   async updateComment(owner: string, repo: string, commentId: number, body: string): Promise<void> {
     await this.octokit.issues.updateComment({ owner, repo, comment_id: commentId, body: `${body.slice(0, 64_000)}\n\n${RUNNER_MARKER}` });
+  }
+
+  async deleteComment(owner: string, repo: string, commentId: number): Promise<void> {
+    await this.octokit.issues.deleteComment({ owner, repo, comment_id: commentId });
   }
 
   /** A comment written on the owner's behalf (`runner say`): no runner marker, so it counts as a note. */

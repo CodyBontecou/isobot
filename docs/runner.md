@@ -641,7 +641,8 @@ that dies, sleeps or is switched off stops renewing, and its lease lapses.
   (and `isobot:land` PRs) whose every lease has run out, and claims them with a ♻️ comment naming the runner
   that went quiet. One with an open PR continues from its pushed branch; one that never got that far is built
   again from the start, since its work so far is on the Mac that went away. Two runners adopting at once settle
-  it like any claim race. Issues with `isobot:stop`, `isobot:cleanup` or a fresh `isobot:ready` are left alone.
+  it like any claim race. A runner that offered a job to others and takes it back itself replaces its old claim
+  comment instead of adding one. Issues with `isobot:stop`, `isobot:cleanup` or a fresh `isobot:ready` are left alone.
 - **A Mac back from sleep checks before it acts.** A runner whose own lease ran out looks for a newer claim by
   another runner before it builds, renews, pushes or merges, and drops the job if there is one (`claim
   superseded` in the timeline). Nobody else took it? It renews and carries on.

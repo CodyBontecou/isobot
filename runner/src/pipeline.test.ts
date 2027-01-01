@@ -2453,6 +2453,45 @@ test("a runner that doesn't build hands a queued job to one that does, and drops
   assert.ok(store.eventsSince(0, { jobId: id }).some(e => e.kind === "claim" && /taken over by control/.test(e.detail ?? "")));
 });
 
+test("a restarted runner keeps its queue until it knows whether another runner builds", async () => {
+  const { github, pipeline, store, clock } = setup();
+  for (const n of [94, 95]) github.add(OWNER, NAME, n, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  const before = github.comments.length;
+  const deps = (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps;
+  let settled = false;
+  deps.builds = "parity";
+  deps.buildsSettled = () => settled;
+  assert.deepEqual(await pipeline.handOffQueued(), []);
+  clock.t += 6 * 60_000;
+  await pipeline.renewLeases();
+  deps.builds = "on";
+  assert.deepEqual(await pipeline.adoptLapsed(), []);
+  assert.equal(github.comments.length, before, "no new comments");
+  assert.equal(store.inState("queued").length, 2);
+
+  deps.builds = "parity";
+  settled = true;
+  assert.equal((await pipeline.handOffQueued()).length, 2, "the container is known to build: handed off");
+});
+
+test("a job nobody took is taken back with one claim comment, not one more each time", async () => {
+  const { github, pipeline, store } = setup();
+  github.add(OWNER, NAME, 96, "Change", ["isobot:ready"]);
+  await pipeline.discover();
+  const deps = (pipeline as unknown as { deps: ConstructorParameters<typeof Pipeline>[0] }).deps;
+  for (let round = 0; round < 3; round++) {
+    deps.builds = "parity";
+    assert.equal((await pipeline.handOffQueued()).length, 1);
+    deps.builds = "on";
+    assert.equal((await pipeline.adoptLapsed()).length, 1);
+  }
+  const claims = github.commentsFor(OWNER, NAME, 96).filter(body => body.includes("isobot:lease"));
+  assert.equal(claims.length, 1);
+  assert.doesNotMatch(claims[0], /stopped renewing/);
+  assert.equal(store.get("codybontecou/time.md#96")!.state, "queued");
+});
+
 test("takeover continues the PR on the branch the other runner recorded, even after a title change", async () => {
   const { github, pipeline, store, clock } = setup();
   github.add(OWNER, NAME, 93, "A new title", ["isobot:building"]);

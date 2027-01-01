@@ -49,3 +49,14 @@ test("ISOBOT_BUILDS=auto follows the container, and sits out a deploy's restart"
   assert.equal(auto.now("MacBook-Pro"), "on");
   assert.equal(auto.now("control"), "parity", "switched back to always on: at once");
 });
+
+test("ISOBOT_BUILDS=auto is settled only once the container is known to lead, or to be gone", () => {
+  let now = T;
+  const auto = new AutoBuilds(() => now);
+  assert.equal(auto.settled(null), false, "just started");
+  assert.equal(auto.settled("mini"), false, "the container may only be restarting");
+  now += CONTROL_GONE_MS;
+  assert.equal(auto.settled("mini"), true);
+  assert.equal(auto.settled("control"), true);
+  assert.equal(auto.settled(null), false);
+});
