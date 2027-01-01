@@ -10,7 +10,18 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
 
 ## One build
 
-1. **Checks.** The repository's runner checks pass, or failures go back to the builder (`maxFixRounds`).
+1. **Checks.** The repository's runner checks pass, or failures go back to the builder (`maxFixRounds`), sorted first
+   (`checkTriage.ts`):
+   - A failure of the setup rather than the change (the relay found no Mac or emulator slot, no device was attached, a
+     leftover app is signed with another key; `SETUP_SIGNATURES`) goes back to the queue for fresh devices, 15 minutes
+     and then 1 hour later, keeping the builder's commit and its attempts. After two retries it goes to the builder.
+   - A fix round that changed nothing and met the same error ends the fix rounds. The gate still holds the PR on the
+     failed check.
+   - The `checks` event keeps the error, the end of the output and `cause: "setup"`, so causes can be counted:
+     `SELECT json_extract(data, '$.cause'), count(*) FROM events WHERE kind = 'checks' AND detail = 'failed' GROUP BY 1`.
+
+   Health.md's Android check is why: 67 failures in 25 jobs (to 2027-01-01). Of the 39 on the Mac mini, none was traced
+   to the change being built; the others weren't looked into.
 2. **Review.** A read-only reviewer judges the change and sorts what it finds:
    - **Important** (`concerns`): problems this change introduces that the builder can fix. Each names the file and
      line, and the class of bug with every place it occurs, so one round fixes all of them. Only these earn a round.
@@ -129,7 +140,8 @@ A per-repository cap keeps a flood of crafted messages from stacking changes: at
 outside-originated changes (3) merge on their own in 24 hours. The rest wait for the window, then merge without you.
 
 What counts as outside: triage's Discord, email, App Store and GitHub sources (even though isobot opens those issues
-on your account), issues labelled `from-discord-dm`, and any issue whose author isn't you or in `trustedAuthors`.
+on your account), issues labelled `from-discord-dm`, any issue whose author isn't you or in `trustedAuthors`, and
+[failure review](runner.md#failure-review) fixes whose evidence includes such work.
 Your own issues, Vox.md notes, Scrawl, chat, crash and security findings, the trains and isobot's follow-ups aren't.
 
 Releases already keep outside changes from reaching everyone at once: only you or the crash audit's live-app crashes
@@ -194,7 +206,9 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
    `main` and install it, in the checkout under the check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL`.
    A failed setup counts as a failure and that platform's tests don't run. Keep build output inside the checkout (`-derivedDataPath
    .derived/nightly`): the checkout is deleted after the run, while Xcode's default DerivedData would keep a new
-   folder for every night's checkout path.
+   folder for every night's checkout path. All tests share that install, so `beforeEach` (same shape) runs before
+   every test: use it to clear the app's data (`argent run clear-app-data`), or one test's leftovers fail the next.
+   One that fails is logged and the test still runs.
 4. **Tests.** Every test under `.argent/e2e` (nested folders too, not `fixtures/` or `suite.config.yaml`) whose
    `requires:` names one of the run's platforms, each on its own, exactly as a PR's: `argent e2e run <test>
    --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` under the check sandbox, with the same refusals (`script:` steps,
@@ -222,6 +236,9 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
     "setup": {
       "ios": ["xcodebuild build -project … -scheme … -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly",
               "xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/nightly/Build/Products/Debug-iphonesimulator/….app"]
+    },
+    "beforeEach": {
+      "ios": ["argent run clear-app-data --udid \"$ISOBOT_IOS_SIMULATOR\" --bundleId …"]
     }
   }
 }

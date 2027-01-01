@@ -1,3 +1,4 @@
+import { FAILURE_REVIEW_MARKER } from "./failureReview.js";
 import { I18N_MARKER } from "./i18n.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -39,6 +40,7 @@ export function issueOrigin(issue: OriginIssue, owner: string): string {
   if (/^Pre-existing problems noticed while reviewing #\d+/.test(issue.title)) return "isobot";
   if (body.includes(I18N_MARKER)) return "i18n";
   if (body.includes(SITE_AUDIT_MARKER) || labels.includes("site-audit")) return "site audit";
+  if (body.includes(FAILURE_REVIEW_MARKER)) return "failure review";
   if (body.includes(EXPERIMENT_MARKER)) return "experiment";
   if (body.includes("<!-- isobot:scrawl ")) return "scrawl";
   if (body.includes("<!-- isobot:tree ")) return "tree";

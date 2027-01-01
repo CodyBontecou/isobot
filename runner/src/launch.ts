@@ -122,11 +122,11 @@ export interface BetaWhere {
 }
 
 /** The Discord launch post, kept under LAUNCH_MAX_CHARS by leaving out the last items rather than the link. */
-export function launchMessage(app: string, version: string, notes: ReleaseNotes, storeUrl: string, beta?: BetaWhere): string {
+export function launchMessage(app: string, version: string, notes: ReleaseNotes, storeUrl: string, beta?: BetaWhere, first = false): string {
   const play = beta?.store === "play";
   const where = play ? `Google Play${beta?.track ? ` (${beta.track})` : ""}` : "TestFlight";
   const title = beta ? `# 🧪 ${app} ${version} beta is on ${where}` : `# 🎉 ${app} ${version} is out`;
-  const link = !beta ? `📲 Update on the App Store: <${storeUrl}>`
+  const link = !beta ? `📲 ${first ? "Get it" : "Update"} on the App Store: <${storeUrl}>`
     : beta.joinUrl ? `🧪 Join the beta on ${play ? "Google Play" : "TestFlight"}: <${beta.joinUrl}>`
     : play ? "🧪 Testers: update in the Play Store." : "🧪 Testers: update in the TestFlight app.";
   const join = (parts: string[]) => parts.filter(Boolean).join("\n\n");

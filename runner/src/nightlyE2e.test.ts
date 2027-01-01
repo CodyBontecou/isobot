@@ -171,6 +171,16 @@ test("a failing night opens one labelled issue with the output tail and the repr
   assert.match(t.posted[0], /❌ \*\*Nightly e2e\*\* · codybontecou\/health-md at cccccccc: 1 of 2 tests passed; 1 refused/);
 });
 
+test("beforeEach runs before every test that runs, and a failing one doesn't stop the test", async () => {
+  const clear = 'argent run clear-app-data --udid "$ISOBOT_IOS_SIMULATOR" --bundleId com.example.app';
+  const t = setup({ config: { beforeEach: { ios: [clear] } }, failing: new Set(["sync.yaml", "clear-app-data"]) });
+  const report = await t.nightly.tick();
+  assert.deepEqual(t.commands.slice(1).map(c => c.command === clear ? "clear" : c.command.match(/e2e\/([\w-]+)\.yaml/)?.[1]), ["clear", "export", "clear", "sync"]);
+  assert.ok(t.commands.every(c => c.sandbox && c.env?.ISOBOT_IOS_SIMULATOR === "SIM-1"));
+  assert.deepEqual(report!.runs.filter(r => !r.refused).map(r => r.ok), [true, false]);
+  assert.ok([...t.github.issues.values()][0].body.includes(clear), "part of the reproduction");
+});
+
 test("tests named in skip are left out", async () => {
   const t = setup({ failing: new Set(["sync.yaml"]) });
   t.config.repos[REPO].e2eNightly!.skip = ["sy*"];

@@ -29,7 +29,7 @@ import type { SelfUpdateConfig } from "./selfUpdate.js";
 export type Autonomy = "off" | "pr" | "merge";
 
 /** Areas that can be switched off for one repository (RepoPolicy.off), keeping their setup; managedView.ts AREAS. */
-export const SWITCHABLE = ["ios", "play", "seo", "aeo", "site", "aso", "pricing", "growth", "ads", "security", "crashes", "parity", "e2e", "i18n", "tests", "jobs"] as const;
+export const SWITCHABLE = ["ios", "play", "seo", "aeo", "site", "aso", "pricing", "growth", "ads", "security", "crashes", "parity", "e2e", "i18n", "tests", "jobs", "discordRead", "discordPosts", "discordOverview"] as const;
 export type SwitchArea = typeof SWITCHABLE[number];
 /** Areas that can also only watch: read their numbers and report weekly, but change nothing. */
 export const WATCHABLE = ["seo", "aso", "pricing"] as const satisfies readonly SwitchArea[];
@@ -303,6 +303,11 @@ export interface NightlyE2eConfig {
    */
   setup?: Partial<Record<"ios" | "android", string[]>>;
   /**
+   * Commands run before every test, per platform, as `setup` is: for clearing the app's data, so one test's leftovers
+   * can't fail the next. A command that fails is logged and the test runs anyway.
+   */
+  beforeEach?: Partial<Record<"ios" | "android", string[]>>;
+  /**
    * Tests to leave out, by file name without `.yaml` (`*` matches any part): the ones a fresh simulator or emulator
    * can never pass, such as those that need a physical phone or a paired Mac.
    */
@@ -563,6 +568,24 @@ export interface SecurityLimits {
   /** Scanner binaries. Defaults "osv-scanner" and "gitleaks" (on PATH). */
   osvScanner?: string;
   gitleaks?: string;
+}
+
+/** The nightly failure review (failureReview.ts). What it finds is fixed without the owner: leave the block out to turn it off. */
+export interface FailureReviewLimits {
+  /** How far back failures are grouped. Default 7. */
+  days?: number;
+  /** Different jobs one cause must have hit. Default 3. */
+  minJobs?: number;
+  /** Causes the agent is less sure of aren't filed. Default 0.7. */
+  minConfidence?: number;
+  /** Fixes and lessons per repository and night, costliest first. Default 3. */
+  issuesPerPass?: number;
+  /** Local hours [from, to) the review runs in. Default [1, 7]. */
+  hours?: [number, number];
+  /** isobot's own repository, owner/repo, where setup problems are filed. Default the repository whose checks failed. */
+  runnerRepo?: string;
+  /** Repositories to review, owner/repo. Default every configured repository isobot builds. */
+  repos?: string[];
 }
 
 export interface PrSweepConfig {
@@ -919,6 +942,8 @@ export interface BetaAppConfig {
   testflight?: boolean;
   /** Post Google Play testing-track releases. Default true. */
   play?: boolean;
+  /** Post each version that goes live on the App Store. For an app without a train: `train.launch` posts a train's. Default false. */
+  appStore?: boolean;
 }
 
 export interface OverviewConfig {
@@ -1060,6 +1085,8 @@ export interface RunnerConfig {
   crashes?: CrashLimits;
   /** The nightly security audit (security.ts): dependencies, secrets and an agent's code review. Off without this block. */
   security?: SecurityLimits;
+  /** The nightly review of repeated check failures (failureReview.ts). Off without this block. */
+  failureReview?: FailureReviewLimits;
   /** The weekly site consistency audit (siteAudit.ts); per-site settings live in each repo's `siteAudit`. Off without this block. */
   siteAudit?: SiteAuditLimits;
   /** The weekly feature parity audit (parity.ts); per-app settings live in each repo's `parity`. Off without this block. */
@@ -1569,6 +1596,17 @@ export function validateConfig(config: RunnerConfig): void {
     if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => Number.isInteger(h) && h >= 0 && h <= 24))) fail("security.hours must be [from, to], hours 0-24");
     for (const r of c.repos ?? []) if (!config.repos[r]) fail(`security.repos: ${r} isn't in repos`);
   }
+  if (config.failureReview) {
+    const c = config.failureReview;
+    const int = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(v) && (v as number) >= min && (v as number) <= max);
+    if (!int(c.days, 1, 60)) fail("failureReview.days must be 1-60");
+    if (!int(c.minJobs, 2, 50)) fail("failureReview.minJobs must be 2-50");
+    if (!int(c.issuesPerPass, 0, 20)) fail("failureReview.issuesPerPass must be 0-20");
+    if (c.minConfidence !== undefined && !(typeof c.minConfidence === "number" && c.minConfidence >= 0 && c.minConfidence <= 1)) fail("failureReview.minConfidence must be 0-1");
+    if (c.hours !== undefined && !(Array.isArray(c.hours) && c.hours.length === 2 && c.hours.every(h => int(h, 0, 24)))) fail("failureReview.hours must be [from, to], hours 0-24");
+    if (c.runnerRepo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(c.runnerRepo)) fail("failureReview.runnerRepo must be owner/repo");
+    for (const r of c.repos ?? []) if (!config.repos[r]) fail(`failureReview.repos: ${r} isn't in repos`);
+  }
   if (config.siteAudit) {
     const c = config.siteAudit;
     if (c.autoApprove !== undefined && typeof c.autoApprove !== "boolean") fail("siteAudit.autoApprove must be true or false");
@@ -1660,11 +1698,13 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(n.maxMinutes, 10, 600)) fail(`${name}: e2eNightly.maxMinutes must be 10-600`);
     if (!whole(n.deviceWaitMinutes, 0, 240)) fail(`${name}: e2eNightly.deviceWaitMinutes must be 0-240`);
     if (n.skip !== undefined && !(Array.isArray(n.skip) && n.skip.every(t => typeof t === "string" && /^[\w*-]+$/.test(t)))) fail(`${name}: e2eNightly.skip must list test names without .yaml (* matches any part)`);
-    if (n.setup !== undefined) {
-      if (typeof n.setup !== "object" || n.setup === null || Array.isArray(n.setup)) fail(`${name}: e2eNightly.setup must map ios/android to lists of commands`);
-      for (const [p, commands] of Object.entries(n.setup)) {
-        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.setup: unknown platform ${p}`);
-        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.setup.${p} must be a list of commands`);
+    for (const key of ["setup", "beforeEach"] as const) {
+      const lists = n[key];
+      if (lists === undefined) continue;
+      if (typeof lists !== "object" || lists === null || Array.isArray(lists)) fail(`${name}: e2eNightly.${key} must map ios/android to lists of commands`);
+      for (const [p, commands] of Object.entries(lists)) {
+        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.${key}: unknown platform ${p}`);
+        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.${key}.${p} must be a list of commands`);
       }
     }
   }
@@ -1926,6 +1966,9 @@ export function validateConfig(config: RunnerConfig): void {
       if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail(`${name}: betas.enabled must be true or false`);
       if (b.testflight !== undefined && typeof b.testflight !== "boolean") fail(`${name}: betas.testflight must be true or false`);
       if (b.play !== undefined && typeof b.play !== "boolean") fail(`${name}: betas.play must be true or false`);
+      if (b.appStore !== undefined && typeof b.appStore !== "boolean") fail(`${name}: betas.appStore must be true or false`);
+      if (b.appStore && policy.train?.launch) fail(`${name}: betas.appStore is for an app without train.launch, which already posts App Store versions`);
+      if (b.appStore && !(b.appId ?? policy.train?.appId ?? policy.aso?.appId)) fail(`${name}: betas.appStore needs betas.appId`);
       if (b.channelId !== undefined && !/^\d{17,20}$/.test(b.channelId)) fail(`${name}: betas.channelId must be a Discord channel id`);
       if (b.appId !== undefined && !/^\d{6,12}$/.test(b.appId)) fail(`${name}: betas.appId must be a numeric App Store id`);
       if (b.platform !== undefined && b.platform !== "IOS" && b.platform !== "MAC_OS") fail(`${name}: betas.platform must be IOS or MAC_OS`);
@@ -2050,6 +2093,9 @@ function withoutOff(policy: RepoPolicy): RepoPolicy {
   if (off.has("e2e")) delete out.e2eNightly;
   if (off.has("tests")) delete out.experiments;
   if (off.has("jobs")) delete out.jobReview;
+  // The train's launch block stays: it also names the app. The train asks areaOn before it posts.
+  if (off.has("discordPosts")) out.betas = { ...out.betas, enabled: false };
+  if (off.has("discordOverview") && out.train) { out.train = { ...out.train }; delete out.train.overview; }
   // Content issues already filed still build under the content policy, so the block stays.
   const still = (area: WatchArea) => off.has(area) || Boolean(policy.watch?.includes(area));
   if (still("seo") && out.content) out.content = { ...out.content, perDay: undefined, perWeek: 0 };

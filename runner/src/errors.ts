@@ -9,7 +9,7 @@ export class TransientError extends Error {
 }
 
 /**
- * The job's device tests failed for environment reasons (alarm.ts environmentRetry): it goes back to the queue for
+ * The job's device tests or checks failed for environment reasons (alarm.ts environmentRetry, checkTriage.ts checkRetry): it goes back to the queue for
  * fresh devices, keeping the builder's commit, without using one of the job's attempts.
  */
 export class EnvironmentRetryError extends TransientError {}
