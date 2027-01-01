@@ -8,6 +8,7 @@ import { CONTROLS, PROPOSAL_CONTROLS, type Notifier } from "./notify.js";
 import type { Decisions } from "./decisions.js";
 import { relatedIssues, type RelatedIssue } from "./issueHygiene.js";
 import type { Store } from "./store.js";
+import { LAYOUT_KEY, readKey, sentAt, type DiscordLayout, type DiscordRead } from "./discordRecords.js";
 import { addReporters, reporterFor } from "./reporters.js";
 import { stripHtmlComments } from "./htmlComments.js";
 
@@ -75,6 +76,8 @@ export class DiscordSource implements Source {
     private fetcher: typeof fetch = fetch,
     /** The developer's Discord user ids (the staff allowlist), so triage can tell their replies apart. */
     private staff: () => Promise<Set<string>> = async () => new Set(),
+    /** Whether an app's channels are read; asked on every pass, so a switch applies from the next one. */
+    private on: (repo: string) => boolean = () => true,
   ) {}
 
   private async get<T>(path: string): Promise<T> {
@@ -103,11 +106,21 @@ export class DiscordSource implements Source {
     const items: TriageItem[] = [];
     const cursors: Record<string, string> = {};
     let staff: Set<string> | null = null;
+    // For `runner managed`. Kept with the cursors, so a pass whose triage fails doesn't count as read.
+    const reads = new Map<string, { newest: string | null; failed: string[] }>();
+    let guild: string | undefined;
     for (const channel of channels) {
       if (!TEXT_TYPES.has(channel.type)) continue;
       const repo = this.repoForChannel(channel, byId);
       if (!repo) continue;
       const key = `discord:${channel.id}`;
+      if (!this.on(repo)) {
+        // Switched back on, it starts from then: what was said meanwhile isn't triaged late.
+        if (store.cursor(key) !== null) store.deleteCursor(key);
+        continue;
+      }
+      const seen = reads.get(repo) ?? { newest: null, failed: [] };
+      reads.set(repo, seen);
       const cursor = store.cursor(key);
       const fresh: DiscordMessage[] = [];
       // Everything read, older messages included: the context new ones are read against.
@@ -120,8 +133,12 @@ export class DiscordSource implements Source {
           ({ messages } = await this.get<{ messages: DiscordMessage[] }>(`messages?${query}`));
         } catch (error) {
           console.warn(`[triage] discord #${channel.name}: ${(error as Error).message}`);
+          seen.failed.push(channel.name);
           break;
         }
+        guild ??= /\/channels\/(\d+)\//.exec(messages[0]?.jumpUrl ?? "")?.[1];
+        const person = messages.find(m => m.author.username !== "isobot");
+        if (person && (!seen.newest || BigInt(person.id) > BigInt(seen.newest))) seen.newest = person.id;
         if (!cursor) {
           // First pass: start from now instead of triaging the whole backlog.
           if (messages[0]) cursors[key] = messages[0].id;
@@ -174,6 +191,17 @@ export class DiscordSource implements Source {
         });
       }
     }
+    const at = new Date().toISOString();
+    let known: DiscordLayout | null = null;
+    try { known = JSON.parse(store.cursor(LAYOUT_KEY) || "null") as DiscordLayout | null; } catch { /* written again below */ }
+    guild ??= known?.guild;
+    cursors[LAYOUT_KEY] = JSON.stringify({
+      at, ...(guild ? { guild } : {}),
+      sections: channels.filter(c => c.type === 4).map(s => ({
+        name: s.name, channels: channels.filter(c => c.parentId === s.id && !THREAD_TYPES.has(c.type)).map(({ id, name }) => ({ id, name })),
+      })),
+    } satisfies DiscordLayout);
+    for (const [repo, { newest, failed }] of reads) cursors[readKey(repo)] = JSON.stringify({ at, newest: newest && sentAt(newest), failed } satisfies DiscordRead);
     return { items, cursors };
   }
 }
