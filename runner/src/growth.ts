@@ -301,6 +301,9 @@ export interface GrowthDeps {
   now?(): Date;
 }
 
+/** How often a failing review is tried in one week: a dropped connection shouldn't cost the app its week. */
+const REVIEW_TRIES = 3;
+
 export class GrowthLoop {
   constructor(private deps: GrowthDeps) {}
 
@@ -525,7 +528,8 @@ export class GrowthLoop {
 
   /**
    * Tracks every app's bets (daily), then, from the review weekday on and inside its hours, reviews the next app not
-   * reviewed this week, one per call. `force` reviews now; `only` picks the app.
+   * reviewed this week, one per call. A review that fails is tried again on a later look, up to REVIEW_TRIES times a
+   * week, after the apps that haven't had a turn. `force` reviews now; `only` picks the app.
    */
   async tick(force = false, only?: string): Promise<{ repo: string | null; filed: string[] }> {
     if (!this.enabled()) return { repo: null, filed: [] };
@@ -535,15 +539,24 @@ export class GrowthLoop {
     const [from, to] = this.limits.hours;
     if (!force && !(now.getHours() >= from && now.getHours() < to)) return { repo: null, filed: [] };
     const week = auditWeek(now, this.limits.weekday);
+    const tries = (r: string) => {
+      const [of, n] = (store.cursor(`growth:tries:${r.toLowerCase()}`) ?? "").split(" ");
+      return of === week ? Number(n) || 0 : 0;
+    };
     const repo = only ? this.repos().find(r => r.toLowerCase() === only.toLowerCase())
-      : this.repos().find(r => force || store.cursor(`growth:week:${r.toLowerCase()}`) !== week);
+      : this.repos().filter(r => force || store.cursor(`growth:week:${r.toLowerCase()}`) !== week).sort((a, b) => tries(a) - tries(b))[0];
     if (!repo) return { repo: null, filed: [] };
     if (!only && store.cursor("growth:scoreboard") !== week) {
       store.setCursor("growth:scoreboard", week);
       await this.guarded("all", "scoreboard", async () => { for (const m of splitMessage(this.scoreboard())) await this.deps.notify(m); });
     }
-    store.setCursor(`growth:week:${repo.toLowerCase()}`, week);
+    // Counted before it runs, so a review that takes the runner down with it can't repeat forever.
+    const key = repo.toLowerCase();
+    const attempt = tries(repo) + 1;
+    store.setCursor(`growth:tries:${key}`, `${week} ${attempt}`);
+    if (attempt >= REVIEW_TRIES) store.setCursor(`growth:week:${key}`, week);
     const filed = await this.guarded(repo, "review", () => this.review(repo));
+    if (filed) store.setCursor(`growth:week:${key}`, week);
     return { repo, filed: filed ?? [] };
   }
 
