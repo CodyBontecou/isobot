@@ -2162,6 +2162,23 @@ use that:
   each new simulator gets argent's accessibility settings before its first boot
   (`argent run boot-device --prepareOnly`). Without them argent "could not verify all pre-boot
   accessibility settings" and e2e element waits can miss what's on screen.
+  `android.memoryMb` sets the emulator's RAM over the template's (Vox.md: 4096, for its model test).
+- <a id="recorded-device-tests"></a>**Recorded device tests.** Some repositories commit the record of a slow device test, tied to the contents of
+  the files it covers, and fail a check when one changes. `evidenceRuns` lets the runner renew the record: when a
+  failed check's output contains `when`, it runs `run` in the check sandbox with `platform`'s device up, then copies
+  each of `files` (what `run` wrote, in a path git ignores → where the repository keeps it) into the change and commits them:
+
+  ```json
+  "evidenceRuns": [{
+    "name": "Android model test", "when": "rerun the full model gate", "platform": "android",
+    "run": "python3 scripts/run-model-test.py --output build/model-test",
+    "files": { "build/model-test/receipt.json": "validation/receipt.json" }
+  }]
+  ```
+
+  `run` must exit 0 only when the test passed. Each file must fit in about 5,500 characters once compressed, since a Mac
+  behind the relay sends back output, not files. The run shows as an `evidence_run` event with its minutes. On the
+  relay it runs on a snapshot commit, so a record mustn't require its commit to be in the branch's history.
 - **Installing the app for the runner's e2e run.** `devices.<platform>.install` is a command that
   builds the change and installs it on `$ISOBOT_IOS_SIMULATOR` or `$ANDROID_SERIAL`. The runner
   runs it once per platform before it runs the change's e2e tests, so the results don't depend on
