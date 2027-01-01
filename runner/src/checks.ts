@@ -40,3 +40,10 @@ export function failureFeedback(report: CheckReport): string {
   if (!failed) return "";
   return `The runner's check \`${failed.command}\` failed:\n\n\`\`\`\n${failed.output}\n\`\`\``;
 }
+
+/** The line of a failed command's output that says why: the first error, what Gradle says went wrong, else the last line. */
+export function whyFailed(output: string): string {
+  const lines = output.split("\n").map(l => l.trim()).filter(Boolean);
+  const gradle = lines.findIndex(l => /^\* What went wrong:/.test(l));
+  return lines.find(l => /\berror:/i.test(l) && !/exit code 0\b/.test(l)) ?? (gradle === -1 ? undefined : lines.slice(gradle + 1, gradle + 3).join(" ")) ?? lines.at(-1) ?? "no output";
+}

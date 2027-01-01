@@ -1,6 +1,7 @@
 import type { AppWeek } from "./appleAds.js";
 import type { TrackerState } from "./asoHealth.js";
-import { asoApps, configuredRepos, contentRepos, policyFor, type RunnerConfig, type SwitchArea } from "./config.js";
+import { whyFailed } from "./checks.js";
+import { asoApps, configuredRepos, contentRepos, policyFor, WATCHABLE, type RunnerConfig, type SwitchArea } from "./config.js";
 import { betaApps } from "./betas.js";
 import type { AiWeek } from "./content.js";
 import { nextDailyAt, nextWeeklyAt, WEEKDAYS } from "./dashboard.js";
@@ -9,7 +10,7 @@ import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
 import type { JobReviewSnapshot } from "./jobReview.js";
-import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, whyNever, BUILT_IN, REPO, type AreaMode, type EditProgress, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
+import { areaModes, ASKS, canSwitchOn, describeEdit, isSwitchable, NEEDS, onNeedsSetup, whyNever, BUILT_IN, REPO, type AreaMode, type EditProgress, type FillEdit, type ManagedEdit, type OpenSetup, type SavedEdit } from "./managedEdit.js";
 import type { NightlyReport } from "./nightlyE2e.js";
 import { activeHold } from "./outcomes.js";
 import type { ParitySnapshot } from "./parity.js";
@@ -823,8 +824,14 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
       things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, hints: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
       continue;
     }
-    const thing = things.find(t => t.repo === e.repo);
+    const thing = things.find(t => t.repo.toLowerCase() === e.repo.toLowerCase());
     if (!thing) continue;
+    if (e.kind === "fill") {
+      for (const [area, mode] of Object.entries(e.modes) as [SwitchArea, AreaMode][]) {
+        thing.cells[area] = { ...(thing.cells[area] ?? blank(mode === "off" ? "its setup is written; Space switches it on" : "starts at its next scheduled run")), target: "found by the scan", staged: mode };
+      }
+      continue;
+    }
     if (e.kind === "setup" && e.on) thing.cells[e.area] = { ...thing.cells[e.area]!, staged: "on", setup: true, note: `isobot first has to add ${NEEDS[e.area]}; you merge its PR${e.details ? `. You said: ${e.details}` : ""}` };
     else if (e.kind === "setup") thing.cells[e.area] = { ...blank(`isobot works out ${NEEDS[e.area]}`), target: "its setup", note: e.details ? `you said: ${e.details}` : null, staged: "add" };
     else thing.cells[e.area] = { ...(thing.cells[e.area] ?? blank("starts at its next scheduled run")), staged: e.mode };
@@ -844,14 +851,20 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
   const keep = (message: string) => ({ edits: [...edits], message });
   const thing = snap.things.find(t => t.repo === repo);
   const name = AREAS.find(a => a.id === area)?.name ?? area;
+  const fill = edits.find((e): e is FillEdit => e.kind === "fill" && e.repo.toLowerCase() === repo.toLowerCase());
+  if (fill && isSwitchable(area) && fill.modes[area]) {
+    const can: AreaMode[] = (WATCHABLE as readonly string[]).includes(area) ? ["on", "watch", "off"] : ["on", "off"];
+    const mode = can[(can.indexOf(fill.modes[area]!) + 1) % can.length];
+    return { edits: edits.map(e => e === fill ? { ...fill, modes: { ...fill.modes, [area]: mode } } : e), message: `${repo.split("/")[1]} ${name}: ${MODE_TEXT[mode]}; s saves, Space goes on` };
+  }
   if (!thing) {
     const adding = edits.find(e => e.kind === "add" && e.repo === repo);
     if (!adding) return keep("nothing selected");
-    return area === "builds" ? { edits: edits.filter(e => e !== adding), message: `${repo} won't be added` } : keep("save this app first; its areas can be switched after that");
+    return area === "builds" ? { edits: edits.filter(e => e.repo !== repo), message: `${repo} won't be added` } : keep("the scan didn't find what this needs: save this app first, then Space asks for it");
   }
   if (area === "discord") return keep(thing.cells.discord ? "channels are managed on Discord; #read, #posts and #about switch what isobot does there" : "ask isobot in the staff chat to create its category, then Space on #read");
   if (!isSwitchable(area)) return keep("Builds is what makes an app managed, so it can't be switched off here");
-  const staged = edits.find(e => e.kind !== "add" && e.repo === repo && e.area === area);
+  const staged = edits.find(e => e.kind !== "add" && e.kind !== "fill" && e.repo === repo && e.area === area);
   const rest = edits.filter(e => e !== staged);
   const modes = thing.modes[area];
   if (!modes) {
@@ -899,7 +912,10 @@ export function repoFrom(text: string): string | null {
 
 /** Saving changes: absent, the view is read-only. */
 export interface ManagedEditor {
-  lookUp: (repo: string) => Promise<{ checks: string[] }>;
+  /** Scans an app: what was found (one line), its likely test commands, and the setup of the areas that's enough for. */
+  lookUp: (repo: string) => Promise<{ found: string; checks: string[]; fill: FillEdit | null; problems: string[] }>;
+  /** Runs commands on the app's default branch, each on its own. */
+  test: (repo: string, commands: string[]) => Promise<{ command: string; ok: boolean; output: string }[]>;
   /** `text` says what happened; `unsaved` edits stay staged. */
   save: (edits: ManagedEdit[]) => Promise<{ saved?: SavedEdit; unsaved: ManagedEdit[]; text: string }>;
   /** Areas isobot is setting up. */
@@ -1059,17 +1075,35 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     prompt = { label: "Add app (owner/repo or a GitHub link):", text: "", enter: text => {
       const repo = repoFrom(text);
       if (!repo) { message = "that isn't owner/repo"; return; }
-      const there = snap?.things.find(t => t.repo.toLowerCase() === repo.toLowerCase());
-      if (there) { state = { ...state, repo: there.repo }; message = `${there.repo} is already here`; return; }
-      work(`looking up ${repo}…`, async () => {
-        const { checks } = await edit.lookUp(repo);
-        prompt = { label: `Test command for ${repo.split("/")[1]}:`, text: checks.join(" && "), enter: command => {
-          if (!command.trim()) { message = "not added: isobot needs a command that tests a change"; return; }
-          stage([...edits, { kind: "add", repo, checks: [command.trim()] }]);
-          state = { ...state, mode: "apps", repo, area: "builds" };
-          message = `${repo} added: s saves it. isobot's config is public, so its name will be too`;
+      const there = base?.things.find(t => t.repo.toLowerCase() === repo.toLowerCase());
+      work(`scanning ${repo}…`, async () => {
+        const { found, checks, fill, problems } = await edit.lookUp(there?.repo ?? repo);
+        const unread = problems.length ? `; couldn't read ${problems[0]}` : "";
+        const others = () => edits.filter(e => !(e.repo.toLowerCase() === repo.toLowerCase() && (e.kind === "fill" || e.kind === "add")));
+        const added = (name: string, fills: FillEdit | null) => {
+          state = { ...state, mode: "apps", repo: name, area: fills ? Object.keys(fills.modes)[0] : "builds" };
+          return `found ${found}${unread}; Space changes an area, s saves`;
+        };
+        if (there) {
+          state = { ...state, mode: "apps", repo: there.repo };
+          if (!fill) return `${there.repo} already has everything the scan can set up${unread}`;
+          stage([...others(), fill]);
+          return added(there.repo, fill);
+        }
+        prompt = { label: `Test commands for ${repo.split("/")[1]} (;; between them; they run before it's added):`, text: checks.join(" ;; "), enter: typed => {
+          const commands = typed.split(";;").map(c => c.trim()).filter(Boolean);
+          if (!commands.length) { message = "not added: isobot needs a command that tests a change"; return; }
+          work(`running ${plural(commands.length, "test command")} on ${repo}; this can take several minutes…`, async () => {
+            const results = await edit.test(repo, commands);
+            const good = results.filter(r => r.ok).map(r => r.command);
+            const bad = results.filter(r => !r.ok);
+            const why = bad.length ? `${bad[0].command.slice(0, 60)} failed: ${line(whyFailed(bad[0].output), 160)}` : "";
+            if (!good.length) return `not added: ${why}`;
+            stage([...others(), { kind: "add", repo, checks: good }, ...(fill ? [fill] : [])]);
+            return `${bad.length ? `left out ${plural(bad.length, "command")} (${why}); ` : ""}${added(repo, fill)}. isobot's config is public, so its name will be too`;
+          });
         } };
-        return "";
+        return `found ${found}${unread}`;
       });
     } };
   };
