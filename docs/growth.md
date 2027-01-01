@@ -13,7 +13,8 @@ neither does a harder paywall that costs more downloads than it earns. Code: `ru
 1. **Score.** For each app and store: the last 28 days against the 28 before, split into what downloads did and what
    value per download did, and marked when the change is within the app's normal swings. Apple Ads' cost per install is set against what a download brings, so paid installs that
    lose money are flagged. The staff channel gets every app's score once a week, before the first review.
-2. **Review (weekly, per app).** From `weekday` on, inside `hours`, one app per look (every 20 minutes). A read-only
+2. **Review (weekly, per app).** From `weekday` on, inside `hours`, one app per look (every 20 minutes). A review that fails is tried again on a
+   later look, up to 3 times a week. A read-only
    agent gets 8 weeks of each funnel step, prices and subscription events, listing changes, every earlier bet with its
    verdict, the lessons so far, and the other apps' scores and lessons. It names the bottleneck and proposes bets.
 3. **Build.** A bet becomes a `growth` issue in the app's repository. With `autoApprove`, isobot builds, reviews,
@@ -92,7 +93,7 @@ npm run runner -- growth live owner/app 123 2027-01-15       # bet #123 went liv
 ```
 
 State in `runner.sqlite` cursors: `growth:bets:<repo>`, `growth:lessons:<repo>`, `growth:brief:<repo>`,
-`growth:last:<repo>` (with the seconds the review took), `growth:week:<repo>`, `growth:tracked:<repo>` and
+`growth:last:<repo>` (with the seconds the review took), `growth:week:<repo>`, `growth:tries:<repo>`, `growth:tracked:<repo>` and
 `growth:error:<repo>:<step>`. Events: `growth_review` (with its duration), `growth_issue`, `growth_live`,
 `growth_outcome`, `growth_dropped`, `growth_error`.
 

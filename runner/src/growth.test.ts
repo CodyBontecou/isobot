@@ -88,6 +88,23 @@ test("a review files a bet without its numbers, keeps lessons and briefs, and po
   assert.equal((await loop.tick()).repo, null, "once a week");
 });
 
+test("a failed review is tried again on the next look, three times a week at most", async () => {
+  const { loop, env, store, inputs } = setup("not a review");
+  assert.deepEqual((await loop.tick()).filed, []);
+  assert.ok(store.cursor(`growth:error:${REPO}:review`), "the failure shows");
+  env.out = review(ONBOARD);
+  const again = await loop.tick();
+  assert.deepEqual([again.repo, again.filed.length], [REPO, 1]);
+  assert.equal(store.cursor(`growth:error:${REPO}:review`), null, "and clears once it works");
+  assert.equal((await loop.tick()).repo, null, "done for the week");
+
+  env.now = new Date(2027, 0, 7, 3, 0);
+  env.out = "not a review";
+  const before = inputs.length;
+  for (let i = 0; i < 5; i++) await loop.tick();
+  assert.equal(inputs.length - before, 3);
+});
+
 test("a bet with figures in its public text isn't filed", async () => {
   const { loop, posted, issues } = setup(review({ ...ONBOARD, problem: "Only 12% of people start a trial." }));
   await loop.tick();
