@@ -194,7 +194,9 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
    `main` and install it, in the checkout under the check sandbox with `$ISOBOT_IOS_SIMULATOR` / `$ANDROID_SERIAL`.
    A failed setup counts as a failure and that platform's tests don't run. Keep build output inside the checkout (`-derivedDataPath
    .derived/nightly`): the checkout is deleted after the run, while Xcode's default DerivedData would keep a new
-   folder for every night's checkout path.
+   folder for every night's checkout path. All tests share that install, so `beforeEach` (same shape) runs before
+   every test: use it to clear the app's data (`argent run clear-app-data`), or one test's leftovers fail the next.
+   One that fails is logged and the test still runs.
 4. **Tests.** Every test under `.argent/e2e` (nested folders too, not `fixtures/` or `suite.config.yaml`) whose
    `requires:` names one of the run's platforms, each on its own, exactly as a PR's: `argent e2e run <test>
    --platform <p> --device "$ISOBOT_IOS_SIMULATOR"` under the check sandbox, with the same refusals (`script:` steps,
@@ -222,6 +224,9 @@ someone runs it. The nightly run fills that gap (`runner/src/nightlyE2e.ts`): on
     "setup": {
       "ios": ["xcodebuild build -project … -scheme … -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly",
               "xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" .derived/nightly/Build/Products/Debug-iphonesimulator/….app"]
+    },
+    "beforeEach": {
+      "ios": ["argent run clear-app-data --udid \"$ISOBOT_IOS_SIMULATOR\" --bundleId …"]
     }
   }
 }
