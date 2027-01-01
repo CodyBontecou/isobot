@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { loadGitHubApp, tokenAuth, type GitHubAuth } from "./githubApp.js";
 import type { ChatConfig } from "./chat.js";
 import type { DeviceSpec } from "./devices.js";
+import type { EvidenceRun } from "./evidenceRun.js";
 import { cloudDutyErrors, isDuty, type Duty } from "./duties.js";
 import { BUDGET_CLASSES, type BudgetClass, type BudgetSettings } from "./budget.js";
 import { ENGINE_NAMES, type EngineChoice, type EngineName } from "./engines.js";
@@ -82,6 +83,11 @@ export interface RepoPolicy {
    * see them as $ISOBOT_IOS_SIMULATOR and $ANDROID_SERIAL; the builder can also drive them with argent.
    */
   devices?: DeviceSpec;
+  /**
+   * Committed records of slow device tests the runner renews itself when a check says one is out of date
+   * (evidenceRun.ts), instead of sending the builder to fix it.
+   */
+  evidenceRuns?: EvidenceRun[];
   /**
    * The nightly e2e regression run (nightlyE2e.ts): the whole `.argent/e2e` suite on main, once a night, on the
    * runner's background-class devices. Off unless `enabled` is true.
@@ -1996,8 +2002,17 @@ export function validateConfig(config: RunnerConfig): void {
       engine(where, value);
       if (value === "codex" && !config.builder.codex) fail(`${where}: add a builder.codex block to use the codex engine`);
     }
+    for (const e of policy.evidenceRuns ?? []) {
+      const files = Object.entries(e.files ?? {});
+      const inside = (p: unknown) => typeof p === "string" && p.length > 0 && !path.isAbsolute(p) && !p.split("/").some(part => part === ".." || part === ".git" || part === "");
+      if (!e.name?.trim() || !e.when?.trim() || !e.run?.trim()) fail(`${name}: evidenceRuns need name, when and run`);
+      if (!files.length || !files.every(([from, to]) => inside(from) && inside(to))) fail(`${name}: evidenceRuns "${e.name}" needs files, paths inside the repository`);
+      if (e.platform !== undefined && !policy.devices?.[e.platform]) fail(`${name}: evidenceRuns "${e.name}" runs on ${e.platform}, which the repository's devices don't have`);
+      if (e.timeoutMinutes !== undefined && !(e.timeoutMinutes > 0 && e.timeoutMinutes <= 90)) fail(`${name}: evidenceRuns "${e.name}" timeoutMinutes must be 1 to 90`);
+    }
     if (policy.devices) {
       const d = policy.devices;
+      if (d.android?.memoryMb !== undefined && !(Number.isInteger(d.android.memoryMb) && d.android.memoryMb >= 1024 && d.android.memoryMb <= 8192)) fail(`${name}: devices.android.memoryMb must be 1024 to 8192`);
       if (d.ios && !d.ios.deviceType?.trim()) fail(`${name}: devices.ios.deviceType is required (e.g. "iPhone 17")`);
       if (d.android && !/^[\w.-]+$/.test(d.android.avd ?? "")) fail(`${name}: devices.android.avd must be an AVD name`);
       if (d.ios?.slimExcept !== undefined && !/^[\w-]*(,[\w-]+)*$/.test(d.ios.slimExcept)) fail(`${name}: devices.ios.slimExcept must be comma-separated simslim categories`);

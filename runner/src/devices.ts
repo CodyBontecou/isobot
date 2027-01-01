@@ -43,8 +43,9 @@ export interface DeviceSpec {
    * booted or modified, so whatever else boots it can't get in a job's way.
    * `checks`: whether the runner's checks need it booted. Default: a check mentions $ANDROID_SERIAL.
    * `install`: like iOS's, on $ANDROID_SERIAL.
+   * `memoryMb`: the emulator's RAM, over the template's (vox.md's model test needs 3 GB or more).
    */
-  android?: { avd: string; checks?: boolean; install?: string; builds?: TestBuild[] };
+  android?: { avd: string; memoryMb?: number; checks?: boolean; install?: string; builds?: TestBuild[] };
 }
 
 export interface EnsureOptions {
@@ -127,9 +128,10 @@ export function emulatorSerials(adbDevices: string): string[] {
  * jobs. gRPC (on 127.0.0.1, token-protected) is what argent's gestures drive; without it the emulator
  * also writes no discovery file, so argent can describe the screen but never tap.
  */
-export function emulatorArgs(avd: string, port: number): string[] {
+export function emulatorArgs(avd: string, port: number, memoryMb?: number): string[] {
   return ["-avd", avd, "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot", "-wipe-data",
-    "-port", String(port), "-grpc", String(port + GRPC_PORT_OFFSET), "-grpc-use-token"];
+    "-port", String(port), "-grpc", String(port + GRPC_PORT_OFFSET), "-grpc-use-token",
+    ...(memoryMb ? ["-memory", String(memoryMb)] : [])];
 }
 
 export function jobAvdName(jobId: string, port: number): string {
@@ -420,7 +422,7 @@ export class LocalDevices implements Devices {
           throw error;
         }
         try {
-          const emulator = await this.bootEmulator(spec.android!.avd, port, avd);
+          const emulator = await this.bootEmulator(spec.android!.avd, port, avd, spec.android!.memoryMb);
           booted = { id: emulator.serial, stop: async () => { try { await emulator.stop(); } finally { giveBack(); } } };
         } catch (error) {
           giveBack();
@@ -633,7 +635,7 @@ export class LocalDevices implements Devices {
     return port;
   }
 
-  private async bootEmulator(template: string, port: number, avd: string): Promise<{ serial: string; stop: () => Promise<void> }> {
+  private async bootEmulator(template: string, port: number, avd: string, memoryMb?: number): Promise<{ serial: string; stop: () => Promise<void> }> {
     const serial = `emulator-${port}`;
     let removeAvd: () => void;
     try {
@@ -644,7 +646,7 @@ export class LocalDevices implements Devices {
     }
     mkdirSync(this.logDir, { recursive: true });
     const log = openSync(path.join(this.logDir, `${serial}.log`), "w");
-    const child = spawn(this.emulator, emulatorArgs(avd, port), {
+    const child = spawn(this.emulator, emulatorArgs(avd, port, memoryMb), {
       detached: true, stdio: ["ignore", log, log],
     });
     closeSync(log);

@@ -12,6 +12,7 @@ import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
 import { checkEvent, checkKey, checkRetry, checkRetryNotice } from "./checkTriage.js";
+import { evidenceFor, MAX_EVIDENCE_RUNS, runEvidence } from "./evidenceRun.js";
 import { CONTROL_RUNNER_ID, configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Builds, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
@@ -54,6 +55,8 @@ export interface RepoOps {
   commitPending(dir: string, message: string): Promise<void>;
   /** Drops what the builder changed after `sha` (a round that timed out): the workspace is back at that commit. */
   discard?(dir: string, sha: string): Promise<void>;
+  /** Writes files the runner made into the workspace, uncommitted (evidenceRun.ts). Optional for fakes. */
+  putFiles?(dir: string, files: { path: string; data: Buffer }[]): Promise<void>;
   capture(dir: string, branch: string): Promise<string>;
   ahead(baseSha: string, sha: string): Promise<number>;
   diffStat(baseSha: string, sha: string): Promise<DiffStat>;
@@ -1624,6 +1627,7 @@ export class Pipeline {
       let fixRounds = 0;
       // The error a fix round left as it was without changing anything: another round would meet it again.
       let stuckOn: string | null = null;
+      let evidenceRuns = 0;
       let reviewRounds = 0;
       let pathRounds = 0;
       // Each review sees the last one and the builder's answer, so rounds converge instead of starting over.
@@ -1682,6 +1686,31 @@ export class Pipeline {
             checks = await runChecks(run.summary);
             continue;
           }
+        }
+        // The change made a recorded device test out of date: the runner runs it again and commits the new record. A
+        // failure of the test itself goes on below, like any failed check.
+        const evidence = checks.passed || evidenceRuns >= MAX_EVIDENCE_RUNS || !repo.putFiles ? null : evidenceFor(policy.evidenceRuns, checks);
+        if (evidence) {
+          evidenceRuns++;
+          const started = this.now().getTime();
+          await this.feed(job, { phase: "checking" }, `🧪 This change needs the ${evidence.name} run again; isobot is running it.`);
+          const platforms = evidence.platform ? [evidence.platform] : [];
+          const made = await runEvidence(evidence, (command, timeoutMs) => {
+            if (ex.remote) return ex.checks(workspace!, [command], { checksOn: policy.checksOn, timeoutMs, ...(platforms.length ? { platforms } : {}) });
+            const go = () => ex.checks(workspace!, [command], { env: lease?.env, timeoutMs });
+            return lease && platforms.length ? lease.use(platforms, go, { maxWaitMs: CHECKS_WAIT_MS }) : go();
+          });
+          const minutes = Math.round((this.now().getTime() - started) / 60_000);
+          store.event(job.id, "evidence_run", `${evidence.name}: ${made.files ? "passed" : "failed"}`, { type: "evidence_run", v: 1, name: evidence.name, passed: Boolean(made.files), minutes });
+          if (made.files) {
+            await repo.putFiles!(workspace!, made.files);
+            sha = await commit(`Renew the record of the ${evidence.name} for #${issue.number}`);
+            checks = await runChecks(`The runner ran the ${evidence.name} on this change: it passed, and its record is committed.`);
+            continue;
+          }
+          checks = made.report;
+          store.event(job.id, "checks", "failed", checkEvent(checks));
+          await this.deps.notifier.say(job, checksLine(checks));
         }
         // The devices or the Mac failed the check, not the change: fresh devices first (bounded), then the builder.
         const checkAgain = checks.passed ? null : checkRetry(checks, store.historyEventRecords(job.id, ALARM_EVENTS));

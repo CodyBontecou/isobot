@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { GitHubAuth } from "./githubApp.js";
@@ -256,6 +256,19 @@ export class Repo {
     if (!status.stdout.trim()) return;
     await this.git(["add", "-A"], dir);
     await this.git(["commit", "--quiet", "--no-verify", "-m", message], dir);
+  }
+
+  /** Writes files the runner made (evidenceRun.ts) into the workspace, never through a link the builder left there. */
+  async putFiles(dir: string, files: { path: string; data: Buffer }[]): Promise<void> {
+    const root = realpathSync(dir);
+    for (const file of files) {
+      const to = path.join(root, file.path);
+      mkdirSync(path.dirname(to), { recursive: true });
+      if (realpathSync(path.dirname(to)) !== path.dirname(to) || lstatSync(to, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`${file.path} goes through a link in the workspace; not writing it`);
+      }
+      writeFileSync(to, file.data);
+    }
   }
 
   async discard(dir: string, sha: string): Promise<void> {
