@@ -34,6 +34,7 @@ export const DUTIES = {
   security: { what: "the security audit" },
   "failure-review": { what: "the nightly review of repeated check failures: fixes, and lessons for builders" },
   "site-audit": { what: "the weekly site audit" },
+  "app-scan": { what: "the nightly scan of every app for areas it could add" },
   "e2e-nightly": { what: "the nightly e2e regression run", mac: "boots simulators and emulators on the Mac" },
   parity: { what: "the weekly iOS/Android feature parity audit" },
   growth: { what: "the growth loop: installs × proceeds per download, bets and their outcomes" },

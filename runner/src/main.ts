@@ -14,6 +14,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { AppRescan, type RescanResult, type StoreLists } from "./appRescan.js";
 import { FailureReview } from "./failureReview.js";
 import { NightlyE2e } from "./nightlyE2e.js";
 import { ParityAudit } from "./parity.js";
@@ -82,7 +83,7 @@ import { describeEdit, fileSetups, followEdit, openEdit, openSetups, saveEdits, 
 import { appFill, foundLine } from "./appFill.js";
 import { ascApps, playApps, scanApp, scanText, type AppFacts } from "./appScan.js";
 import { LAYOUT_KEY, type DiscordLayout } from "./discordRecords.js";
-import { managedSnapshot, managedText, runManagedTui, type ManagedEditor } from "./managedView.js";
+import { AREAS, managedSnapshot, managedText, runManagedTui, type ManagedEditor } from "./managedView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
 import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, type SessionStoreClient, type StoredSession } from "./sessionStore.js";
@@ -167,6 +168,8 @@ interface Runtime {
   crashes: CrashAudit;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
+  /** The nightly scan of every app for areas it could add (appRescan.ts); off without config.appScan. */
+  appRescan: AppRescan;
   /** The nightly review of repeated check failures (failureReview.ts); off without config.failureReview. */
   failureReview: FailureReview;
   /** The nightly i18n train (i18n.ts); off without config.i18n. */
@@ -636,6 +639,14 @@ function runtime(): Runtime {
     agent: input => builder.agentJson(input),
     notify: text => notifier.discord(text),
   });
+  const appRescan = new AppRescan({
+    config, store,
+    lists: () => storeLists(env),
+    scan: (repo, lists) => scanRepo({ github, config, store, env }, repo, lists),
+    found: () => managedSnapshot(config, store).things,
+    areaName: area => AREAS.find(a => a.id === area)?.name ?? area,
+    notify: text => notifier.discord(text),
+  });
   const siteAudit = new SiteAudit({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
@@ -858,7 +869,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, failureReview, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, overviews, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, appRescan, failureReview, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, overviews, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1055,6 +1066,7 @@ const OUTCOMES_LOOK_MS = 30 * 60_000;
 /** How often the security audit looks; inside its night hours it audits one repository per look. */
 const SECURITY_EVERY_MS = 20 * 60_000;
 /** How often the failure review looks; inside its night hours it reviews at most one repository per look. */
+const APP_SCAN_EVERY_MS = 20 * 60_000;
 const FAILURE_REVIEW_EVERY_MS = 20 * 60_000;
 /** How often the i18n train looks: it follows its open PRs, and in its night hours runs one repository per look. */
 const I18N_EVERY_MS = 15 * 60_000;
@@ -1143,6 +1155,8 @@ async function loop(rt: Runtime): Promise<void> {
   let crashesRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
+  let lastAppScan = 0;
+  let appScanRunning = false;
   let lastFailureReview = 0;
   let failureReviewRunning = false;
   let lastI18n = 0;
@@ -1291,6 +1305,8 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.crashes.playApps().length} Play, ${rt.crashes.iosApps().length} App Store apps; stores read every 6 h`));
     if (rt.security.enabled()) items.push(every("security", "Security audit", SECURITY_EVERY_MS, lastSecurity, securityRunning,
       `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
+    if (rt.appRescan.enabled()) items.push(every("app-scan", "App scan", APP_SCAN_EVERY_MS, lastAppScan, appScanRunning,
+      `${rt.appRescan.repos().length} apps nightly (${rt.appRescan.limits.hours.join("-")} h): new store listings, sites, tests and channels, suggested in Managed Apps`));
     if (rt.failureReview.enabled()) items.push(every("failure-review", "Failure review", FAILURE_REVIEW_EVERY_MS, lastFailureReview, failureReviewRunning,
       `${rt.failureReview.repos().length} repos nightly (${rt.failureReview.limits.hours.join("-")} h): causes behind checks that failed in ${rt.failureReview.limits.minJobs}+ jobs, fixed or taught to builders`));
     if (rt.siteAudit.enabled()) items.push({ id: "site-audit", name: "Site audit", cadence: `weekly, ${WEEKDAYS[rt.siteAudit.limits.weekday]}`,
@@ -1420,7 +1436,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !failureReviewRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !growthRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !appScanRunning && !failureReviewRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !growthRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env)) || Boolean(rt.standby?.leaving);
     let renewing = false;
@@ -1628,6 +1644,13 @@ async function loop(rt: Runtime): Promise<void> {
           void withUsage({ duty: "security" }, () => rt.security.tick()).then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
+        }
+        if (leads("app-scan") && !appScanRunning && Date.now() - lastAppScan > APP_SCAN_EVERY_MS && rt.appRescan.enabled()) {
+          lastAppScan = Date.now();
+          appScanRunning = true;
+          void rt.appRescan.tick().then(r => { if (r) console.log(`[app-scan] ${rescanLine(r)}`); })
+            .catch(error => console.warn(`[app-scan] failed: ${(error as Error).message}`))
+            .finally(() => { appScanRunning = false; });
         }
         if (leads("failure-review") && !failureReviewRunning && rt.budget.allowsDuty("failure-review") && Date.now() - lastFailureReview > FAILURE_REVIEW_EVERY_MS && rt.failureReview.enabled()) {
           lastFailureReview = Date.now();
@@ -2262,6 +2285,8 @@ const HELP = `isobot runner
                       pricing, security…): what it may do there, when it last ran, and what needs you. Reads what the
                       runner already keeps. --watch is a full-screen view that re-reads every 30 s by default
                       (Rex: "isobot: Managed Apps", runner/rex/isobot.lua)
+  managed rescan [owner/repo]
+                      scan the managed apps now for areas they could add (each night by itself); they show as "+ add"
   managed scan <owner/repo> [--json] [--test]
                       What isobot can work out about an app by itself (store ids, site, tests, Discord), and what each
                       area still needs. Changes nothing. --test also runs the test commands it worked out
@@ -2458,20 +2483,31 @@ async function testCommands(rt: Runtime, name: string, commands: string[]): Prom
   return out;
 }
 
-/** Reads a repository and the store accounts' app lists (appScan.ts). */
-async function scanRepo(rt: Runtime, name: string): Promise<AppFacts> {
+const appleApps = async (env: Environment) => ascApps(await storeList(env, "asc", { ASC_READ_ONLY: "1" }));
+const googleApps = async (env: Environment) => playApps(await storeList(env, "gplay"));
+
+async function storeList(env: Environment, command: string, extra: Record<string, string> = {}): Promise<unknown> {
+  const r = await run(command, ["apps", "list", "--paginate", "--output", "json"], { cwd: env.home, env: workerEnv(extra), timeoutMs: 120_000, maxBytes: 8 * 1024 * 1024 });
+  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(0, 200) || `${command} failed`);
+  return JSON.parse(r.stdout) as unknown;
+}
+
+async function storeLists(env: Environment): Promise<StoreLists> {
+  const [apple, google] = await Promise.all([appleApps(env), googleApps(env)]);
+  return { apple, google };
+}
+
+const rescanLine = (r: RescanResult) => `${r.scanned.length} scanned, ${r.failed.length} failed${r.added.length ? `; new to add: ${r.added.map(a => `${a.repo} ${a.area} (${a.why})`).join(", ")}` : "; nothing new to add"}`;
+
+/** Reads a repository and the store accounts' app lists (appScan.ts), or takes lists already read. */
+async function scanRepo(rt: Pick<Runtime, "github" | "store" | "env"> & { config?: RunnerConfig }, name: string, lists?: StoreLists): Promise<AppFacts> {
   const { fileAt, treePaths } = rt.github;
   if (!fileAt || !treePaths) throw new Error("this GitHub client can't read files");
-  const list = async (command: string, commandArgs: string[], env: Record<string, string> = {}) => {
-    const r = await run(command, [...commandArgs, "--paginate", "--output", "json"], { cwd: rt.env.home, env: workerEnv(env), timeoutMs: 120_000, maxBytes: 8 * 1024 * 1024 });
-    if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(0, 200) || `${command} failed`);
-    return JSON.parse(r.stdout) as unknown;
-  };
   return scanApp({
-    github: rt.github as Parameters<typeof scanApp>[0]["github"], config: loadConfig(),
+    github: rt.github as Parameters<typeof scanApp>[0]["github"], config: lists && rt.config ? rt.config : loadConfig(),
     discord: JSON.parse(rt.store.cursor(LAYOUT_KEY) || "null") as DiscordLayout | null,
-    appStore: async () => ascApps(await list("asc", ["apps", "list"], { ASC_READ_ONLY: "1" })),
-    play: async () => playApps(await list("gplay", ["apps", "list"])),
+    appStore: async () => lists?.apple ?? appleApps(rt.env),
+    play: async () => lists?.google ?? googleApps(rt.env),
   }, name);
 }
 
@@ -2576,6 +2612,13 @@ async function main(): Promise<void> {
     case "managed": {
       const args = process.argv.slice(3);
       if (args[0] === "scan") return scanCommand(rt, args.slice(1));
+      if (args[0] === "rescan") {
+        if (!rt.appRescan.enabled()) throw new Error("the app scan is off: add \"appScan\": {} to the runner config");
+        const r = (await rt.appRescan.tick(true, args[1]))!;
+        console.log(rescanLine(r));
+        for (const f of r.failed) console.log(`❌ ${f.repo}: ${f.error}`);
+        return;
+      }
       // Read afresh, so a saved change shows once this checkout has it.
       const read = () => managedSnapshot(loadConfig(), rt.store);
       if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));

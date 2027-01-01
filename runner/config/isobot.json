@@ -62,6 +62,7 @@
     "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
+  "appScan": {},
   "failureReview": { "runnerRepo": "codybontecou/isobot" },
   "siteAudit": { "autoApprove": true },
   "parity": { "autoApprove": true, "issuesPerPass": 12, "maxBuilds": 1, "executor": "mac" },

@@ -172,6 +172,21 @@ by itself: the store apps (an id in the code counts when the store account has a
 address), StoreKit files, recorded tests, Discord channels and a test command, then which areas are ready and what the others need. It works
 for apps that aren't managed yet, and changes nothing. `--json` prints the facts, `--test` runs the test commands too.
 
+**The nightly scan** ([appRescan.ts](../runner/src/appRescan.ts), duty `app-scan`). With an `appScan` block, the lead runner scans every
+managed app again once a night (`hours`, default `[1, 7]`), without a model call. An area it found something for and that isn't set up
+shows `+ add`. Space adds it:
+
+- When the scan is enough for the whole setup (crashes, pricing, parity, the site audit, nightly e2e, Discord updates), Space stages it
+  on, or watching for pricing. Further presses go through its modes; "off" writes the setup without starting it, which also ends the
+  suggestion. After the last mode it's a suggestion again.
+- For the others (releases, SEO, store listings, Discord reading) Space asks as it always does, with the answer filled in.
+
+Something an app didn't have on earlier nights is posted to isobot's Discord feed once. An app's first scan is the baseline: it shows here but isn't
+posted. Suggestions follow the config, so one goes away when the area is set up, switched off or listed in `never`. When either store
+account can't be read the night is tried again at the next look (20 min), and a repository that can't be read keeps its last good scan.
+It doesn't notice a second store for an area that already runs for one, such as pricing set up for the App Store only.
+`runner managed rescan [owner/repo]` scans now.
+
 ##### Discord columns
 
 | Column | Shows | Switched off |
