@@ -627,7 +627,7 @@ function runtime(): Runtime {
   const failureReview = new FailureReview({
     config, store, github, repo: repoFor,
     agent: input => builder.agentJson(input),
-    notify: (text, controls) => notifier.discord(text, controls),
+    notify: text => notifier.discord(text),
   });
   const siteAudit = new SiteAudit({
     config, store, github, repo: repoFor,
@@ -1280,7 +1280,7 @@ async function loop(rt: Runtime): Promise<void> {
     if (rt.security.enabled()) items.push(every("security", "Security audit", SECURITY_EVERY_MS, lastSecurity, securityRunning,
       `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
     if (rt.failureReview.enabled()) items.push(every("failure-review", "Failure review", FAILURE_REVIEW_EVERY_MS, lastFailureReview, failureReviewRunning,
-      `${rt.failureReview.repos().length} repos nightly (${rt.failureReview.limits.hours.join("-")} h): causes behind checks that failed in ${rt.failureReview.limits.minJobs}+ jobs, proposed to you`));
+      `${rt.failureReview.repos().length} repos nightly (${rt.failureReview.limits.hours.join("-")} h): causes behind checks that failed in ${rt.failureReview.limits.minJobs}+ jobs, fixed or taught to builders`));
     if (rt.siteAudit.enabled()) items.push({ id: "site-audit", name: "Site audit", cadence: `weekly, ${WEEKDAYS[rt.siteAudit.limits.weekday]}`,
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
@@ -1621,7 +1621,7 @@ async function loop(rt: Runtime): Promise<void> {
           lastFailureReview = Date.now();
           failureReviewRunning = true;
           // Beside the cycle, one repository per look; a failure is kept for the report, not thrown.
-          void withUsage({ duty: "failure-review" }, () => rt.failureReview.tick()).then(({ repo, filed }) => { if (repo) console.log(`[failure-review] reviewed ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
+          void withUsage({ duty: "failure-review" }, () => rt.failureReview.tick()).then(({ repo, filed }) => { if (repo) console.log(`[failure-review] reviewed ${repo}${filed.length ? `, acted on ${filed.length} cause(s)` : ""}`); })
             .catch(error => console.warn(`[failure-review] failed: ${(error as Error).message}`))
             .finally(() => { failureReviewRunning = false; });
         }
@@ -2341,9 +2341,10 @@ const HELP = `isobot runner
   security [sync [owner/repo] | checkin | show <id>]
                       Audit the next repository not audited today, or the one named, now (sync), print the
                       check-in's security section (checkin, the default), or print a finding's private details (show)
-  failure-review [sync [owner/repo] | report]
-                      Review the next repository whose checks keep failing, or the one named, now, and propose fixes
-                      (sync), or print the repeated failures and what was filed (report, the default; no model call)
+  failure-review [sync [owner/repo] | report | forget <lesson id>]
+                      Review the next repository whose checks keep failing, or the one named, now, and fix what
+                      they share (sync), print the repeated failures and what was done (report, the default; no model
+                      call), or take a lesson from the builders (forget)
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
@@ -3021,9 +3022,15 @@ async function main(): Promise<void> {
         process.exitCode = 2;
         return;
       }
+      if (what === "forget") {
+        const title = arg ? rt.failureReview.forget(arg) : null;
+        console.log(title ? `Forgotten: ${title}` : "usage: failure-review forget <lesson id> (ids are in the report)");
+        if (!title) process.exitCode = 2;
+        return;
+      }
       if (what === "sync") {
         const { repo, filed } = await rt.failureReview.tick(true, arg);
-        console.log(!repo ? "No check failed in enough jobs to review." : filed.length ? `Reviewed ${repo}. Proposed:\n${filed.join("\n")}` : `Reviewed ${repo}; nothing proposed.`);
+        console.log(!repo ? "No check failed in enough jobs to review." : filed.length ? `Reviewed ${repo}. Done:\n${filed.join("\n")}` : `Reviewed ${repo}; nothing to act on.`);
       }
       console.log(rt.failureReview.report().join("\n") || "(no repeated check failures)");
       return;

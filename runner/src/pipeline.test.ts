@@ -89,6 +89,16 @@ test("pr autonomy: claims the issue, builds, reviews and opens a PR for a human"
   assert.match(comments.at(-1)!, /leaving the merge to you:\n- repository autonomy is "pr"/);
 });
 
+test("builders get the repository's lessons from earlier failures, but not ones that were removed", async () => {
+  const { github, pipeline, store, builder } = setup();
+  const lesson = (id: string, text: string, outcome?: string) => ({ id, at: "2027-01-01T00:00:00Z", kind: "lesson", title: text, lesson: text, errors: [id], outcome });
+  store.setCursor(`failure-review:filed:${OWNER}/${NAME}`.toLowerCase(), JSON.stringify([lesson("a", "Run make index."), lesson("b", "Useless advice.", "removed")]));
+  github.add(OWNER, NAME, 7, "Add CSV export", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.match(builder.implementTasks[0], /## Lessons from earlier builds[\s\S]*- Run make index\./);
+  assert.doesNotMatch(builder.implementTasks[0], /Useless advice/);
+});
+
 test("merge autonomy: merges when checks, review and policy pass, then releases and waits to ship", async () => {
   const { github, pipeline, store, repo } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"], release: { onMerge: ["true"], onShip: ["true"] } };

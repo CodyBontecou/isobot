@@ -17,7 +17,7 @@ import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { parityTask } from "./parity.js";
 import { siteAuditTask } from "./siteAudit.js";
-import { failureReviewTask } from "./failureReview.js";
+import { failureReviewTask, lessonsTask } from "./failureReview.js";
 import { experimentTask } from "./experiments.js";
 import { growthTask } from "./growth.js";
 import type { DiffStat } from "./git.js";
@@ -1273,6 +1273,9 @@ export class Pipeline {
     // A repeated check failure: confirm the cause first, and never loosen the check.
     const failureReview = failureReviewTask(issue.body);
     if (failureReview) task = [task, failureReview].join("\n\n");
+    // What earlier failed checks taught isobot about this repository.
+    const lessons = kind === "content" ? null : lessonsTask(this.deps.store, `${issue.owner}/${issue.repo}`);
+    if (lessons) task = [task, lessons].join("\n\n");
     // A growth bet: build that one change, so its effect can be measured.
     const growth = growthTask(issue.body);
     if (growth) task = [task, growth].join("\n\n");

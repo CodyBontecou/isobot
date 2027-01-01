@@ -565,7 +565,7 @@ export interface SecurityLimits {
   gitleaks?: string;
 }
 
-/** The nightly failure review (failureReview.ts). Everything it files waits for the owner. */
+/** The nightly failure review (failureReview.ts). What it finds is fixed without the owner: leave the block out to turn it off. */
 export interface FailureReviewLimits {
   /** How far back failures are grouped. Default 7. */
   days?: number;
@@ -573,7 +573,7 @@ export interface FailureReviewLimits {
   minJobs?: number;
   /** Causes the agent is less sure of aren't filed. Default 0.7. */
   minConfidence?: number;
-  /** New issues per repository and night, costliest first. Default 3. */
+  /** Fixes and lessons per repository and night, costliest first. Default 3. */
   issuesPerPass?: number;
   /** Local hours [from, to) the review runs in. Default [1, 7]. */
   hours?: [number, number];

@@ -31,6 +31,8 @@ export function outsideOrigin(issue: { body: string | null; labels: string[]; au
   // Triage proposals from GitHub came in as someone's issue or comment, whoever filed the proposal.
   if (source === "github" && /<!-- isobot:triage:github:/.test(issue.body ?? "")) return "a GitHub issue or comment";
   if (labels.includes("from-discord-dm")) return "a Discord DM";
+  // isobot's own issue, built from the output of failed checks that include outside work (failureReview.ts).
+  if (issue.body?.includes("<!-- isobot:failure-review:outside -->")) return "failed checks of outside work";
   if (!authorTrusted) return `@${issue.author}'s issue`;
   return null;
 }

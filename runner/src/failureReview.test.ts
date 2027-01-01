@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { validateConfig } from "./config.js";
 import type { EventData } from "./events.js";
-import { candidates, FailureReview, failureReviewTask, groupFailures, parsePatterns, scrub } from "./failureReview.js";
+import { candidates, cleared, FailureReview, failureReviewTask, groupFailures, lessonOutcome, lessonsTask, parsePatterns, scrub } from "./failureReview.js";
 import { Store } from "./store.js";
 import { FakeGitHub, testConfig } from "./testing.js";
+import { outsideOrigin } from "./tripwires.js";
 
 const REPO = "codybontecou/health-md";
 const ANDROID = "bash scripts/ci/android.sh";
@@ -25,22 +26,31 @@ function setup() {
   const store = new Store(":memory:");
   const github = new FakeGitHub();
   github.publicRepos.add(REPO);
+  for (let n = 1; n <= 40; n++) github.add("codybontecou", "health-md", n, `Issue ${n}`, [], "").author = github.login;
   const prompts: string[] = [];
+  const checked: string[] = [];
   const posted: string[] = [];
   const removed: string[] = [];
   const s = {
-    config, store, github, prompts, posted, removed,
+    config, store, github, prompts, checked, posted, removed,
     /** Today at 3:00, inside the review's hours. Events carry the real clock, which its window covers. */
     now: new Date(new Date().setHours(3, 0, 0, 0)),
     /** The agent's answer, given the error ids in its prompt. */
     answer: (ids: string[]): unknown => ({ patterns: [pattern(ids)] }),
+    /** The second agent's. */
+    verdict: { holds: true, weakens: false } as Record<string, unknown>,
   };
   const review = new FailureReview({
     config, store, github,
     repo: () => ({ sync: async () => "c".repeat(40), checkoutAt: async () => "/w/repo", removeWorkspace: async name => { removed.push(name); } }),
     agent: async input => {
-      prompts.push(input.prompt);
       assert.deepEqual(input.allowedTools, ["Read", "Grep", "Glob"], "read-only");
+      const proposals = [...input.prompt.matchAll(/^# Proposal (\d+)/gm)].map(m => Number(m[1]));
+      if (proposals.length) {
+        checked.push(input.prompt);
+        return { output: { verdicts: proposals.map(number => ({ number, reason: "", ...s.verdict })) } };
+      }
+      prompts.push(input.prompt);
       return { output: s.answer([...input.prompt.matchAll(/### Error (\w+)/g)].map(m => m[1])) };
     },
     notify: async text => { posted.push(text); },
@@ -92,27 +102,45 @@ test("only commands whose unfiled errors hit enough jobs are candidates, costlie
   assert.deepEqual(candidates(groups, new Set([found[0].errors[0].id]), 3).map(g => g.command), [ANDROID]);
 });
 
-test("a repeated cause becomes one proposed issue, once", async () => {
-  const { review, fail, github, posted, config, removed, prompts, store } = setup();
+/** The issues the review opened. */
+const opened = async (github: FakeGitHub, repo = "health-md") => (await github.openIssues("codybontecou", repo)).filter(i => i.body.includes("isobot:failure-review:"));
+const days = (d: Date, n: number) => new Date(d.getTime() + n * 86_400_000);
+
+test("a repeated cause is checked by a second agent and becomes one approved issue, once", async () => {
+  const { review, fail, github, posted, config, removed, prompts, checked } = setup();
   for (const n of [1, 2, 3]) fail(n, CONTRACTS, "error: stale index");
   assert.equal((await review.tick(true)).filed.length, 1);
-  const [issue] = await github.openIssues("codybontecou", "health-md");
-  assert.deepEqual(issue.labels, [config.labels.proposed], "waits for the owner");
-  assert.match(issue.body!, /failed 3 times in 3 jobs/);
-  assert.match(issue.body!, /error: stale index/);
-  assert.match(issue.body!, /in #1, #2, #3, last on \d{4}-\d\d-\d\d: /);
-  assert.doesNotMatch(issue.body!, /step 1/, "no raw output");
-  assert.match(failureReviewTask(issue.body)!, /Never remove, skip or loosen a check/);
-  assert.equal(posted.length, 2);
-  assert.equal(removed.length, 1);
+  const [issue] = await opened(github);
+  assert.deepEqual(issue.labels, [config.labels.ready, config.labels.auto], "built and merged without the owner");
+  assert.match(issue.body, /failed 3 times in 3 jobs/);
+  assert.match(issue.body, /in #1, #2, #3, last on \d{4}-\d\d-\d\d: error: stale index/);
+  assert.doesNotMatch(issue.body, /step 1/, "no raw output");
+  assert.match(failureReviewTask(issue.body)!, /never remove, skip or loosen a check/);
+  assert.equal(outsideOrigin(issue, "github", true), null);
+  assert.deepEqual([posted.length, removed.length, checked.length], [1, 1, 1]);
   fail(4, CONTRACTS, "error: stale index");
   assert.deepEqual(await review.tick(true, REPO), { repo: null, filed: [] });
   assert.equal(prompts.length, 1);
-  assert.match(review.report().join("\n"), /3 failures in the 7 days before/);
-  store.close();
+  assert.match(review.report().join("\n"), /hit 3 of 3 jobs in the 7 days before/);
 });
 
-test("the code, not the agent, counts the jobs behind a pattern", async () => {
+test("nothing the second agent doubts is acted on", async () => {
+  for (const verdict of [{ holds: false }, { weakens: true }, { number: 9 }, { holds: "true" }]) {
+    for (const kind of ["repo", "lesson"]) {
+      const { review, fail, state, github, store } = setup();
+      for (const n of [1, 2, 3]) fail(n, CONTRACTS, "error: stale index");
+      state.answer = ids => ({ patterns: [pattern(ids, { kind })] });
+      state.verdict = { holds: true, weakens: false, ...verdict };
+      assert.deepEqual((await review.tick(true)).filed, []);
+      assert.equal((await opened(github)).length, 0);
+      assert.equal(lessonsTask(store, REPO), null);
+    }
+  }
+  assert.deepEqual([...cleared({ verdicts: [{ number: 1, holds: true, weakens: false }, { number: 1, holds: false, weakens: false }] })], [], "a doubt wins");
+  assert.equal(cleared(null).size, 0);
+});
+
+test("the code, not the agents, counts the jobs behind a pattern", async () => {
   const { review, fail, state, github } = setup();
   fail(1, CONTRACTS, "error: stale index");
   fail(2, CONTRACTS, "error: stale index");
@@ -123,7 +151,83 @@ test("the code, not the agent, counts the jobs behind a pattern", async () => {
   assert.deepEqual((await review.tick(true, REPO)).filed, [], "unsure");
   state.answer = ids => ({ patterns: [pattern(ids), pattern(ids, { title: "The same errors again", confidence: 0.8 })] });
   assert.equal((await review.tick(true, REPO)).filed.length, 1, "each error counts once");
-  assert.equal((await github.openIssues("codybontecou", "health-md"))[0].title, "Regenerate the contract index");
+  assert.equal((await opened(github))[0].title, "Regenerate the contract index");
+});
+
+const LESSON = { kind: "lesson", title: "Regenerate the index", fix: "After editing a contract,\nrun make index." };
+
+test("a lesson reaches the repository's builders at once, and is removed when it doesn't help", async () => {
+  const { review, fail, state, github, store, posted } = setup();
+  for (const n of [1, 2, 3]) fail(n, CONTRACTS, "error: stale index");
+  state.answer = ids => ({ patterns: [pattern(ids, LESSON)] });
+  await review.tick(true);
+  assert.equal((await opened(github)).length, 0, "no issue, no change to AGENTS.md");
+  assert.match(lessonsTask(store, "Codybontecou/Health-MD")!, /- After editing a contract, run make index\./);
+  assert.equal(lessonsTask(store, "codybontecou/vox.md"), null, "only this repository's builders");
+  for (let n = 4; n <= 13; n++) fail(n, CONTRACTS, "error: stale index");
+  await review.settleLessons(REPO);
+  assert.ok(lessonsTask(store, REPO), "still on trial");
+  state.now = days(state.now, 15);
+  await review.settleLessons(REPO);
+  assert.equal(lessonsTask(store, REPO), null);
+  assert.match(posted.at(-1)!, /Lesson removed, it didn't help/);
+});
+
+test("a lesson's trial: kept at half the failures or fewer, judged only on enough jobs", () => {
+  const before = { jobs: 4, ran: 10 };
+  assert.equal(lessonOutcome(before, { jobs: 2, ran: 10 }, 14), "kept");
+  assert.equal(lessonOutcome(before, { jobs: 3, ran: 10 }, 14), "removed");
+  assert.equal(lessonOutcome(before, { jobs: 0, ran: 10 }, 13), null, "too early");
+  assert.equal(lessonOutcome(before, { jobs: 0, ran: 4 }, 20), null, "too few jobs");
+  assert.equal(lessonOutcome(before, { jobs: 0, ran: 4 }, 45), "kept");
+  assert.equal(lessonOutcome(before, { jobs: 0, ran: 0 }, 90), null);
+});
+
+test("the owner can take a lesson back", async () => {
+  const { review, fail, state, store } = setup();
+  for (const n of [1, 2, 3]) fail(n, CONTRACTS, "error: stale index");
+  state.answer = ids => ({ patterns: [pattern(ids, LESSON)] });
+  await review.tick(true);
+  assert.equal(review.forget("nope"), null);
+  assert.equal(review.forget(review.filed(REPO)[0].id), LESSON.title);
+  assert.equal(lessonsTask(store, REPO), null);
+});
+
+test("work from outside can't teach builders, and a fix built on it goes through the outside-change checks", async () => {
+  for (const kind of ["lesson", "repo"]) {
+    const { review, fail, state, github, store } = setup();
+    github.get("codybontecou", "health-md", 2).author = "stranger";
+    for (const n of [1, 2, 3]) fail(n, CONTRACTS, "error: stale index");
+    state.answer = ids => ({ patterns: [pattern(ids, { ...LESSON, kind })] });
+    await review.tick(true);
+    assert.equal(lessonsTask(store, REPO), null);
+    const issues = await opened(github);
+    assert.equal(issues.length, kind === "repo" ? 1 : 0);
+    if (kind === "repo") assert.equal(outsideOrigin(issues[0], "github", true), "failed checks of outside work");
+  }
+});
+
+test("a fix that didn't hold is tried once more after its issue closes, then isobot says so and stops", async () => {
+  const { review, fail, state, github, prompts, posted, store } = setup();
+  const again = () => { for (const n of [1, 2, 3]) fail(n, CONTRACTS, "error: stale index"); };
+  const shift = (n: number) => { state.now = days(state.now, n); };
+  // The store stamps real times, so the window is widened to keep them in view as the review's clock moves.
+  state.config.failureReview!.days = 60;
+  again();
+  await review.tick(true);
+  shift(15);
+  assert.equal((await review.tick(true)).repo, null, "its issue is still open");
+  github.get("codybontecou", "health-md", (await opened(github))[0].number).state = "closed";
+  assert.equal((await review.tick(true)).filed.length, 1);
+  assert.match(prompts.at(-1)!, /what was done didn't work/);
+  github.get("codybontecou", "health-md", (await opened(github))[0].number).state = "closed";
+  shift(15);
+  assert.equal((await review.tick(true)).repo, null);
+  assert.match(posted.at(-1)!, /still fails after 2 tries/);
+  const count = posted.length;
+  await review.tick(true);
+  assert.equal(posted.length, count, "said once");
+  store.close();
 });
 
 test("nothing new since the last look costs no model call", async () => {
@@ -160,7 +264,7 @@ test("a setup problem goes to isobot's repository, but never from a private repo
     for (const n of [1, 2, 3]) fail(n, ANDROID, NO_DEVICE, "setup");
     state.answer = ids => ({ patterns: [pattern(ids, { kind: "setup" })] });
     await review.tick(true);
-    assert.equal((await github.openIssues("codybontecou", expected)).length, 1, `${source} ${runner}`);
+    assert.equal((await opened(github, expected)).length, 1, `${source} ${runner}`);
   }
 });
 
@@ -173,10 +277,9 @@ test("text from check output can't carry tokens, paths, markers or mentions onto
   assert.deepEqual(parsePatterns(null), []);
 });
 
-test("build rules follow the kind in the marker", () => {
+test("build rules come only with the review's marker", () => {
   assert.equal(failureReviewTask("no marker"), null);
-  assert.match(failureReviewTask("<!-- isobot:failure-review:lesson:0123456789ab -->")!, /Only edit the agent instructions/);
-  assert.match(failureReviewTask("<!-- isobot:failure-review:setup:0123456789ab -->")!, /regression test/);
+  assert.match(failureReviewTask("<!-- isobot:failure-review:setup:0123456789ab -->")!, /Reviewer: .* is a blocker/);
 });
 
 test("the config block is checked", () => {
