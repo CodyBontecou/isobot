@@ -189,6 +189,29 @@ test("a restarted runner on a fresh disk (control after a deploy) still takes ov
   assert.equal(await restarted.ahead(head, sha), 1);
 });
 
+test("a build resumed from kept work that was never pushed is still saved by a runner on a fresh disk", async () => {
+  const { root, origin, sandbox, cloud } = fixture();
+  const main = await cloud.sync("main");
+  const branch = "isobot/12-resumed";
+  const first = await cloud.createWorkspace(branch, main);
+  writeFileSync(path.join(sandbox.map(first), "a.md"), "kept\n");
+  await cloud.commitPending(first, "WIP: interrupted");
+  const kept = await cloud.capture(first, branch);
+  await sandbox.destroy(sandboxName("codybontecou", "site", branch));
+  // The new workspace starts from the kept commit, which GitHub doesn't have, and then the runner loses its disk.
+  const dir = await cloud.createWorkspace(branch, kept);
+  const fresh = new Repo(path.join(root, "home-after-restart"), "codybontecou", "site", "token", origin);
+  const restarted = new CloudRepo(fresh, sandbox, instant);
+  // Nothing new since the kept commit: the fresh clone still needs it.
+  assert.equal(await restarted.capture(dir, branch), kept);
+  writeFileSync(path.join(sandbox.map(dir), "b.md"), "more\n");
+  await restarted.commitPending(dir, "WIP: interrupted again");
+  const sha = await new CloudRepo(new Repo(path.join(root, "home-3"), "codybontecou", "site", "token", origin), sandbox, instant).capture(dir, branch);
+  assert.equal(sha, git(sandbox.map(dir), "rev-parse", "HEAD"));
+  assert.equal(await restarted.capture(dir, branch), sha);
+  assert.equal(await restarted.ahead(main, sha), 2);
+});
+
 test("a job's Claude Code sessions outlive its sandbox, so a revision in a new one resumes them (vox.md#394)", async () => {
   const { sandbox, cloud } = fixture();
   const main = await cloud.sync("main");
