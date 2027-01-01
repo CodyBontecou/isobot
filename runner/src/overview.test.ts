@@ -8,7 +8,7 @@ const app = { name: "Vox.md", version: "3.1", description: "Voice notes.", store
 
 test("overview lists version, links and other apps, within the limit", () => {
   const text = overviewMessage(app, [{ name: "Health.md", url: "https://apps.apple.com/app/id2" }]);
-  assert.match(text, /Current version: \*\*3\.1\*\*/);
+  assert.match(text, /App Store version: \*\*3\.1\*\*/);
   assert.match(text, /Website: <https:\/\/vox\.md>/);
   assert.match(text, /Other apps\*\*\n• Health\.md/);
   const many = Array.from({ length: 80 }, (_, i) => ({ name: `App ${i}`, url: `https://example.com/${i}` }));
