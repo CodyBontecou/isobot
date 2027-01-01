@@ -1,4 +1,4 @@
-import { configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, type TrainConfig } from "./config.js";
+import { areaOn, configuredRepos, policyFor, type ProductionConfig, type RunnerConfig, type TrainConfig } from "./config.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { cleanNotes, fallbackNotes, launchMessage, summaryText, type ReleaseNotes, type ReleaseNotesInput, type WhatsNewTranslationInput } from "./launch.js";
 import type { Notifier } from "./notify.js";
@@ -468,7 +468,7 @@ export class ProductionRelease {
         url: train.launch?.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`, appId: train.appId, platform, gradual: phased,
       }, this.now());
     }
-    const preview = train.launch && productionSettings(train).announce ? `\n\nThe launch post goes out when it's live:\n\n${quote(launchMessage(train.launch.name ?? train.scheme, pending.version, pending.notes, train.launch.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`))}` : "";
+    const preview = train.launch && productionSettings(train).announce && areaOn(this.deps.config, name, "discordPosts") ? `\n\nThe launch post goes out when it's live:\n\n${quote(launchMessage(train.launch.name ?? train.scheme, pending.version, pending.notes, train.launch.storeUrl ?? `https://apps.apple.com/app/id${train.appId}`))}` : "";
     const expedite = pending.fast ? `\n\nTo ask Apple for an expedited review: ${EXPEDITE_URL}` : "";
     await github.comment(owner, repo, pending.issue, `🚀 ${pending.version} (build ${pending.build}) is submitted for App Review${rollout}; it releases once approved.${preview}${expedite}`);
     await github.closeIssue(owner, repo, pending.issue);
