@@ -19,6 +19,21 @@ local.
  bare clone: diff, ahead, push                     the Worker, which adds credentials
 ```
 
+## Turn all of it off
+
+`"cloudBuilds": false` at the top of `runner/config/isobot.json` (set since 2027-01-01: the Containers cost too much)
+builds everything on the Macs, whatever a repository's or site's `executor` says, new apps included:
+
+- Each Mac takes jobs up to its own limit, under the load governor and the token budget ([runner.md](runner.md#load-governor)).
+- `ISOBOT_BUILDS=auto` and `=parity` both mean "on": there is no cloud to leave the rest to. `off` still means off.
+- The control container builds nothing, even while it leads as the backup. With every Mac away, jobs wait for one.
+- Running cloud builds finish first: the runner restarts onto the new setting once they're done. A PR started in the
+  cloud carries on from its branch on a Mac, in a fresh builder session with the job's history.
+- Builder-written code, and code from outside contributions, then runs on the Macs, in their check sandbox instead of
+  a throwaway Container.
+
+Remove the line (or set `true`) to go back: the `executor` settings are still in the file.
+
 ## What changes for a cloud job
 
 - **No Mac slots.** A cloud job doesn't count against the Mac's build slots or the load governor, so the
