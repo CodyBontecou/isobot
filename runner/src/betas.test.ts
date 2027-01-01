@@ -91,14 +91,18 @@ function setup(repo: Partial<RunnerConfig["repos"][string]> = {}) {
 test("every app with a channel and a store gets beta posts; settings default from train and aso", () => {
   const config = testConfig();
   const apps = betaApps(config);
-  for (const repo of ["health-md", "GitSync.md", "whereday", "vox.md"]) assert.ok(apps.some(a => a.repo === repo), `${repo} has beta posts`);
+  for (const repo of ["health-md", "GitSync.md", "whereday", "vox.md", "Thumble", "imghost", "Instarep.ly", "screentime.md"]) assert.ok(apps.some(a => a.repo === repo), `${repo} has beta posts`);
   const vox = apps.find(a => a.repo === "vox.md")!;
   assert.equal(vox.appId, "6758967337");
   assert.equal(vox.packageName, "md.vox.android");
   assert.equal(vox.name, "Vox.md");
   assert.equal(vox.joinUrl, "https://testflight.apple.com/join/dQXXSTxv");
+  // No train: the repo's own betas block names the app and its channel.
+  const insta = apps.find(a => a.repo === "Instarep.ly")!;
+  assert.equal(insta.appId, "6754865693");
+  assert.equal(insta.name, "Instarep.ly");
   // No channel, no posts.
-  assert.ok(!apps.some(a => a.repo === "Instarep.ly"));
+  assert.ok(!apps.some(a => a.repo === "pocketcut"));
   config.repos["codybontecou/vox.md"].betas = { play: false };
   assert.equal(betaApps(config).find(a => a.repo === "vox.md")!.packageName, undefined);
   config.repos["codybontecou/vox.md"].betas = { enabled: false };

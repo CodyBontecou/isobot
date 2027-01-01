@@ -477,6 +477,12 @@
       }
     },
     "codybontecou/Instarep.ly": {
+      "betas": {
+        "channelId": "1498086755545645097",
+        "name": "Instarep.ly",
+        "appId": "6754865693",
+        "joinUrl": "https://testflight.apple.com/join/Ns325Taf"
+      },
       "never": ["play", "parity"],
       "executor": "cloudflare",
       "macRelay": true,
@@ -536,6 +542,11 @@
           "hour": 10,
           "minBetaHours": 48,
           "holdHours": 4
+        },
+        "launch": {
+          "channelId": "1498086782556962898",
+          "name": "imghost",
+          "storeUrl": "https://apps.apple.com/app/id6758588596"
         }
       },
       "never": ["play", "parity"],
@@ -812,6 +823,11 @@
       }
     },
     "codybontecou/screentime.md": {
+      "betas": {
+        "channelId": "1498086721794084975",
+        "name": "screentime.md",
+        "appId": "6841074668"
+      },
       "off": [
         "aeo"
       ],
@@ -1041,7 +1057,12 @@
         "everyHours": 24,
         "holdMinutes": 60,
         "fastLane": { "skipPaths": ["apps/receiver/", "apps/receiver-desktop/", "apps/website/", "apps/cloud/", "apps/downloads/", "addons/"] },
-        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 }
+        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
+        "launch": {
+          "channelId": "1530705367950954597",
+          "name": "Thumble",
+          "storeUrl": "https://apps.apple.com/app/thumble-phone-gamepad/id6826421489"
+        }
       },
       "playTrain": {
         "packageName": "com.thumble.android",
