@@ -303,6 +303,11 @@ export interface NightlyE2eConfig {
    */
   setup?: Partial<Record<"ios" | "android", string[]>>;
   /**
+   * Commands run before every test, per platform, as `setup` is: for clearing the app's data, so one test's leftovers
+   * can't fail the next. A command that fails is logged and the test runs anyway.
+   */
+  beforeEach?: Partial<Record<"ios" | "android", string[]>>;
+  /**
    * Tests to leave out, by file name without `.yaml` (`*` matches any part): the ones a fresh simulator or emulator
    * can never pass, such as those that need a physical phone or a paired Mac.
    */
@@ -1693,11 +1698,13 @@ export function validateConfig(config: RunnerConfig): void {
     if (!whole(n.maxMinutes, 10, 600)) fail(`${name}: e2eNightly.maxMinutes must be 10-600`);
     if (!whole(n.deviceWaitMinutes, 0, 240)) fail(`${name}: e2eNightly.deviceWaitMinutes must be 0-240`);
     if (n.skip !== undefined && !(Array.isArray(n.skip) && n.skip.every(t => typeof t === "string" && /^[\w*-]+$/.test(t)))) fail(`${name}: e2eNightly.skip must list test names without .yaml (* matches any part)`);
-    if (n.setup !== undefined) {
-      if (typeof n.setup !== "object" || n.setup === null || Array.isArray(n.setup)) fail(`${name}: e2eNightly.setup must map ios/android to lists of commands`);
-      for (const [p, commands] of Object.entries(n.setup)) {
-        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.setup: unknown platform ${p}`);
-        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.setup.${p} must be a list of commands`);
+    for (const key of ["setup", "beforeEach"] as const) {
+      const lists = n[key];
+      if (lists === undefined) continue;
+      if (typeof lists !== "object" || lists === null || Array.isArray(lists)) fail(`${name}: e2eNightly.${key} must map ios/android to lists of commands`);
+      for (const [p, commands] of Object.entries(lists)) {
+        if (!platforms.includes(p as "ios")) fail(`${name}: e2eNightly.${key}: unknown platform ${p}`);
+        if (!(Array.isArray(commands) && commands.every(c => typeof c === "string" && c.trim()))) fail(`${name}: e2eNightly.${key}.${p} must be a list of commands`);
       }
     }
   }

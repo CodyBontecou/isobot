@@ -278,12 +278,22 @@
           "v4-upgrade-from-35",
           "v4-parity-ios-mac-connected",
           "ipad-*",
-          "whats-new-changelog-device"
+          "whats-new-changelog-device",
+          "v4-parity-ios-automation",
+          "v4-parity-ios-metrics",
+          "v4-parity-ios-settings",
+          "daily-note-fields-iphone"
         ],
         "setup": {
           "ios": [
             "make -C apps/apple prepare-healthmd-core-rust && xcodebuild build -project apps/apple/HealthMd.xcodeproj -scheme HealthMd -configuration Debug -destination \"id=$ISOBOT_IOS_SIMULATOR\" -derivedDataPath .derived/nightly -quiet CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=''",
-            "for app in .derived/nightly/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done"
+            "for app in .derived/nightly/Build/Products/Debug-iphonesimulator/*.app; do xcrun simctl install \"$ISOBOT_IOS_SIMULATOR\" \"$app\" || exit 1; done",
+            "xcrun simctl spawn \"$ISOBOT_IOS_SIMULATOR\" defaults write com.apple.launchservices.schemeapproval 'com.apple.CoreSimulator.CoreSimulatorBridge-->healthmd' com.codybontecou.obsidianhealth"
+          ]
+        },
+        "beforeEach": {
+          "ios": [
+            "argent run clear-app-data --udid \"$ISOBOT_IOS_SIMULATOR\" --bundleId com.codybontecou.obsidianhealth"
           ]
         }
       },

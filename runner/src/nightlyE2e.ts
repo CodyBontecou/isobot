@@ -37,6 +37,8 @@ const DEFAULT_MAX_MINUTES = 180;
 const DEFAULT_DEVICE_WAIT_MINUTES = 30;
 /** Setup (build and install) gets at most this long, inside the overall cap. */
 const SETUP_TIMEOUT_MS = 60 * 60_000;
+/** The commands before one test (clearing the app's data) get at most this long. */
+const BEFORE_EACH_TIMEOUT_MS = 2 * 60_000;
 /** Nights of failure evidence kept per repository. */
 const KEEP_NIGHTS = 7;
 /** GitHub refuses issue bodies over 65536 characters. */
@@ -51,6 +53,7 @@ export interface NightlyE2eSettings {
   maxMs: number;
   deviceWaitMs: number;
   setup: Partial<Record<Platform, string[]>>;
+  beforeEach: Partial<Record<Platform, string[]>>;
   skip: string[];
 }
 
@@ -64,6 +67,7 @@ export function nightlySettings(config: NightlyE2eConfig, devices: DeviceSpec | 
     maxMs: (config.maxMinutes ?? DEFAULT_MAX_MINUTES) * 60_000,
     deviceWaitMs: (config.deviceWaitMinutes ?? DEFAULT_DEVICE_WAIT_MINUTES) * 60_000,
     setup: config.setup ?? {},
+    beforeEach: config.beforeEach ?? {},
     skip: config.skip ?? [],
   };
 }
@@ -260,9 +264,16 @@ export class NightlyE2e {
               for (const { test, text } of tests) {
                 if (this.deps.stopping?.()) throw new Stopped();
                 if (remaining() <= 0) { notRun.push(test); continue; }
+                const before = settings.beforeEach[platform] ?? [];
                 const [result] = await runDeviceTests([test], {
                   workspace: dir, platforms: [platform], out, read: () => text,
-                  run: command => this.deps.checks(dir, [command], { sandbox: true, env: lease.env, timeoutMs: Math.max(60_000, Math.min(settings.testTimeoutMs, remaining())) }),
+                  run: async command => {
+                    if (before.length) {
+                      const ready = await this.deps.checks(dir, before, { sandbox: true, env: lease.env, timeoutMs: BEFORE_EACH_TIMEOUT_MS });
+                      if (!ready.passed) console.warn(`[e2e-nightly] ${repo}: before ${test}: ${(ready.results.find(r => !r.ok)?.output ?? "").slice(-300)}`);
+                    }
+                    return this.deps.checks(dir, [command], { sandbox: true, env: lease.env, timeoutMs: Math.max(60_000, Math.min(settings.testTimeoutMs, remaining())) });
+                  },
                 });
                 if (result) runs.push(result);
               }
@@ -397,6 +408,7 @@ export function issueBody(repo: string, report: NightlyReport, settings: Nightly
   const reproduce = platforms.map(p => [
     `**${p === "ios" ? "iOS" : "Android"}**: with \`${DEVICE_ENV[p]}\` set to your own ${platformLabel(p)} (never a real phone: tests may reset app data)${setupFor(p).length ? ", build and install the app as the runner did:" : ", with a Debug build of the app installed:"}`,
     ...(setupFor(p).length ? ["```sh", ...setupFor(p), "```"] : []),
+    ...(settings.beforeEach[p]?.length ? ["Then, before each test:", "```sh", ...settings.beforeEach[p]!, "```"] : []),
   ].join("\n")).join("\n\n");
   // Long output tails are cut to fit GitHub's limit, each failure getting an equal share.
   const share = Math.max(400, Math.min(2500, Math.floor((MAX_BODY - 8000) / Math.max(1, failures.length + report.setupFailed.length))));
