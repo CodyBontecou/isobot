@@ -3,7 +3,7 @@
   "triageMinutes": 2,
   "maxConcurrentJobs": 3,
   "cloudDuties": [
-    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "parity", "i18n",
+    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "failure-review", "site-audit", "parity", "i18n",
     "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
     "experiments", "growth"
   ],
@@ -62,6 +62,7 @@
     "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
+  "failureReview": { "runnerRepo": "codybontecou/isobot" },
   "siteAudit": { "autoApprove": true },
   "parity": { "autoApprove": true, "issuesPerPass": 12, "maxBuilds": 1, "executor": "mac" },
   "growth": { "autoApprove": true },

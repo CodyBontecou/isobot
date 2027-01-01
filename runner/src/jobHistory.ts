@@ -85,7 +85,8 @@ export function jobHistoryBrief(source: HistorySource, jobId: string, max = HIST
   const records = source.historyEventRecords(jobId, 500);
   const reviews = records.filter(r => reviewOf(r));
   const deviceRuns = records.filter(r => r.data?.type === "device_tests" && (r.data.passed + r.data.failed.length) > 0);
-  const checkRuns = records.filter(r => r.data?.type === "checks");
+  // Setup failures say nothing about the branch.
+  const checkRuns = records.filter(r => r.data?.type === "checks" && !r.data.cause);
   const builds = records.filter(r => BUILDER_KINDS.has(r.kind));
   const interrupted = records.filter(r => r.kind === "interrupted");
   if (!reviews.length && !deviceRuns.length && !builds.length && !interrupted.length) return "";
