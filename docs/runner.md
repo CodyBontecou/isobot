@@ -264,8 +264,9 @@ take a slot and follow the governor.
 ### Priority order
 
 The runner starts queued work in priority order ([priority.ts](../runner/src/priority.ts)), not first come first
-served: revisions of an open PR with your notes first (you're waiting on them), then by severity (critical, high,
-medium, low), then the oldest. Before it starts work it rates the runnable jobs it hasn't seen: by rule where isobot
+served: revisions of an open PR first (your notes, which you're waiting on, or bringing it up to date with main), then by
+severity (critical, high, medium, low), then the oldest. Among revisions, critical ones go first, which includes the
+hotfix label; the rest go oldest first. A build that already started isn't interrupted. Before it starts work it rates the runnable jobs it hasn't seen: by rule where isobot
 wrote the severity down, else with the small model call above, waiting up to 45 s; a job still unrated after that
 counts as medium for that pass. A queued job moves up one severity for each day it has waited, so low work still gets
 built. Content work on this Mac keeps its own slots (`content.maxConcurrentJobs`) whatever its severity. Severities are kept in

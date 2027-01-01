@@ -3,7 +3,8 @@ import { priorityOf, type Severity } from "./severity.js";
 
 /**
  * The order the runner starts queued work in (Pipeline.startQueued), also shown by the queue view:
- *  1. Revisions of an open PR with the owner's notes (they're waiting on it).
+ *  1. Revisions of an open PR: the owner's notes (they're waiting on it), or bringing it up to date with main. Critical
+ *     ones (the hotfix label included) before the rest, so an older PR's update never holds up an urgent fix.
  *  2. Severity: critical, high, medium, low. A job not rated yet counts as medium, so new work neither jumps the
  *     queue nor waits behind everything rated.
  *  3. The oldest job first.
@@ -20,9 +21,9 @@ export interface Startable {
   revising: boolean;
 }
 
-/** Lower starts first: -1 for a revision, else the severity's rank (critical 0 … low 3) less a level per day waited. */
+/** Lower starts first: -2 for a critical revision, -1 for any other, else the severity's rank (critical 0 … low 3) less a level per day waited. */
 export function startRank(job: Startable, severity: Severity | null, now: Date): number {
-  if (job.revising) return -1;
+  if (job.revising) return severity === "critical" ? -2 : -1;
   const waited = Math.max(0, now.getTime() - Date.parse(job.createdAt));
   return Math.max(0, priorityOf(severity ?? UNRATED) - Math.floor(waited / AGING_MS));
 }
