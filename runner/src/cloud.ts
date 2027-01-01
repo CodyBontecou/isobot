@@ -565,6 +565,11 @@ export class CloudRepo implements RepoOps {
     await this.git(name, ["commit", "--quiet", "--no-verify", "-m", message], dir);
   }
 
+  /** Files the runner made (evidenceRun.ts), into the sandbox's workspace. */
+  async putFiles(dir: string, files: { path: string; data: Buffer }[]): Promise<void> {
+    for (const file of files) await this.api.writeFile(sandboxFor(dir), `${dir}/${file.path}`, file.data);
+  }
+
   async discard(dir: string, sha: string): Promise<void> {
     const name = sandboxFor(dir);
     await this.git(name, ["reset", "--hard", "--quiet", sha], dir);

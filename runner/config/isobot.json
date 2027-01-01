@@ -717,10 +717,25 @@
         },
         "android": {
           "avd": "isobot-api35",
+          "memoryMb": 4096,
           "install": "cd apps/android && ./gradlew --console=plain --no-daemon :app:installDebug"
         }
       },
-      "notes": "SwiftUI iOS/Mac/Watch app plus an Android app under apps/android. The runner's checks run the app-hosted VoxboardTests on the job's simulator, as Apple CI does; GitHub Apple CI also runs the full suite on every PR. For Android changes, run the relevant tests through the isobot shell (./apps/android/gradlew -p apps/android …, connected tests on the job's emulator) and check the app there with argent.",
+      "evidenceRuns": [
+        {
+          "name": "Android model test",
+          "when": "rerun the full model gate",
+          "platform": "android",
+          "timeoutMinutes": 60,
+          "run": "out=apps/android/build/reports/local-intelligence; rm -rf \"$out\"; adb=\"$ANDROID_HOME/platform-tools/adb\"; \"$adb\" -s \"$ANDROID_SERIAL\" shell settings put secure stylus_handwriting_enabled 0; (cd apps/android && ./gradlew --console=plain --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest) && python3 apps/android/scripts/validate-local-intelligence.py --download-fixtures --fixtures \"$HOME/Library/Caches/isobot-vox-model-test\" --output \"$out\" || { for log in \"$out\"/*.log; do [ -f \"$log\" ] && grep -hE -A12 'FAILURES|^Error in|INSTRUMENTATION_STATUS: stack|INSTRUMENTATION_FAILED' \"$log\" | head -60; done; exit 1; }",
+          "files": {
+            "apps/android/build/reports/local-intelligence/receipt.json": "artifacts/validation/local-intelligence-2026-11-01/receipt.json",
+            "apps/android/build/reports/local-intelligence/instruction-evaluation.json": "artifacts/validation/local-intelligence-2026-11-01/instruction-evaluation.json",
+            "apps/android/build/reports/local-intelligence/speaker-evaluation.json": "artifacts/validation/local-intelligence-2026-11-01/speaker-evaluation.json"
+          }
+        }
+      ],
+      "notes": "SwiftUI iOS/Mac/Watch app plus an Android app under apps/android. The runner's checks run the app-hosted VoxboardTests on the job's simulator, as Apple CI does; GitHub Apple CI also runs the full suite on every PR. For Android changes, run the relevant tests through the isobot shell (./apps/android/gradlew -p apps/android …, connected tests on the job's emulator) and check the app there with argent. Changing a file the Android model test covers (EVALUATION_INPUTS in apps/android/scripts/validate-intelligence-evaluations.py) is fine when the task needs it: the runner runs that test on your commit and commits its record. Don't run it, work around those files or edit the record yourself.",
       "content": {
         "site": "vox.isolated.tech",
         "executor": "cloudflare",
