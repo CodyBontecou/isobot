@@ -5,7 +5,7 @@ import { PUBLISHER_SCOPE } from "./google.js";
 import { recordDone, recordFailed } from "./discordRecords.js";
 import { cleanNotes, launchMessage, type BetaWhere } from "./launch.js";
 import type { Store } from "./store.js";
-import { BETA_LIVE_STATES, trainKey, type BetaBuild } from "./train.js";
+import { BETA_LIVE_STATES, compareVersions, trainKey, type BetaBuild } from "./train.js";
 
 /**
  * Beta posts: every app's new beta builds go to its public Discord channel, from TestFlight and from Google
@@ -18,6 +18,8 @@ import { BETA_LIVE_STATES, trainKey, type BetaBuild } from "./train.js";
  *   - Google Play: the highest version code live on a testing track (internal, closed or open; not production),
  *     with its release notes. A track Google reviews counts once the release is published; internal testing
  *     isn't reviewed. A version promoted from one testing track to the next isn't posted again.
+ *   - App Store, with betas.appStore: the newest version on sale, with its What's New. For apps without a release
+ *     train, whose launch post covers it.
  *
  * Only builds newer than the last one posted (or seen) count, so a build is posted once. The first pass for an
  * app only remembers what's already out, so turning this on doesn't post old betas. Reads are read-only: asc
@@ -55,20 +57,26 @@ export interface BetaApp {
   joinUrl?: string;
   /** Play package; unset leaves Google Play out. */
   packageName?: string;
+  /** App Store app id whose live versions are posted; unset posts none. */
+  storeAppId?: string;
 }
 
 /** A beta build ready to post. */
 export interface BetaCandidate {
-  /** Cursor value: a TestFlight build's upload time, or a Play version code. */
+  /** Cursor value: a TestFlight build's upload time, a Play version code, or an App Store version. */
   mark: string;
   version: string;
   /** Build number or version code, for the staff note. */
   build: string;
   notes: string;
-  where: BetaWhere;
+  /** Unset for an App Store version: it isn't a beta. */
+  where?: BetaWhere;
+  /** The app's first version on the App Store. */
+  first?: boolean;
 }
 
-type Source = "testflight" | "play";
+type Source = "testflight" | "play" | "appstore";
+const STORE_NAMES: Record<Source, string> = { testflight: "TestFlight", play: "Google Play", appstore: "App Store" };
 
 /** Apps with a Discord channel and a TestFlight app or a Play package. */
 export function betaApps(config: RunnerConfig): BetaApp[] {
@@ -79,10 +87,11 @@ export function betaApps(config: RunnerConfig): BetaApp[] {
     if (b.enabled === false || !channelId) return [];
     const appId = b.testflight === false ? undefined : b.appId ?? policy.train?.appId ?? policy.aso?.appId;
     const packageName = b.play === false ? undefined : b.packageName ?? policy.aso?.play?.packageName;
-    if (!appId && !packageName) return [];
+    const storeAppId = b.appStore ? b.appId ?? policy.train?.appId ?? policy.aso?.appId : undefined;
+    if (!appId && !packageName && !storeAppId) return [];
     const [owner, repo] = full.split("/");
     return [{
-      owner, repo, channelId, appId, packageName,
+      owner, repo, channelId, appId, packageName, storeAppId,
       name: b.name ?? policy.train?.launch?.name ?? repo,
       platform: b.platform ?? policy.train?.platform ?? "IOS",
       joinUrl: b.joinUrl ?? policy.train?.testflight?.joinUrl,
@@ -131,7 +140,8 @@ export class BetaPosts {
       ...app,
       appId: this.deps.asc ? app.appId : undefined,
       packageName: this.deps.google ? app.packageName : undefined,
-    })).filter(app => app.appId || app.packageName);
+      storeAppId: this.deps.asc ? app.storeAppId : undefined,
+    })).filter(app => app.appId || app.packageName || app.storeAppId);
   }
 
   enabled(): boolean { return Boolean(this.deps.config.betas) && this.deps.canPost() && this.apps().length > 0; }
@@ -147,15 +157,16 @@ export class BetaPosts {
     for (const app of this.apps()) {
       if (app.appId) lines.push(await this.step(app, "testflight", `${app.appId}:${app.platform}`, () => this.testflight(app)));
       if (app.packageName) lines.push(await this.step(app, "play", app.packageName, () => this.play(app)));
+      if (app.storeAppId) lines.push(await this.step(app, "appstore", `${app.storeAppId}:${app.platform}`, () => this.appStore(app)));
     }
     return lines;
   }
 
-  /** Reads one store for one app and posts its newest beta, if it's new. Errors are posted once, then retried. */
+  /** Reads one store for one app and posts its newest beta or version, if it's new. Errors are posted once, then retried. */
   private async step(app: BetaApp, source: Source, id: string, read: () => Promise<BetaCandidate | null>): Promise<string> {
     const { store } = this.deps;
     const key = `betapost:${source}:${id}`;
-    const label = `${app.name} (${source === "play" ? "Google Play" : "TestFlight"})`;
+    const label = `${app.name} (${STORE_NAMES[source]})`;
     let candidate: BetaCandidate | null;
     try {
       candidate = await read();
@@ -175,14 +186,17 @@ export class BetaPosts {
     if (!seen) {
       // First look: remember what's out already, post only what comes after.
       store.setCursor(key, JSON.stringify({ mark: candidate?.mark ?? "" } satisfies Mark));
-      return `${label}: first look${candidate ? `, ${candidate.version} (${candidate.build}) is out already` : ""}; later betas get posted`;
+      return `${label}: first look${candidate ? `, ${candidate.version} (${candidate.build}) is out already` : ""}; later ${source === "appstore" ? "version" : "beta"}s get posted`;
     }
     if (!candidate || !newer(source, candidate.mark, seen.mark)) return `${label}: nothing new`;
     if (source === "testflight" && this.trainBuild(app, candidate.build)) {
       store.setCursor(key, JSON.stringify({ mark: candidate.mark } satisfies Mark));
       return `${label}: ${candidate.version} (${candidate.build}) is the release train's; it posts that one`;
     }
-    const message = launchMessage(app.name, candidate.version, cleanNotes({ whatsNew: candidate.notes }), "", candidate.where);
+    const message = launchMessage(app.name, candidate.version, cleanNotes({ whatsNew: candidate.notes }),
+      `https://apps.apple.com/app/id${app.storeAppId}`, candidate.where, candidate.first);
+    const what = source === "appstore" ? candidate.version : `${candidate.version} beta`;
+    const bold = `**${app.name} ${candidate.version}**${source === "appstore" ? "" : " beta"}`;
     try {
       await this.deps.post(app.channelId, message);
     } catch (error) {
@@ -192,15 +206,15 @@ export class BetaPosts {
         return `${label}: post failed (${(error as Error).message.slice(0, 200)}); trying again next pass`;
       }
       store.setCursor(key, JSON.stringify({ mark: candidate.mark } satisfies Mark));
-      recordFailed(store, "post", `${app.owner}/${app.repo}`, `couldn't post the ${candidate.version} beta: ${(error as Error).message}`);
-      await this.deps.notify(`⚠️ Couldn't post the **${app.name} ${candidate.version}** beta in <#${app.channelId}>: ${(error as Error).message.slice(0, 300)}`).catch(() => undefined);
+      recordFailed(store, "post", `${app.owner}/${app.repo}`, `couldn't post ${what}: ${(error as Error).message}`);
+      await this.deps.notify(`⚠️ Couldn't post ${source === "appstore" ? "" : "the "}${bold} in <#${app.channelId}>: ${(error as Error).message.slice(0, 300)}`).catch(() => undefined);
       return `${label}: gave up posting ${candidate.version} (${candidate.build})`;
     }
     store.setCursor(key, JSON.stringify({ mark: candidate.mark } satisfies Mark));
-    const where = source === "play" ? `on Google Play for ${candidate.where.track} (version code ${candidate.build})` : `on TestFlight (build ${candidate.build})`;
-    recordDone(store, "post", `${app.owner}/${app.repo}`, `${candidate.version} beta ${where}`, this.now());
+    const where = source === "appstore" ? "on the App Store" : source === "play" ? `on Google Play for ${candidate.where?.track} (version code ${candidate.build})` : `on TestFlight (build ${candidate.build})`;
+    recordDone(store, "post", `${app.owner}/${app.repo}`, `${what} ${where}`, this.now());
     store.event(null, "beta_post", `${app.owner}/${app.repo} ${candidate.version} ${where}`);
-    await this.deps.notify(`📣 **${app.name} ${candidate.version}** beta is ${where}; the post is in <#${app.channelId}>.`).catch(() => undefined);
+    await this.deps.notify(`📣 ${bold} is ${where}; the post is in <#${app.channelId}>.`).catch(() => undefined);
     return `${label}: posted ${candidate.version} (${candidate.build})`;
   }
 
@@ -253,6 +267,28 @@ export class BetaPosts {
       };
     }
     return null;
+  }
+
+  // ---- App Store ----
+
+  /** The newest version on sale, with its What's New (a first version has none: its promotional text). */
+  async appStore(app: BetaApp): Promise<BetaCandidate | null> {
+    const query = [`filter[platform]=${app.platform}`, "filter[appVersionState]=READY_FOR_DISTRIBUTION", "limit=50", "include=appStoreVersionLocalizations", "limit[appStoreVersionLocalizations]=50"];
+    const r = await this.deps.asc!(["api", "GET", `/v1/apps/${app.storeAppId}/appStoreVersions`, ...query.flatMap(q => ["--query", q]), "--output", "json"]);
+    if (!r.ok) throw new Error(`asc GET appStoreVersions: ${(r.stderr || r.stdout).trim().slice(-300)}`);
+    const json = JSON.parse(r.stdout || "{}") as {
+      data?: { attributes?: { versionString?: string }; relationships?: { appStoreVersionLocalizations?: { data?: { id: string }[] } } }[];
+      included?: { id: string; attributes?: { locale?: string; whatsNew?: string | null; promotionalText?: string | null } }[];
+    };
+    // Apple keeps calling replaced versions ready for distribution, so the highest is the live one.
+    const live = (json.data ?? []).filter(v => v.attributes?.versionString)
+      .sort((a, b) => compareVersions(b.attributes!.versionString!, a.attributes!.versionString!));
+    if (!live.length) return null;
+    const version = live[0].attributes!.versionString!;
+    const ids = new Set((live[0].relationships?.appStoreVersionLocalizations?.data ?? []).map(l => l.id));
+    const texts = (json.included ?? []).filter(i => ids.has(i.id)).map(i => i.attributes ?? {});
+    const notes = (field: "whatsNew" | "promotionalText") => pickNotes(texts.filter(t => t[field]).map(t => ({ locale: t.locale, text: t[field]! })));
+    return { mark: version, version, build: version, notes: notes("whatsNew") || notes("promotionalText"), first: live.length === 1 };
   }
 
   // ---- Google Play ----
@@ -320,8 +356,9 @@ interface PlayRelease {
   releaseNotes?: unknown[];
 }
 
-/** Whether a store's mark is past the last one posted: a later upload time, or a higher version code. */
+/** Whether a store's mark is past the last one posted: a later upload time, or a higher version code or version. */
 function newer(source: Source, mark: string, seen: string): boolean {
   if (!seen) return true;
+  if (source === "appstore") return compareVersions(mark, seen) > 0;
   return source === "play" ? Number(mark) > Number(seen) : Date.parse(mark) > Date.parse(seen);
 }

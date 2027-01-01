@@ -470,10 +470,11 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       const postsIn = train?.launch?.channelId ?? beta?.channelId;
       if (postsIn) {
         const done = json<DiscordDone>(doneKey("post", repo));
-        const readError = beta && [beta.appId && `betapost:testflight:${beta.appId}:${beta.platform}:error`, beta.packageName && `betapost:play:${beta.packageName}:error`]
+        const readError = beta && [beta.appId && `betapost:testflight:${beta.appId}:${beta.platform}:error`, beta.packageName && `betapost:play:${beta.packageName}:error`,
+          beta.storeAppId && `betapost:appstore:${beta.storeAppId}:${beta.platform}:error`]
           .map(k => (k ? store.cursor(k) : null)).find(Boolean);
-        const problem = gone(postsIn) ?? store.cursor(failedKey("post", repo)) ?? (readError ? `couldn't read the store for new betas: ${readError}` : null);
-        const what = [train?.launch ? "App Store versions" : "", beta?.appId || train?.launch && train.testflight ? "TestFlight betas" : "", beta?.packageName ? "Google Play betas" : ""].filter(Boolean);
+        const problem = gone(postsIn) ?? store.cursor(failedKey("post", repo)) ?? (readError ? `couldn't read the store for new versions: ${readError}` : null);
+        const what = [train?.launch || beta?.storeAppId ? "App Store versions" : "", beta?.appId || train?.launch && train.testflight ? "TestFlight betas" : "", beta?.packageName ? "Google Play betas" : ""].filter(Boolean);
         const waiting = ["launch-appstore", "launch"].map(k => json<{ version: string; build?: string }>(`train:${key}:${k}`)).find(Boolean);
         cells.discordPosts = cell({
           target: channelName(postsIn) ?? "its updates channel", mode: `posts ${what.join(", ")}`, state: problem ? "stopped" : done ? "on" : "new",

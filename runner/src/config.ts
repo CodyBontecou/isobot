@@ -937,6 +937,8 @@ export interface BetaAppConfig {
   testflight?: boolean;
   /** Post Google Play testing-track releases. Default true. */
   play?: boolean;
+  /** Post each version that goes live on the App Store. For an app without a train: `train.launch` posts a train's. Default false. */
+  appStore?: boolean;
 }
 
 export interface OverviewConfig {
@@ -1957,6 +1959,9 @@ export function validateConfig(config: RunnerConfig): void {
       if (b.enabled !== undefined && typeof b.enabled !== "boolean") fail(`${name}: betas.enabled must be true or false`);
       if (b.testflight !== undefined && typeof b.testflight !== "boolean") fail(`${name}: betas.testflight must be true or false`);
       if (b.play !== undefined && typeof b.play !== "boolean") fail(`${name}: betas.play must be true or false`);
+      if (b.appStore !== undefined && typeof b.appStore !== "boolean") fail(`${name}: betas.appStore must be true or false`);
+      if (b.appStore && policy.train?.launch) fail(`${name}: betas.appStore is for an app without train.launch, which already posts App Store versions`);
+      if (b.appStore && !(b.appId ?? policy.train?.appId ?? policy.aso?.appId)) fail(`${name}: betas.appStore needs betas.appId`);
       if (b.channelId !== undefined && !/^\d{17,20}$/.test(b.channelId)) fail(`${name}: betas.channelId must be a Discord channel id`);
       if (b.appId !== undefined && !/^\d{6,12}$/.test(b.appId)) fail(`${name}: betas.appId must be a numeric App Store id`);
       if (b.platform !== undefined && b.platform !== "IOS" && b.platform !== "MAC_OS") fail(`${name}: betas.platform must be IOS or MAC_OS`);
