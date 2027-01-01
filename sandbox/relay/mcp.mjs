@@ -109,6 +109,21 @@ export async function snapshot(cwd) {
   }
 }
 
+/**
+ * The commit a snapshot's bundle may assume the Mac can get from GitHub. Usually the one the workspace started from
+ * (`base`). A job that resumed from work isobot kept without pushing starts from a commit GitHub doesn't have, and the
+ * Mac's fetch of it fails ("not our ref"): then it's where the work left the default branch, so the bundle brings the
+ * kept commits along.
+ */
+export async function publicBase(cwd, base) {
+  if (await git(cwd, ["branch", "--remotes", "--contains", base, "--format=%(refname)"]).catch(() => "")) return base;
+  for (const main of ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"]) {
+    const fork = await git(cwd, ["merge-base", "HEAD", main]).catch(() => "");
+    if (fork) return fork;
+  }
+  return base;
+}
+
 export async function bundle(cwd, head, base) {
   const dir = await mkdtemp(path.join(tmpdir(), "isobot-relay-"));
   const file = path.join(dir, "snapshot.bundle");
@@ -154,7 +169,7 @@ export class Relay {
   }
 
   async shell(args, maxMinutes = 45) {
-    const base = readFileSync(this.config.baseFile, "utf8").trim();
+    const base = await publicBase(this.config.cwd, readFileSync(this.config.baseFile, "utf8").trim());
     const head = await snapshot(this.config.cwd);
     if (!this.uploaded.has(head)) {
       await this.call("PUT", `/relay/bundles/${head}`, undefined, await bundle(this.config.cwd, head, base));
