@@ -14,6 +14,7 @@ import { ArtifactSync } from "./artifacts.js";
 import { CrashAudit } from "./crashes.js";
 import { SecurityAudit, securityDetailKey } from "./security.js";
 import { SiteAudit } from "./siteAudit.js";
+import { FailureReview } from "./failureReview.js";
 import { NightlyE2e } from "./nightlyE2e.js";
 import { ParityAudit } from "./parity.js";
 import { Experiments, fetchReportJson } from "./experiments.js";
@@ -50,7 +51,7 @@ import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Builds, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, areaOn, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Builds, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -162,6 +163,8 @@ interface Runtime {
   crashes: CrashAudit;
   /** The nightly security audit (security.ts); off without config.security. */
   security: SecurityAudit;
+  /** The nightly review of repeated check failures (failureReview.ts); off without config.failureReview. */
+  failureReview: FailureReview;
   /** The nightly i18n train (i18n.ts); off without config.i18n. */
   i18n: I18nTrain;
   /** Checks the trains' own PRs pass before they merge (trainGate.ts); none without a repository's trainChecks. */
@@ -430,7 +433,8 @@ function runtime(): Runtime {
     const staffDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
     let staff: Promise<Set<string>> | null = null;
     sources.push(new DiscordSource(env.piUrl, env.piToken, lowerKeys(config.discordCategories), fetch,
-      () => staffDiscord ? (staff ??= chatAllowlist(staffDiscord).catch(error => { staff = null; throw error; })) : Promise.resolve(new Set())));
+      () => staffDiscord ? (staff ??= chatAllowlist(staffDiscord).catch(error => { staff = null; throw error; })) : Promise.resolve(new Set()),
+      repo => areaOn(config, repo, "discordRead")));
   }
   if (env.piUrl && env.piToken && config.vox) sources.push(new VoxSource(env.piUrl, env.piToken, config.vox.conversation));
   for (const account of env.imap) sources.push(new EmailSource(account));
@@ -620,6 +624,11 @@ function runtime(): Runtime {
     repos: () => configuredRepos(config).map(r => `${r.owner}/${r.repo}`),
     translate: input => builder.translate(input),
     gate: trainGate,
+  });
+  const failureReview = new FailureReview({
+    config, store, github, repo: repoFor,
+    agent: input => builder.agentJson(input),
+    notify: text => notifier.discord(text),
   });
   const siteAudit = new SiteAudit({
     config, store, github, repo: repoFor,
@@ -838,7 +847,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, failureReview, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1034,6 +1043,8 @@ const ANALYTICS_EVERY_MS = 5 * 60_000;
 const OUTCOMES_LOOK_MS = 30 * 60_000;
 /** How often the security audit looks; inside its night hours it audits one repository per look. */
 const SECURITY_EVERY_MS = 20 * 60_000;
+/** How often the failure review looks; inside its night hours it reviews at most one repository per look. */
+const FAILURE_REVIEW_EVERY_MS = 20 * 60_000;
 /** How often the i18n train looks: it follows its open PRs, and in its night hours runs one repository per look. */
 const I18N_EVERY_MS = 15 * 60_000;
 /** How often the site audit looks; inside its hours on or after its weekday it audits one repository per look. */
@@ -1121,6 +1132,8 @@ async function loop(rt: Runtime): Promise<void> {
   let crashesRunning = false;
   let lastSecurity = 0;
   let securityRunning = false;
+  let lastFailureReview = 0;
+  let failureReviewRunning = false;
   let lastI18n = 0;
   let i18nRunning = false;
   let lastSiteAudit = 0;
@@ -1267,6 +1280,8 @@ async function loop(rt: Runtime): Promise<void> {
       `${rt.crashes.playApps().length} Play, ${rt.crashes.iosApps().length} App Store apps; stores read every 6 h`));
     if (rt.security.enabled()) items.push(every("security", "Security audit", SECURITY_EVERY_MS, lastSecurity, securityRunning,
       `${rt.security.repos().length} repos nightly (${rt.security.limits.hours.join("-")} h): dependencies, secrets, code review; full review every ${rt.security.limits.fullEveryDays} days`));
+    if (rt.failureReview.enabled()) items.push(every("failure-review", "Failure review", FAILURE_REVIEW_EVERY_MS, lastFailureReview, failureReviewRunning,
+      `${rt.failureReview.repos().length} repos nightly (${rt.failureReview.limits.hours.join("-")} h): causes behind checks that failed in ${rt.failureReview.limits.minJobs}+ jobs, fixed or taught to builders`));
     if (rt.siteAudit.enabled()) items.push({ id: "site-audit", name: "Site audit", cadence: `weekly, ${WEEKDAYS[rt.siteAudit.limits.weekday]}`,
       lastAt: lastSiteAudit ? new Date(lastSiteAudit).toISOString() : null, running: siteAuditRunning,
       nextAt: siteAuditRunning ? null : nextWeeklyAt(now, rt.siteAudit.limits.weekday, rt.siteAudit.limits.hours[0]).toISOString(),
@@ -1394,7 +1409,7 @@ async function loop(rt: Runtime): Promise<void> {
   if (leadership) {
     // A leader hands over to the preferred Mac only between duties, never in the middle of one.
     leadership.idle = _lane => !trainTicking && !rt.train.shipping() && !rt.production.busy() && !rt.playTrain?.busy() && !triageRunning && !contentRunning && !asoRunning && !asoPolling && !analyticsRunning
-      && !crashesRunning && !securityRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !growthRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
+      && !crashesRunning && !securityRunning && !failureReviewRunning && !i18nRunning && !siteAuditRunning && !parityRunning && !growthRunning && !nightlyE2eRunning && !experimentsRunning && !jobReviewRunning && !outcomesRunning && !artifactsRunning && !rolloutRunning && !searchConsoleRunning && !appleAdsRunning && !betasRunning && !reportersRunning && !pricingRunning && !prSweepRunning && !autoRetryRunning && !pursuitRunning && !scrawlRunning && !treePolling && !chat?.busy() && !boardChat?.busy();
     // A paused runner does none of the leader's duties, so it hands the lead to a runner that will.
     leadership.standby = () => existsSync(pausedFile(rt.env)) || Boolean(rt.standby?.leaving);
     let renewing = false;
@@ -1602,6 +1617,14 @@ async function loop(rt: Runtime): Promise<void> {
           void withUsage({ duty: "security" }, () => rt.security.tick()).then(({ repo, filed }) => { if (repo) console.log(`[security] audited ${repo}${filed.length ? `, opened ${filed.length} issue(s)` : ""}`); })
             .catch(error => console.warn(`[security] failed: ${(error as Error).message}`))
             .finally(() => { securityRunning = false; });
+        }
+        if (leads("failure-review") && !failureReviewRunning && rt.budget.allowsDuty("failure-review") && Date.now() - lastFailureReview > FAILURE_REVIEW_EVERY_MS && rt.failureReview.enabled()) {
+          lastFailureReview = Date.now();
+          failureReviewRunning = true;
+          // Beside the cycle, one repository per look; a failure is kept for the report, not thrown.
+          void withUsage({ duty: "failure-review" }, () => rt.failureReview.tick()).then(({ repo, filed }) => { if (repo) console.log(`[failure-review] reviewed ${repo}${filed.length ? `, acted on ${filed.length} cause(s)` : ""}`); })
+            .catch(error => console.warn(`[failure-review] failed: ${(error as Error).message}`))
+            .finally(() => { failureReviewRunning = false; });
         }
         if (leads("i18n") && !i18nRunning && rt.budget.allowsDuty("i18n") && Date.now() - lastI18n > I18N_EVERY_MS && rt.i18n.enabled()) {
           lastI18n = Date.now();
@@ -2319,6 +2342,10 @@ const HELP = `isobot runner
   security [sync [owner/repo] | checkin | show <id>]
                       Audit the next repository not audited today, or the one named, now (sync), print the
                       check-in's security section (checkin, the default), or print a finding's private details (show)
+  failure-review [sync [owner/repo] | report | forget <lesson id>]
+                      Review the next repository whose checks keep failing, or the one named, now, and fix what
+                      they share (sync), print the repeated failures and what was done (report, the default; no model
+                      call), or take a lesson from the builders (forget)
   site-audit [sync [owner/repo] | checkin]
                       Audit the next site not audited this week, or the one named, now (sync), or print each site's
                       last audit (checkin, the default)
@@ -2989,6 +3016,26 @@ async function main(): Promise<void> {
       console.log([...flags, ...lines].join("\n") || "(no audits recorded: run `security sync`)");
       return;
     }
+    case "failure-review": {
+      const [what = "report", arg] = process.argv.slice(3);
+      if (!rt.failureReview.enabled()) {
+        console.error("The failure review is off: add \"failureReview\": {} to the runner config.");
+        process.exitCode = 2;
+        return;
+      }
+      if (what === "forget") {
+        const title = arg ? rt.failureReview.forget(arg) : null;
+        console.log(title ? `Forgotten: ${title}` : "usage: failure-review forget <lesson id> (ids are in the report)");
+        if (!title) process.exitCode = 2;
+        return;
+      }
+      if (what === "sync") {
+        const { repo, filed } = await rt.failureReview.tick(true, arg);
+        console.log(!repo ? "No check failed in enough jobs to review." : filed.length ? `Reviewed ${repo}. Done:\n${filed.join("\n")}` : `Reviewed ${repo}; nothing to act on.`);
+      }
+      console.log(rt.failureReview.report().join("\n") || "(no repeated check failures)");
+      return;
+    }
     case "site-audit": {
       const [what = "checkin", arg] = process.argv.slice(3);
       if (!rt.siteAudit.enabled()) {
@@ -3159,10 +3206,11 @@ async function main(): Promise<void> {
       }
       // Read-only: what each store shows now.
       for (const app of rt.betas.apps()) {
-        for (const [what, read] of [["TestFlight", app.appId ? () => rt.betas.testflight(app) : null], ["Google Play", app.packageName ? () => rt.betas.play(app) : null]] as const) {
+        for (const [what, read] of [["TestFlight", app.appId ? () => rt.betas.testflight(app) : null], ["Google Play", app.packageName ? () => rt.betas.play(app) : null],
+          ["App Store", app.storeAppId ? () => rt.betas.appStore(app) : null]] as const) {
           if (!read) continue;
           const found = await read().catch(error => `error: ${(error as Error).message}`);
-          console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version} (${found.build})${found.where.track ? `, ${found.where.track}` : ""}` : "no beta live"}`);
+          console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version}${found.where ? ` (${found.build})` : ""}${found.where?.track ? `, ${found.where.track}` : ""}` : what === "App Store" ? "no version live" : "no beta live"}`);
         }
       }
       return;

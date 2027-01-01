@@ -78,6 +78,14 @@ a default, set the repo's `betas`:
 | `joinUrl` | `train.testflight.joinUrl` |
 | `packageName` | `aso.play.packageName` |
 | `testflight`, `play` | `true`; `false` leaves that store out |
+| `appStore` | `false`; `true` also posts App Store versions (below) |
+
+## App Store versions
+
+A release train posts its own App Store versions (`train.launch`). For an app without one, `"appStore": true` in its
+`betas` posts each version once it's on sale for `platform`, with its What's New. An app's first version has no
+What's New, so its post uses the promotional text. As with betas, the first pass only remembers the version already
+out. `appStore` and `train.launch` can't both be set.
 
 ## Checking it
 

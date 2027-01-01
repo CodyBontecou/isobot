@@ -1,13 +1,14 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { changelogDate, planChangelog } from "./changelog.js";
-import { policyFor, configuredRepos, type ProvenanceValue, type RunnerConfig, type TrainConfig } from "./config.js";
+import { areaOn, policyFor, configuredRepos, type ProvenanceValue, type RunnerConfig, type TrainConfig } from "./config.js";
 import { gateDecision, gateRecords, type GateRunner } from "./gate.js";
 import { CRASH_MARKER } from "./crashes.js";
 import { isOwnLogin, type GitHubApi } from "./github.js";
 import { activeHold } from "./outcomes.js";
 import { ownerSkipsPhased, StepError, submitWithPhasedRelease, type Asc } from "./phasedRelease.js";
 import { strayPaths } from "./policy.js";
+import { recordDone, recordFailed } from "./discordRecords.js";
 import { overviewMessage, type OtherApp } from "./overview.js";
 import { cleanNotes, fallbackNotes, launchMessage, launchCaptures, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
@@ -640,7 +641,7 @@ export class ReleaseTrain {
       const notes = await this.notesFor(owner, repo, train, version, jobs);
       const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
       const next: Pending = { issue: 0, sha, version, jobs: jobs.map(job => job.id), announcedAt: now.toISOString(), notes, ...(hotfix.length ? { hotfix } : {}) };
-      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, next, changelog), []);
+      const issue = await github.createIssue(owner, repo, `Ship ${version}`, this.issueBody(`${owner}/${repo}`, train, version, sha, jobs, notes, next, changelog), []);
       next.issue = issue.number;
       store.setCursor(pendingKey, JSON.stringify(next));
       store.event(null, "train", `${owner}/${repo} ${version} announced in #${issue.number}${hotfix.length ? " (fast lane)" : ""}`);
@@ -695,7 +696,7 @@ export class ReleaseTrain {
     const labels = this.deps.config.labels;
     const list = jobs.map(job => `- #${job.number} ${job.title}${job.prNumber ? ` (PR #${job.prNumber})` : ""}`).join("\n");
     const beta = train.testflight;
-    const preview = train.launch
+    const preview = train.launch && areaOn(this.deps.config, repo, "discordPosts")
       ? `\n\n**Discord launch post** (in <#${train.launch.channelId}> once ${beta ? "external testers can install it" : "the version is live"})\n\n` +
         quote(launchMessage(appName(train), version, notes, storeUrl(train), beta))
       : "";
@@ -747,7 +748,7 @@ export class ReleaseTrain {
         const notes = await this.notesFor(owner, repo, train, version, jobs);
         next = { ...next, sha, version, jobs: ids, notes };
         const changelog = await this.changelogPreview(owner, repo, train, version, sha, jobs, notes);
-        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(repo, train, version, sha, jobs, notes, next, changelog));
+        await github.editIssue(owner, repo, pending.issue, `Ship ${version}`, this.issueBody(`${owner}/${repo}`, train, version, sha, jobs, notes, next, changelog));
         const added = ids.filter(id => !pending.jobs.includes(id)).length;
         await github.comment(owner, repo, pending.issue,
           `🔄 Brought up to date: ${version} now ships \`${sha.slice(0, 12)}\` with ${jobs.length} change${jobs.length === 1 ? "" : "s"}` +
@@ -990,7 +991,9 @@ export class ReleaseTrain {
     if (!raw) return;
     const name = `${owner}/${repo}`;
     const launch = JSON.parse(raw) as Launch;
-    if (!train.launch || !notifier.canPost) {
+    // With posts switched off the version is still followed until it's live, for the overview message.
+    const posts = areaOn(this.deps.config, name, "discordPosts");
+    if (!train.launch || !notifier.canPost || (!posts && (launch.build || !train.overview))) {
       store.setCursor(key, "");
       return;
     }
@@ -1020,7 +1023,7 @@ export class ReleaseTrain {
     let files: UploadFile[] = [];
     try {
       files = await this.launchMedia(owner, repo, launch);
-      await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
+      if (posts) await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
     } catch (error) {
       const failures = (launch.failures ?? 0) + 1;
       if (failures < LAUNCH_MAX_FAILURES) {
@@ -1028,11 +1031,14 @@ export class ReleaseTrain {
         throw error;
       }
       store.setCursor(key, "");
+      recordFailed(store, "post", name, `couldn't post the ${launch.version} launch: ${(error as Error).message}`);
       await notifier.discord(`⚠️ Couldn't post the **${app} ${launch.version}** launch in <#${train.launch.channelId}>: ${(error as Error).message.slice(0, 300)}`);
       return;
     }
     store.setCursor(key, "");
     if (!beta) await this.updateOverview(owner, repo, train, launch.version, files);
+    if (!posts) return;
+    recordDone(store, "post", name, beta ? `${launch.version} beta on TestFlight (build ${launch.build})` : `${launch.version} on the App Store`, this.now());
     store.event(null, "train", `${name} ${launch.version} launch posted`);
     await notifier.discord(`📣 **${app} ${launch.version}** is ${beta ? `on TestFlight for external testers (build ${launch.build})` : "live on the App Store"}; ` +
       `the launch post is in <#${train.launch.channelId}>.`);
@@ -1057,8 +1063,11 @@ export class ReleaseTrain {
     try {
       const text = overviewMessage({ name: appName(train), version, description: overview.description, storeUrl: storeUrl(train), links: overview.links }, others);
       const id = await notifier.upsert(overview.channelId, text, files, store.cursor(key) || undefined);
-      if (id) store.setCursor(key, id);
+      if (!id) return;
+      store.setCursor(key, id);
+      recordDone(store, "overview", self, version, this.now());
     } catch (error) {
+      recordFailed(store, "overview", self, `couldn't update it for ${version}: ${(error as Error).message}`);
       console.warn(`[train] ${self}: overview update skipped: ${(error as Error).message}`);
     }
   }

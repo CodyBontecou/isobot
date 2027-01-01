@@ -3,7 +3,7 @@
   "triageMinutes": 2,
   "maxConcurrentJobs": 3,
   "cloudDuties": [
-    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "site-audit", "parity", "i18n",
+    "triage", "chat", "board", "production", "play-train", "analytics", "crashes", "security", "failure-review", "site-audit", "parity", "i18n",
     "job-review", "outcomes", "artifacts", "play-rollout", "search-console", "betas", "reporters", "pricing", "pr-sweep", "auto-retry", "pr-pursuit", "issue-sweep", "tree",
     "experiments", "growth"
   ],
@@ -62,6 +62,7 @@
     "repos": ["codybontecou/health-md", "codybontecou/vox.md", "codybontecou/whereday", "codybontecou/GitSync.md", "codybontecou/screentime.md", "codybontecou/Instarep.ly", "codybontecou/imghost", "codybontecou/pocketcut", "codybontecou/ugc-community", "codybontecou/isolated-tech-website"]
   },
   "security": { "autoApprove": true },
+  "failureReview": { "runnerRepo": "codybontecou/isobot" },
   "siteAudit": { "autoApprove": true },
   "parity": { "autoApprove": true, "issuesPerPass": 12, "maxBuilds": 1, "executor": "mac" },
   "growth": { "autoApprove": true },
@@ -128,6 +129,7 @@
   "fastLand": true,
   "prSweep": { "autoLand": 8 },
   "discordCategories": {
+    "screentime.md": "codybontecou/screentime.md",
     "time.md": "codybontecou/screentime.md",
     "health.md": "codybontecou/health-md",
     "gitsync.md": "codybontecou/GitSync.md",
@@ -485,6 +487,12 @@
       }
     },
     "codybontecou/Instarep.ly": {
+      "betas": {
+        "channelId": "1498086755545645097",
+        "name": "Instarep.ly",
+        "appId": "6754865693",
+        "joinUrl": "https://testflight.apple.com/join/Ns325Taf"
+      },
       "never": ["play", "parity"],
       "executor": "cloudflare",
       "macRelay": true,
@@ -544,6 +552,11 @@
           "hour": 10,
           "minBetaHours": 48,
           "holdHours": 4
+        },
+        "launch": {
+          "channelId": "1498086782556962898",
+          "name": "imghost",
+          "storeUrl": "https://apps.apple.com/app/id6758588596"
         }
       },
       "never": ["play", "parity"],
@@ -820,6 +833,12 @@
       }
     },
     "codybontecou/screentime.md": {
+      "betas": {
+        "channelId": "1498086721794084975",
+        "name": "screentime.md",
+        "appId": "6841074668",
+        "appStore": true
+      },
       "off": [
         "aeo"
       ],
@@ -982,7 +1001,7 @@
         ],
         "requireCi": true,
         "indexNow": "$HOME/.local/bin/indexnow submit --host thumble.io --key-dir apps/website --confirm",
-        "notes": "Site source: apps/website, hand-written HTML (Cloudflare Pages deploys main through website.yml). Read apps/website/README.md first. New guide: copy the structure of apps/website/guides/iphone-controller-mac.html to guides/<slug>.html (or compare/<slug>.html): title, description, canonical and og tags, JSON-LD, the inline styles with native.css last, the shared header and footer, one h1, a lede that answers the question, a table of contents and related guides. Then add a guide-card link in guides.html, a <url> with lastmod in sitemap.xml, the route in the pages set in attribution.mjs, and run node apps/website/build-markdown.mjs apps/website (it regenerates functions/_markdown.js; commit it, and never edit it or any other file under functions/ by hand). In attribution.mjs change nothing but that list. npm run website:test enforces this, and that every guide links the App Store page https://apps.apple.com/app/thumble-phone-gamepad/id6826421489; also link Google Play (com.thumble.android) and /download for the receiver. Facts: Thumble is a phone game controller for games on a computer that support a controller; World of Warcraft (ConsolePort) is one integration, not the product, so general copy stays game-neutral and WoW pages say they are about WoW. The controller and receiver are free. It doesn't stream video and doesn't run the game on the phone; Windows and Linux receivers are previews. Never say a game works with it unless the repository records a test of that game: say it needs controller support. English only: leave /zh-hans/ alone."
+        "notes": "Site source: apps/website, hand-written HTML (Cloudflare Pages deploys main through website.yml). Read apps/website/README.md first. New guide: copy the structure of apps/website/guides/iphone-controller-mac.html to guides/<slug>.html (or compare/<slug>.html): title, description, canonical and og tags, JSON-LD, the inline styles with native.css last, the shared header and footer, one h1, a lede that answers the question, a table of contents and related guides. Then add a guide-card link in guides.html, a <url> with lastmod in sitemap.xml, the route in the pages set in attribution.mjs, and run node apps/website/build-markdown.mjs apps/website (it regenerates functions/_markdown.js; commit it, and never edit it or any other file under functions/ by hand). In attribution.mjs change nothing but that list. npm run website:test enforces this, and that every guide links the App Store page https://apps.apple.com/app/thumble-phone-gamepad/id6826421489; also link Google Play (com.thumble.android) and /download for the receiver. Facts: Thumble is a phone game controller for games on a computer that support a controller; World of Warcraft (ConsolePort) is one integration, not the product, so general copy stays game-neutral and WoW pages say they are about WoW. The receiver is free; playing needs a plan (Weekly or Yearly with a 7-day free trial, or Lifetime), so never call the controller or app free. It doesn't stream video and doesn't run the game on the phone; Windows and Linux receivers are previews. Never say a game works with it unless the repository records a test of that game: say it needs controller support. English only: leave /zh-hans/ alone."
       },
       "parity": {"mode": "shared", "ios": ["apps/mobile/modules/tapping-link/ios"], "android": ["apps/mobile/modules/tapping-link/android"], "shared": ["apps/mobile/src", "apps/mobile/App.js", "apps/mobile/app.json", "apps/mobile/plugins", "apps/mobile/modules/tapping-link/index.js", "packages/controller"], "notes": "Family plans are iOS-only in code (familyAvailable in apps/mobile/src/purchases/core.js). That's a store and product decision, so report it only with needsOwner. The receivers, the desktop workspace, the cloud and downloads Workers, the addon and the website aren't compared. Mobile store builds ship by hand: a fix's PR says it needs one."},
       "executor": "cloudflare",
@@ -1049,7 +1068,12 @@
         "everyHours": 24,
         "holdMinutes": 60,
         "fastLane": { "skipPaths": ["apps/receiver/", "apps/receiver-desktop/", "apps/website/", "apps/cloud/", "apps/downloads/", "addons/"] },
-        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 }
+        "production": { "weekday": 2, "hour": 10, "minBetaHours": 48, "holdHours": 4 },
+        "launch": {
+          "channelId": "1530705367950954597",
+          "name": "Thumble",
+          "storeUrl": "https://apps.apple.com/app/thumble-phone-gamepad/id6826421489"
+        }
       },
       "playTrain": {
         "packageName": "com.thumble.android",

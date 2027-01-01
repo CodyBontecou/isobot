@@ -14,11 +14,19 @@ interface FakeBuild { id: string; number: string; version: string; uploaded: str
 /** App Store Connect's GET /v1/builds envelope, as asc api prints it. */
 class FakeAsc {
   builds: FakeBuild[] = [];
+  /** App Store versions on sale; Apple lists replaced ones too. */
+  live: { version: string; whatsNew?: string; promo?: string }[] = [];
   calls: string[][] = [];
   error = "";
   run = async (args: string[]) => {
     this.calls.push(args);
     if (this.error) return { ok: false, stdout: "", stderr: this.error };
+    if (args[2].endsWith("/appStoreVersions")) {
+      return { ok: true, stderr: "", stdout: JSON.stringify({
+        data: this.live.map(v => ({ id: v.version, attributes: { versionString: v.version }, relationships: { appStoreVersionLocalizations: { data: [{ id: `s-${v.version}` }] } } })),
+        included: this.live.map(v => ({ id: `s-${v.version}`, attributes: { locale: "en-US", whatsNew: v.whatsNew ?? null, promotionalText: v.promo ?? null } })),
+      }) };
+    }
     const data = this.builds.map(b => ({
       id: b.id, type: "builds", attributes: { version: b.number, uploadedDate: b.uploaded },
       relationships: {
@@ -91,18 +99,60 @@ function setup(repo: Partial<RunnerConfig["repos"][string]> = {}) {
 test("every app with a channel and a store gets beta posts; settings default from train and aso", () => {
   const config = testConfig();
   const apps = betaApps(config);
-  for (const repo of ["health-md", "GitSync.md", "whereday", "vox.md"]) assert.ok(apps.some(a => a.repo === repo), `${repo} has beta posts`);
+  for (const repo of ["health-md", "GitSync.md", "whereday", "vox.md", "Thumble", "imghost", "Instarep.ly", "screentime.md"]) assert.ok(apps.some(a => a.repo === repo), `${repo} has beta posts`);
   const vox = apps.find(a => a.repo === "vox.md")!;
   assert.equal(vox.appId, "6758967337");
   assert.equal(vox.packageName, "md.vox.android");
   assert.equal(vox.name, "Vox.md");
   assert.equal(vox.joinUrl, "https://testflight.apple.com/join/dQXXSTxv");
+  // No train: the repo's own betas block names the app and its channel.
+  const insta = apps.find(a => a.repo === "Instarep.ly")!;
+  assert.equal(insta.appId, "6754865693");
+  assert.equal(insta.name, "Instarep.ly");
+  // Only screentime.md asks for App Store posts here; trains post their own.
+  assert.deepEqual(apps.filter(a => a.storeAppId).map(a => a.repo), ["screentime.md"]);
   // No channel, no posts.
-  assert.ok(!apps.some(a => a.repo === "Instarep.ly"));
+  assert.ok(!apps.some(a => a.repo === "pocketcut"));
   config.repos["codybontecou/vox.md"].betas = { play: false };
   assert.equal(betaApps(config).find(a => a.repo === "vox.md")!.packageName, undefined);
   config.repos["codybontecou/vox.md"].betas = { enabled: false };
   assert.ok(!betaApps(config).some(a => a.repo === "vox.md"));
+});
+
+const STORE_ONLY = { train: undefined, aso: undefined, betas: { channelId: CHANNEL, name: "App", appId: "123456", testflight: false, appStore: true } };
+
+test("an app without a train gets its App Store versions posted, the first one included", async () => {
+  const { betas, asc, posts, staff, store } = setup(STORE_ONLY);
+  await betas.tick(true);
+  assert.equal(posts.length, 0);
+  asc.live = [{ version: "1.0", promo: "Screen time as Markdown." }];
+  await betas.tick(true);
+  await betas.tick(true);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].channel, CHANNEL);
+  assert.match(posts[0].text, /^# 🎉 App 1\.0 is out\n\nScreen time as Markdown\.\n\n📲 Get it on the App Store: <https:\/\/apps\.apple\.com\/app\/id123456>$/);
+  assert.match(staff[0], /\*\*App 1\.0\*\* is on the App Store/);
+  assert.match(store.cursor("discord-post:owner/app")!, /1\.0 on the App Store/);
+  asc.live = [{ version: "1.9", whatsNew: "Old" }, { version: "1.10", whatsNew: "Faster exports." }, { version: "1.0" }];
+  await betas.tick(true);
+  assert.equal(posts.length, 2);
+  assert.match(posts[1].text, /App 1\.10 is out[\s\S]*Faster exports\.[\s\S]*Update on the App Store/);
+});
+
+test("an App Store version already out isn't posted, and without appStore none is read", async () => {
+  const on = setup(STORE_ONLY);
+  on.asc.live = [{ version: "2.0", whatsNew: "x" }];
+  await on.betas.tick(true);
+  await on.betas.tick(true);
+  assert.equal(on.posts.length, 0);
+  const off = setup();
+  await off.betas.tick(true);
+  assert.ok(!off.asc.calls.some(c => c[2].includes("appStoreVersions")));
+});
+
+test("switched off, an app gets no beta posts", () => {
+  const { config } = setup({ off: ["discordPosts"] });
+  assert.deepEqual(betaApps(config), []);
 });
 
 test("Play names and tracks read the way testers know them", () => {

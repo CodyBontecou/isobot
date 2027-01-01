@@ -48,6 +48,9 @@ export const NEEDS: Record<SwitchArea, string> = {
   i18n: "an i18n block",
   tests: "an experiments block (its site and how to read results)",
   jobs: "a jobReview block (its site and queue)",
+  discordRead: "its category on the Discord server in discordCategories",
+  discordPosts: "its updates channel's id, in train.launch or (without a release train) in betas",
+  discordOverview: "a train with train.launch, and its overview channel's id in train.overview",
 };
 
 /** Areas that act on something the app itself has to have built first, so they're only offered where they're set up. */
@@ -58,7 +61,11 @@ export const BUILT_IN: Partial<Record<SwitchArea, string>> = {
 
 /** Why `area` can't be turned on for an app that doesn't have it, or null when it can. */
 export function whyNever(policy: Partial<RepoPolicy> | undefined, area: SwitchArea): string | null {
-  return BUILT_IN[area] ?? (policy?.never?.includes(area) ? "it doesn't fit this app" : null);
+  const never = (a: SwitchArea) => Boolean(policy?.never?.includes(a));
+  if (BUILT_IN[area] || never(area)) return BUILT_IN[area] ?? "it doesn't fit this app";
+  if (area === "discordPosts" && never("ios") && never("play")) return "it has no app releases to post";
+  if (area === "discordOverview" && never("ios")) return "it's updated by App Store releases, and this has none";
+  return null;
 }
 
 /** What to ask the owner for when an area is set up; isobot looks for the rest itself. */
@@ -67,6 +74,7 @@ export const ASKS: Record<SwitchArea, string> = {
   aso: "App Store id or Play package", pricing: "App Store id or Play package", growth: "App Store id or Play package", ads: "App Store id",
   security: "anything to know", crashes: "App Store id or Play package", parity: "anything to know", e2e: "anything to know",
   i18n: "anything to know", tests: "site, e.g. example.com", jobs: "site, e.g. example.com",
+  discordRead: "its category on the server", discordPosts: "channel id", discordOverview: "channel id",
 };
 
 /** The mode a set-up area is in, and those it can be switched between, in Space's order. */
