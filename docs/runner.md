@@ -64,6 +64,7 @@ doesn't propose your whole backlog.
 | --- | --- |
 | `status` | Whether the runner is alive (heartbeat), what it's building, pauses, recent jobs |
 | `queue [--json \| --watch [seconds]]` | What's building, queued (in start order), waiting on CI or review, and failed in the last 48 h, on every runner. `--watch` redraws it and reports to the terminal tab ([in Rex](#the-queue-in-rex)) |
+| `managed scan <owner/repo> [--json]` | What isobot can work out about an app, and what each area still needs ([Managed apps](#managed-apps)) |
 | `managed [--json \| --watch [seconds]]` | Every app and site isobot manages, by area, with what needs you ([Managed apps](#managed-apps)) |
 | `job <approve \| stop \| retry \| dismiss> <repo#n>` | The board's task buttons from the terminal: the same label change, on the job's timeline |
 | `pause` / `resume` | Stop or restart claiming new work |
@@ -160,6 +161,11 @@ branch up to date if `main` moved) and one save has to merge before the next.
 - **Adding an app** takes `owner/repo` or a GitHub link, checks isobot can read it (its GitHub App has to be installed
   there), and suggests a test command from what's in its root. It starts at `"autonomy": "pr"`: isobot opens PRs and you
   merge them. This repository is public, so a private app's name becomes public with it.
+
+**Scanning an app** ([appScan.ts](../runner/src/appScan.ts)). `runner managed scan <owner/repo>` shows what isobot can work out
+by itself: the store apps (an id in the code counts when the store account has an app with it), the site (a home page that names its own
+address), StoreKit files, recorded tests, Discord channels and a test command, then which areas are ready and what the others need. It works
+for apps that aren't managed yet, and changes nothing. `--json` prints the facts.
 
 ##### Discord columns
 

@@ -78,6 +78,8 @@ import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
 import { fileSetups, followEdit, lookUp, openEdit, openSetups, saveEdits, type ManagedEdit, type SetupEdit } from "./managedEdit.js";
+import { ascApps, playApps, scanApp, scanText } from "./appScan.js";
+import { LAYOUT_KEY, type DiscordLayout } from "./discordRecords.js";
 import { managedSnapshot, managedText, runManagedTui, type ManagedEditor } from "./managedView.js";
 import { describeEvent } from "./events.js";
 import { MacActions } from "./macActions.js";
@@ -2249,6 +2251,9 @@ const HELP = `isobot runner
                       pricing, security…): what it may do there, when it last ran, and what needs you. Reads what the
                       runner already keeps. --watch is a full-screen view that re-reads every 30 s by default
                       (Rex: "isobot: Managed Apps", runner/rex/isobot.lua)
+  managed scan <owner/repo> [--json]
+                      What isobot can work out about an app by itself (store ids, site, tests, Discord), and what each
+                      area still needs. Changes nothing
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
                       lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
@@ -2409,6 +2414,25 @@ function managedEditor(rt: Runtime): ManagedEditor | undefined {
   };
 }
 
+/** `managed scan`: reads a repository and the store accounts' app lists (appScan.ts). */
+async function scanCommand(rt: Runtime, args: string[]): Promise<void> {
+  const { fileAt, treePaths } = rt.github;
+  if (!fileAt || !treePaths) throw new Error("this GitHub client can't read files");
+  const list = async (command: string, commandArgs: string[], env: Record<string, string> = {}) => {
+    const r = await run(command, [...commandArgs, "--paginate", "--output", "json"], { cwd: rt.env.home, env: workerEnv(env), timeoutMs: 120_000, maxBytes: 8 * 1024 * 1024 });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(0, 200) || `${command} failed`);
+    return JSON.parse(r.stdout) as unknown;
+  };
+  const config = loadConfig();
+  const facts = await scanApp({
+    github: rt.github as Parameters<typeof scanApp>[0]["github"], config,
+    discord: JSON.parse(rt.store.cursor(LAYOUT_KEY) || "null") as DiscordLayout | null,
+    appStore: async () => ascApps(await list("asc", ["apps", "list"], { ASC_READ_ONLY: "1" })),
+    play: async () => playApps(await list("gplay", ["apps", "list"])),
+  }, args.find(a => !a.startsWith("--")) ?? "");
+  console.log(args.includes("--json") ? JSON.stringify(facts, null, 2) : scanText(facts, config));
+}
+
 /** Opens a link from a terminal view: in Rex, on the device whose app shows the tab; elsewhere, on this Mac. */
 function openLink(url: string): void {
   const viaRex = process.env.REX_BLOCK ? spawnSync("rex", ["open", url], { timeout: 15_000 }).status === 0 : false;
@@ -2497,6 +2521,7 @@ async function main(): Promise<void> {
     }
     case "managed": {
       const args = process.argv.slice(3);
+      if (args[0] === "scan") return scanCommand(rt, args.slice(1));
       // Read afresh, so a saved change shows once this checkout has it.
       const read = () => managedSnapshot(loadConfig(), rt.store);
       if (args.includes("--json")) return console.log(JSON.stringify(read(), null, 2));
