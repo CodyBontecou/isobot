@@ -112,8 +112,8 @@ command-palette actions (also `rex do <name>`, or bind a key with `rex.bind`):
 
 `runner managed --watch` (`runner/src/managedView.ts`) answers "what does isobot look after, and is it going well?".
 The grid has a row per configured repository and a column per area: builds, App Store and Play releases, SEO, AEO (AI
-answers), websites, ASO, pricing, growth, Apple Ads, security, crashes, parity, nightly e2e, translations, experiments
-and the job board. Tab turns it round: each area with the apps under it. The selected cell is spelled out at the bottom:
+answers), websites, ASO, pricing, growth, Apple Ads, security, crashes, parity, nightly e2e, translations, experiments,
+the job board and Discord ([below](#discord-columns)). Tab turns it round: each area with the apps under it. The selected cell is spelled out at the bottom:
 what isobot may do there, its last and next run, what it found, and what to do when it's stuck.
 
 | Mark | Means |
@@ -129,7 +129,7 @@ what isobot may do there, its last and next run, what it found, and what to do w
 | - | Can't be on here: the area is in the app's `never` list (Google Play for an app without Android), or the site has nothing for it to work on (A/B tests, a job board) |
 
 Under 80 columns (a phone) the names get shorter and the grid scrolls sideways: swipe, `[` and `]`, or tap the
-`‹ 1–5/17 ›` in its corner. The detail wraps instead of being cut, and the keys are buttons to tap.
+`‹ 1–5/21 ›` in its corner. The detail wraps instead of being cut, and the keys are buttons to tap.
 
 Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
 the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
@@ -160,6 +160,19 @@ branch up to date if `main` moved) and one save has to merge before the next.
 - **Adding an app** takes `owner/repo` or a GitHub link, checks isobot can read it (its GitHub App has to be installed
   there), and suggests a test command from what's in its root. It starts at `"autonomy": "pr"`: isobot opens PRs and you
   merge them. This repository is public, so a private app's name becomes public with it.
+
+##### Discord columns
+
+| Column | Shows | Switched off |
+| --- | --- | --- |
+| `#chan`, Discord channels | The app's category on the server and its channels. Needs you when `discordCategories` has no name that's on the server, such as after a rename: isobot then reads nothing there | Not a switch: channels are made on Discord, or by isobot when you ask in the staff chat |
+| `#read`, Discord reading | When triage last read those channels, and how old the newest message from a person is | Triage skips them. Back on, it starts from then; what was said meanwhile isn't triaged |
+| `#posts`, Discord updates | The last beta or App Store version posted in the updates channel, and the next one waiting | No beta or launch posts. The overview message still follows releases |
+| `#about`, Discord overview | The version the [overview message](#app-overview-channel) shows | The message stays as it is |
+
+Each triage pass records the server's layout and what it read, and the train and beta posts record what they posted
+([discordRecords.ts](../runner/src/discordRecords.ts)), so the view asks Discord nothing. Space on a column that isn't set up
+fills in the channel or category when the server has the usual one (`#updates`, `#overview`, a category named after the repository).
 
 Tests that use the shipped config as a fixture load it with `loadSetup` (testing.ts), which ignores the switches, so
 switching something off can't fail the CI it has to pass.

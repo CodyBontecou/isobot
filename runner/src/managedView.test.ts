@@ -238,10 +238,58 @@ test("every square can be used, or shows - and says why", () => {
   assert.match(no.message, /can't be turned on/);
   assert.match(managedDetail(snap, { repo: SITE, area: "play", mode: "apps", top: 0 }, { width: 100, color: false, now })[1], /^- Can't be turned on here/);
   for (const t of snap.things) for (const a of snap.areas) {
-    if (a.id === "builds") continue;
+    if (a.id === "builds" || a.id === "discord") continue;
     const r = toggleEdit(snap, [], { repo: t.repo, area: a.id });
     assert.equal(Boolean(r.edits.length || r.ask), !t.never[a.id as keyof typeof t.never], `${t.name} ${a.id}`);
   }
+});
+
+const LAYOUT = JSON.stringify({ at: "2026-12-30T14:50:00", guild: "9", sections: [
+  { name: "APP", channels: [{ id: "111111111111111111", name: "updates" }, { id: "111111111111111112", name: "overview" }, { id: "111111111111111113", name: "help" }] },
+] });
+const discordCells = (change: (c: RunnerConfig) => void, fill: (s: Store) => void = () => {}) => {
+  const c = config();
+  c.discordCategories = { app: APP };
+  change(c);
+  const store = new Store(":memory:");
+  store.setCursor("discord-layout", LAYOUT);
+  fill(store);
+  const snap = managedSnapshot(c, store, now);
+  return { snap, ...thing(snap).cells };
+};
+
+test("the Discord columns show the app's channels, when they were read and the last post", () => {
+  const at = "2026-12-30T14:50:00";
+  const { discord, discordRead, discordPosts } = discordCells(c => { c.betas = {}; c.repos[APP].betas = { channelId: "111111111111111111" }; }, s => {
+    s.setCursor(`discord-read:${APP}`, JSON.stringify({ at, newest: "2026-12-28T14:00:00", failed: [] }));
+    s.setCursor(`discord-post:${APP}`, JSON.stringify({ at, what: "1.2 beta on TestFlight (build 7)" }));
+  });
+  assert.deepEqual([discord!.state, discord!.note], ["on", "#updates, #overview, #help"]);
+  assert.deepEqual([discordRead!.state, discordRead!.url], ["on", "https://discord.com/channels/9/111111111111111113"]);
+  assert.match(discordRead!.note!, /newest message 2d ago/);
+  assert.deepEqual([discordPosts!.state, discordPosts!.target], ["on", "#updates"]);
+  assert.match(discordPosts!.note!, /1\.2 beta on TestFlight/);
+});
+
+test("Discord trouble says what's wrong", () => {
+  const { discordRead, discordPosts } = discordCells(c => { c.betas = {}; c.repos[APP].betas = { channelId: "333333333333333333" }; },
+    s => s.setCursor(`discord-read:${APP}`, JSON.stringify({ at: "2026-12-30T14:50:00", newest: null, failed: ["help"] })));
+  assert.match(discordRead!.problem!, /couldn't read #help/);
+  assert.match(discordPosts!.problem!, /isn't on the server/);
+  const late = discordCells(() => {}, s => s.setCursor(`discord-read:${APP}`, JSON.stringify({ at: "2026-12-27T14:50:00", newest: null, failed: [] })));
+  assert.equal(late.discordRead!.state, "stopped");
+});
+
+test("a category isobot doesn't know is flagged, and Space on reading starts from its name", () => {
+  const { snap, discord, discordRead } = discordCells(c => { c.discordCategories = { "old name": APP }; });
+  assert.equal(discord!.state, "you");
+  assert.match(discord!.problem!, /old name, not APP/);
+  assert.equal(discordRead, undefined, "nothing is read there, so it isn't on");
+  assert.equal(toggleEdit(snap, [], { repo: APP, area: "discordRead" }).ask!.text, "APP");
+  assert.equal(toggleEdit(snap, [], { repo: APP, area: "discordOverview" }).ask!.text, "#overview 111111111111111112");
+  assert.match(toggleEdit(snap, [], { repo: APP, area: "discord" }).message, /managed on Discord/);
+  const gone = discordCells(c => { c.discordCategories = { elsewhere: SITE }; });
+  assert.match(thing(gone.snap, SITE).cells.discord!.problem!, /no category named elsewhere/);
 });
 
 test("an app being added has its own row, and staged views fit every pane", () => {

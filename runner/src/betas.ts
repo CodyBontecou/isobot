@@ -2,6 +2,7 @@ import type { AscRun } from "./analytics.js";
 import { policyFor, type RunnerConfig } from "./config.js";
 import type { GoogleJson } from "./crashes.js";
 import { PUBLISHER_SCOPE } from "./google.js";
+import { recordDone, recordFailed } from "./discordRecords.js";
 import { cleanNotes, launchMessage, type BetaWhere } from "./launch.js";
 import type { Store } from "./store.js";
 import { BETA_LIVE_STATES, trainKey, type BetaBuild } from "./train.js";
@@ -191,11 +192,13 @@ export class BetaPosts {
         return `${label}: post failed (${(error as Error).message.slice(0, 200)}); trying again next pass`;
       }
       store.setCursor(key, JSON.stringify({ mark: candidate.mark } satisfies Mark));
+      recordFailed(store, "post", `${app.owner}/${app.repo}`, `couldn't post the ${candidate.version} beta: ${(error as Error).message}`);
       await this.deps.notify(`⚠️ Couldn't post the **${app.name} ${candidate.version}** beta in <#${app.channelId}>: ${(error as Error).message.slice(0, 300)}`).catch(() => undefined);
       return `${label}: gave up posting ${candidate.version} (${candidate.build})`;
     }
     store.setCursor(key, JSON.stringify({ mark: candidate.mark } satisfies Mark));
     const where = source === "play" ? `on Google Play for ${candidate.where.track} (version code ${candidate.build})` : `on TestFlight (build ${candidate.build})`;
+    recordDone(store, "post", `${app.owner}/${app.repo}`, `${candidate.version} beta ${where}`, this.now());
     store.event(null, "beta_post", `${app.owner}/${app.repo} ${candidate.version} ${where}`);
     await this.deps.notify(`📣 **${app.name} ${candidate.version}** beta is ${where}; the post is in <#${app.channelId}>.`).catch(() => undefined);
     return `${label}: posted ${candidate.version} (${candidate.build})`;
