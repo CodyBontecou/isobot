@@ -17,6 +17,7 @@ import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
 import { parityTask } from "./parity.js";
 import { siteAuditTask } from "./siteAudit.js";
+import { failureReviewTask } from "./failureReview.js";
 import { experimentTask } from "./experiments.js";
 import { growthTask } from "./growth.js";
 import type { DiffStat } from "./git.js";
@@ -1269,6 +1270,9 @@ export class Pipeline {
     // A parity audit drift: build the feature the other platform has, the target platform's way.
     const parity = parityTask(issue.body);
     if (parity) task = [task, parity].join("\n\n");
+    // A repeated check failure: confirm the cause first, and never loosen the check.
+    const failureReview = failureReviewTask(issue.body);
+    if (failureReview) task = [task, failureReview].join("\n\n");
     // A growth bet: build that one change, so its effect can be measured.
     const growth = growthTask(issue.body);
     if (growth) task = [task, growth].join("\n\n");

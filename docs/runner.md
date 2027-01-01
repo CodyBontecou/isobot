@@ -189,7 +189,7 @@ when it's on disk and nothing is building in it, else `~/dev/<repo>`, else `~/de
 your own Claude sign-in and none of the runner's tokens. `--print` shows the command and prompt instead of opening it.
 
 Each job shows where its issue came from: `discord`, `discord dm`, `email`, `vox`, `app store`, `scrawl`, `tree` and
-`chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `site audit`, `seo`, `content`,
+`chat` for what people sent in; `isobot` (the reviewer's follow-ups), `crash`, `security`, `failure review`, `site audit`, `seo`, `content`,
 `pricing` and `release` for what isobot's own audits and trains filed; `github` for an issue opened on GitHub by the
 owner (or a Claude session on their account), and `@login` for anyone else's. It's read from the issue once
 ([origin.ts](../runner/src/origin.ts)) and kept in `queue-origins.json` beside the runner's state.
@@ -1677,6 +1677,41 @@ week per repository, the new commits on other nights). New findings become `secu
 built straight away with `autoApprove`; on a public repository a code finding's details stay off the issue and
 go to the builder privately. Leaked keys to rotate show in the check-in's **Security** section. See
 [Security audit](security.md).
+
+## Failure review
+
+With a `failureReview` block, the lead runner (duty `failure-review`, [failureReview.ts](../runner/src/failureReview.ts))
+looks once a night for checks that keep failing across jobs, on every runner, and proposes one fix per cause:
+
+1. **Group.** Failed checks of the last `days` days, by repository, command and error. Failures recorded before the error
+   was kept can't be grouped; the report counts them.
+2. **Pick.** Commands whose errors, not counting the ones already filed, hit `minJobs` different jobs, costliest first. The cost is the
+   builder's fix rounds after those failures, at API prices.
+3. **Propose.** A read-only agent reads the repository and says which errors share a cause. The runner counts the jobs
+   behind each answer itself, and files an issue only when there are `minJobs` of them.
+
+| Kind | What was wrong | Where the issue goes |
+| --- | --- | --- |
+| `setup` | The runner, its devices or the machine | `runnerRepo`, or the failing repository when it's private and `runnerRepo` is public |
+| `repo` | A broken default branch, a fragile check, a flaky test | The failing repository |
+| `lesson` | A mistake builders keep making | The failing repository: a line or two for its `AGENTS.md` |
+
+Every issue is `isobot:proposed`; there's no auto-approve setting. A lesson's PR waits for you as well, since agent
+instructions are protected paths. The agent isn't asked again until an error is new or hits another job. Issues carry each
+error's one telling line, never the raw output.
+
+`failure-review` prints the repeated failures, and for each filed cause the failures before and since, without a model
+call. `failure-review sync [owner/repo]` runs one now.
+
+| `failureReview` | Default | |
+| --- | --- | --- |
+| `days` | 7 | How far back failures are grouped |
+| `minJobs` | 3 | Different jobs one cause must have hit |
+| `minConfidence` | 0.7 | Causes the agent is less sure of aren't filed |
+| `issuesPerPass` | 3 | New issues per repository and night |
+| `hours` | `[1, 7]` | Local hours it runs in |
+| `runnerRepo` | | isobot's own repository, for setup problems |
+| `repos` | all | Repositories to review |
 
 ## i18n train
 

@@ -32,6 +32,7 @@ export const DUTIES = {
   analytics: { what: "App Store, sales and Play numbers" },
   crashes: { what: "the crash audit" },
   security: { what: "the security audit" },
+  "failure-review": { what: "the nightly review of repeated check failures" },
   "site-audit": { what: "the weekly site audit" },
   "e2e-nightly": { what: "the nightly e2e regression run", mac: "boots simulators and emulators on the Mac" },
   parity: { what: "the weekly iOS/Android feature parity audit" },
