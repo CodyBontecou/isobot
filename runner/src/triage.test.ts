@@ -7,6 +7,7 @@ import { Store } from "./store.js";
 import { simpleParser } from "mailparser";
 import { chooseProposals, AppStoreSource, autoApproves, clearIssueCache, DiscordSource, emailBody, GitHubSource, triage, VoxSource } from "./triage.js";
 import { exampleConfig, FakeBuilder, FakeDiscord, FakeGitHub } from "./testing.js";
+import { sentAt } from "./discordRecords.js";
 import { reportersOf } from "./reporters.js";
 
 const channels = [
@@ -45,7 +46,7 @@ test("Discord source maps categories to repos, starts at now, then returns only 
 
   const first = await source.collect(store);
   assert.deepEqual(first.items, [], "first pass only records where to start");
-  assert.deepEqual(first.cursors, { "discord:1000000000000000002": "2000000000000000002" });
+  assert.deepEqual(Object.entries(first.cursors).filter(([key]) => key.startsWith("discord:")), [["discord:1000000000000000002", "2000000000000000002"]]);
   assert.equal(store.cursor("discord:1000000000000000002"), null, "cursors wait for triage to succeed");
   for (const [key, value] of Object.entries(first.cursors)) store.setCursor(key, value);
   assert.ok(!requests.some(r => r.includes("1000000000000000005")), "unmapped categories are skipped");
@@ -63,6 +64,28 @@ test("Discord source maps categories to repos, starts at now, then returns only 
   assert.equal(second.cursors["discord:1000000000000000002"], "2000000000000000004");
   store.setCursor("discord:1000000000000000002", "2000000000000000004");
   assert.deepEqual((await source.collect(store)).items, [], "nothing new on the next pass");
+});
+
+test("a Discord pass records the server's sections and what was read, and leaves switched-off apps alone", async () => {
+  const store = new Store(":memory:");
+  const general = "1000000000000000002";
+  const { fetcher, requests } = fakeDiscord({ [general]: [message("2000000000000000003", general, "status", "isobot"), message("2000000000000000002", general, "hi")] });
+  let on = true;
+  const source = new DiscordSource("https://pi.test", "token", { "time.md": "codybontecou/time.md" }, fetcher, undefined, () => on);
+  const { cursors } = await source.collect(store);
+  const layout = JSON.parse(cursors["discord-layout"]);
+  assert.equal(layout.guild, "1");
+  assert.deepEqual(layout.sections[0], { name: "TIME.MD", channels: [{ id: general, name: "general" }, { id: "1000000000000000003", name: "voice" }] }, "threads are left out");
+  const read = JSON.parse(cursors["discord-read:codybontecou/time.md"]);
+  assert.deepEqual([read.newest, read.failed], [sentAt("2000000000000000002"), []], "isobot's own messages don't count");
+
+  store.setCursor(`discord:${general}`, "2000000000000000002");
+  on = false;
+  requests.length = 0;
+  const off = await source.collect(store);
+  assert.deepEqual([off.items, requests.length], [[], 1], "only the channel list is asked for");
+  assert.equal(off.cursors["discord-read:codybontecou/time.md"], undefined);
+  assert.equal(store.cursor(`discord:${general}`), null, "switched back on, it starts from then");
 });
 
 test("a Discord report spread over a video and short follow-ups reaches triage as one item, with its thread's context", async () => {

@@ -1,8 +1,10 @@
 import type { AppWeek } from "./appleAds.js";
 import type { TrackerState } from "./asoHealth.js";
 import { asoApps, configuredRepos, contentRepos, policyFor, type RunnerConfig, type SwitchArea } from "./config.js";
+import { betaApps } from "./betas.js";
 import type { AiWeek } from "./content.js";
 import { nextDailyAt, nextWeeklyAt, WEEKDAYS } from "./dashboard.js";
+import { doneKey, failedKey, LAYOUT_KEY, readKey, type DiscordDone, type DiscordLayout, type DiscordRead } from "./discordRecords.js";
 import type { ExperimentsSnapshot } from "./experiments.js";
 import type { Bet } from "./growth.js";
 import { I18N_MAX_FAILED_PRS } from "./i18n.js";
@@ -84,6 +86,11 @@ export const AREAS = [
   { id: "i18n", short: "i18n", name: "Translations", what: "missing strings translated nightly" },
   { id: "tests", short: "A/B", name: "Experiments", what: "A/B tests designed, read and decided" },
   { id: "jobs", short: "Jobs", name: "Job board review", what: "listings published or rejected" },
+  // "#" marks the Discord columns.
+  { id: "discord", short: "#chan", name: "Discord channels", what: "the app's own section on the Discord server" },
+  { id: "discordRead", short: "#read", name: "Discord reading", what: "messages in the app's channels become issues" },
+  { id: "discordPosts", short: "#posts", name: "Discord updates", what: "new betas and App Store versions posted in the app's updates channel" },
+  { id: "discordOverview", short: "#about", name: "Discord overview", what: "one message about the app, kept current in its overview channel" },
 ] as const satisfies readonly Area[];
 export type AreaId = (typeof AREAS)[number]["id"];
 
@@ -99,6 +106,8 @@ export interface ManagedThing {
   never: Partial<Record<AreaId, string>>;
   /** For each switchable cell: its mode, and those Space goes through. */
   modes: Partial<Record<AreaId, { now: AreaMode; can: AreaMode[] }>>;
+  /** What's already known for setting an area up, to start the answer with. */
+  hints: Partial<Record<AreaId, string>>;
 }
 
 export interface ManagedSnapshot {
@@ -158,6 +167,8 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
   const storeApps = Object.entries(config.appStore?.apps ?? {});
   const crashesAt = store.cursor("crashes:synced");
   const pricingPaused = store.cursor("pricing:paused") === "1";
+  const discord = json<DiscordLayout>(LAYOUT_KEY);
+  const posting = config.betas ? betaApps(config) : [];
 
   const things = configuredRepos(config).map(({ owner, repo: short }): ManagedThing => {
     const repo = `${owner}/${short}`;
@@ -423,6 +434,68 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       }, every * HOUR + DAY);
     }
 
+    // Discord
+    const hints: ManagedThing["hints"] = {};
+    {
+      const link = (id: string | undefined) => (discord?.guild && id ? `https://discord.com/channels/${discord.guild}/${id}` : null);
+      const channelName = (id: string) => { const c = discord?.sections.flatMap(s => s.channels).find(x => x.id === id); return c ? `#${c.name}` : null; };
+      const gone = (id: string) => (discord && !channelName(id) ? `its channel (${id}) isn't on the server any more` : null);
+      const mapped = Object.entries(config.discordCategories ?? {}).filter(([, r]) => same(r, repo)).map(([name]) => name);
+      const sections = discord?.sections.filter(s => mapped.some(m => same(m, s.name))) ?? [];
+      // A category named after the app that discordCategories doesn't have: new, or renamed on the server.
+      const unknown = sections.length ? undefined : discord?.sections.find(s => same(s.name, short));
+      const own = sections.length ? sections : unknown ? [unknown] : [];
+      const channels = own.flatMap(s => s.channels);
+      const names = channels.map(c => `#${c.name}`).join(", ");
+      if (mapped.length || unknown) {
+        cells.discord = cell({
+          target: own.map(s => s.name).join(", ") || mapped.join(", "), mode: "its category on the server",
+          state: !discord ? "new" : sections.length ? "on" : "you", last: discord?.at, note: names || null, url: link(channels[0]?.id),
+          problem: !discord || sections.length ? null
+            : unknown ? `isobot reads nothing there: discordCategories ${mapped.length ? `has it as ${mapped.join(", ")}, not ${unknown.name}` : `doesn't have ${unknown.name}`}. Space on #read sets it up`
+            : `the server has no category named ${mapped.join(" or ")}`,
+        });
+      }
+      if (mapped.length && (!discord || sections.length)) {
+        const read = json<DiscordRead>(readKey(repo));
+        const builds = Boolean(config.autoApprove?.sources.includes("discord"));
+        cells.discordRead = cell({
+          target: names || mapped.join(", "), mode: `read every ${config.triageMinutes} min; reports become issues${builds ? ", clear ones built" : " you approve"}`,
+          last: read?.at, state: read?.failed.length ? "stopped" : "on", url: link(channels.find(c => c.name === "help")?.id ?? channels[0]?.id),
+          note: read ? (read.newest ? `newest message ${ago(read.newest, now)} ago` : "no messages from people yet") : null,
+          problem: read?.failed.length ? `couldn't read ${read.failed.map(n => `#${n}`).join(", ")} on the last pass` : null,
+        }, DAY);
+      }
+      const beta = posting.find(a => same(`${a.owner}/${a.repo}`, repo));
+      const postsIn = train?.launch?.channelId ?? beta?.channelId;
+      if (postsIn) {
+        const done = json<DiscordDone>(doneKey("post", repo));
+        const readError = beta && [beta.appId && `betapost:testflight:${beta.appId}:${beta.platform}:error`, beta.packageName && `betapost:play:${beta.packageName}:error`]
+          .map(k => (k ? store.cursor(k) : null)).find(Boolean);
+        const problem = gone(postsIn) ?? store.cursor(failedKey("post", repo)) ?? (readError ? `couldn't read the store for new betas: ${readError}` : null);
+        const what = [train?.launch ? "App Store versions" : "", beta?.appId || train?.launch && train.testflight ? "TestFlight betas" : "", beta?.packageName ? "Google Play betas" : ""].filter(Boolean);
+        const waiting = ["launch-appstore", "launch"].map(k => json<{ version: string; build?: string }>(`train:${key}:${k}`)).find(Boolean);
+        cells.discordPosts = cell({
+          target: channelName(postsIn) ?? "its updates channel", mode: `posts ${what.join(", ")}`, state: problem ? "stopped" : done ? "on" : "new",
+          last: done?.at, problem, url: link(postsIn),
+          note: [done ? `last post: ${done.what}` : "no post recorded yet", waiting ? `${waiting.version} is posted once ${waiting.build ? "testers can install it" : "it's on the App Store"}` : ""].filter(Boolean).join("; "),
+        });
+      }
+      const overview = train?.overview;
+      if (overview) {
+        const done = json<DiscordDone>(doneKey("overview", repo));
+        const problem = gone(overview.channelId) ?? store.cursor(failedKey("overview", repo));
+        cells.discordOverview = cell({
+          target: channelName(overview.channelId) ?? "its overview channel", mode: "edited after each App Store release", state: problem ? "stopped" : done ? "on" : "new",
+          last: done?.at, problem, url: link(overview.channelId), note: done ? `shows ${done.what}` : "its first message goes out with the next App Store release",
+        });
+      }
+      const suggest = (name: string) => { const c = channels.find(x => x.name === name); return c ? `#${c.name} ${c.id}` : undefined; };
+      if (unknown) hints.discordRead = unknown.name;
+      hints.discordPosts = suggest("updates");
+      hints.discordOverview = suggest("overview");
+    }
+
     const host = site?.content.site ?? policy.siteAudit?.site ?? (consoleSite && hostOf(consoleSite.site));
     const is = [
       appIds.length || train || policy.devices?.ios ? "iOS" : "",
@@ -439,7 +512,7 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
       const why = !cells[id] && isSwitchable(id) ? whyNever(policy, id) : null;
       if (why) never[id] = why;
     }
-    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never };
+    return { repo, name: short, is, cells, canAdd: canSwitchOn(live, repo).filter(a => !never[a]), modes, never, hints };
   });
 
   // The most managed first, so the apps that matter most are at the top.
@@ -606,7 +679,7 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   if (!cell) {
     const never = thing.never[area.id as AreaId];
     if (never) return [head, ...wrap(`- Can't be turned on here: ${never}. ${area.name}: ${area.what}.`, Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
-    const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `Space has isobot set it up: it needs ${NEEDS[area.id]}.`) : "";
+    const how = isSwitchable(area.id) ? (thing.canAdd.includes(area.id) ? "Space switches it on." : `Space has isobot set it up: it needs ${NEEDS[area.id]}.`) : area.id === "discord" ? "Ask isobot in the staff chat to create its category." : "";
     return [head, ...wrap(`○ Off: not set up yet. ${area.name}: ${area.what}. ${how}`.trim(), Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
   }
   const s = STATES[cell.state];
@@ -746,7 +819,7 @@ export function withEdits(snap: ManagedSnapshot, edits: readonly ManagedEdit[], 
   }
   for (const e of edits) {
     if (e.kind === "add") {
-      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
+      things.push({ repo: e.repo, name: e.repo.split("/")[1], is: ["new"], canAdd: [], modes: {}, never: { ...BUILT_IN }, hints: {}, cells: { builds: { ...blank(`builds PRs; you merge. Checks: ${e.checks.join("; ")}`), target: "issues and PRs", staged: "on", url: `https://github.com/${e.repo}` } } });
       continue;
     }
     const thing = things.find(t => t.repo === e.repo);
@@ -765,7 +838,7 @@ const MODE_TEXT: Record<AreaMode, string> = { on: "on", watch: "watch only: numb
  * last. An area that was never set up, or whose setup can't do more than watch, answers `ask`: what to ask the owner for
  * before staging its setup.
  */
-export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot, setups: readonly OpenSetup[] = []): { edits: ManagedEdit[]; message: string; ask?: { repo: string; area: SwitchArea; label: string; on?: boolean } } {
+export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[], spot: Spot, setups: readonly OpenSetup[] = []): { edits: ManagedEdit[]; message: string; ask?: { repo: string; area: SwitchArea; label: string; text?: string; on?: boolean } } {
   const { repo, area } = spot;
   const keep = (message: string) => ({ edits: [...edits], message });
   const thing = snap.things.find(t => t.repo === repo);
@@ -775,6 +848,7 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
     if (!adding) return keep("nothing selected");
     return area === "builds" ? { edits: edits.filter(e => e !== adding), message: `${repo} won't be added` } : keep("save this app first; its areas can be switched after that");
   }
+  if (area === "discord") return keep(thing.cells.discord ? "channels are managed on Discord; #read, #posts and #about switch what isobot does there" : "ask isobot in the staff chat to create its category, then Space on #read");
   if (!isSwitchable(area)) return keep("Builds is what makes an app managed, so it can't be switched off here");
   const staged = edits.find(e => e.kind !== "add" && e.repo === repo && e.area === area);
   const rest = edits.filter(e => e !== staged);
@@ -784,7 +858,7 @@ export function toggleEdit(snap: ManagedSnapshot, edits: readonly ManagedEdit[],
     if (thing.never[area]) return keep(`${name} can't be turned on for ${thing.name}: ${thing.never[area]}`);
     if (thing.canAdd.includes(area)) return { edits: [...rest, { kind: "set", repo, area, mode: "on" }], message: `${thing.name} ${name}: on; s saves` };
     if (setups.some(s => s.repo.toLowerCase() === repo.toLowerCase() && s.area === area)) return keep(`isobot is already setting up ${name} for ${thing.name}; Enter opens the task`);
-    return { ...keep(""), ask: { repo, area, label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
+    return { ...keep(""), ask: { repo, area, ...(thing.hints[area] ? { text: thing.hints[area] } : {}), label: `Set up ${name} for ${thing.name} (${ASKS[area]}; empty: isobot looks):` } };
   }
   if (onNeedsSetup(area, modes)) {
     // On comes last, so leaving its question unanswered is back at the saved mode.
@@ -1060,8 +1134,8 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
               stage(next.edits);
               message = next.message;
               if (next.ask) {
-                const { repo, area, label, on } = next.ask;
-                prompt = { label, text: "", enter: details => {
+                const { repo, area, label, text = "", on } = next.ask;
+                prompt = { label, text, enter: details => {
                   stage([...edits, { kind: "setup", repo, area, details: details.trim(), ...(on ? { on } : {}) }]);
                   message = `s saves it: a public task for isobot, in your name; you merge its PR`;
                 } };

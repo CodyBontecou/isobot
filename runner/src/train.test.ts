@@ -413,7 +413,7 @@ function launchSetup() {
     github.add(OWNER, NAME, number, title, []);
   };
   const run = async () => { for (const ship of await train.tick()) await ship; };
-  return { store, github, app, merged, run, metadata, staff, launches, inputs, advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); } };
+  return { config, store, github, app, merged, run, metadata, staff, launches, inputs, advance: (minutes: number) => { now = new Date(now.getTime() + minutes * 60_000); } };
 }
 
 test("model-written notes show on the ship issue, become What's New, and post to the app's channel once live", async () => {
@@ -457,6 +457,24 @@ test("model-written notes show on the ship issue, become What's New, and post to
   t.advance(60);
   await t.run();
   assert.equal(t.launches.length, 1, "posted once");
+});
+
+test("with Discord posts switched off nothing is posted, but the overview message still follows the version", async () => {
+  const live = async (off: RunnerConfig["repos"][string]["off"]) => {
+    const t = launchSetup();
+    t.config.repos[REPO].off = off;
+    t.config.repos[REPO].train!.overview = { channelId: "222222222222222222" };
+    t.store.setCursor(`train:${REPO}:launch`.toLowerCase(), JSON.stringify({ version: "3.0.1", notes: { headline: "", items: [], whatsNew: "x" }, jobs: [] }));
+    t.app.status = { version: "3.0.1", state: "READY_FOR_DISTRIBUTION" };
+    await t.run();
+    assert.equal(t.store.cursor(`train:${REPO}:launch`.toLowerCase()), "");
+    const done = (kind: string) => Boolean(t.store.cursor(`discord-${kind}:${REPO}`.toLowerCase()));
+    return { channels: t.launches.map(l => l.channel), post: done("post"), overview: done("overview"), announced: t.staff.some(s => s.includes("launch post is in")) };
+  };
+  assert.deepEqual(await live(undefined), { channels: [CHANNEL, "222222222222222222"], post: true, overview: true, announced: true });
+  assert.deepEqual(await live(["discordPosts"]), { channels: ["222222222222222222"], post: false, overview: true, announced: false });
+  assert.deepEqual(await live(["discordOverview"]), { channels: [CHANNEL], post: true, overview: false, announced: true });
+  assert.deepEqual(await live(["discordPosts", "discordOverview"]), { channels: [], post: false, overview: false, announced: false });
 });
 
 test("a version replaced before going live gets no launch post", async () => {

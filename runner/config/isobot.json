@@ -128,6 +128,7 @@
   "fastLand": true,
   "prSweep": { "autoLand": 8 },
   "discordCategories": {
+    "screentime.md": "codybontecou/screentime.md",
     "time.md": "codybontecou/screentime.md",
     "health.md": "codybontecou/health-md",
     "gitsync.md": "codybontecou/GitSync.md",
