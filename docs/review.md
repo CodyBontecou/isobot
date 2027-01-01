@@ -20,7 +20,8 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
    - The `checks` event keeps the error, the end of the output and `cause: "setup"`, so causes can be counted:
      `SELECT json_extract(data, '$.cause'), count(*) FROM events WHERE kind = 'checks' AND detail = 'failed' GROUP BY 1`.
 
-   Health.md's Android check is why: 39 failures in 13 jobs (to 2027-01-01), none traced to the change being built.
+   Health.md's Android check is why: 67 failures in 25 jobs (to 2027-01-01). Of the 39 on the Mac mini, none was traced
+   to the change being built; the others weren't looked into.
 2. **Review.** A read-only reviewer judges the change and sorts what it finds:
    - **Important** (`concerns`): problems this change introduces that the builder can fix. Each names the file and
      line, and the class of bug with every place it occurs, so one round fixes all of them. Only these earn a round.

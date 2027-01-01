@@ -5,8 +5,8 @@ import type { CheckReport } from "./policy.js";
 /**
  * What a failed runner check says about the setup before it costs a builder round.
  *
- * Health.md's Android check failed 39 times in 13 jobs (2026-11-29 to 2027-01-01) and no failure was traced to the
- * change being built: mostly no emulator attached, then a leftover app signed with another key. Each one still went
+ * Health.md's Android check failed 67 times in 25 jobs on all runners (2026-11-22 to 2027-01-01). Of the 39 failures on
+ * the Mac mini, none was traced to the change being built: mostly no emulator attached, then a leftover app signed with another key. Each one still went
  * to the builder, up to three times per build, and one builder rewrote the check script to get around it. So:
  * - a failure with a setup signature goes back to the queue for fresh devices first (checkRetry), a bounded number
  *   of times, and only then to the builder;
