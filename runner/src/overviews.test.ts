@@ -16,7 +16,6 @@ function setup() {
     "owner/plain": { overview: { channelId: B, appId: "2222222", name: "Plain App" } },
     "owner/none": {},
   } as unknown as RunnerConfig["repos"];
-  config.github = { ...config.github, repos: Object.keys(config.repos) } as RunnerConfig["github"];
   const live: Record<string, string[] | Error> = { "1111111": ["1.9", "1.10"], "2222222": [] };
   const calls: { channel: string; text: string; id?: string }[] = [];
   const state = { fail: false };
