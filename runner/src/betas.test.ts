@@ -105,6 +105,11 @@ test("every app with a channel and a store gets beta posts; settings default fro
   assert.ok(!betaApps(config).some(a => a.repo === "vox.md"));
 });
 
+test("switched off, an app gets no beta posts", () => {
+  const { config } = setup({ off: ["discordPosts"] });
+  assert.deepEqual(betaApps(config), []);
+});
+
 test("Play names and tracks read the way testers know them", () => {
   assert.equal(playVersion("42 (1.2.3)", "42"), "1.2.3");
   assert.equal(playVersion("1.2.3", "42"), "1.2.3");

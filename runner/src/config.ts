@@ -29,7 +29,7 @@ import type { SelfUpdateConfig } from "./selfUpdate.js";
 export type Autonomy = "off" | "pr" | "merge";
 
 /** Areas that can be switched off for one repository (RepoPolicy.off), keeping their setup; managedView.ts AREAS. */
-export const SWITCHABLE = ["ios", "play", "seo", "aeo", "site", "aso", "pricing", "growth", "ads", "security", "crashes", "parity", "e2e", "i18n", "tests", "jobs"] as const;
+export const SWITCHABLE = ["ios", "play", "seo", "aeo", "site", "aso", "pricing", "growth", "ads", "security", "crashes", "parity", "e2e", "i18n", "tests", "jobs", "discordRead", "discordPosts", "discordOverview"] as const;
 export type SwitchArea = typeof SWITCHABLE[number];
 /** Areas that can also only watch: read their numbers and report weekly, but change nothing. */
 export const WATCHABLE = ["seo", "aso", "pricing"] as const satisfies readonly SwitchArea[];
@@ -2050,6 +2050,9 @@ function withoutOff(policy: RepoPolicy): RepoPolicy {
   if (off.has("e2e")) delete out.e2eNightly;
   if (off.has("tests")) delete out.experiments;
   if (off.has("jobs")) delete out.jobReview;
+  // The train's launch block stays: it also names the app. The train asks areaOn before it posts.
+  if (off.has("discordPosts")) out.betas = { ...out.betas, enabled: false };
+  if (off.has("discordOverview") && out.train) { out.train = { ...out.train }; delete out.train.overview; }
   // Content issues already filed still build under the content policy, so the block stays.
   const still = (area: WatchArea) => off.has(area) || Boolean(policy.watch?.includes(area));
   if (still("seo") && out.content) out.content = { ...out.content, perDay: undefined, perWeek: 0 };
