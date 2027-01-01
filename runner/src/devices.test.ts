@@ -118,6 +118,8 @@ test("job emulators boot fresh and expose token-protected gRPC for argent", () =
   assert.equal(args[args.indexOf("-port") + 1], "5602");
   assert.equal(args[args.indexOf("-grpc") + 1], "8702");
   assert.ok(args.includes("-grpc-use-token"));
+  assert.ok(!args.includes("-memory"), "the template's own memory unless the repository asks for more");
+  assert.deepEqual(emulatorArgs("x", 5602, 4096).slice(-2), ["-memory", "4096"]);
 });
 
 /** A fake SDK whose emulator runs `script`, and an AVD home holding the isobot-api35 template. */
