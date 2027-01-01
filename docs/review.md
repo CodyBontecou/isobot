@@ -10,7 +10,18 @@ Code: `runner/src/builder.ts` (reviewer, verifiers), `pipeline.ts` (the loop), `
 
 ## One build
 
-1. **Checks.** The repository's runner checks pass, or failures go back to the builder (`maxFixRounds`).
+1. **Checks.** The repository's runner checks pass, or failures go back to the builder (`maxFixRounds`), sorted first
+   (`checkTriage.ts`):
+   - A failure of the setup rather than the change (the relay found no Mac or emulator slot, no device was attached, a
+     leftover app is signed with another key; `SETUP_SIGNATURES`) goes back to the queue for fresh devices, 15 minutes
+     and then 1 hour later, keeping the builder's commit and its attempts. After two retries it goes to the builder.
+   - A fix round that changed nothing and met the same error ends the fix rounds. The gate still holds the PR on the
+     failed check.
+   - The `checks` event keeps the error, the end of the output and `cause: "setup"`, so causes can be counted:
+     `SELECT json_extract(data, '$.cause'), count(*) FROM events WHERE kind = 'checks' AND detail = 'failed' GROUP BY 1`.
+
+   Health.md's Android check is why: 67 failures in 25 jobs (to 2027-01-01). Of the 39 on the Mac mini, none was traced
+   to the change being built; the others weren't looked into.
 2. **Review.** A read-only reviewer judges the change and sorts what it finds:
    - **Important** (`concerns`): problems this change introduces that the builder can fix. Each names the file and
      line, and the class of bug with every place it occurs, so one round fixes all of them. Only these earn a round.

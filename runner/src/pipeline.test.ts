@@ -447,6 +447,58 @@ test("devices that keep stopping retry the job later and keep the builder's work
   assert.deepEqual(github.merged, [100]);
 });
 
+const checkFailure = (output: string): CheckReport => ({ configured: true, passed: false, results: [{ command: "make test", ok: false, output }] });
+const dueNow = (store: unknown, id: string) => (store as { db: { prepare(sql: string): { run(...a: unknown[]): void } } }).db
+  .prepare("UPDATE jobs SET not_before = NULL WHERE id = ?").run(id);
+
+test("a check that fails on its setup retries on fresh devices, without a builder round", async () => {
+  const { github, pipeline, builder, store } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+  }, [checkFailure("scripts/ci/android.sh: line 6: ANDROID_SERIAL: Select exactly one already booted CI device")]);
+  const id = "codybontecou/time.md#60";
+  github.add(OWNER, NAME, 60, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  const job = store.get(id)!;
+  assert.equal(job.state, "queued");
+  assert.equal(job.attempts, 0, "the retry doesn't use up an attempt");
+  assert.equal(builder.reviseFeedback.length, 0, "the builder wasn't asked to fix a missing device");
+  const events = store.eventsSince(0, { jobId: id }).flatMap(e => e.data ? [e.data] : []);
+  assert.ok(events.some(d => d.type === "checks" && d.cause === "setup" && /ANDROID_SERIAL/.test(d.error ?? "")));
+  assert.ok(events.some(d => d.type === "check_retry" && d.attempt === 1));
+
+  dueNow(store, id);
+  await cycle(pipeline);
+  assert.equal(builder.implementCalls, 1, "the builder's commit is kept");
+  assert.deepEqual(github.merged, [100]);
+});
+
+test("a setup failure that outlasts its retries goes to the builder, once if nothing changes", async () => {
+  const setupFailed = checkFailure("relay: no Android emulator slot freed up in 30 minutes");
+  const { github, pipeline, builder, store, repo } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+  }, Array.from({ length: 20 }, () => setupFailed));
+  // Like the real clone: with nothing new committed, the same commit comes back.
+  repo.capture = async () => "sha1";
+  const id = "codybontecou/time.md#61";
+  github.add(OWNER, NAME, 61, "Feature", ["isobot:ready"]);
+  for (let i = 0; i < 3; i++) { await cycle(pipeline); dueNow(store, id); }
+  const events = store.eventsSince(0, { jobId: id }).flatMap(e => e.data ? [e.data] : []);
+  assert.equal(events.filter(d => d.type === "check_retry").length, 2);
+  assert.equal(events.filter(d => d.type === "check_stuck").length, 1);
+  assert.equal(builder.reviseFeedback.filter(f => /runner's check/.test(f)).length, 1, "one fix round, not three");
+  assert.equal(github.merged.length, 0, "failed checks still never merge");
+});
+
+test("fix rounds go on while the error changes", async () => {
+  const { github, pipeline, builder } = setup(config => {
+    config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };
+  }, [checkFailure("error: a is wrong"), checkFailure("error: b is wrong")]);
+  github.add(OWNER, NAME, 62, "Feature", ["isobot:ready"]);
+  await cycle(pipeline);
+  assert.equal(builder.reviseFeedback.length, 2);
+  assert.deepEqual(github.merged, [100]);
+});
+
 test("isobot:land takes over someone else's PR: its own branch, its description kept, every gate", async () => {
   const { github, pipeline, store, repo, builder } = setup(config => {
     config.repos[REPO] = { autonomy: "merge", checks: ["make test"], requireCi: false };

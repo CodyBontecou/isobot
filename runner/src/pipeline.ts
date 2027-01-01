@@ -11,6 +11,7 @@ import { checkPlatforms, CHECKS_WAIT_MS, deviceBuilds, deviceInstalls, hasDevice
 import { collectMedia, mediaMarkdown, type MediaFile } from "./media.js";
 import { EnvironmentRetryError, isTransient, TransientError, UsageLimitError } from "./errors.js";
 import { failureFeedback, formatChecks } from "./checks.js";
+import { checkEvent, checkKey, checkRetry, checkRetryNotice } from "./checkTriage.js";
 import { CONTROL_RUNNER_ID, configuredRepos, contentPolicy, outsideLimits, policyFor, reviewLimits, type Builds, type Environment, type RepoPolicy, type RunnerConfig } from "./config.js";
 import { contentEvidenceKey, CONTENT_BUILD_RULES } from "./content.js";
 import { securityTask } from "./security.js";
@@ -1598,8 +1599,7 @@ export class Pipeline {
         for (;;) {
           const checkRun = () => ex.checks(workspace!, policy.checks, { env: lease?.env, checksOn: policy.checksOn, ...(ex.remote && checkDevices.length ? { platforms: checkDevices } : {}) });
           const report = lease && checkDevices.length ? await lease.use(checkDevices, checkRun, { maxWaitMs: CHECKS_WAIT_MS }) : await checkRun();
-          store.event(job.id, "checks", report.passed ? "passed" : "failed",
-            { type: "checks", v: 1, passed: report.passed, failed: report.results.filter(r => !r.ok).map(r => r.command) });
+          store.event(job.id, "checks", report.passed ? "passed" : "failed", checkEvent(report));
           await this.deps.notifier.say(job, checksLine(report));
           // A device that went away under the checks failed them, not the code: run them again on the revived
           // device instead of sending the builder to fix something that isn't broken.
@@ -1615,6 +1615,8 @@ export class Pipeline {
       let checks = await runChecks(run.summary);
       let review: Review | undefined;
       let fixRounds = 0;
+      // The error a fix round left as it was without changing anything: another round would meet it again.
+      let stuckOn: string | null = null;
       let reviewRounds = 0;
       let pathRounds = 0;
       // Each review sees the last one and the builder's answer, so rounds converge instead of starting over.
@@ -1674,14 +1676,29 @@ export class Pipeline {
             continue;
           }
         }
-        if (!checks.passed && fixRounds < this.deps.config.builder.maxFixRounds) {
+        // The devices or the Mac failed the check, not the change: fresh devices first (bounded), then the builder.
+        const checkAgain = checks.passed ? null : checkRetry(checks, store.historyEventRecords(job.id, ALARM_EVENTS));
+        if (checkAgain) {
+          const reason = checkEvent(checks).error ?? "";
+          store.event(job.id, "check_retry", reason, { type: "check_retry", v: 1, attempt: checkAgain.attempt, reason });
+          await this.deps.notifier.say(job, checkRetryNotice(checks, checkAgain));
+          throw new EnvironmentRetryError(`a runner check failed on its setup; retry ${checkAgain.attempt} on fresh devices`, checkAgain.delayMs);
+        }
+        if (!checks.passed && fixRounds < this.deps.config.builder.maxFixRounds && checkKey(checks) !== stuckOn) {
           fixRounds++;
+          const before = { sha, key: checkKey(checks) };
           await this.feed(job, { phase: "fixing", fixRounds });
           run = await builderStep(ids => builder.revise({ cwd: workspace!, ...ids, history, task, feedback: failureFeedback(checks), devices, media: builderMedia, timeoutMinutes }));
           laterRounds.push({ label: `Check fix ${fixRounds}`, summary: run.summary });
             this.builderEvent(job, laterRounds.at(-1)!.label, run);
           sha = await commit(`Fix checks for #${issue.number}`);
           checks = await runChecks(run.summary);
+          if (!checks.passed && sha === before.sha && checkKey(checks) === before.key) {
+            stuckOn = before.key;
+            const reason = checkEvent(checks).error ?? "";
+            store.event(job.id, "check_stuck", reason, { type: "check_stuck", v: 1, round: fixRounds, reason });
+            await this.deps.notifier.say(job, `🛑 The builder changed nothing and the same check error came back, so isobot stopped the fix rounds: ${reason}`);
+          }
           continue;
         }
         // Content can't merge with files outside the site's paths, and no one will merge it by hand: the builder takes them back first.
