@@ -29,6 +29,7 @@ import { SEARCH_CONSOLE_POLL_MS, SearchConsole } from "./searchConsole.js";
 import { APPLE_ADS_POLL_MS, AppleAds, AppleAdsApi } from "./appleAds.js";
 import { PlayTrain } from "./playTrain.js";
 import { BetaPosts } from "./betas.js";
+import { Overviews } from "./overviews.js";
 import { PricingTrain } from "./pricing.js";
 import { recordBuiltFrom, recordFixedBy, ReleaseDiscovery } from "./reporterDiscovery.js";
 import { ReporterUpdates } from "./reporters.js";
@@ -195,6 +196,7 @@ interface Runtime {
   playTrain: PlayTrain | null;
   /** New TestFlight and Google Play testing builds posted in each app's Discord channel (betas.ts); off without config.betas. */
   betas: BetaPosts;
+  overviews: Overviews;
   /** isobot's own price changes on the App Store and Google Play (pricing.ts); off without config.pricing. */
   pricing: PricingTrain;
   /** Updates to the people who reported a change, once it's live (reporters.ts); off without config.reporters. */
@@ -710,6 +712,11 @@ function runtime(): Runtime {
     canPost: () => notifier.canPost,
     notify: text => notifier.discord(text),
   });
+  const overviews = new Overviews({
+    config, store, asc: analyticsAsc,
+    upsert: (channelId, content, messageId) => notifier.upsert(channelId, content, [], messageId),
+    canPost: () => notifier.canPost,
+  });
   const reporterDiscord = env.discordBot ? new DiscordApi(env.discordBot.token) : null;
   /** The version live on the App Store for a platform and its build (not the newest version, which may be in review). */
   const ascLiveVersion = async (appId: string, platform: string) => {
@@ -847,7 +854,7 @@ function runtime(): Runtime {
         },
       })
     : null;
-  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, failureReview, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
+  return { config, env, store, standby, buildsNow, decisions, github, pipeline, priorities, budget, governor, deviceBudget, sources, builder, notifier, checks, devices, relayAgent, repoFor, train, production, content, aso, analytics, sales, playAnalytics, crashes, security, failureReview, i18n, trainGate, siteAudit, nightlyE2e, parity, growth, experiments, jobReview, outcomes, reviewEval, playRollout, searchConsole, appleAds, playTrain, betas, overviews, pricing, reporters, reporterDiscovery, prSweep, issueSweep, artifacts, scrawl, tree, treeReporter, secrets, handoff, leadership };
 }
 
 /** ASO Tracker's CLI: one JSON call per tool; it starts the tracker's daemon itself when it isn't running. */
@@ -1725,12 +1732,14 @@ async function loop(rt: Runtime): Promise<void> {
           void rt.appleAds.tick().catch(error => console.warn(`[apple-ads] failed: ${(error as Error).message}`))
             .finally(() => { appleAdsRunning = false; });
         }
-        if (leads("betas") && !betasRunning && rt.budget.allowsDuty("betas") && Date.now() - lastBetas > rt.betas.everyMs() && rt.betas.enabled()) {
+        if (leads("betas") && !betasRunning && rt.budget.allowsDuty("betas") && Date.now() - lastBetas > rt.betas.everyMs() && (rt.betas.enabled() || rt.overviews.enabled())) {
           lastBetas = Date.now();
           betasRunning = true;
           // Each store's read failure is posted once and retried next pass; a failed post is retried, never thrown.
           void withUsage({ duty: "betas" }, () => rt.betas.tick()).then(lines => { for (const line of lines.filter(l => /posted|gave up/.test(l))) console.log(`[betas] ${line}`); })
             .catch(error => console.warn(`[betas] failed: ${(error as Error).message}`))
+            .then(() => rt.overviews.tick()).then(lines => { for (const line of lines.filter(l => /posted|edited|couldn't/.test(l))) console.log(`[overviews] ${line}`); })
+            .catch(error => console.warn(`[overviews] failed: ${(error as Error).message}`))
             .finally(() => { betasRunning = false; });
         }
         if (leads("reporters") && !reportersRunning && Date.now() - lastReporters > rt.reporters.everyMs() && rt.reporters.enabled()) {
@@ -2324,6 +2333,8 @@ const HELP = `isobot runner
   betas [run]
                       Print each app's newest TestFlight and Google Play testing build and whether it would be
                       posted (default), or read the stores and post new betas in each app's Discord channel now (run)
+  overviews [run]
+                      Print the message for each app's Discord overview channel (default), or post and edit them now (run)
   reporters [run]
                       Print the releases whose reporters are waiting to hear, and who (default), or take each one
                       as far as it goes now (run): check it's live, post the held updates, send those past the hold
@@ -3192,6 +3203,11 @@ async function main(): Promise<void> {
         return;
       }
       for (const line of await rt.appleAds.status()) console.log(line);
+      return;
+    }
+    case "overviews": {
+      // Prints each message without posting; `run` posts and edits now.
+      for (const line of await rt.overviews.tick(process.argv[3] === "run" ? { force: true } : { preview: true })) console.log(line);
       return;
     }
     case "betas": {

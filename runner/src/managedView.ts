@@ -482,13 +482,13 @@ export function managedSnapshot(live: RunnerConfig, store: ManagedStore, now = n
           note: [done ? `last post: ${done.what}` : "no post recorded yet", waiting ? `${waiting.version} is posted once ${waiting.build ? "testers can install it" : "it's on the App Store"}` : ""].filter(Boolean).join("; "),
         });
       }
-      const overview = train?.overview;
+      const overview = policy.overview;
       if (overview) {
         const done = json<DiscordDone>(doneKey("overview", repo));
         const problem = gone(overview.channelId) ?? store.cursor(failedKey("overview", repo));
         cells.discordOverview = cell({
-          target: channelName(overview.channelId) ?? "its overview channel", mode: "edited after each App Store release", state: problem ? "stopped" : done ? "on" : "new",
-          last: done?.at, problem, url: link(overview.channelId), note: done ? `shows ${done.what}` : "its first message goes out with the next App Store release",
+          target: channelName(overview.channelId) ?? "its overview channel", mode: "kept current with the App Store version", state: problem ? "stopped" : done ? "on" : "new",
+          last: done?.at, problem, url: link(overview.channelId), note: done ? `shows ${done.what}` : "its first message goes out once the app is on the App Store",
         });
       }
       const suggest = (name: string) => { const c = channels.find(x => x.name === name); return c ? `#${c.name} ${c.id}` : undefined; };

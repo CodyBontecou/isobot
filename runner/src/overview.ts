@@ -1,6 +1,6 @@
 import { LAUNCH_MAX_CHARS } from "./launch.js";
 
-/** What the app's `#overview` channel message is built from (train.overview in config). */
+/** What the app's `#overview` channel message is built from (a repo's `overview` in config). */
 export interface OverviewApp {
   name: string;
   version: string;
@@ -15,11 +15,11 @@ export interface OtherApp {
 }
 
 /**
- * The one standing message in an app's overview channel, edited in place after each release.
+ * The one standing message in an app's overview channel, edited in place (overviews.ts).
  * Kept under LAUNCH_MAX_CHARS by dropping the last links and sibling apps rather than the App Store link.
  */
 export function overviewMessage(app: OverviewApp, others: OtherApp[]): string {
-  const head = [`# ${app.name}`, `Current version: **${app.version}**`, app.description?.trim() ?? ""].filter(Boolean).join("\n");
+  const head = [`# ${app.name}`, `App Store version: **${app.version}**`, app.description?.trim() ?? ""].filter(Boolean).join("\n");
   const store = `📲 App Store: <${app.storeUrl}>`;
   const render = (links: number, apps: number) => {
     const linkLines = (app.links ?? []).slice(0, links).map(l => `• ${l.label}: <${l.url}>`);
