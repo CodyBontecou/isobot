@@ -37,7 +37,7 @@ import { appStoreReplier, discordReplier, emailReplier, stopChecker } from "./re
 import type { CheckReport } from "./policy.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
@@ -78,8 +78,9 @@ import { FAILED_WINDOW_MS, formatQueue, queueSnapshot, type QueueSnapshot } from
 import { OwnerGrants, ownerConfig, parseEnvFile } from "./owner.js";
 import { eventInspector, eventRef, issueSummary, jobDetails, runQueueTui } from "./queueTui.js";
 import { header, runStoresTui, storesLines, storesSnapshot } from "./storesView.js";
-import { fileSetups, followEdit, lookUp, openEdit, openSetups, saveEdits, type ManagedEdit, type SetupEdit } from "./managedEdit.js";
-import { ascApps, playApps, scanApp, scanText } from "./appScan.js";
+import { describeEdit, fileSetups, followEdit, openEdit, openSetups, saveEdits, type ManagedEdit, type SetupEdit } from "./managedEdit.js";
+import { appFill, foundLine } from "./appFill.js";
+import { ascApps, playApps, scanApp, scanText, type AppFacts } from "./appScan.js";
 import { LAYOUT_KEY, type DiscordLayout } from "./discordRecords.js";
 import { managedSnapshot, managedText, runManagedTui, type ManagedEditor } from "./managedView.js";
 import { describeEvent } from "./events.js";
@@ -306,7 +307,8 @@ function runtime(): Runtime {
   });
   // Checks execute builder-written code, so they get the same confinement as the builder's shell.
   const checks = (cwd: string, commands: string[], options: { timeoutMs?: number; sandbox: boolean; env?: Record<string, string> }) => runChecks(cwd, commands, {
-    timeoutMs: options.timeoutMs, env: options.env,
+    // Gradle needs the SDK's place even when a check boots no device (a device lease brings its own).
+    timeoutMs: options.timeoutMs, env: { ...androidHome(), ...options.env },
     sandboxProfile: options.sandbox ? sandboxProfile({ workspace: cwd, secrets: builderSecrets, personal, allowWrite: extraWrite }) : undefined,
     shimDir,
   });
@@ -2260,9 +2262,9 @@ const HELP = `isobot runner
                       pricing, security…): what it may do there, when it last ran, and what needs you. Reads what the
                       runner already keeps. --watch is a full-screen view that re-reads every 30 s by default
                       (Rex: "isobot: Managed Apps", runner/rex/isobot.lua)
-  managed scan <owner/repo> [--json]
+  managed scan <owner/repo> [--json] [--test]
                       What isobot can work out about an app by itself (store ids, site, tests, Discord), and what each
-                      area still needs. Changes nothing
+                      area still needs. Changes nothing. --test also runs the test commands it worked out
   queue [--json | --watch [seconds]]
                       What's building, queued (in the order it starts them), waiting on CI or review, and failed
                       lately, on every runner. --watch is interactive: it re-reads it (default every 5 s), ↑/↓ select
@@ -2388,7 +2390,7 @@ function managedEditor(rt: Runtime): ManagedEditor | undefined {
   const self = /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\s*$/.exec(remote)?.[1];
   const { fileAt, treePaths, commitFiles } = rt.github;
   if (!self || !fileAt || !treePaths || !commitFiles) return undefined;
-  const github = rt.github as Parameters<typeof lookUp>[0];
+  const github = rt.github as Parameters<typeof saveEdits>[0]["github"];
   const gh = async (args: string[]) => {
     const r = await run("gh", args, { cwd: LIVE_ROOT, timeoutMs: 60_000 });
     if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(0, 300) || "gh failed");
@@ -2396,7 +2398,11 @@ function managedEditor(rt: Runtime): ManagedEditor | undefined {
   };
   const deps = { github, self, gh };
   return {
-    lookUp: repo => lookUp(github, repo),
+    lookUp: async repo => {
+      const facts = await scanRepo(rt, repo);
+      return { found: foundLine(facts), checks: facts.checks, fill: appFill(facts, loadConfig()), problems: facts.problems };
+    },
+    test: (repo, commands) => testCommands(rt, repo, commands),
     pending: () => openEdit(deps),
     follow: saved => followEdit(deps, saved),
     setups: () => openSetups(deps),
@@ -2425,8 +2431,35 @@ function managedEditor(rt: Runtime): ManagedEditor | undefined {
   };
 }
 
-/** `managed scan`: reads a repository and the store accounts' app lists (appScan.ts). */
-async function scanCommand(rt: Runtime, args: string[]): Promise<void> {
+/** ANDROID_HOME for checks when this Mac has the SDK in its usual place and nothing names another. */
+function androidHome(): Record<string, string> {
+  const sdk = path.join(homedir(), "Library", "Android", "sdk");
+  return process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || !existsSync(sdk) ? {} : { ANDROID_HOME: sdk };
+}
+
+/** Runs each command on the repository's default branch in the checks' sandbox, going on after one that fails. */
+async function testCommands(rt: Runtime, name: string, commands: string[]): Promise<{ command: string; ok: boolean; output: string }[]> {
+  const [owner, short] = name.split("/");
+  const repo = rt.repoFor(owner, short);
+  const work = await repo.checkoutAt(await repo.sync(await rt.github.defaultBranch(owner, short)), `try__${Date.now()}_${process.pid}`);
+  // Started from a terminal, asset catalog builds in ~/Library/Application Support fail now and then with "Operation not
+  // permitted", sandboxed or not (measured 2027-01-01). The same builds work in the caches folder.
+  const caches = path.join(homedir(), "Library", "Caches", "isobot-try");
+  mkdirSync(caches, { recursive: true });
+  const dir = path.join(caches, path.basename(work));
+  const out: { command: string; ok: boolean; output: string }[] = [];
+  try {
+    renameSync(work, dir);
+    for (const command of commands) out.push(...(await rt.checks(dir, [command], { sandbox: true })).results);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await repo.removeWorkspace(path.basename(work)).catch(() => undefined);
+  }
+  return out;
+}
+
+/** Reads a repository and the store accounts' app lists (appScan.ts). */
+async function scanRepo(rt: Runtime, name: string): Promise<AppFacts> {
   const { fileAt, treePaths } = rt.github;
   if (!fileAt || !treePaths) throw new Error("this GitHub client can't read files");
   const list = async (command: string, commandArgs: string[], env: Record<string, string> = {}) => {
@@ -2434,14 +2467,24 @@ async function scanCommand(rt: Runtime, args: string[]): Promise<void> {
     if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().slice(0, 200) || `${command} failed`);
     return JSON.parse(r.stdout) as unknown;
   };
-  const config = loadConfig();
-  const facts = await scanApp({
-    github: rt.github as Parameters<typeof scanApp>[0]["github"], config,
+  return scanApp({
+    github: rt.github as Parameters<typeof scanApp>[0]["github"], config: loadConfig(),
     discord: JSON.parse(rt.store.cursor(LAYOUT_KEY) || "null") as DiscordLayout | null,
     appStore: async () => ascApps(await list("asc", ["apps", "list"], { ASC_READ_ONLY: "1" })),
     play: async () => playApps(await list("gplay", ["apps", "list"])),
-  }, args.find(a => !a.startsWith("--")) ?? "");
-  console.log(args.includes("--json") ? JSON.stringify(facts, null, 2) : scanText(facts, config));
+  }, name);
+}
+
+/** `managed scan`. */
+async function scanCommand(rt: Runtime, args: string[]): Promise<void> {
+  const facts = await scanRepo(rt, args.find(a => !a.startsWith("--")) ?? "");
+  const config = loadConfig();
+  const json = args.includes("--json");
+  const fill = appFill(facts, config);
+  if (!json) console.log(`${scanText(facts, config)}\n\nAdding it would set up\n  ${fill ? describeEdit(fill) : "nothing new"}`);
+  const tested = args.includes("--test") ? await testCommands(rt, facts.repo, facts.checks) : undefined;
+  if (json) return console.log(JSON.stringify({ ...facts, fill, ...(tested ? { tested } : {}) }, null, 2));
+  for (const r of tested ?? []) console.log(`${r.ok ? "✅" : "❌"} ${r.command}${r.ok ? "" : `\n${r.output}`}`);
 }
 
 /** Opens a link from a terminal view: in Rex, on the device whose app shows the tab; elsewhere, on this Mac. */

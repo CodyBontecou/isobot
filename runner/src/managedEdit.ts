@@ -19,9 +19,22 @@ import type { GitHubApi } from "./github.js";
 export type AreaMode = "on" | "watch" | "off";
 /** `on`: the area already watches, and the owner asked for it on. */
 export type SetupEdit = { kind: "setup"; repo: string; area: SwitchArea; details: string; on?: boolean };
+/**
+ * What a scan worked out for an app (appFill.ts), for every area it can set up at once. Only what the config doesn't have
+ * yet is added; an area that isn't to start now has its setup written and is listed in `off`, so Space is enough later.
+ */
+export interface FillEdit {
+  kind: "fill";
+  repo: string;
+  blocks: Partial<Pick<RepoPolicy, "pricing" | "growth" | "parity" | "siteAudit" | "e2eNightly" | "betas">>;
+  /** Its App Store id, for appStore.apps (crashes and store numbers read that). */
+  appStoreId?: string;
+  modes: Partial<Record<SwitchArea, AreaMode>>;
+}
 export type ManagedEdit =
   | { kind: "set"; repo: string; area: SwitchArea; mode: AreaMode }
   | SetupEdit
+  | FillEdit
   | { kind: "add"; repo: string; checks: string[] };
 
 export const CONFIG_PATH = "runner/config/isobot.json";
@@ -131,6 +144,24 @@ function editParsed(config: RunnerConfig, edit: ManagedEdit): void {
   if (!name) throw new Error(`${edit.repo} isn't managed`);
   if (edit.kind === "setup") throw new Error("a setup is a task, not a config change");
   const policy = config.repos[name];
+  if (edit.kind === "fill") {
+    for (const key of Object.keys(edit.blocks) as (keyof FillEdit["blocks"])[]) {
+      if (policy[key]) throw new Error(`${name} already has ${key} set up`);
+      Object.assign(policy, { [key]: structuredClone(edit.blocks[key]) });
+    }
+    if (edit.appStoreId) {
+      const apps = config.appStore?.apps;
+      if (!apps) throw new Error("the config has no appStore.apps to add it to");
+      if (apps[edit.appStoreId]) throw new Error(`App Store app ${edit.appStoreId} is already ${apps[edit.appStoreId]}'s`);
+      apps[edit.appStoreId] = name;
+    }
+    const inMode = (mode: AreaMode) => (Object.keys(edit.modes) as SwitchArea[]).filter(a => edit.modes[a] === mode);
+    const offNow = [...policy.off ?? [], ...inMode("off")];
+    const watchNow: string[] = [...policy.watch ?? [], ...inMode("watch")];
+    if (offNow.length) policy.off = SWITCHABLE.filter(a => offNow.includes(a));
+    if (watchNow.length) policy.watch = WATCHABLE.filter(a => watchNow.includes(a));
+    return;
+  }
   const off = new Set(policy.off ?? []);
   const watch = new Set<string>(policy.watch ?? []);
   const wasOff = off.delete(edit.area);
@@ -182,13 +213,20 @@ export function editConfig(text: string, edits: readonly ManagedEdit[]): string 
       // `off` and `watch` always sit first in the block, where a reader sees it before the setup it switches off.
       let block = out.slice(start, end).replace(/\n      "off": \[[^\]]*\],?/, "").replace(/\n      "watch": \[[^\]]*\],?/, "");
       if (policy.content?.perWeek !== before.repos[name].content?.perWeek) block = block.replace(/("content": \{[\s\S]*?"perWeek": )0\b/, `$1${policy.content!.perWeek}`);
-      if (policy.growth && !before.repos[name].growth) block = `\n      "growth": {},${block}`;
+      const had = before.repos[name];
+      for (const key of (Object.keys(policy) as (keyof RepoPolicy)[]).filter(k => !(k in had) && k !== "off" && k !== "watch").reverse()) {
+        block = `\n      ${JSON.stringify(key)}: ${JSON.stringify(policy[key], null, 2).replace(/\n/g, "\n      ")}${block.trim() ? "," : ""}${block}`;
+      }
       if (policy.watch) block = `\n      "watch": [${policy.watch.map(a => JSON.stringify(a)).join(", ")}]${block.trim() ? "," : ""}${block}`;
       if (policy.off) block = `\n      "off": [${policy.off.map(a => JSON.stringify(a)).join(", ")}]${block.trim() ? "," : ""}${block}`;
       out = out.slice(0, start) + block + out.slice(end);
       if ((want.i18n?.repos?.length ?? 0) > (before.i18n?.repos?.length ?? 0)) {
         out = out.replace(/(\n  "i18n": \{[\s\S]*?\n    "repos": \[)(\s*)/, (_, head: string, space: string) => `${head}${space}${JSON.stringify(name)}, `);
       }
+    }
+    if (edit.kind === "fill" && edit.appStoreId) {
+      const repo = Object.keys(before.repos).find(r => same(r, edit.repo))!;
+      out = out.replace(/(\n  "appStore": \{\s*"apps": \{)(\s*)/, (_, head: string, space: string) => `${head}${space}${JSON.stringify(edit.appStoreId)}: ${JSON.stringify(repo)}${Object.keys(before.appStore?.apps ?? {}).length ? `,${space}` : space}`);
     }
     if (!isDeepStrictEqual(JSON.parse(out), JSON.parse(JSON.stringify(want)))) throw new Error(`couldn't edit the config for ${edit.repo} cleanly; change ${CONFIG_PATH} by hand`);
   }
@@ -198,6 +236,10 @@ export function editConfig(text: string, edits: readonly ManagedEdit[]): string 
 
 export function describeEdit(edit: ManagedEdit): string {
   if (edit.kind === "add") return `Manage ${edit.repo} (isobot opens PRs, you merge)`;
+  if (edit.kind === "fill") {
+    const named = (mode: AreaMode) => (Object.keys(edit.modes) as SwitchArea[]).filter(a => edit.modes[a] === mode).join(", ");
+    return `${edit.repo}: ${[["on", "on"], ["watch", "only watching"], ["off", "set up but off"]].flatMap(([mode, text]) => named(mode as AreaMode) ? [`${text}: ${named(mode as AreaMode)}`] : []).join("; ")}`;
+  }
   if (edit.kind === "setup") return `${edit.repo}: set up ${edit.area}`;
   return `${edit.repo}: ${edit.area} ${edit.mode === "watch" ? "only watches" : edit.mode}`;
 }
@@ -223,19 +265,6 @@ export function guessChecks(paths: readonly string[], packageJson?: string): str
 }
 
 type EditGitHub = Pick<GitHubApi, "defaultBranch" | "createPull" | "ensureLabels"> & Pick<Required<GitHubApi>, "fileAt" | "treePaths" | "commitFiles">;
-
-/** Looks a repository up before it's added: that isobot can read it, and which checks it seems to have. */
-export async function lookUp(github: EditGitHub, name: string): Promise<{ checks: string[] }> {
-  const [owner, repo] = name.split("/");
-  try {
-    const branch = await github.defaultBranch(owner, repo);
-    const paths = await github.treePaths(owner, repo, branch);
-    const pkg = paths.includes("package.json") ? (await github.fileAt(owner, repo, branch, "package.json")).toString("utf8") : undefined;
-    return { checks: guessChecks(paths, pkg) };
-  } catch (error) {
-    throw new Error(`isobot can't read ${name}: ${(error as Error).message}. Check the name, and that isobot's GitHub App is installed for it`);
-  }
-}
 
 export interface SavedEdit { number: number; url: string }
 /** What became of a saved change: still going, live on main, or needing a look. */

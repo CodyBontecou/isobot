@@ -26,7 +26,10 @@ export interface AppFacts {
   e2e: number;
   workflows: string[];
   discord: { name: string; updates?: string; overview?: string } | null;
+  /** Commands that should build and test the app, worked out from its layout. Guesses until they've run (`--test`). */
   checks: string[];
+  /** Directories with each platform's own code. Empty for a cross-platform project, where they can't be told apart. */
+  code: { ios: string[]; android: string[] };
   /** What couldn't be read, so a gap isn't taken for an answer. */
   problems: string[];
 }
@@ -104,6 +107,48 @@ function pick(found: { path: string; ids: string[] }[], apps: StoreApp[] | null)
   return { project: found[0].path, ids, ...(apps ? { app: null } : {}) };
 }
 
+const dirOf = (p: string) => p.slice(0, p.lastIndexOf("/") + 1);
+const shell = (s: string) => /^[\w./@+-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+const NOT_APP = /tests?$|^(scripts?|tools?|website|site|docs|landing|artifacts)$|plugin/i;
+
+/** The unsigned simulator build for an Xcode or XcodeGen project, or null for a generated or cross-platform one. */
+export function iosBuild(project: string, text: string, paths: readonly string[]): string | null {
+  if (!IOS.test(project) || /(^|\/)gen\//.test(project)) return null;
+  const build = (name: string, scheme: string) => `xcodebuild build -project ${shell(name)} -scheme ${shell(scheme)} -destination 'generic/platform=iOS Simulator' -derivedDataPath .derived/isobot-app -quiet CODE_SIGNING_ALLOWED=NO`;
+  if (/project\.ya?ml$/.test(project)) {
+    const name = /^name:\s*["']?([^"'#\n]+?)["']?\s*(?:#.*)?$/m.exec(text)?.[1];
+    if (!name) return null;
+    const dir = dirOf(project);
+    return `${dir ? `cd ${shell(dir.slice(0, -1))} && ` : ""}PATH="$PATH:/opt/homebrew/bin" xcodegen --quiet && ${build(`${name}.xcodeproj`, name)}`;
+  }
+  const bundle = project.slice(0, -"/project.pbxproj".length);
+  const name = bundle.split("/").at(-1)!.replace(/\.xcodeproj$/, "");
+  const schemes = paths.filter(p => p.startsWith(`${bundle}/xcshareddata/xcschemes/`) && p.endsWith(".xcscheme")).map(p => p.split("/").at(-1)!.slice(0, -".xcscheme".length));
+  const scheme = schemes.length === 0 || schemes.includes(name) ? name : schemes.filter(x => !/tests?|widget|watch|mac/i.test(x)).sort((a, b) => a.length - b.length)[0];
+  return scheme ? build(bundle, scheme) : null;
+}
+
+/** `swift test` for packages near the top that have tests; the root one is guessChecks'. */
+const packageTests = (paths: readonly string[]) => paths.filter(p => /^[^/]+\/([^/]+\/)?Package\.swift$/.test(p) && paths.some(q => q.startsWith(`${dirOf(p)}Tests/`) && q.endsWith(".swift")))
+  .map(p => `swift test --package-path ${shell(dirOf(p).slice(0, -1))} --scratch-path .derived/isobot-swift-${dirOf(p).replace(/\W+/g, "-").replace(/-$/, "")}`);
+
+/** Gradle's tests for an app below the top (apps/android); guessChecks has the root and android/. */
+export function gradleTests(project: string, paths: readonly string[]): string | null {
+  if (!ANDROID.test(project) || /(^|\/)gen\//.test(project)) return null;
+  const root = paths.filter(p => /(^|\/)gradlew$/.test(p) && project.startsWith(dirOf(p))).sort((a, b) => b.length - a.length)[0];
+  if (!root || root === "gradlew" || root === "android/gradlew") return null;
+  return `cd ${shell(dirOf(root).slice(0, -1))} && ./gradlew --console=plain --no-daemon test`;
+}
+
+function codeDirs(own: readonly string[], ios: PlatformFacts | null, android: PlatformFacts | null): AppFacts["code"] {
+  if (!ios || !android || !IOS.test(ios.project) || !ANDROID.test(android.project)) return { ios: [], android: [] };
+  const gradle = dirOf(android.project).replace(/\/$/, "").split("/").slice(0, -1).join("/");
+  // The folder around an .xcodeproj, or around project.yml.
+  const root = dirOf(ios.project.replace(/\/project\.pbxproj$/, ""));
+  const dirs = new Set(own.filter(p => p.endsWith(".swift") && p.startsWith(root) && !(gradle && p.startsWith(`${gradle}/`))).map(p => p.slice(root.length).split("/")).filter(p => p.length > 1).map(p => p[0]));
+  return { ios: [...dirs].filter(d => !NOT_APP.test(d)).map(d => root + d).sort(), android: gradle ? [gradle] : [] };
+}
+
 export async function scanApp(deps: ScanDeps, name: string): Promise<AppFacts> {
   if (!REPO.test(name)) throw new Error("Usage: managed scan <owner/repo> [--json]");
   const [owner, repo] = name.split("/");
@@ -153,17 +198,22 @@ export async function scanApp(deps: ScanDeps, name: string): Promise<AppFacts> {
   const section = deps.discord?.sections.find(s => category.includes(s.name.toLowerCase()))
     ?? deps.discord?.sections.find(s => s.name.toLowerCase() === repo.toLowerCase());
   if (!deps.discord) problems.push("Discord: triage hasn't recorded the server's channels yet");
+  const ios = pick(found(IOS, iosIds), apple);
+  const android = pick(found(ANDROID, androidIds), google);
+  const iosCommand = ios && iosBuild(ios.project, text.get(ios.project) ?? "", paths);
+  const androidCommand = android && gradleTests(android.project, paths);
   const channel = (n: string) => section?.channels.find(c => c.name.toLowerCase() === n)?.id;
   return {
     repo: name,
-    ios: pick(found(IOS, iosIds), apple),
-    android: pick(found(ANDROID, androidIds), google),
+    ios,
+    android,
     sites,
     storekit: own.filter(p => p.endsWith(".storekit")),
     e2e: paths.filter(p => /^\.argent\/e2e\/.+\.ya?ml$/.test(p)).length,
     workflows: paths.filter(p => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p)).map(p => p.split("/").at(-1)!),
     discord: section ? { name: section.name, updates: channel("updates"), overview: channel("overview") } : null,
-    checks: guessChecks(paths, text.get("package.json")),
+    checks: [...packageTests(own), ...(iosCommand ? [iosCommand] : []), ...(androidCommand ? [androidCommand] : []), ...guessChecks(paths, text.get("package.json"))],
+    code: codeDirs(own, ios, android),
     problems,
   };
 }
@@ -207,7 +257,7 @@ export function scanText(facts: AppFacts, config: RunnerConfig): string {
     row("Purchases", facts.storekit.join(", ") || "no StoreKit file"),
     row("E2E tests", String(facts.e2e)),
     row("Discord", facts.discord ? `${facts.discord.name}${facts.discord.updates ? " #updates" : ""}${facts.discord.overview ? " #overview" : ""}` : "no category"),
-    row("Checks", facts.checks.join(" ; ") || "none guessed"),
+    ...(facts.checks.length ? facts.checks.map((c, i) => row(i ? "" : "Checks", c)) : [row("Checks", "none guessed")]),
     "", "Ready", `  ${missing.filter(([, m]) => !m.length).map(([a]) => a).join(", ")}`,
     "", "Needs more", ...missing.filter(([, m]) => m.length).map(([a, m]) => row(a, m.join("; "))),
     ...(facts.problems.length ? ["", "Couldn't read", ...facts.problems.map(p => `  ${p}`)] : []),

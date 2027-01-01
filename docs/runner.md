@@ -64,7 +64,7 @@ doesn't propose your whole backlog.
 | --- | --- |
 | `status` | Whether the runner is alive (heartbeat), what it's building, pauses, recent jobs |
 | `queue [--json \| --watch [seconds]]` | What's building, queued (in start order), waiting on CI or review, and failed in the last 48 h, on every runner. `--watch` redraws it and reports to the terminal tab ([in Rex](#the-queue-in-rex)) |
-| `managed scan <owner/repo> [--json]` | What isobot can work out about an app, and what each area still needs ([Managed apps](#managed-apps)) |
+| `managed scan <owner/repo> [--json] [--test]` | What isobot can work out about an app, and what each area still needs ([Managed apps](#managed-apps)) |
 | `managed [--json \| --watch [seconds]]` | Every app and site isobot manages, by area, with what needs you ([Managed apps](#managed-apps)) |
 | `job <approve \| stop \| retry \| dismiss> <repo#n>` | The board's task buttons from the terminal: the same label change, on the job's timeline |
 | `pause` / `resume` | Stop or restart claiming new work |
@@ -158,14 +158,19 @@ branch up to date if `main` moved) and one save has to merge before the next.
   translations). For the others Space asks for what you know (a site, a store id), and the save files an
   `isobot:ready` issue in this repository from your account: isobot writes the block and opens a PR **you** merge. The
   square shows `… add` meanwhile. The issue is public.
-- **Adding an app** takes `owner/repo` or a GitHub link, checks isobot can read it (its GitHub App has to be installed
-  there), and suggests a test command from what's in its root. It starts at `"autonomy": "pr"`: isobot opens PRs and you
-  merge them. This repository is public, so a private app's name becomes public with it.
+- **Adding an app** takes `owner/repo` or a GitHub link and [scans it](#managed-apps). It shows the test commands it worked out
+  from the project's layout; on Enter they run on the default branch, in the checks' sandbox, and only those that pass are kept.
+  Every area the scan is enough for is then set up in the same change ([appFill.ts](../runner/src/appFill.ts)): crashes on, pricing
+  watching, and growth, parity, the site audit, nightly e2e and Discord updates written but off, so Space is enough later. Its App
+  Store id goes in `appStore.apps`, which also brings in its store reviews and analytics. Space changes any of them before `s` saves.
+  Releases, SEO and store listings still need their own setup. An app that's already managed is scanned the same way, for what it
+  doesn't have yet. New apps start at `"autonomy": "pr"`: isobot opens PRs and you merge them. This repository is public, so a private
+  app's name becomes public with it.
 
 **Scanning an app** ([appScan.ts](../runner/src/appScan.ts)). `runner managed scan <owner/repo>` shows what isobot can work out
 by itself: the store apps (an id in the code counts when the store account has an app with it), the site (a home page that names its own
 address), StoreKit files, recorded tests, Discord channels and a test command, then which areas are ready and what the others need. It works
-for apps that aren't managed yet, and changes nothing. `--json` prints the facts.
+for apps that aren't managed yet, and changes nothing. `--json` prints the facts, `--test` runs the test commands too.
 
 ##### Discord columns
 
