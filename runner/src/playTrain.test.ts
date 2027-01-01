@@ -37,7 +37,8 @@ function fakePlay() {
       if (method === "GET" && url.endsWith("/edits/e1/tracks")) return { tracks };
       if (method === "GET" && url.endsWith("/edits/e1/tracks/production")) return tracks.find(t => t.track === "production");
       if (method === "GET" && url.endsWith("/edits/e1/tracks/internal")) return tracks.find(t => t.track === "internal");
-      if (method === "PUT" && url.endsWith("/tracks/production")) {
+      if (method === "GET" && url.endsWith("/edits/e1/tracks/wear%3Ainternal")) return tracks.find(t => t.track === "wear:internal");
+      if (method === "PUT" && (url.endsWith("/tracks/production") || url.endsWith("/tracks/wear%3Aproduction"))) {
         puts.push(init!.body);
         return init!.body;
       }
@@ -329,6 +330,30 @@ test("the weekly production release promotes a soaked internal build as a staged
   assert.equal([...t.github.issues.values()].filter(i => i.title.startsWith("Release")).length, 1, "once a week");
 });
 
+test("with wearCodeOffset, the Wear OS build of the promoted version goes to every watch in the same edit", async () => {
+  const promote = async (code: number, name: string) => {
+    const t = setup({ production: { wearCodeOffset: 1_000_000 } }, local(24, 10, 5));
+    t.store.setCursor(key("shipped"), JSON.stringify({ sha: "c0", at: local(20, 0).toISOString() }));
+    t.store.setCursor(key("builds"), JSON.stringify([build(code, name, local(21, 9))]));
+    await t.run();
+    await t.github.addLabels(OWNER, NAME, t.releaseIssue()!.number, ["isobot:ready"]);
+    t.advance(3);
+    await t.run();
+    assert.equal(t.play.commits.length, 1, "one commit carries both");
+    return t;
+  };
+  const t = await promote(41, "2.0.6");
+  assert.equal(t.play.puts.length, 2);
+  assert.deepEqual(t.play.puts[1], { track: "wear:production", releases: [
+    { name: "2.0.6", versionCodes: ["1000041"], status: "completed", releaseNotes: [{ language: "en-US", text: "Fixes and improvements in this update:\n• Change 41" }] },
+  ] });
+  assert.ok(t.posted.some(m => /Wear OS build of this version goes to every watch/.test(m)));
+
+  const missing = await promote(42, "2.0.7");
+  assert.equal(missing.play.puts.length, 1, "another version's watch build is never promoted in its place");
+  assert.ok(missing.posted.some(m => /Wear OS build isn't on the Wear internal track/.test(m)));
+});
+
 test("a fast-lane build goes to production at once; the hotfix label sends it to everyone", async () => {
   const t = setup({ production: {}, fastLane: { releaseHoldMinutes: 0 } }, local(26, 15));
   t.store.setCursor(key("production-confirmed"), "1");
@@ -375,6 +400,8 @@ test("Play train config is validated", async () => {
   assert.throws(() => validateConfig(config), /playTrain.workflow/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, production: { userFraction: 0 } } };
   assert.throws(() => validateConfig(config), /playTrain.production.userFraction/);
+  config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, production: { wearCodeOffset: 0 } } };
+  assert.throws(() => validateConfig(config), /playTrain.production.wearCodeOffset/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, reservedVersions: ["^4\\.90\\.", "("] } };
   assert.throws(() => validateConfig(config), /playTrain.reservedVersions: "\(" isn't a valid regular expression/);
   config.repos[REPO] = { ownerAutonomy: "merge", checks: ["x"], playTrain: { ...base, reservedVersions: "^4\\.90\\." as unknown as string[] } };

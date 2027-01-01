@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerConfig } from "./config.js";
 import type { ManagedEdit } from "./managedEdit.js";
-import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedFoot, managedSnapshot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
+import { ago, applyManagedKey, AREAS, managedCells, managedDetail, managedFoot, managedSnapshot, managedTapFoot, managedText, managedView, parseManagedKeys, repoFrom, settle, toggleEdit, typeInto, withEdits, type ManagedState } from "./managedView.js";
 import { Store } from "./store.js";
 import { visibleWidth } from "./storesView.js";
 import { loadSetup } from "./testing.js";
@@ -275,4 +275,43 @@ test("messages have their own line and never cover the keys", () => {
   assert.equal(plain({ mode: "apps", error: "locked" })[1], keys);
   assert.deepEqual(plain({ mode: "apps", staged: 2, message: "SEO: off" }), ["2 changes not saved · SEO: off", `s save · u undo all · ${keys}`]);
   assert.match(plain({ mode: "apps", prompt: { label: "Add app:", text: "me/app" } }).join("|"), /^Add app: me\/app \|⏎ done · esc cancel/);
+});
+
+test("on a phone the grid scrolls sideways and the selection comes along", () => {
+  const snap = snapshot();
+  const o = { width: 49, color: false, now };
+  let s = settle(snap, start);
+  const { across } = managedView(snap, s, o);
+  assert.ok(across >= 5, `${across} columns`);
+  const seen = new Set<string>();
+  for (let i = 0; i < snap.areas.length; i += across) {
+    const view = managedView(snap, s, o);
+    for (const a of snap.areas.slice(view.left, view.left + across)) { assert.ok(view.lines[0].includes(a.short)); seen.add(a.id); }
+    s = applyManagedKey(snap, s, "pageright", 10, across);
+  }
+  assert.equal(seen.size, snap.areas.length, "every column can be reached");
+  assert.deepEqual(parseManagedKeys("\x1b[<66;5;3M\x1b[<67;5;3M"), ["panleft", "panright"]);
+  s = applyManagedKey(snap, settle(snap, start), "panright", 10, across);
+  assert.deepEqual([s.left, s.area], [1, snap.areas[1].id]);
+  assert.equal(managedView(snap, s, o).left, 1);
+  // Selecting a column that's on screen doesn't move the others under the finger.
+  assert.equal(managedView(snap, { ...s, area: snap.areas[across].id }, o).left, 1);
+  const corner = managedView(snap, s, o).hits.get(0)!;
+  assert.deepEqual(corner.slice(0, 2).map(h => h.send), ["[", "]"]);
+});
+
+test("the phone's buttons fit, and each tap is its key", () => {
+  const plain = (l: string) => l.replace(/\x1b\[[\d;]*m/g, "");
+  for (const width of [30, 40, 49]) for (const mode of ["apps", "areas"] as const) for (const staged of [0, 2]) {
+    const foot = managedTapFoot({ mode, staged, message: "a long message that says what happened and what to do about it next" }, width);
+    assert.ok(foot.lines.every(l => visibleWidth(l) <= width), `${width}`);
+    const tap = (label: string) => {
+      const y = foot.lines.findIndex(l => plain(l).includes(` ${label} `) && l.includes("\x1b[7m"));
+      return foot.hits.get(y)!.filter(h => h.from <= plain(foot.lines[y]).indexOf(` ${label} `) + 1).at(-1)!.send!;
+    };
+    assert.deepEqual(parseManagedKeys(["›", "next !", "on/off", "add app", mode === "apps" ? "by area" : "by app"].map(tap).join("")), ["pageright", "look", "toggle", "add", "mode"]);
+    if (staged) assert.deepEqual(parseManagedKeys(tap("save") + tap("undo")), ["save", "undo"]);
+  }
+  const prompt = managedTapFoot({ mode: "apps", prompt: { label: "Add app:", text: "me/app" } }, 49);
+  assert.deepEqual(typeInto("me/app", prompt.hits.get(2)![0].send!), { text: "me/app", end: "enter" });
 });

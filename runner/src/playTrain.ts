@@ -933,6 +933,7 @@ export class PlayTrain {
     const s = this.settings(train);
     const pct = `${Math.round(s.userFraction * 100)}%`;
     let saved = false;
+    let wear: "promoted" | "missing" | null = null;
     try {
       const edit = await this.openEdit(pkg);
       const url = `${PUBLISHER}/${pkg}/edits/${edit.id}`;
@@ -947,6 +948,7 @@ export class PlayTrain {
           releaseNotes: [{ language: "en-US", text: pending.notes.whatsNew.slice(0, 500) }],
         };
         await g.json(PUBLISHER_SCOPE, `${url}/tracks/production`, { method: "PUT", body: { track: "production", releases: [...keep, release] } });
+        if (s.wearCodeOffset) wear = await this.promoteWear(url, pending, s.wearCodeOffset);
         try {
           await g.json(PUBLISHER_SCOPE, `${url}:commit`, { method: "POST" });
         } catch (error) {
@@ -975,7 +977,9 @@ export class PlayTrain {
     const builds = this.cursor<PlayBuild[]>(owner, repo, "builds") ?? [];
     this.set(owner, repo, "builds", builds.filter(b => b.versionCode > pending.build.versionCode));
     const where = everyone ? "to **everyone**" : `as a staged rollout at **${pct}** (the Play rollout train moves it on)`;
-    const review = saved ? " Play saved it, but managed publishing is on: send it for review in Play Console." : " Google reviews it first.";
+    const review = (wear === "promoted" ? " The Wear OS build of this version goes to every watch with it." : "") +
+      (wear === "missing" ? " ⚠️ Its Wear OS build isn't on the Wear internal track, so watches keep the version they have: check the release run's Wear upload." : "") +
+      (saved ? " Play saved it but won't send it by itself (managed publishing, or the last submission was rejected): send it for review in Play Console." : " Google reviews it first.");
     if (this.deps.config.reporters) {
       // Play has no "live" to read while Google reviews the release: its reporters hear a day later (reporters.ts).
       recordRelease(store, owner, repo, pending.changes.flatMap(change => change.issue ? [change.issue] : []), {
@@ -990,6 +994,24 @@ export class PlayTrain {
     await github.closeIssue(owner, repo, pending.issue).catch(() => undefined);
     store.event(null, "play_train", `${name} Android ${pending.build.versionName} promoted to production${everyone ? " (everyone)" : ` at ${pct}`}`);
     await this.deps.notifier.discord(`${pending.fast ? "🚑" : "🚀"} **${name}** Android ${pending.build.versionName} (${pending.build.versionCode}) promoted to Google Play production ${where}.${review}`);
+  }
+
+  /**
+   * Puts the Wear OS build of the phone version being promoted on `wear:production`, in the same edit. Always for
+   * everyone: a staged one would leave the old watch build active, and Google rejects the phone release too while an
+   * active watch build breaks a policy (Vox.md 3.0.11, December 2026).
+   */
+  private async promoteWear(edit: string, pending: PendingPromotion, offset: number): Promise<"promoted" | "missing"> {
+    const g = this.deps.google;
+    const code = String(pending.build.versionCode + offset);
+    const track = (name: string) => `${edit}/tracks/${encodeURIComponent(name)}`;
+    const internal = await g.json(PUBLISHER_SCOPE, track("wear:internal")) as { releases?: { versionCodes?: string[] }[] } | null;
+    if (!internal?.releases?.some(r => r.versionCodes?.map(String).includes(code))) return "missing";
+    await g.json(PUBLISHER_SCOPE, track("wear:production"), { method: "PUT", body: { track: "wear:production", releases: [{
+      name: pending.build.versionName, versionCodes: [code], status: "completed",
+      releaseNotes: [{ language: "en-US", text: pending.notes.whatsNew.slice(0, 500) }],
+    }] } });
+    return "promoted";
   }
 
   /** Drops the fast-lane mark from builds up to `code`: they wait for the weekly release instead. */

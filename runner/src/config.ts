@@ -860,6 +860,12 @@ export interface PlayProductionConfig {
   holdHours?: number;
   /** The staged rollout's starting fraction (playRollout.ts moves it on). Default 0.2. */
   userFraction?: number;
+  /**
+   * The release workflow also uploads a Wear OS build of the same version to `wear:internal`, with this much added to
+   * the phone's version code (Vox.md: 1000000). It goes to `wear:production` in the same edit as the phone build, for
+   * everyone. Without it the watch app on production never changes.
+   */
+  wearCodeOffset?: number;
 }
 
 export interface FastLaneConfig {
@@ -1898,6 +1904,7 @@ export function validateConfig(config: RunnerConfig): void {
         if (q.minInternalHours !== undefined && !(q.minInternalHours >= 0)) fail(`${name}: playTrain.production.minInternalHours must be 0 or more`);
         if (q.holdHours !== undefined && !(q.holdHours >= 0)) fail(`${name}: playTrain.production.holdHours must be 0 or more`);
         if (q.userFraction !== undefined && !(q.userFraction > 0 && q.userFraction <= 1)) fail(`${name}: playTrain.production.userFraction must be above 0 and at most 1`);
+        if (q.wearCodeOffset !== undefined && !(Number.isInteger(q.wearCodeOffset) && q.wearCodeOffset > 0)) fail(`${name}: playTrain.production.wearCodeOffset must be a whole number above 0`);
       }
       if (p.bump) {
         const rel = (x: unknown) => typeof x === "string" && x.trim() !== "" && !x.startsWith("/") && !x.split("/").includes("..");

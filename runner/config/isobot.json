@@ -804,7 +804,7 @@
         "everyHours": 24,
         "holdMinutes": 60,
         "paths": ["apps/android/"],
-        "production": {},
+        "production": {"wearCodeOffset": 1000000},
         "bump": {"gradle": "apps/android/app/build.gradle.kts", "changelog": "apps/android/CHANGELOG.android.md"},
         "fastLane": {}
       }
