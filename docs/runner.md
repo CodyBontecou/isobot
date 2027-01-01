@@ -128,6 +128,9 @@ what isobot may do there, its last and next run, what it found, and what to do w
 | ○ off, no setup yet | The app could have it; Space starts it |
 | - | Can't be on here: the area is in the app's `never` list (Google Play for an app without Android), or the site has nothing for it to work on (A/B tests, a job board) |
 
+Under 80 columns (a phone) the names get shorter and the grid scrolls sideways: swipe, `[` and `]`, or tap the
+`‹ 1–5/17 ›` in its corner. The detail wraps instead of being cut, and the keys are buttons to tap.
+
 Arrows, the wheel or a click select, `n` jumps to the next cell that needs a look, Enter or `o` opens its page, `b`
 the board. What's managed comes from `runner/config/isobot.json`, and how it's going from the records the duties keep in
 runner.sqlite, which every runner shares, so reading it makes no API calls. A new duty that works per

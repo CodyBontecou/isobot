@@ -491,7 +491,7 @@ function wrap(text: string, width: number): string[] {
 
 export type ManagedMode = "apps" | "areas";
 /** `repo` and `area` name the selected cell; both survive a re-read that reorders or removes things. */
-export interface ManagedState { mode: ManagedMode; repo: string; area: string; top: number }
+export interface ManagedState { mode: ManagedMode; repo: string; area: string; top: number; /** The grid's first column on screen. */ left?: number }
 export interface Spot { repo: string; area: string }
 
 /** Every managed cell in the order a view shows it. */
@@ -512,13 +512,22 @@ export function settle(snap: ManagedSnapshot, state: ManagedState): ManagedState
   return { ...state, repo: near?.repo ?? "", area: near?.area ?? "" };
 }
 
+/** What a click from a column on does: selects a cell, or stands for a key (`send`, as the terminal would send it). */
+export interface Hit { from: number; pick?: Spot; send?: string }
+
 export interface ManagedLayout {
   lines: string[];
   /** The selected cell's line in `lines`. */
   at: number;
-  /** What a click on a line, from a column on, selects: the last entry at or left of the click. */
-  hits: Map<number, { from: number; pick: Spot }[]>;
+  /** The clickable parts of a line: the last entry at or left of the click counts. */
+  hits: Map<number, Hit[]>;
+  /** The grid's first column on screen, and how many fit. */
+  left: number;
+  across: number;
 }
+
+/** Under this many columns (a phone in portrait has about 49) the view drops what doesn't fit and its keys become buttons. */
+const NARROW = 80;
 
 /** The scrolling part of the view: the grid, or the areas with the apps under each. */
 export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { width: number; color: boolean; now?: Date }): ManagedLayout {
@@ -527,20 +536,29 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
   const lines: string[] = [];
   const hits: ManagedLayout["hits"] = new Map();
   let at = 0;
-  const nameWidth = Math.min(24, Math.max(8, ...snap.things.map(t => t.name.length)) + 2);
+  let left = 0;
+  let across = snap.areas.length;
+  const narrow = o.width < NARROW;
+  const nameWidth = Math.min(narrow ? 12 : 24, Math.max(8, ...snap.things.map(t => t.name.length)) + 2);
 
   if (state.mode === "apps") {
     const col = Math.max(7, Math.min(9, Math.floor((o.width - nameWidth - 2) / Math.max(1, snap.areas.length))));
-    // A narrow pane shows the columns around the selected one.
-    const fits = Math.max(1, Math.floor((o.width - nameWidth - 2) / col));
+    // A pane too narrow for every column scrolls sideways, no further than it takes to show the selected one.
+    across = Math.max(1, Math.min(snap.areas.length, Math.floor((o.width - nameWidth - 2) / col)));
     const selected = Math.max(0, snap.areas.findIndex(a => a.id === state.area));
-    const first = Math.max(0, Math.min(snap.areas.length - fits, selected - Math.floor(fits / 2)));
-    const areas = snap.areas.slice(first, first + fits);
-    lines.push(`  ${" ".repeat(nameWidth)}${areas.map(a => pad(a.id === state.area ? c("1", a.short) : c("2", a.short), col)).join("")}`);
+    left = Math.max(0, Math.min(snap.areas.length - across, Math.max(selected - across + 1, Math.min(selected, state.left ?? 0))));
+    const areas = snap.areas.slice(left, left + across);
+    const pager = across < snap.areas.length;
+    const corner = pager ? `${pad(clip(`‹ ${left + 1}–${left + across}/${snap.areas.length}`, nameWidth), nameWidth)}› ` : " ".repeat(nameWidth + 2);
+    hits.set(0, [
+      ...(pager ? [{ from: 0, send: "[" }, { from: Math.ceil(nameWidth / 2) + 1, send: "]" }] : []),
+      ...areas.map((a, i) => ({ from: 2 + nameWidth + i * col, pick: { repo: state.repo, area: a.id } })),
+    ]);
+    lines.push(`${c("36", corner)}${areas.map(a => pad(a.id === state.area ? c("1", a.short) : c("2", a.short), col)).join("")}`);
     for (const t of snap.things) {
       const here = t.repo === state.repo;
       if (here) at = lines.length;
-      const row: { from: number; pick: Spot }[] = [{ from: 0, pick: { repo: t.repo, area: state.area } }];
+      const row: Hit[] = [{ from: 0, pick: { repo: t.repo, area: state.area } }];
       const cells = areas.map((a, i) => {
         row.push({ from: 2 + nameWidth + i * col, pick: { repo: t.repo, area: a.id } });
         const cell = t.cells[a.id as AreaId];
@@ -565,13 +583,14 @@ export function managedView(snap: ManagedSnapshot, state: ManagedState, o: { wid
         hits.set(lines.length, [{ from: 0, pick: { repo: t.repo, area: a.id } }]);
         const text = cell.staged ? `→ ${cell.staged} (not saved)` : cell.state === "off" ? cell.mode : cell.problem ?? cell.note ?? cell.mode;
         const age = pad(cell.last ? ago(cell.last, now) : "–", 7);
-        const plain = `  ${pad(clip(t.name, nameWidth - 1), nameWidth)}${s.icon} ${age}${pad(clip(cell.target, 27), 29)}${text}`;
+        const target = narrow ? "" : pad(clip(cell.target, 27), 29);
+        const plain = `  ${pad(clip(t.name, nameWidth - 1), nameWidth)}${s.icon} ${age}${target}${text}`;
         lines.push(here ? c("7", pad(clip(plain, o.width), o.width))
-          : `  ${pad(clip(t.name, nameWidth - 1), nameWidth)}${c(s.color, s.icon)} ${c("2", age)}${pad(clip(cell.target, 27), 29)}${c(cell.problem ? s.color : "2", text)}`);
+          : `  ${pad(clip(t.name, nameWidth - 1), nameWidth)}${c(s.color, s.icon)} ${c("2", age)}${target}${c(cell.problem ? s.color : "2", text)}`);
       }
     }
   }
-  return { lines: lines.map(l => clip(l, o.width)), at, hits };
+  return { lines: lines.map(l => clip(l, o.width)), at, hits, left, across };
 }
 
 /** The selected cell in full, for the bottom of the screen. */
@@ -582,7 +601,8 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   const area = snap.areas.find(a => a.id === state.area);
   if (!thing || !area) return [];
   const cell = thing.cells[area.id as AreaId];
-  const head = `${c("1", thing.name)} ${c("2", "·")} ${c("1", area.name)}  ${c("2", thing.is.join(" · "))}`;
+  const narrow = o.width < NARROW;
+  const head = `${c("1", thing.name)} ${c("2", "·")} ${c("1", area.name)}${narrow ? "" : `  ${c("2", thing.is.join(" · "))}`}`;
   if (!cell) {
     const never = thing.never[area.id as AreaId];
     if (never) return [head, ...wrap(`- Can't be turned on here: ${never}. ${area.name}: ${area.what}.`, Math.max(20, o.width - 2)).map(l => c("2", l))].map(l => clip(l, o.width));
@@ -598,6 +618,17 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
     const rows = wrap(text, Math.max(20, o.width - 2));
     return rows.length > max ? [...rows.slice(0, max - 1), `${rows[max - 1]} …`] : rows;
   };
+  if (narrow) {
+    const staged = cell.staged === "add" || cell.setup ? "→ isobot sets it up once you save" : `→ ${cell.staged} once you save`;
+    return [
+      head,
+      ...(cell.staged ? long(staged, 2).map(l => c("1;35", l)) : []),
+      `${c(s.color, `${s.icon} ${s.text}`)}${facts ? c("2", `  ${facts}`) : ""}`,
+      ...long(`${cell.target}: ${cell.mode}`, 3),
+      ...(cell.problem ? long(cell.problem, 5).map(l => c(s.color, l)) : []),
+      ...(cell.note ? long(cell.note, 4).map(l => c("2", l)) : []),
+    ].map(l => clip(l, o.width));
+  }
   return [
     head,
     ...(cell.staged ? [c("1;35", cell.staged === "add" || cell.setup ? "→ isobot sets it up once you save (s); Space takes it back" : `→ ${cell.staged} once you save (s); Space goes on to the next, u takes everything back`)] : []),
@@ -607,13 +638,14 @@ export function managedDetail(snap: ManagedSnapshot, state: ManagedState, o: { w
   ].map(l => clip(l, o.width));
 }
 
-export function managedHeader(snap: ManagedSnapshot, color: boolean): string {
+export function managedHeader(snap: ManagedSnapshot, color: boolean, width = Infinity): string {
   const c = (code: string, s: string) => (color ? `\x1b[${code}m${s}\x1b[0m` : s);
   const cells = managedCells(snap, "apps");
   const n = (state: CellState) => cells.filter(x => x.cell.state === state).length;
   const parts = [`${snap.things.length} apps and sites`, `${snap.areas.length} areas`, n("running") ? `${n("running")} running` : ""].filter(Boolean).join(" · ");
   const you = n("you") ? c("33", ` · ${n("you")} need you`) : "";
   const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} stopped`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
+  if (width < NARROW) return `${c("1", "Managed")}${you}${stopped}`;
   return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}`;
 }
 
@@ -626,16 +658,19 @@ export function managedText(snap: ManagedSnapshot, o: { width: number; color: bo
 }
 
 const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  - can't be on here; times are since its last run";
+const SHORT: Record<CellState, string> = { on: "on", running: "busy", watch: "watch", you: "you", stopped: "stopped", new: "new", off: "off" };
+const shortLegend = () => (Object.keys(STATES) as CellState[]).map(k => `\x1b[${STATES[k].color}m${STATES[k].icon}\x1b[0m ${SHORT[k]}`).join(" ");
 
 // ── The full-screen view ─────────────────────────────────────────────────────
 
-export type ManagedKey = "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "mode" | "look" | "refresh" | "open" | "board" | "toggle" | "add" | "save" | "undo" | "quit" | { click: [x: number, y: number] };
+export type ManagedKey = "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "mode" | "look" | "refresh" | "open" | "board" | "toggle" | "add" | "save" | "undo" | "quit" | "pageleft" | "pageright" | "panleft" | "panright" | { click: [x: number, y: number] };
 
 const KEYS: Record<string, ManagedKey> = {
   "\x1b[A": "up", "\x1bOA": "up", k: "up", "\x1b[B": "down", "\x1bOB": "down", j: "down",
   "\x1b[D": "left", "\x1bOD": "left", h: "left", "\x1b[C": "right", "\x1bOC": "right", l: "right",
   "\x1b[5~": "pageup", "\x1b[6~": "pagedown", " ": "toggle", a: "add", s: "save", u: "undo", "\x1b[H": "home", g: "home", "\x1b[F": "end", G: "end",
   "\t": "mode", n: "look", r: "refresh", o: "open", "\r": "open", b: "board", q: "quit", "\x03": "quit",
+  "[": "pageleft", "]": "pageright",
 };
 
 export function parseManagedKeys(data: string): ManagedKey[] {
@@ -644,13 +679,15 @@ export function parseManagedKeys(data: string): ManagedKey[] {
     if (m[1] === undefined) { const key = KEYS[m[0]]; if (key) out.push(key); }
     else if (m[1] === "64") out.push("up");
     else if (m[1] === "65") out.push("down");
+    else if (m[1] === "66") out.push("panleft");
+    else if (m[1] === "67") out.push("panright");
     else if (m[1] === "0" && m[4] === "M") out.push({ click: [Number(m[2]) - 1, Number(m[3]) - 1] });
   }
   return out;
 }
 
 /** Moves the selection for one key (clicks and effects are the terminal's: runManagedTui). */
-export function applyManagedKey(snap: ManagedSnapshot, before: ManagedState, key: ManagedKey, page = 10): ManagedState {
+export function applyManagedKey(snap: ManagedSnapshot, before: ManagedState, key: ManagedKey, page = 10, across = snap.areas.length): ManagedState {
   const state = settle(snap, before);
   const by = (list: number, i: number, step: number) => Math.max(0, Math.min(list - 1, i + step));
   const steps: Partial<Record<string, number>> = { up: -1, down: 1, pageup: -page, pagedown: page, home: -Infinity, end: Infinity };
@@ -666,6 +703,16 @@ export function applyManagedKey(snap: ManagedSnapshot, before: ManagedState, key
     const look = cells.filter(c => needsLook(c.cell));
     const next = look.find(c => { const [cy, cx] = order(c); return cy > y || (cy === y && cx > x); }) ?? look[0];
     return next ? { ...state, repo: next.repo, area: next.area } : state;
+  }
+  if (key === "pageleft" || key === "pageright" || key === "panleft" || key === "panright") {
+    const back = key === "pageleft" || key === "panleft";
+    const whole = key === "pageleft" || key === "pageright";
+    // The areas view has nothing to the side: its buttons go to the next area, and a sideways swipe does nothing.
+    if (state.mode === "areas") return whole ? applyManagedKey(snap, state, back ? "left" : "right") : state;
+    const left = Math.max(0, Math.min(snap.areas.length - across, (state.left ?? 0) + (back ? -1 : 1) * (whole ? across : 1)));
+    // The selection stays where it is until its column leaves the screen.
+    const i = Math.max(left, Math.min(left + across - 1, snap.areas.findIndex(a => a.id === state.area)));
+    return { ...state, left, area: snap.areas[i]?.id ?? state.area };
   }
   if (state.mode === "areas") {
     const cells = managedCells(snap, "areas");
@@ -816,6 +863,41 @@ export function managedFoot(o: { mode: ManagedMode; prompt?: { label: string; te
   return [status, dim(keys.join(" · "))];
 }
 
+/** The foot for a narrow pane: the status on as many lines as it needs (up to 3), and the keys as buttons to tap. */
+export function managedTapFoot(o: Parameters<typeof managedFoot>[0], width: number): { lines: string[]; hits: Map<number, Hit[]> } {
+  const lines: string[] = [];
+  const hits = new Map<number, Hit[]>();
+  const say = (text: string, code: string) => lines.push(...wrap(text, width).slice(0, 3).map(l => `\x1b[${code}m${clip(l, width)}\x1b[0m`));
+  if (o.prompt) {
+    say(o.prompt.label, "1");
+    lines.push(`${o.prompt.text.slice(-(width - 1))}\x1b[7m \x1b[0m`);
+  } else {
+    if (o.staged) say(`${plural(o.staged, "change")} not saved`, "1;35");
+    if (o.error) say(`read failed, showing the last read: ${line(o.error)}`, "31");
+    else if (o.message || o.progress) say(o.message || o.progress!, "36");
+  }
+  const buttons: [label: string, send: string][] = o.prompt ? [["done", "\r"], ["cancel", "\x1b"], ["clear", "\x15"]] : [
+    ["‹", "["], ["›", "]"], [o.mode === "apps" ? "by area" : "by app", "\t"], ["next !", "n"], ["open", "\r"],
+    ["on/off", " "], ...(o.staged ? [["save", "s"], ["undo", "u"]] as [string, string][] : []), ["add app", "a"], ["board", "b"],
+  ];
+  let row = "";
+  let used = 0;
+  let spots: Hit[] = [];
+  const end = () => { hits.set(lines.length, spots); lines.push(row); row = ""; used = 0; spots = []; };
+  for (const [label, send] of buttons) {
+    const size = label.length + 2;
+    if (used && used + 1 + size > width) end();
+    if (used) { row += " "; used++; }
+    spots.push({ from: used, send });
+    row += `\x1b[7m ${label} \x1b[0m`;
+    used += size;
+    // Right of the last button is nobody's.
+    spots = [...spots.filter(h => h.send !== undefined), { from: used }];
+  }
+  end();
+  return { lines, hits };
+}
+
 /** Lines kept for the selected cell under the list: a rule, then up to seven lines. */
 const DETAIL = 8;
 
@@ -835,7 +917,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
   let progress = "";
   let error: string | null = null;
   let message = "";
-  let shown: { hits: ManagedLayout["hits"]; page: number } = { hits: new Map(), page: 1 };
+  let shown: { hits: ManagedLayout["hits"]; page: number; across: number; foot: Map<number, Hit[]>; footAt: number } = { hits: new Map(), page: 1, across: 1, foot: new Map(), footAt: 0 };
   const TOP = 2;
 
   const draw = () => {
@@ -844,20 +926,30 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
     if (!snap) return void out.write(`\x1b[H\x1b[2J${error ? `couldn't read what isobot manages: ${line(error)}` : "reading…"}`);
     state = settle(snap, state);
     const view = managedView(snap, state, { width, color: true });
-    const page = Math.max(1, height - TOP - DETAIL - 3);
+    const narrow = width < NARROW;
+    const tap = narrow ? managedTapFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress }, width) : null;
+    const room = narrow ? Math.max(6, Math.min(14, Math.floor(height / 3))) : DETAIL;
+    const page = Math.max(1, height - TOP - room - 1 - (tap ? tap.lines.length : 2));
     // Follow the selection; at the first row, show the headings above it too.
     let top = Math.min(state.top, Math.max(0, view.lines.length - page));
     if (view.at < top + 1) top = Math.max(0, view.at - 1);
     if (view.at >= top + page) top = view.at - page + 1;
-    state = { ...state, top };
-    shown = { hits: view.hits, page };
+    state = { ...state, top, left: state.mode === "apps" ? view.left : state.left };
     const body = view.lines.slice(top, top + page);
     while (body.length < page) body.push("");
-    const detail = [`\x1b[2m${"─".repeat(width)}\x1b[0m`, ...managedDetail(snap, state, { width, color: true })].slice(0, DETAIL);
-    while (detail.length < DETAIL) detail.push("");
+    const detail = [`\x1b[2m${"─".repeat(width)}\x1b[0m`, ...managedDetail(snap, state, { width, color: true })].slice(0, room);
+    while (detail.length < room) detail.push("");
     const more = view.lines.length - top - page;
-    const foot = managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more }, width);
-    out.write(`\x1b[?2026h\x1b[H${[managedHeader(snap, true), "", ...body, ...detail, legend(true), ...foot].slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
+    const foot = tap?.lines ?? managedFoot({ mode: state.mode, prompt, error, message, staged: edits.length, progress, more }, width);
+    const screen = [managedHeader(snap, true, width), "", ...body, ...detail, narrow ? shortLegend() : legend(true), ...foot];
+    shown = { hits: view.hits, page, across: view.across, foot: tap?.hits ?? new Map(), footAt: Math.min(screen.length, height) - foot.length };
+    out.write(`\x1b[?2026h\x1b[H${screen.slice(-height).map(l => `${cut(l, width)}\x1b[K`).join("\r\n")}\x1b[J\x1b[?2026l`);
+  };
+  const hitAt = (x: number, y: number): Hit | undefined => {
+    // A click on the detail selects nothing, and while a prompt is open only its buttons count.
+    const row = y >= shown.footAt ? shown.foot.get(y - shown.footAt)
+      : !prompt && y >= TOP && y < TOP + shown.page ? shown.hits.get(y - TOP + state.top) : undefined;
+    return row?.filter(h => h.from <= x).at(-1);
   };
   const refresh = () => {
     try { base = options.read(); snap = withEdits(base, edits, setups); error = null; } catch (e) { error = (e as Error).message; }
@@ -939,8 +1031,10 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
       input.setRawMode(true);
       input.resume();
       input.on("data", chunk => {
+        // A tap on a button is its key.
+        const data = chunk.toString().replace(/\x1b\[<0;(\d+);(\d+)M/g, (click: string, x: string, y: string) => hitAt(Number(x) - 1, Number(y) - 1)?.send ?? click);
         if (prompt) {
-          const typed = typeInto(prompt.text, chunk.toString());
+          const typed = typeInto(prompt.text, data);
           const { enter } = prompt;
           prompt = typed.end ? null : { ...prompt, text: typed.text };
           if (typed.end === "enter") enter(typed.text);
@@ -948,7 +1042,7 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
         }
         if (!busy) message = "";
         if (!saved) progress = "";
-        for (const key of parseManagedKeys(chunk.toString())) {
+        for (const key of parseManagedKeys(data)) {
           if (key === "quit") {
             if (!edits.length || quitting) return quit();
             quitting = true;
@@ -982,14 +1076,13 @@ export async function runManagedTui(options: ManagedTuiOptions): Promise<void> {
           }
           if (typeof key === "object") {
             const [x, y] = key.click;
-            // Only the list: a click on the detail or the footer selects nothing.
-            const hit = y >= TOP && y < TOP + shown.page ? shown.hits.get(y - TOP + state.top)?.filter(h => h.from <= x).at(-1) : undefined;
-            if (hit) state = { ...state, ...hit.pick };
+            const pick = hitAt(x, y)?.pick;
+            if (pick) state = { ...state, ...pick };
           } else if (key === "open") {
             const url = snap.things.find(t => t.repo === state.repo)?.cells[state.area as AreaId]?.url;
             if (url) options.open(url);
             message = url ? `opened ${url}` : "nothing to open for this one";
-          } else state = applyManagedKey(snap, state, key, shown.page);
+          } else state = applyManagedKey(snap, state, key, shown.page, shown.across);
         }
         draw();
       });
