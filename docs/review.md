@@ -140,7 +140,8 @@ A per-repository cap keeps a flood of crafted messages from stacking changes: at
 outside-originated changes (3) merge on their own in 24 hours. The rest wait for the window, then merge without you.
 
 What counts as outside: triage's Discord, email, App Store and GitHub sources (even though isobot opens those issues
-on your account), issues labelled `from-discord-dm`, and any issue whose author isn't you or in `trustedAuthors`.
+on your account), issues labelled `from-discord-dm`, any issue whose author isn't you or in `trustedAuthors`, and
+[failure review](runner.md#failure-review) fixes whose evidence includes such work.
 Your own issues, Vox.md notes, Scrawl, chat, crash and security findings, the trains and isobot's follow-ups aren't.
 
 Releases already keep outside changes from reaching everyone at once: only you or the crash audit's live-app crashes
