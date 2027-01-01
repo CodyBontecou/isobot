@@ -174,6 +174,10 @@ export class FakeGitHub implements GitHubApi {
     this.comments.push({ id, key: `${owner}/${repo}#${number}`, body: `${body}\n\n${RUNNER_MARKER}`, at: new Date().toISOString() });
     return id;
   }
+  async deleteComment(_owner: string, _repo: string, commentId: number): Promise<void> {
+    this.comments = this.comments.filter(c => c.id !== commentId);
+  }
+
   async updateComment(_owner: string, _repo: string, commentId: number, body: string): Promise<void> {
     const comment = this.comments.find(c => c.id === commentId);
     if (!comment) throw new Error("no comment");

@@ -58,4 +58,12 @@ export class AutoBuilds {
     this.goneSince ??= this.clock();
     return this.clock() - this.goneSince >= CONTROL_GONE_MS ? "on" : "parity";
   }
+
+  /**
+   * Whether now() is an answer, not the wait for one: after a restart, or while the container may only be restarting,
+   * it says "parity" without knowing that anyone else builds. Queued jobs stay here until this is true.
+   */
+  settled(cloudHolder: string | null): boolean {
+    return cloudHolder === CONTROL_RUNNER_ID || this.now(cloudHolder) === "on";
+  }
 }
