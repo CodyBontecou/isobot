@@ -470,7 +470,7 @@ export const STATES: Record<CellState, { icon: string; color: string; text: stri
   running: { icon: "◐", color: "36", text: "running now" },
   watch: { icon: "◌", color: "34", text: "watches only" },
   you: { icon: "!", color: "33", text: "needs you" },
-  stopped: { icon: "✕", color: "31", text: "stopped" },
+  stopped: { icon: "✕", color: "31", text: "failed" },
   new: { icon: "…", color: "2", text: "no run yet" },
   off: { icon: "○", color: "2", text: "off" },
 };
@@ -644,7 +644,7 @@ export function managedHeader(snap: ManagedSnapshot, color: boolean, width = Inf
   const n = (state: CellState) => cells.filter(x => x.cell.state === state).length;
   const parts = [`${snap.things.length} apps and sites`, `${snap.areas.length} areas`, n("running") ? `${n("running")} running` : ""].filter(Boolean).join(" · ");
   const you = n("you") ? c("33", ` · ${n("you")} need you`) : "";
-  const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} stopped`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
+  const stopped = (n("stopped") ? c("31", ` · ${n("stopped")} failed`) : "") + (n("off") ? c("2", ` · ${n("off")} off`) : "");
   if (width < NARROW) return `${c("1", "Managed")}${you}${stopped}`;
   return `${c("1", "Managed by isobot")}  ${c("2", parts)}${you}${stopped}`;
 }
@@ -658,7 +658,7 @@ export function managedText(snap: ManagedSnapshot, o: { width: number; color: bo
 }
 
 const legend = (color: boolean) => Object.values(STATES).map(s => `${color ? `\x1b[${s.color}m${s.icon}\x1b[0m` : s.icon} ${s.text}`).join("  ") + "  - can't be on here; times are since its last run";
-const SHORT: Record<CellState, string> = { on: "on", running: "busy", watch: "watch", you: "you", stopped: "stopped", new: "new", off: "off" };
+const SHORT: Record<CellState, string> = { on: "on", running: "busy", watch: "watch", you: "you", stopped: "failed", new: "new", off: "off" };
 const shortLegend = () => (Object.keys(STATES) as CellState[]).map(k => `\x1b[${STATES[k].color}m${STATES[k].icon}\x1b[0m ${SHORT[k]}`).join(" ");
 
 // ── The full-screen view ─────────────────────────────────────────────────────

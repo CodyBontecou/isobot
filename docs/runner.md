@@ -122,7 +122,7 @@ what isobot may do there, its last and next run, what it found, and what to do w
 | ◐ running now | A build or release is under way |
 | ◌ watches only | It measures and reports but changes nothing (Apple Ads in `report`, a site with `perWeek: 0`) |
 | ! needs you | A proposal waits for your ✅, a bet or a security step only you can do, merges paused after a bad one |
-| ✕ stopped | It gave up (translation PRs failing CI), its last run failed, or it's overdue |
+| ✕ failed | Its last run failed or found nothing to read, it's overdue, or it gave up (translation PRs failing CI). The area is still on |
 | … no run yet | Set up, nothing recorded |
 | ○ off | You switched it off; its setup is kept |
 | ○ off, no setup yet | The app could have it; Space starts it |
