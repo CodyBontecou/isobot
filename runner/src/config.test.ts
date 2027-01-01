@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { applyLiveConfig, areaOn, applyRunnerLimits, configChange, configuredRepos, loadConfig, loadEnvironment, policyFor, SWITCHABLE, validateConfig, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, areaOn, applyRunnerLimits, buildsSetting, cloudRepos, configChange, configuredRepos, contentPolicy, loadConfig, loadEnvironment, policyFor, SWITCHABLE, validateConfig, type RunnerConfig } from "./config.js";
 import { exampleConfig } from "./testing.js";
 
 test("the shipped config is valid and lets every app repo merge behind its checks", () => {
@@ -283,4 +286,32 @@ test("a switched-off area stops acting but keeps its setup", () => {
   delete config.repos[name].watch;
   config.repos[name].off = ["builds" as never];
   assert.throws(() => validateConfig(config), /off must list areas/);
+});
+
+test("cloudBuilds: false builds everything on the Macs, and the control container builds nothing", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "isobot-cloud-off-"));
+  const file = path.join(dir, "isobot.json");
+  const raw = JSON.parse(readFileSync(new URL("../config/isobot.json", import.meta.url), "utf8"));
+  const [name] = Object.keys(raw.repos).filter(r => raw.repos[r].content);
+  raw.repos[name].executor = raw.repos[name].content.executor = "cloudflare";
+  const load = (cloudBuilds: unknown) => {
+    writeFileSync(file, JSON.stringify({ ...raw, cloudBuilds }));
+    return loadConfig(file);
+  };
+  try {
+    assert.ok(cloudRepos(load(true)).includes(name));
+    assert.ok(cloudRepos(load(undefined)).includes(name), "on by default");
+    const off = load(false);
+    assert.deepEqual(cloudRepos(off), []);
+    assert.equal(contentPolicy(policyFor(off, name)).executor, "local");
+    assert.throws(() => load("no"), /cloudBuilds must be true or false/);
+
+    for (const builds of ["on", "parity", "auto"] as const) assert.equal(buildsSetting(off, { role: "auto", builds }), "on", builds);
+    assert.equal(buildsSetting(off, { role: "auto", builds: "off" }), "off", "a Mac switched off stays off");
+    assert.equal(buildsSetting(off, { role: "control", builds: "on" }), "off");
+    assert.equal(buildsSetting({}, { role: "control", builds: "on" }), "on");
+    assert.equal(buildsSetting({}, { role: "auto", builds: "auto" }), "auto");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

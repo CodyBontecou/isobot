@@ -1023,6 +1023,11 @@ export interface RunnerConfig {
   cloudDuties?: string[];
   maxConcurrentJobs: number;
   /**
+   * false: nothing builds on Cloudflare. Every repository and content site builds on the Macs whatever its `executor`
+   * says (localOnly), and the control container builds nothing (buildsSetting). Default true.
+   */
+  cloudBuilds?: boolean;
+  /**
    * Cloud builds (`executor: "cloudflare"`) at once, across all repositories; one content and one issue job per
    * repository at a time. They run
    * in their own Containers, so they don't take maxConcurrentJobs or the governor's slots. A cost backstop. Default 8.
@@ -1372,7 +1377,26 @@ export const LIVE_ROOT = path.resolve(ROOT, "..");
 export function loadConfig(file = process.env.ISOBOT_RUNNER_CONFIG ?? path.join(ROOT, "config", "isobot.json")): RunnerConfig {
   const raw = JSON.parse(readFileSync(file, "utf8")) as RunnerConfig;
   validateConfig(raw);
-  return raw;
+  return raw.cloudBuilds === false ? localOnly(raw) : raw;
+}
+
+/** `cloudBuilds: false`: every `executor` becomes "local". The file keeps them, for when cloud builds are back on. */
+function localOnly(config: RunnerConfig): RunnerConfig {
+  for (const policy of [config.defaults, ...Object.values(config.repos)]) {
+    if (policy.executor) policy.executor = "local";
+    if (policy.content?.executor) policy.content.executor = "local";
+  }
+  return config;
+}
+
+/**
+ * ISOBOT_BUILDS under the shared config. With `cloudBuilds: false` the Macs build everything: "parity" and "auto" leave
+ * the rest to the control container, which has no Xcode, simulators or check sandbox and so builds nothing.
+ */
+export function buildsSetting(config: Pick<RunnerConfig, "cloudBuilds">, env: Pick<Environment, "builds" | "role">): Environment["builds"] {
+  if (config.cloudBuilds !== false) return env.builds;
+  if (env.role === "control") return "off";
+  return env.builds === "off" ? "off" : "on";
 }
 
 /**
@@ -1467,6 +1491,7 @@ export function validateConfig(config: RunnerConfig): void {
   if (!(config.triageMinutes >= 1)) fail("triageMinutes must be at least 1");
   for (const error of cloudDutyErrors(config.cloudDuties)) fail(error);
   if (!(config.maxConcurrentJobs >= 1 && config.maxConcurrentJobs <= 8)) fail("maxConcurrentJobs must be 1-8");
+  if (config.cloudBuilds !== undefined && typeof config.cloudBuilds !== "boolean") fail("cloudBuilds must be true or false");
   if (config.maxCloudJobs !== undefined && !(Number.isInteger(config.maxCloudJobs) && config.maxCloudJobs >= 1 && config.maxCloudJobs <= 32)) fail("maxCloudJobs must be 1-32");
   if (config.i18n !== undefined) {
     const t = config.i18n;

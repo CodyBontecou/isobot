@@ -53,7 +53,7 @@ import { RelayAgent, relayAndroidTemplates, relayCaps } from "./relayAgent.js";
 import { CodexBuilder } from "./codex.js";
 import { EngineLimits, RoutedBuilder } from "./engines.js";
 import type { Builder } from "./builder.js";
-import { applyLiveConfig, applyRunnerLimits, areaOn, asoApps, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Builds, type Environment, type RunnerConfig } from "./config.js";
+import { applyLiveConfig, applyRunnerLimits, areaOn, asoApps, buildsSetting, cloudRepos, configChange, configuredRepos, contentRepos, engineChoice, LIVE_ROOT, loadConfig, loadEnvironment, outsideLimits, policyFor, voxNotebookDir, type Builds, type Environment, type RunnerConfig } from "./config.js";
 import { Repo } from "./git.js";
 import { GitHub } from "./github.js";
 import { TERMINAL_MARKER } from "./notes.js";
@@ -301,6 +301,8 @@ function runtime(): Runtime {
     ? new Leadership({ coordinator: httpCoordinator(env.heartbeatUrl!), store, runnerId: env.runnerId, lanes: leaderLanes(env) })
     : undefined;
   const standby = env.standby ? new Standby(env.runnerId) : undefined;
+  // Config first (cloudBuilds: false), then this runner's own ISOBOT_BUILDS. A change restarts the runner.
+  env.builds = buildsSetting(config, env);
   const auto = env.builds === "auto" ? new AutoBuilds() : undefined;
   /** What this runner builds right now: ISOBOT_BUILDS, unless it follows the control container or is that container leaving. */
   const buildsNow = (): Builds => standby?.leaving ? "off" : auto ? auto.now(leadership?.holderOf("cloud") ?? null) : env.builds as Builds;
