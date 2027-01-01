@@ -122,6 +122,20 @@ test("a snapshot on a base newer than the Mac's clone fetches that base first", 
   assert.match(result.output, /on a branch[\s\S]*let y = 2/);
 });
 
+test("a job resumed from kept work that was never pushed still reaches the Mac", async () => {
+  const f = fixture();
+  const { Relay } = await mcp();
+  writeFileSync(path.join(f.work, "README.md"), "kept, never pushed\n");
+  git(f.work, "commit", "--quiet", "-am", "kept work");
+  // The workspace starts from that commit, which "GitHub" doesn't have.
+  writeFileSync(f.baseFile, git(f.work, "rev-parse", "HEAD"));
+  writeFileSync(path.join(f.work, "Extra.swift"), "let z = 3\n");
+  const relay = new Relay({ cwd: f.work, relayUrl: "https://relay.test", baseFile: f.baseFile, devices: [] }, f.fetcher, async () => {});
+  const result = await relay.shell({ command: "cat README.md Extra.swift" });
+  assert.equal(result.exitCode, 0, result.error ?? result.output);
+  assert.match(result.output, /kept, never pushed[\s\S]*let z = 3/);
+});
+
 test("repositories without macRelay are refused, and device requests need the job's devices", async () => {
   const refused = fixture({ allowed: false });
   const task = (input: RelayTask["input"]): RelayTask => ({ id: "1", job: "job-1", repo: "codybontecou/app", input });

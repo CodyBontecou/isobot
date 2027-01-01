@@ -576,6 +576,15 @@ export class CloudRepo implements RepoOps {
     await this.git(name, ["clean", "-fdq"], dir);
   }
 
+  /** Where the workspace's work left the default branch: a commit GitHub has. */
+  private async forkPoint(name: string, dir: string): Promise<string | null> {
+    for (const main of ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"]) {
+      const fork = await this.git(name, ["merge-base", "HEAD", main], dir, true);
+      if (fork.code === 0 && fork.stdout.trim()) return fork.stdout.trim();
+    }
+    return null;
+  }
+
   /** Brings the workspace's HEAD into the runner's bare clone, as a bundle on top of the commit it started from. */
   async capture(dir: string, branch: string): Promise<string> {
     const name = sandboxFor(dir);
@@ -583,14 +592,17 @@ export class CloudRepo implements RepoOps {
     if (!base) throw new Error("the build sandbox lost track of where its workspace started");
     // After a restart on a fresh disk (the control Container) the runner has no clone yet, or one without the
     // commit the workspace started from (a PR head): get it first, or the bundle has nothing to land on.
-    await this.local.ensureCommit(base);
+    // A job that resumed from kept, never pushed work started from a commit GitHub can't give back: the bundle then
+    // starts where the work left the default branch, and brings those commits along.
+    const from = await this.local.hasCommit(base) ? base : await this.forkPoint(name, dir) ?? base;
+    if (from !== base) await this.local.ensureCommit(from);
     // Every builder round ends in a capture: its sessions are kept now, in case the Container doesn't last.
     await this.keepSessions(name);
     const head = (await this.git(name, ["rev-parse", "HEAD"], dir)).stdout.trim();
     // Nothing new (or history rewound to an ancestor): the runner already has that commit.
-    if ((await this.git(name, ["merge-base", "--is-ancestor", head, base], dir, true)).code === 0) return head;
+    if ((await this.git(name, ["merge-base", "--is-ancestor", head, from], dir, true)).code === 0) return head;
     await this.git(name, ["update-ref", CAPTURE_REF, head], dir);
-    await this.git(name, ["bundle", "create", "--quiet", BUNDLE_OUT, CAPTURE_REF, "--not", base], dir);
+    await this.git(name, ["bundle", "create", "--quiet", BUNDLE_OUT, CAPTURE_REF, "--not", from], dir);
     const bundle = await this.api.readFile(name, BUNDLE_OUT);
     if (!bundle) throw new Error("the build sandbox's bundle went missing");
     const folder = mkdtempSync(path.join(tmpdir(), "isobot-capture-"));
