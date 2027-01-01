@@ -9,7 +9,6 @@ import { activeHold } from "./outcomes.js";
 import { ownerSkipsPhased, StepError, submitWithPhasedRelease, type Asc } from "./phasedRelease.js";
 import { strayPaths } from "./policy.js";
 import { recordDone, recordFailed } from "./discordRecords.js";
-import { overviewMessage, type OtherApp } from "./overview.js";
 import { cleanNotes, fallbackNotes, launchMessage, launchCaptures, mediaRefs, summaryText, type ReleaseNotes, type ReleaseNotesInput } from "./launch.js";
 import { captionFor, DISCORD_MAX_BYTES } from "./media.js";
 import type { Notifier, UploadFile } from "./notify.js";
@@ -991,9 +990,7 @@ export class ReleaseTrain {
     if (!raw) return;
     const name = `${owner}/${repo}`;
     const launch = JSON.parse(raw) as Launch;
-    // With posts switched off the version is still followed until it's live, for the overview message.
-    const posts = areaOn(this.deps.config, name, "discordPosts");
-    if (!train.launch || !notifier.canPost || (!posts && (launch.build || !train.overview))) {
+    if (!train.launch || !notifier.canPost || !areaOn(this.deps.config, name, "discordPosts")) {
       store.setCursor(key, "");
       return;
     }
@@ -1023,7 +1020,7 @@ export class ReleaseTrain {
     let files: UploadFile[] = [];
     try {
       files = await this.launchMedia(owner, repo, launch);
-      if (posts) await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
+      await notifier.post(train.launch.channelId, launchMessage(app, launch.version, launch.notes, storeUrl(train), beta), files);
     } catch (error) {
       const failures = (launch.failures ?? 0) + 1;
       if (failures < LAUNCH_MAX_FAILURES) {
@@ -1036,40 +1033,10 @@ export class ReleaseTrain {
       return;
     }
     store.setCursor(key, "");
-    if (!beta) await this.updateOverview(owner, repo, train, launch.version, files);
-    if (!posts) return;
     recordDone(store, "post", name, beta ? `${launch.version} beta on TestFlight (build ${launch.build})` : `${launch.version} on the App Store`, this.now());
     store.event(null, "train", `${name} ${launch.version} launch posted`);
     await notifier.discord(`📣 **${app} ${launch.version}** is ${beta ? `on TestFlight for external testers (build ${launch.build})` : "live on the App Store"}; ` +
       `the launch post is in <#${train.launch.channelId}>.`);
-  }
-
-  /**
-   * Edits the app's overview message for a live version (posting it the first time) with the version, links, the
-   * sibling apps and the release's captures. Best effort: the launch is already out, so a failure only warns.
-   */
-  private async updateOverview(owner: string, repo: string, train: TrainConfig, version: string, files: UploadFile[]): Promise<void> {
-    const overview = train.overview;
-    const { store, notifier } = this.deps;
-    if (!overview) return;
-    const key = this.key(owner, repo, "overview");
-    const self = `${owner}/${repo}`;
-    const others: OtherApp[] = [];
-    for (const other of configuredRepos(this.deps.config)) {
-      if (`${other.owner}/${other.repo}` === self) continue;
-      const t = policyFor(this.deps.config, `${other.owner}/${other.repo}`).train;
-      if (t?.launch) others.push({ name: appName(t), url: storeUrl(t) });
-    }
-    try {
-      const text = overviewMessage({ name: appName(train), version, description: overview.description, storeUrl: storeUrl(train), links: overview.links }, others);
-      const id = await notifier.upsert(overview.channelId, text, files, store.cursor(key) || undefined);
-      if (!id) return;
-      store.setCursor(key, id);
-      recordDone(store, "overview", self, version, this.now());
-    } catch (error) {
-      recordFailed(store, "overview", self, `couldn't update it for ${version}: ${(error as Error).message}`);
-      console.warn(`[train] ${self}: overview update skipped: ${(error as Error).message}`);
-    }
   }
 
   /** One capture per change, or a Before / After pair for UI changes (a screenshot if it has one), within Discord's limits. A missing capture costs only itself. */

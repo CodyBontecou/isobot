@@ -50,7 +50,7 @@ export const NEEDS: Record<SwitchArea, string> = {
   jobs: "a jobReview block (its site and queue)",
   discordRead: "its category on the Discord server in discordCategories",
   discordPosts: "its updates channel's id, in train.launch or (without a release train) in betas",
-  discordOverview: "a train with train.launch, and its overview channel's id in train.overview",
+  discordOverview: "its App Store id, and its overview channel's id in overview",
 };
 
 /** Areas that act on something the app itself has to have built first, so they're only offered where they're set up. */
@@ -64,7 +64,7 @@ export function whyNever(policy: Partial<RepoPolicy> | undefined, area: SwitchAr
   const never = (a: SwitchArea) => Boolean(policy?.never?.includes(a));
   if (BUILT_IN[area] || never(area)) return BUILT_IN[area] ?? "it doesn't fit this app";
   if (area === "discordPosts" && never("ios") && never("play")) return "it has no app releases to post";
-  if (area === "discordOverview" && never("ios")) return "it's updated by App Store releases, and this has none";
+  if (area === "discordOverview" && never("ios")) return "it shows the App Store version, and this has none";
   return null;
 }
 

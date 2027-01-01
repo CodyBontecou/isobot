@@ -173,7 +173,7 @@ for apps that aren't managed yet, and changes nothing. `--json` prints the facts
 | --- | --- | --- |
 | `#chan`, Discord channels | The app's category on the server and its channels. Needs you when `discordCategories` has no name that's on the server, such as after a rename: isobot then reads nothing there | Not a switch: channels are made on Discord, or by isobot when you ask in the staff chat |
 | `#read`, Discord reading | When triage last read those channels, and how old the newest message from a person is | Triage skips them. Back on, it starts from then; what was said meanwhile isn't triaged |
-| `#posts`, Discord updates | The last beta or App Store version posted in the updates channel, and the next one waiting | No beta or launch posts. The overview message still follows releases |
+| `#posts`, Discord updates | The last beta or App Store version posted in the updates channel, and the next one waiting | No beta or launch posts. The overview message still follows the App Store |
 | `#about`, Discord overview | The version the [overview message](#app-overview-channel) shows | The message stays as it is |
 
 Each triage pass records the server's layout and what it read, and the train and beta posts record what they posted
@@ -1315,13 +1315,14 @@ staff channel hears about it.
 
 #### App overview channel
 
-`train.overview` (`channelId`, optional `description` and `links`: `[{ "label", "url" }]`, needs `launch`) keeps one
-bot-owned message in the app's overview channel current. Each time a version goes live on the App Store
-(`READY_FOR_DISTRIBUTION`, with the launch post; betas don't touch it) the runner edits that message in place: the
-app's name and version, the description, the App Store link and `links`, a list of the other trains' apps
-(their `launch.name` and store link), and the release's launch captures as attachments. The first time it posts the
-message and keeps its id in the store; if the message was deleted it posts a new one. A failed edit only logs a
-warning. The description and links come from config, not generated.
+A repository's `overview` keeps one bot-owned message in the app's overview channel current (`runner/src/overviews.ts`),
+with or without a release train: `channelId`, optional `description`, `links` (`[{ "label", "url" }]`), `name` and `appId`
+(the last two default from `train` and `betas`). Every 30 minutes, with the beta posts, the runner reads the version on
+sale on the App Store and builds the message: name, version, description, App Store link, `links`, and the other apps
+with an overview. If it differs from the one that's up, it edits that message in place, so a config change shows up too. The
+first time, or if the message was deleted when it next changes, it posts a new one. An app that isn't on the App Store
+yet gets its message, and its place in the others' lists, once it is. A failure shows in `runner managed` and is tried again.
+`npm run runner -- overviews` prints every message without posting; `overviews run` posts and edits them now.
 
 GitSync.md, Health.md, Whereday and Vox.md trains ship to TestFlight, and their weekly production release
 (below) puts the tested builds on the App Store. All four have the [fast lane](#fast-lane-for-urgent-fixes) for urgent fixes.
