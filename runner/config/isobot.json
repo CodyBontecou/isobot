@@ -826,7 +826,8 @@
       "betas": {
         "channelId": "1498086721794084975",
         "name": "screentime.md",
-        "appId": "6841074668"
+        "appId": "6841074668",
+        "appStore": true
       },
       "off": [
         "aeo"

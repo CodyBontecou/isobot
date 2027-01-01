@@ -3206,10 +3206,11 @@ async function main(): Promise<void> {
       }
       // Read-only: what each store shows now.
       for (const app of rt.betas.apps()) {
-        for (const [what, read] of [["TestFlight", app.appId ? () => rt.betas.testflight(app) : null], ["Google Play", app.packageName ? () => rt.betas.play(app) : null]] as const) {
+        for (const [what, read] of [["TestFlight", app.appId ? () => rt.betas.testflight(app) : null], ["Google Play", app.packageName ? () => rt.betas.play(app) : null],
+          ["App Store", app.storeAppId ? () => rt.betas.appStore(app) : null]] as const) {
           if (!read) continue;
           const found = await read().catch(error => `error: ${(error as Error).message}`);
-          console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version} (${found.build})${found.where.track ? `, ${found.where.track}` : ""}` : "no beta live"}`);
+          console.log(`${app.name} (${what}): ${typeof found === "string" ? found : found ? `${found.version}${found.where ? ` (${found.build})` : ""}${found.where?.track ? `, ${found.where.track}` : ""}` : what === "App Store" ? "no version live" : "no beta live"}`);
         }
       }
       return;
