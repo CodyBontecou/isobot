@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { GOVERNOR_DEFAULTS, Governor, cpuMeter, decide, deviceSlots, frontGame, type Signals } from "./governor.js";
-import { execFileSync } from "node:child_process";
 import { childGroups, childrenPaused, pauseChildren, run } from "./proc.js";
 
 const quiet: Signals = { idleSeconds: 3600, remote: false, game: null, pressure: 1, freePercent: 60, cpuLimit: 100, cpuBusy: 30, battery: false, diskFreeGB: 500 };
@@ -116,21 +115,24 @@ test("cpuMeter averages over its window, so a short spike doesn't count as busy"
 });
 
 test("paused children are stopped, don't time out, and run again when resumed", async () => {
-  const result = run("/bin/sh", ["-c", "sleep 0.613; echo done"], { cwd: "/", timeoutMs: 900 });
+  const marker = path.join(mkdtempSync(path.join(tmpdir(), "governor-")), "ran");
+  const result = run("/bin/sh", ["-c", 'sleep 0.613; : > "$1"; echo done', "sh", marker], { cwd: "/", timeoutMs: 900 });
   await new Promise(resolve => setTimeout(resolve, 100));
   try {
     assert.ok(pauseChildren(true));
     assert.ok(childrenPaused());
     assert.equal(pauseChildren(true), false, "already paused");
-    const [leader] = childGroups();
-    assert.match(execFileSync("ps", ["-o", "stat=", "-p", String(leader)], { encoding: "utf8" }), /T/, "stopped");
+    assert.equal(childGroups().length, 1);
     await new Promise(resolve => setTimeout(resolve, 1200));
+    // Not read from ps: it's setuid, so it can't run inside the check sandbox.
+    assert.equal(existsSync(marker), false, "stopped: nothing ran while paused");
   } finally {
     pauseChildren(false);
   }
   const r = await result;
   assert.equal(r.timedOut, false, "the pause doesn't count against the timeout");
   assert.equal(r.stdout.trim(), "done");
+  assert.ok(existsSync(marker), "ran again once resumed");
 });
 
 test("deviceSlots: the ceiling while away, one otherwise", () => {

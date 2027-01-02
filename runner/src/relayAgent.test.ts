@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseRelayCheck, relayChecks, relayTools, type SandboxApi } from "./cloud.js";
 import type { DeviceLease, DeviceSpec, Devices } from "./devices.js";
 import { Repo } from "./git.js";
@@ -26,7 +26,7 @@ type McpModule = {
   Relay: new (config: object, fetcher: typeof fetch, sleep: (ms: number) => Promise<void>) => { shell(args: object): Promise<RelayResult>; device(args: object): Promise<RelayResult> };
   handle(relay: unknown, request: object): Promise<{ result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } } | undefined>;
 };
-const mcpPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../sandbox/relay/mcp.mjs");
+const mcpPath = fileURLToPath(new URL("../../sandbox/relay/mcp.mjs", import.meta.url));
 const mcp = () => import(pathToFileURL(mcpPath).href) as Promise<McpModule>;
 
 /** "GitHub" with one commit, a sandbox workspace cloned from it (its base file too), and a Mac agent. */

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { validateConfig } from "./config.js";
 import { itemSource } from "./dashboard.js";
 import { betId, detectable, figures, growthBrief, growthHold, GrowthLoop, growthTask, parseReview, type Bet } from "./growth.js";
@@ -248,7 +249,7 @@ test("config: growth needs pricing and sane windows; the shipped config is valid
   config.repos[REPO] = { ...config.repos[REPO], growth: {} };
   delete config.repos[REPO].pricing;
   assert.throws(() => validateConfig(config), /growth needs a pricing block/);
-  const live = loadSetup(new URL("../config/isobot.json", import.meta.url).pathname);
+  const live = loadSetup(fileURLToPath(new URL("../config/isobot.json", import.meta.url)));
   assert.ok(live.cloudDuties?.includes("growth"));
   assert.equal(Object.values(live.repos).filter(r => r.growth).length, 4);
 });
