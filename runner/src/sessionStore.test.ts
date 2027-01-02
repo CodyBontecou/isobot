@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { fetchCloudSession, fetchSession, httpSessionStore, keepSession, packSession, projectSlug, redactSession, type SessionStoreClient } from "./sessionStore.js";
 
 const ID = "7a1d6c8e-1111-4c4c-9a9a-0123456789ab";
@@ -82,6 +82,23 @@ test("a cloud session comes from the sandbox's R2 copy of the Container's sessio
   assert.equal(await fetchCloudSession(api, "job-1", "7a1d6c8e-9999-4c4c-9a9a-0123456789ab", "/x", dir), null, "not in the archive");
 });
 
+/** A .tgz holding one regular file under exactly this name, which neither GNU tar nor bsdtar writes the same way. */
+function tgzNamed(name: string, content: string): Buffer {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100);
+  header.write("0000644\0", 100);
+  header.write("0000000\0", 108);
+  header.write("0000000\0", 116);
+  header.write(`${Buffer.byteLength(content).toString(8).padStart(11, "0")}\0`, 124);
+  header.write("00000000000\0", 136);
+  header.write("        0", 148); // the checksum counts as spaces while it's summed; then type "0", a regular file
+  header.write("ustar\u000000", 257);
+  header.write(`${header.reduce((sum, b) => sum + b, 0).toString(8).padStart(6, "0")}\0 `, 148);
+  const data = Buffer.alloc(Math.ceil(Buffer.byteLength(content) / 512) * 512);
+  data.write(content);
+  return gzipSync(Buffer.concat([header, data, Buffer.alloc(1024)]));
+}
+
 test("a hostile sessions.tgz from the container is refused: links, absolute and .. paths, and nothing is written outside", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sess-evil-"));
   const outside = path.join(dir, "outside");
@@ -101,13 +118,13 @@ test("a hostile sessions.tgz from the container is refused: links, absolute and 
     symlinkFile: build("symlinkFile", r => symlinkSync("/etc/passwd", path.join(r, "projects", "q.jsonl"))),
     hardlink: build("hardlink", r => linkSync(path.join(r, "projects", "p", `${ID}.jsonl`), path.join(r, "projects", "p", "hard"))),
   };
-  // Absolute and ".." names, which tar -c won't write by default: P keeps the name as given.
-  const src = path.join(dir, "src.txt");
-  writeFileSync(src, "x");
-  execFileSync("tar", ["-czPf", path.join(dir, "abs.tgz"), "--transform", `s|.*|/tmp/evil/${ID}.jsonl|`, src]);
-  cases.abs = readFileSync(path.join(dir, "abs.tgz"));
-  execFileSync("tar", ["-czPf", path.join(dir, "dots.tgz"), "--transform", `s|.*|projects/../../${ID}.jsonl|`, src]);
-  cases.dots = readFileSync(path.join(dir, "dots.tgz"));
+  // Absolute and ".." names, which tar -c won't write by default.
+  cases.abs = tgzNamed(`/tmp/evil/${ID}.jsonl`, "x");
+  cases.dots = tgzNamed(`projects/../../${ID}.jsonl`, "x");
+  for (const [name, archive] of Object.entries(cases)) {
+    const names = execFileSync("tar", ["-tPzf", "-"], { input: archive, encoding: "utf8" });
+    assert.match(names, new RegExp(ID), `${name}: tar reads the archive`);
+  }
   for (const [name, archive] of Object.entries(cases)) {
     await assert.rejects(fetchCloudSession({ kept: async () => archive }, "job", ID, "/Users/me/app", projects), /unsafe archive/, name);
   }

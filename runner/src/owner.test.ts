@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { collect, gitleaksBin, gitleaksScan, OwnerGrants, ownerConfig, pack, parseEnvFile, resolveGrantPath, type Collected, type RequestView, type SecretFinding } from "./owner.js";
 import { lateGrantFeedback } from "./pipeline.js";
 import { grantedPaths } from "./policy.js";
@@ -106,7 +106,7 @@ test("Deny tells the relay, and a late approval says the job will be revised", a
   assert.deepEqual(r.calls.filter(c => c.method === "POST").map(c => c.route), ["/relay/owner/grants/g2/deny"]);
 });
 
-const mcpPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../sandbox/relay/mcp.mjs");
+const mcpPath = fileURLToPath(new URL("../../sandbox/relay/mcp.mjs", import.meta.url));
 type Mcp = {
   tools(devices: string[], options?: { mac?: boolean; grants?: boolean }): { name: string }[];
   Relay: new (config: object, fetcher: typeof fetch, sleep: (ms: number) => Promise<void>) => { requestFiles(args: object): Promise<{ exitCode: number | null; output: string; error?: string }> };
